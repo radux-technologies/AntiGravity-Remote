@@ -589,6 +589,8 @@ export interface FleetOverviewState {
   busyActions: Record<string, boolean>;
   toast: UiToast | null;
   lastUpdatedAt: string | null;
+  lastRefreshError: string | null;
+  initialLoadSucceeded: boolean;
   wizardOpen: WizardKind;
   pairDraft: PairWizardDraft;
   leaseDraft: LeaseWizardDraft;

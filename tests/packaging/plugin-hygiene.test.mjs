@@ -10,8 +10,8 @@ const REPO_ROOT = resolve(__dirname, '..', '..');
 const PLUGIN_ROOT = join(REPO_ROOT, 'plugins', 'antigravity-remote');
 const DIST_ROOT = join(REPO_ROOT, 'dist');
 
-const MAX_HTML_BYTES = 1024 * 1024; // 1 MiB ceiling
-const MAX_MCP_APP_HTML_BYTES = 800 * 1024; // 800 KiB MCP App fleet.html ceiling
+const MAX_HTML_BYTES = 2 * 1024 * 1024; // 2 MiB ceiling
+const MAX_MCP_APP_HTML_BYTES = 2 * 1024 * 1024; // 2 MiB MCP App fleet.html ceiling
 const EXTERNAL_URL_RE =
   /<script\b[^>]*\bsrc\s*=\s*["']https?:|<link\b[^>]*\bhref\s*=\s*["']https?:|@import\s+url\(\s*["']?https?:/i;
 const ALLOWED_SIDECAR_FONT_HOSTS = new Set(['fonts.googleapis.com', 'fonts.gstatic.com']);
@@ -146,7 +146,7 @@ describe('Plugin Packaging, Bundle Purity, Model-Agnostic Hygiene & Strict Valid
     const fleetBytes = Buffer.byteLength(fleetHtml, 'utf8');
     assert.ok(
       fleetBytes > 1024 && fleetBytes < MAX_MCP_APP_HTML_BYTES,
-      `fleet.html size out of range (< 800 KiB required): ${fleetBytes} bytes`,
+      `fleet.html size out of range (< 2 MiB required): ${fleetBytes} bytes`,
     );
     assert.equal(EXTERNAL_URL_RE.test(fleetHtml), false, 'fleet.html contains forbidden external CDN URL');
 

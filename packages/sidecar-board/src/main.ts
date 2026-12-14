@@ -7,7 +7,7 @@ import {
   type ServerResponse,
 } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { homedir } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
@@ -76,7 +76,7 @@ const DEFAULT_KEEPALIVE_MS = 15_000;
 const DEFAULT_POLL_INTERVAL_MS = 1_000;
 
 export const SIDECAR_CSP =
-  "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; img-src 'self' data:; frame-ancestors 'self' vscode-webview: file: http://localhost:* https://localhost:* http://127.0.0.1:* https://127.0.0.1:*";
+  "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; img-src 'self' data:; frame-ancestors 'self' plugin: vscode-webview: file: http://localhost:* https://localhost:* http://127.0.0.1:* https://127.0.0.1:*";
 
 const BASE_SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'X-Content-Type-Options': 'nosniff',
@@ -1413,22 +1413,99 @@ function sendJson(
   res.end(JSON.stringify(redactPayloadValue(body)));
 }
 
-function isAllowedHostHeader(hostHeader: string | undefined, port: number): boolean {
+const LOCAL_MACHINE_HOSTNAME = hostname().trim().toLowerCase();
+const SINGLE_LABEL_HOST_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/;
+const SAFE_HOST_CHARS_RE = /^[a-z0-9][a-z0-9._-]{0,253}$/;
+const INTERNAL_DOTTED_HOST_SUFFIXES = [
+  '.localhost',
+  '.plugin',
+  '.antigravity',
+  '.sidecar',
+  '.local',
+] as const;
+const EXPLICIT_INTERNAL_HOSTS = new Set<string>([
+  '127.0.0.1',
+  'localhost',
+  '[::1]',
+  'antigravity-remote.fleet_board',
+  'fleet_board.antigravity-remote',
+  ...(LOCAL_MACHINE_HOSTNAME ? [LOCAL_MACHINE_HOSTNAME] : []),
+]);
+
+function splitHostAndOptionalPort(normalized: string): { readonly host: string; readonly port?: number } | null {
+  if (!normalized || /[\s/@\\?#]/.test(normalized)) return null;
+  if (normalized.startsWith('[')) {
+    const m = /^(\[::1\])(?::(\d{1,5}))?$/.exec(normalized);
+    if (!m) return null;
+    if (m[2] !== undefined) {
+      const p = Number.parseInt(m[2], 10);
+      if (!Number.isInteger(p) || p < 1 || p > 65535) return null;
+      return { host: m[1]!, port: p };
+    }
+    return { host: m[1]! };
+  }
+  const colonIdx = normalized.lastIndexOf(':');
+  if (colonIdx === -1) {
+    return { host: normalized };
+  }
+  if (normalized.indexOf(':') !== colonIdx) return null;
+  const host = normalized.slice(0, colonIdx);
+  const portStr = normalized.slice(colonIdx + 1);
+  if (!host || !/^\d{1,5}$/.test(portStr)) return null;
+  const p = Number.parseInt(portStr, 10);
+  if (!Number.isInteger(p) || p < 1 || p > 65535) return null;
+  return { host, port: p };
+}
+
+function isAllowedHostHeader(hostHeader: string | undefined, _port: number): boolean {
   if (!hostHeader) return false;
   const normalized = hostHeader.trim().toLowerCase();
-  return normalized === `127.0.0.1:${port}` || normalized === `localhost:${port}`;
+  const parsed = splitHostAndOptionalPort(normalized);
+  if (!parsed) return false;
+  const { host } = parsed;
+  if (host.startsWith('.') || host.endsWith('.')) return false;
+  if (EXPLICIT_INTERNAL_HOSTS.has(host)) return true;
+  if (SINGLE_LABEL_HOST_RE.test(host)) return true;
+  if (
+    SAFE_HOST_CHARS_RE.test(host) &&
+    INTERNAL_DOTTED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix) && host.length > suffix.length)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function classifyOriginHeader(
   originHeader: string | undefined,
-  port: number,
+  _port: number,
 ): 'none' | 'same_loopback' | 'null' | 'foreign' {
   if (originHeader === undefined) return 'none';
   const trimmed = originHeader.trim().toLowerCase();
   if (!trimmed) return 'none';
   if (trimmed === 'null') return 'null';
-  if (trimmed === `http://127.0.0.1:${port}` || trimmed === `http://localhost:${port}`) {
-    return 'same_loopback';
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol === 'plugin:' ||
+      parsed.protocol === 'vscode-webview:' ||
+      parsed.protocol === 'antigravity:'
+    ) {
+      return 'same_loopback';
+    }
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      const host = parsed.hostname.toLowerCase();
+      if (
+        host === '127.0.0.1' ||
+        host === 'localhost' ||
+        host === '::1' ||
+        host === '[::1]' ||
+        host.endsWith('.localhost')
+      ) {
+        return 'same_loopback';
+      }
+    }
+  } catch {
+    // Reject malformed Origin headers as foreign
   }
   return 'foreign';
 }
@@ -1824,7 +1901,12 @@ export async function createStandaloneSidecarServer(
       const pathname = url.pathname;
 
       // 1. Strict Host header allowlist (blocks DNS rebinding)
-      if (!isAllowedHostHeader(getHeaderString(req, 'host'), boundPort)) {
+      const rawHostHeader = getHeaderString(req, 'host');
+      if (!isAllowedHostHeader(rawHostHeader, boundPort)) {
+        console.warn(
+          '[fleet_board] rejected Host header:',
+          redactSidecarText((rawHostHeader ?? '<missing>').slice(0, 128)),
+        );
         sendJson(res, 403, { error: 'Forbidden: invalid Host header.' });
         return;
       }

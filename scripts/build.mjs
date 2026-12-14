@@ -11,7 +11,7 @@ const PLUGIN_ROOT = join(REPO_ROOT, 'plugins', 'antigravity-remote');
 const DIST_ROOT = join(REPO_ROOT, 'dist');
 
 const MIN_NODE_MAJOR = 26;
-const MAX_HTML_BYTES = 1024 * 1024; // 1 MiB strict ceiling
+const MAX_HTML_BYTES = 2 * 1024 * 1024; // 2 MiB strict ceiling
 const EXTERNAL_URL_RE =
   /<(?:script|link|img|iframe|object|embed|source|base)\b[^>]*(?:src|href)\s*=\s*["']https?:|@import\s+(?:url\(\s*)?["']?https?:|\burl\(\s*["']?https?:/i;
 const ALLOWED_EXTERNAL_NODE_IMPORTS = new Set(['sidecar_sdk']);
@@ -218,9 +218,10 @@ const UI_TARGETS = [
     kind: 'singlefile-html',
     entry: join(REPO_ROOT, 'packages', 'ui-mcp-app', 'src', 'fleet.ts'),
     cssPath: join(REPO_ROOT, 'packages', 'ui-shared', 'src', 'styles.css'),
+    extraCssPaths: [join(REPO_ROOT, 'packages', 'sidecar-board', 'src', 'cockpit.css')],
     outFile: join(PLUGIN_ROOT, 'mcp', 'remote_hub', 'dist', 'fleet.html'),
     title: 'Remote Fleet',
-    maxBytes: 800 * 1024,
+    maxBytes: 2 * 1024 * 1024,
   },
   {
     id: 'sidecar-frontend',

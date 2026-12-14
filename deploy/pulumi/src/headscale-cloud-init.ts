@@ -449,8 +449,8 @@ PY_EOF
   rm -f "\${TMPDIR}/oidc.secret"
 fi
 
-# Validate policy JSON and Caddyfile before replacing live configuration
-jq -e . "\${TMPDIR}/policy.hujson" >/dev/null
+# Validate policy HuJSON (stripping leading // comment lines) and Caddyfile before replacing live configuration
+grep -v '^[[:space:]]*//' "\${TMPDIR}/policy.hujson" | jq -e . >/dev/null
 caddy validate --config "\${TMPDIR}/Caddyfile" --adapter caddyfile >/dev/null
 if command -v headscale >/dev/null 2>&1 && headscale configtest --help >/dev/null 2>&1; then
   headscale configtest -c "\${TMPDIR}/config.yaml" >/dev/null

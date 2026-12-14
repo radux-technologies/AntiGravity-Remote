@@ -347,7 +347,7 @@ async function runStdioRpcSequence(env, messages) {
 }
 
 describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
-  it('live stdio MCP server exposes 36 tools + ui:// resource to App 2.0 and ONLY 10 agent tools to agy CLI', async () => {
+  it('live stdio MCP server exposes 59 tools + ui:// resource to App 2.0 and ONLY 10 agent tools to agy CLI', async () => {
     const { htmlPath } = createMockHubFixture();
 
     // 1. App 2.0 client advertising io.modelcontextprotocol/ui
@@ -370,7 +370,7 @@ describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
     );
 
     const appTools = appResponses.find((r) => r.id === 2).result.tools;
-    assert.equal(appTools.length, 36);
+    assert.equal(appTools.length, 59);
     assert.ok(appTools.some((t) => t.name === 'open_remote_fleet'));
     assert.ok(appTools.some((t) => t.name === 'app_resolve_approval'));
     const newAppToolNames = [
@@ -392,6 +392,29 @@ describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
       'app_apply_update',
       'app_rollback_update',
       'app_update_config',
+      'app_enroll_host',
+      'app_remove_host',
+      'app_list_host_drivers',
+      'app_get_hub_config',
+      'app_update_hub_config',
+      'app_update_known_host',
+      'app_get_host_config',
+      'app_update_host_policy',
+      'app_update_host_daemon_config',
+      'app_reload_or_restart_host',
+      'app_get_host_diagnostics',
+      'app_get_host_daemon_logs',
+      'app_run_fleet_upgrade',
+      'app_get_fleet_upgrade_status',
+      'app_create_session',
+      'app_send_session_message',
+      'app_update_session_control',
+      'app_get_session_queue',
+      'app_cancel_queued_turn',
+      'app_get_session_history',
+      'app_export_patch',
+      'app_push_ephemeral_branch',
+      'app_fetch_artifact',
     ];
     for (const toolName of newAppToolNames) {
       const def = appTools.find((t) => t.name === toolName);
@@ -400,7 +423,9 @@ describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
     }
     const fleetTool = appTools.find((t) => t.name === 'open_remote_fleet');
     assert.equal(fleetTool._meta.ui.resourceUri, UI_RESOURCE_URI);
-    assert.equal(fleetTool._meta['com.google.antigravity/ui'].entrypoints.length, 2);
+    assert.deepEqual(fleetTool._meta['com.google.antigravity/ui'].entrypoints, [
+      { type: 'global', title: 'Remote Fleet' },
+    ]);
     assert.ok(
       fleetTool.inputSchema.properties.tab.enum.includes('swarm'),
       'open_remote_fleet tab enum must include swarm',
@@ -494,6 +519,30 @@ describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
           method: 'tools/call',
           params: { name: 'app_get_session_stream', arguments: { sessionId: 'sess-1' } },
         },
+        {
+          jsonrpc: '2.0',
+          id: 12,
+          method: 'tools/call',
+          params: { name: 'app_get_hub_config', arguments: {} },
+        },
+        {
+          jsonrpc: '2.0',
+          id: 13,
+          method: 'tools/call',
+          params: {
+            name: 'app_update_host_policy',
+            arguments: { hostId: 'h', patch: { allowTurbo: true } },
+          },
+        },
+        {
+          jsonrpc: '2.0',
+          id: 14,
+          method: 'tools/call',
+          params: {
+            name: 'app_create_session',
+            arguments: { hostId: 'h', prompt: 'hi' },
+          },
+        },
       ],
     );
 
@@ -504,7 +553,7 @@ describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
       false,
     );
     assert.equal(cliResponses.find((r) => r.id === 3).result.resources.length, 0);
-    for (const reqId of [4, 5, 6, 7, 8, 9, 10, 11]) {
+    for (const reqId of [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]) {
       assert.equal(cliResponses.find((r) => r.id === reqId).error.code, -32601);
     }
   });
@@ -669,6 +718,48 @@ describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
         assert.equal(approveRes.result.structuredContent.resolved, true);
         assert.equal(resolvedApprovals.length, 1);
         assert.equal(resolvedApprovals[0].actor, 'human_mcp_app');
+
+        // 2b. New Cockpit app_* tools enforce _uiSessionNonce (-32001) and execute via human_mcp_app IPC
+        for (const [reqId, name, args] of [
+          [302, 'app_update_host_policy', { hostId: remoteKp.hostId, patch: { allowTurbo: true } }],
+          [303, 'app_create_session', { hostId: remoteKp.hostId, prompt: 'cockpit test' }],
+        ]) {
+          const badNonce = await mcp.handleMessage({
+            jsonrpc: '2.0',
+            id: reqId,
+            method: 'tools/call',
+            params: { name, arguments: { ...args, _uiSessionNonce: 'invalid-cockpit-nonce' } },
+          });
+          assert.equal(badNonce.error?.code, -32001, `${name} must reject invalid _uiSessionNonce`);
+        }
+
+        const hubCfgRes = await mcp.handleMessage({
+          jsonrpc: '2.0',
+          id: 304,
+          method: 'tools/call',
+          params: { name: 'app_get_hub_config', arguments: { _uiSessionNonce: mcp.uiSessionNonce } },
+        });
+        assert.equal(hubCfgRes.result.isError, undefined);
+        assert.ok(hubCfgRes.result.structuredContent.config);
+
+        const updateHubCfgRes = await mcp.handleMessage({
+          jsonrpc: '2.0',
+          id: 305,
+          method: 'tools/call',
+          params: {
+            name: 'app_update_hub_config',
+            arguments: {
+              patch: { failbackProbeIntervalMs: 30_000 },
+              _uiSessionNonce: mcp.uiSessionNonce,
+            },
+          },
+        });
+        assert.equal(updateHubCfgRes.result.isError, undefined);
+        assert.equal(updateHubCfgRes.result.structuredContent.ok, true);
+        assert.equal(
+          updateHubCfgRes.result.structuredContent.config.failbackProbeIntervalMs,
+          30_000,
+        );
 
         // 3. get_remote_session bounds output to 16 KiB + prompt-injection framing
         const snapRes = await mcp.handleMessage({

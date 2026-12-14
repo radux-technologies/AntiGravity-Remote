@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { isAbsolute } from 'node:path';
 import {
   DEFAULT_TRANSPORT_ORDER,
   UiToolInputSchemas,
@@ -6,6 +8,24 @@ import {
   type TransportKind,
 } from '@ag-remote/protocol';
 import { makeToolError, type HubRpcClient, type McpToolCallResult } from './handlers-agent.js';
+
+async function resolveSessionHostId(
+  hub: HubRpcClient,
+  sessionId: string,
+  explicitHostId?: string,
+): Promise<string> {
+  const trimmed = explicitHostId?.trim();
+  if (trimmed) return trimmed;
+  const overview = await hub.request<LocalHubIpcMessages['hub/getOverview']['result']>(
+    'hub/getOverview',
+    { includeOffline: true },
+  );
+  const match = overview.sessions.find((s) => s.sessionId === sessionId);
+  if (!match?.hostId) {
+    throw new Error(`hostId is required and session ${sessionId} was not found in fleet overview.`);
+  }
+  return match.hostId;
+}
 
 export async function handleAppToolCall(
   name: string,
@@ -557,6 +577,467 @@ export async function handleAppToolCall(
               text: `Updated plugin auto-update config (channel=${res.config.channel}, autoApply=${String(res.config.autoApply)}).`,
             },
           ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_enroll_host': {
+        const args = UiToolInputSchemas.app_enroll_host.parse(obj);
+        const res = await hub.request<LocalHubIpcMessages['hub/enrollHost']['result']>(
+          'hub/enrollHost',
+          args as Record<string, unknown>,
+          30_000,
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: res.registered
+                ? `Enrolled local host ${res.hostId}.`
+                : `Host enrollment returned registered=false for ${res.hostId}.`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_remove_host': {
+        const args = UiToolInputSchemas.app_remove_host.parse(obj);
+        const res = await hub.request<LocalHubIpcMessages['hub/removeHost']['result']>(
+          'hub/removeHost',
+          { hostId: args.hostId },
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: res.removed ? `Removed paired host ${res.hostId}.` : `Host ${res.hostId} not found.`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_list_host_drivers': {
+        const args = UiToolInputSchemas.app_list_host_drivers.parse(obj);
+        const res = await hub.request<LocalHubIpcMessages['hub/listHostDrivers']['result']>(
+          'hub/listHostDrivers',
+          args as Record<string, unknown>,
+          20_000,
+        );
+        return {
+          content: [{ type: 'text', text: `Loaded ${res.drivers.length} driver descriptor(s).` }],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_get_hub_config': {
+        UiToolInputSchemas.app_get_hub_config.parse(obj);
+        const res = await hub.request<LocalHubIpcMessages['hub/getHubConfig']['result']>(
+          'hub/getHubConfig',
+          {},
+        );
+        return {
+          content: [{ type: 'text', text: 'Loaded local hub config.' }],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_update_hub_config': {
+        const args = UiToolInputSchemas.app_update_hub_config.parse(obj);
+        const res = await hub.request<LocalHubIpcMessages['hub/updateHubConfig']['result']>(
+          'hub/updateHubConfig',
+          { patch: args.patch, actor: 'human_mcp_app' },
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Updated local hub config (${res.updatedFields.join(', ') || 'no fields'}).`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_update_known_host': {
+        const args = UiToolInputSchemas.app_update_known_host.parse(obj);
+        const res = await hub.request<LocalHubIpcMessages['hub/updateKnownHost']['result']>(
+          'hub/updateKnownHost',
+          { hostId: args.hostId, patch: args.patch, actor: 'human_mcp_app' },
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Updated known-host config for ${res.host.hostId} (${res.updatedFields.join(', ') || 'no fields'}).`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_get_host_config': {
+        const args = UiToolInputSchemas.app_get_host_config.parse(obj);
+        const res = await hub.request<LocalHubIpcMessages['hub/getHostConfig']['result']>(
+          'hub/getHostConfig',
+          { hostId: args.hostId },
+        );
+        return {
+          content: [{ type: 'text', text: `Loaded sovereign config for host ${args.hostId}.` }],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_update_host_policy': {
+        const args = UiToolInputSchemas.app_update_host_policy.parse(obj);
+        const res = await hub.request<LocalHubIpcMessages['hub/updateHostPolicy']['result']>(
+          'hub/updateHostPolicy',
+          {
+            hostId: args.hostId,
+            patch: args.patch,
+            actor: 'human_mcp_app',
+            ...(args.confirmHostId !== undefined ? { confirmHostId: args.confirmHostId } : {}),
+            ...(args.expectedConfigHash !== undefined
+              ? { expectedConfigHash: args.expectedConfigHash }
+              : {}),
+          },
+          20_000,
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Updated policy for ${args.hostId}: ${res.diffSummary.join(', ') || 'applied'}.`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_update_host_daemon_config': {
+        const args = UiToolInputSchemas.app_update_host_daemon_config.parse(obj);
+        const res = await hub.request<LocalHubIpcMessages['hub/updateHostDaemonConfig']['result']>(
+          'hub/updateHostDaemonConfig',
+          {
+            hostId: args.hostId,
+            patch: args.patch,
+            actor: 'human_mcp_app',
+            ...(args.confirmHostId !== undefined ? { confirmHostId: args.confirmHostId } : {}),
+            ...(args.expectedConfigHash !== undefined
+              ? { expectedConfigHash: args.expectedConfigHash }
+              : {}),
+          },
+          20_000,
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Updated daemon config for ${args.hostId}: ${res.diffSummary.join(', ') || 'applied'}.`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_reload_or_restart_host': {
+        const args = UiToolInputSchemas.app_reload_or_restart_host.parse(obj);
+        const res = await hub.request<LocalHubIpcMessages['hub/reloadOrRestartHost']['result']>(
+          'hub/reloadOrRestartHost',
+          {
+            hostId: args.hostId,
+            action: args.action,
+            confirmHostId: args.confirmHostId,
+            actor: 'human_mcp_app',
+          },
+          30_000,
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: res.message ?? `Host ${args.hostId} ${args.action} completed.`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_get_host_diagnostics': {
+        const args = UiToolInputSchemas.app_get_host_diagnostics.parse(obj);
+        const res = await hub.request<LocalHubIpcMessages['hub/getHostDiagnostics']['result']>(
+          'hub/getHostDiagnostics',
+          { hostId: args.hostId },
+          20_000,
+        );
+        return {
+          content: [{ type: 'text', text: `Loaded diagnostics for ${args.hostId}.` }],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_get_host_daemon_logs': {
+        const args = UiToolInputSchemas.app_get_host_daemon_logs.parse(obj);
+        const res = await hub.request<LocalHubIpcMessages['hub/getHostDaemonLogs']['result']>(
+          'hub/getHostDaemonLogs',
+          {
+            hostId: args.hostId,
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          },
+          20_000,
+        );
+        return {
+          content: [
+            { type: 'text', text: `Loaded ${res.entries.length} log entries for ${args.hostId}.` },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_run_fleet_upgrade': {
+        const args = UiToolInputSchemas.app_run_fleet_upgrade.parse(obj);
+        const res = await hub.request<LocalHubIpcMessages['hub/runFleetUpgrade']['result']>(
+          'hub/runFleetUpgrade',
+          {
+            ...args,
+            actor: 'human_mcp_app',
+          },
+          60_000,
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Fleet upgrade job ${res.jobId} (${res.status}).`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_get_fleet_upgrade_status': {
+        const args = UiToolInputSchemas.app_get_fleet_upgrade_status.parse(obj);
+        const res = await hub.request<LocalHubIpcMessages['hub/getFleetUpgradeStatus']['result']>(
+          'hub/getFleetUpgradeStatus',
+          args as Record<string, unknown>,
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: res.job
+                ? `Fleet upgrade job ${res.job.jobId}: ${res.job.status}.`
+                : 'No active fleet upgrade job.',
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_create_session': {
+        const args = UiToolInputSchemas.app_create_session.parse(obj);
+        const prompt =
+          typeof args.prompt === 'string' && args.prompt.trim().length > 0
+            ? args.prompt
+            : 'Continue from forked parent session.';
+        const res = await hub.request<LocalHubIpcMessages['hub/createSession']['result']>(
+          'hub/createSession',
+          {
+            ...args,
+            prompt,
+            requestId: args.requestId ?? randomUUID(),
+            actor: 'human_mcp_app',
+          },
+          60_000,
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Started session ${res.sessionId} on ${res.hostId} (${res.effectiveMode}).`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_send_session_message': {
+        const args = UiToolInputSchemas.app_send_session_message.parse(obj);
+        let resolvedHostId = args.hostId;
+        if (args.sessionId && !args.swarmBoard) {
+          resolvedHostId = await resolveSessionHostId(hub, args.sessionId, args.hostId);
+        }
+        const res = await hub.request<LocalHubIpcMessages['hub/sendMessage']['result']>(
+          'hub/sendMessage',
+          {
+            ...args,
+            ...(resolvedHostId !== undefined ? { hostId: resolvedHostId } : {}),
+            requestId: args.requestId ?? randomUUID(),
+            actor: 'human_mcp_app',
+          },
+          60_000,
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: res.swarmId
+                ? `Posted to swarm board ${res.swarmId} (seq=${res.boardSeq ?? '?'}).`
+                : `Sent message (${res.status}, turn=${res.turnId}).`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_update_session_control': {
+        const args = UiToolInputSchemas.app_update_session_control.parse(obj);
+        const hostId = await resolveSessionHostId(hub, args.sessionId, args.hostId);
+        const res = await hub.request<LocalHubIpcMessages['hub/updateSessionControl']['result']>(
+          'hub/updateSessionControl',
+          {
+            hostId,
+            sessionId: args.sessionId,
+            ...(args.model !== undefined ? { model: args.model } : {}),
+            ...(args.mode !== undefined ? { mode: args.mode } : {}),
+            actor: 'human_mcp_app',
+          },
+          20_000,
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Updated session ${res.sessionId} controls.`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_get_session_queue': {
+        const args = UiToolInputSchemas.app_get_session_queue.parse(obj);
+        const hostId = await resolveSessionHostId(hub, args.sessionId, args.hostId);
+        const res = await hub.request<LocalHubIpcMessages['hub/getSessionQueue']['result']>(
+          'hub/getSessionQueue',
+          { hostId, sessionId: args.sessionId },
+        );
+        return {
+          content: [
+            { type: 'text', text: `Session ${res.sessionId}: ${res.queue.length} queued turn(s).` },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_cancel_queued_turn': {
+        const args = UiToolInputSchemas.app_cancel_queued_turn.parse(obj);
+        const hostId = await resolveSessionHostId(hub, args.sessionId, args.hostId);
+        const res = await hub.request<LocalHubIpcMessages['hub/cancelQueuedTurn']['result']>(
+          'hub/cancelQueuedTurn',
+          {
+            hostId,
+            sessionId: args.sessionId,
+            turnId: args.turnId,
+            actor: 'human_mcp_app',
+          },
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: res.cancelled
+                ? `Cancelled queued turn ${res.turnId}.`
+                : `Queued turn ${res.turnId} not cancelled.`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_get_session_history': {
+        const args = UiToolInputSchemas.app_get_session_history.parse(obj);
+        const hostId = await resolveSessionHostId(hub, args.sessionId, args.hostId);
+        const res = await hub.request<LocalHubIpcMessages['hub/getSessionHistory']['result']>(
+          'hub/getSessionHistory',
+          {
+            hostId,
+            sessionId: args.sessionId,
+            ...(args.beforeSeq !== undefined ? { beforeSeq: args.beforeSeq } : {}),
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+            ...(args.types !== undefined ? { types: args.types } : {}),
+          },
+        );
+        return {
+          content: [
+            { type: 'text', text: `Loaded ${res.events.length} historical session event(s).` },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_export_patch': {
+        const args = UiToolInputSchemas.app_export_patch.parse(obj);
+        const hostId = await resolveSessionHostId(hub, args.sessionId, args.hostId);
+        const res = await hub.request<LocalHubIpcMessages['hub/exportPatch']['result']>(
+          'hub/exportPatch',
+          {
+            hostId,
+            sessionId: args.sessionId,
+            ...(args.baseRef !== undefined ? { baseRef: args.baseRef } : {}),
+            ...(args.maxBytes !== undefined ? { maxBytes: args.maxBytes } : {}),
+          },
+          30_000,
+        );
+        return {
+          content: [
+            { type: 'text', text: `Exported patch (${res.changedFiles.length} file(s)).` },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_push_ephemeral_branch': {
+        const args = UiToolInputSchemas.app_push_ephemeral_branch.parse(obj);
+        const hostId = await resolveSessionHostId(hub, args.sessionId, args.hostId);
+        const res = await hub.request<LocalHubIpcMessages['hub/pushEphemeralBranch']['result']>(
+          'hub/pushEphemeralBranch',
+          {
+            hostId,
+            sessionId: args.sessionId,
+            ...(args.remoteName !== undefined ? { remoteName: args.remoteName } : {}),
+            ...(args.commitMessage !== undefined ? { commitMessage: args.commitMessage } : {}),
+          },
+          30_000,
+        );
+        return {
+          content: [
+            { type: 'text', text: `Pushed ephemeral branch ${res.branchName} (${res.commitSha}).` },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_fetch_artifact': {
+        const args = UiToolInputSchemas.app_fetch_artifact.parse(obj);
+        if (isAbsolute(args.relativePath)) {
+          return makeToolError('relativePath must be relative.');
+        }
+        const hostId = await resolveSessionHostId(hub, args.sessionId, args.hostId);
+        const res = await hub.request<LocalHubIpcMessages['hub/fetchArtifact']['result']>(
+          'hub/fetchArtifact',
+          {
+            hostId,
+            sessionId: args.sessionId,
+            relativePath: args.relativePath,
+            ...(args.offset !== undefined ? { offset: args.offset } : {}),
+            ...(args.length !== undefined ? { length: args.length } : {}),
+          },
+          30_000,
+        );
+        return {
+          content: [{ type: 'text', text: `Fetched artifact ${args.relativePath} (${res.totalBytes} B).` }],
           structuredContent: res,
         };
       }

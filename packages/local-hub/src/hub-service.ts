@@ -187,6 +187,7 @@ export interface LocalHubServiceOptions {
   readonly fleetUpgradeProbe?:
     | ((target: FleetUpgradeTarget) => Promise<FleetUpgradeProbeResult>)
     | undefined;
+  readonly hostProbeTimeoutMs?: number | undefined;
 }
 
 function computeRemoteAdminStatus(policy: HostPolicy): RemoteAdminStatus {
@@ -683,6 +684,7 @@ export class LocalHubService {
   readonly #fleetUpgradeProbe?:
     | ((target: FleetUpgradeTarget) => Promise<FleetUpgradeProbeResult>)
     | undefined;
+  readonly #hostProbeTimeoutMs: number;
   #pendingAuth: {
     readonly sessionId: string;
     readonly brokerUrl: string;
@@ -699,7 +701,7 @@ export class LocalHubService {
   constructor(opts: LocalHubServiceOptions = {}) {
     this.store = opts.store ?? new LocalHubStore();
     this.identity = this.store.loadOrCreateIdentity();
-    this.hubVersion = opts.hubVersion ?? '3.0.0';
+    this.hubVersion = opts.hubVersion ?? '3.1.0';
     this.#transportFactory = opts.transportFactory ?? createTransportAdapter;
     this.#fetchImpl = opts.fetchImpl;
     this.#trustedDelegationSignerPublicKeys = [...(opts.trustedDelegationSignerPublicKeys ?? [])];
@@ -716,6 +718,7 @@ export class LocalHubService {
     });
     this.#fleetUpgradeExec = opts.fleetUpgradeExec;
     this.#fleetUpgradeProbe = opts.fleetUpgradeProbe;
+    this.#hostProbeTimeoutMs = opts.hostProbeTimeoutMs ?? 8_000;
     const emitLocal = (type: EventType, payload: Record<string, unknown>) =>
       this.#emitLocalEvent(type, payload);
     this.setupEngine =
@@ -1882,20 +1885,35 @@ export class LocalHubService {
     params: LocalHubIpcMessages['hub/listHosts']['params'] = {},
   ): Promise<LocalHubIpcMessages['hub/listHosts']['result']> {
     const known = this.store.loadKnownHosts();
-    const cards: HostCard[] = [];
     const entryById = new Map<string, KnownHostEntry>();
-
     for (const entry of known) {
       entryById.set(entry.hostId, entry);
-      try {
-        const { card } = await this.ensureConnected(entry.hostId);
-        cards.push(card);
-      } catch {
-        if (params.includeOffline && entry.cachedCard) {
-          cards.push(entry.cachedCard);
-        }
-      }
     }
+
+    const includeOffline = Boolean(params.includeOffline);
+    const probeTimeoutMs = Math.max(10, this.#hostProbeTimeoutMs);
+    const probeResults = await Promise.all(
+      known.map(async (entry): Promise<HostCard | null> => {
+        const fallbackCard = includeOffline && entry.cachedCard ? entry.cachedCard : null;
+        const connectPromise = this.ensureConnected(entry.hostId).then(({ card }) => card);
+        // Prevent unhandled rejection if connectPromise fails after timeout resolves
+        connectPromise.catch(() => {});
+
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          const timeoutPromise = new Promise<HostCard | null>((resolve) => {
+            timer = setTimeout(() => resolve(fallbackCard), probeTimeoutMs);
+            timer.unref();
+          });
+          return await Promise.race([connectPromise, timeoutPromise]);
+        } catch {
+          return fallbackCard;
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      }),
+    );
+    const cards: HostCard[] = probeResults.filter((card): card is HostCard => card !== null);
 
     const filtered = cards.filter((c) => {
       if (params.platform && c.resources.platform !== params.platform) return false;

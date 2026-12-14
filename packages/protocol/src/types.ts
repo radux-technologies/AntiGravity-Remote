@@ -1611,6 +1611,195 @@ export interface McpToolSchemas {
     input: UpdateConfigPatch;
     output: UpdateStatusSnapshot;
   };
+  app_enroll_host: {
+    input: {
+      brokerUrl?: string | undefined;
+      displayName?: string | undefined;
+      allowedIdentities?: readonly IdentityMatchRule[] | undefined;
+      transports?: readonly HostTransportDescriptor[] | undefined;
+      autoEnrollMaxMode?: 'bridged' | 'sandbox_auto' | undefined;
+    };
+    output: {
+      registered: boolean;
+      hostId: string;
+      brokerUrl?: string | undefined;
+      relayEndpoint?: string | undefined;
+      lastSeenAt?: string | undefined;
+      trustedBrokers?: readonly TrustedBrokerKey[] | undefined;
+    };
+  };
+  app_remove_host: {
+    input: { hostId: string };
+    output: { removed: boolean; hostId: string };
+  };
+  app_list_host_drivers: {
+    input: { hostId?: string | undefined; refresh?: boolean | undefined };
+    output: HostDriversListResult & { readonly hostId?: string | undefined };
+  };
+  app_get_hub_config: {
+    input: Record<string, never>;
+    output: { config: HubConfig; configPath?: string | undefined };
+  };
+  app_update_hub_config: {
+    input: { patch: HubConfigPatch };
+    output: {
+      ok: boolean;
+      config: HubConfig;
+      updatedFields: string[];
+      warnings?: string[] | undefined;
+    };
+  };
+  app_update_known_host: {
+    input: { hostId: string; patch: KnownHostPatch };
+    output: { ok: boolean; host: KnownHostEntry; updatedFields: string[] };
+  };
+  app_get_host_config: {
+    input: { hostId: string };
+    output: HostConfigSnapshot;
+  };
+  app_update_host_policy: {
+    input: {
+      hostId: string;
+      patch: HostPolicyPatch;
+      confirmHostId?: string | undefined;
+      expectedConfigHash?: string | undefined;
+    };
+    output: {
+      policy: HostConfigSnapshot['hostPolicy'];
+      hotReloaded: boolean;
+      restartRequired: boolean;
+      diffSummary: string[];
+      configHash: string;
+    };
+  };
+  app_update_host_daemon_config: {
+    input: {
+      hostId: string;
+      patch: DaemonConfigPatch;
+      confirmHostId?: string | undefined;
+      expectedConfigHash?: string | undefined;
+    };
+    output: {
+      config: Record<string, unknown>;
+      restartRequired: boolean;
+      diffSummary: string[];
+      configHash: string;
+    };
+  };
+  app_reload_or_restart_host: {
+    input: {
+      hostId: string;
+      action: 'reload_policy' | 'refresh_drivers' | 'restart_daemon';
+      confirmHostId: string;
+    };
+    output: {
+      ok: boolean;
+      action: string;
+      restarted?: boolean | undefined;
+      message?: string | undefined;
+    };
+  };
+  app_get_host_diagnostics: {
+    input: { hostId: string };
+    output: HostDiagnosticsSnapshot;
+  };
+  app_get_host_daemon_logs: {
+    input: { hostId: string; limit?: number | undefined };
+    output: { entries: DaemonLogEntry[] };
+  };
+  app_run_fleet_upgrade: {
+    input: {
+      hostIds?: readonly string[] | undefined;
+      canaryHost?: string | undefined;
+      dryRun?: boolean | undefined;
+      skipLocal?: boolean | undefined;
+      expectedVersion?: string | undefined;
+      sourceHostPath?: string | undefined;
+      sourceCliPath?: string | undefined;
+      sourceInstallerPath?: string | undefined;
+    };
+    output: FleetUpgradeJobState;
+  };
+  app_get_fleet_upgrade_status: {
+    input: { jobId?: string | undefined };
+    output: {
+      job: FleetUpgradeJobState | null;
+      recentJobs?: readonly FleetUpgradeJobState[] | undefined;
+    };
+  };
+  app_create_session: {
+    input: Omit<McpToolSchemas['create_remote_session']['input'], 'requestId' | 'prompt'> & {
+      requestId?: string | undefined;
+      prompt?: string | undefined;
+    };
+    output: McpToolSchemas['create_remote_session']['output'];
+  };
+  app_send_session_message: {
+    input: Omit<McpToolSchemas['send_remote_message']['input'], 'requestId'> & {
+      requestId?: string | undefined;
+    };
+    output: McpToolSchemas['send_remote_message']['output'];
+  };
+  app_update_session_control: {
+    input: {
+      hostId?: string | undefined;
+      sessionId: string;
+      model?: string | undefined;
+      mode?: PermissionMode | undefined;
+    };
+    output: SessionControlResult;
+  };
+  app_get_session_queue: {
+    input: { hostId?: string | undefined; sessionId: string };
+    output: { sessionId: string; queue: QueuedTurnSummary[] };
+  };
+  app_cancel_queued_turn: {
+    input: { hostId?: string | undefined; sessionId: string; turnId: string };
+    output: { sessionId: string; turnId: string; cancelled: boolean };
+  };
+  app_get_session_history: {
+    input: {
+      hostId?: string | undefined;
+      sessionId: string;
+      beforeSeq?: number | undefined;
+      limit?: number | undefined;
+      types?: readonly string[] | undefined;
+    };
+    output: {
+      events: RemoteEvent[];
+      hasMore: boolean;
+      oldestSeq?: number | undefined;
+      newestSeq?: number | undefined;
+    };
+  };
+  app_export_patch: {
+    input: {
+      hostId?: string | undefined;
+      sessionId: string;
+      baseRef?: string | undefined;
+      maxBytes?: number | undefined;
+    };
+    output: McpToolSchemas['export_remote_patch']['output'];
+  };
+  app_push_ephemeral_branch: {
+    input: {
+      hostId?: string | undefined;
+      sessionId: string;
+      remoteName?: string | undefined;
+      commitMessage?: string | undefined;
+    };
+    output: EphemeralBranchResult;
+  };
+  app_fetch_artifact: {
+    input: {
+      hostId?: string | undefined;
+      sessionId: string;
+      relativePath: string;
+      offset?: number | undefined;
+      length?: number | undefined;
+    };
+    output: McpToolSchemas['fetch_remote_artifact']['output'];
+  };
 }
 
 export type FleetSnapshot = McpToolSchemas['app_get_fleet_state']['output'];

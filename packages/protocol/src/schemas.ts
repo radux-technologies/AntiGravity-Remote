@@ -1229,6 +1229,214 @@ export const AgentToolInputSchemas = {
 } as const;
 
 // ---------------------------------------------------------------------------
+// Stage 4.5 (v2.2.0) Shared Config, Remote Admin & Control Validation Schemas
+// ---------------------------------------------------------------------------
+
+export const HubConfigSchema = z
+  .object({
+    defaultCallerMode: PermissionModeSchema.optional(),
+    defaultMode: PermissionModeSchema.optional(),
+    tlsCertPath: z.string().min(1).max(1024).optional(),
+    tlsKeyPath: z.string().min(1).max(1024).optional(),
+    tlsCaPath: z.string().min(1).max(1024).optional(),
+    defaultTransportOrder: z.array(TransportKindSchema).min(1).max(8).optional(),
+    defaultBrokerUrl: z.string().min(1).max(512).optional(),
+    failbackProbeIntervalMs: z.number().int().min(0).optional(),
+    allowedIdentitiesByHost: z
+      .record(z.string().min(1).max(128), z.array(z.string().min(1).max(320)))
+      .optional(),
+  })
+  .strict();
+
+export const HubConfigPatchSchema = HubConfigSchema;
+
+export const KnownHostPatchSchema = z
+  .object({
+    displayName: z.string().min(1).max(128).optional(),
+    defaultMode: PermissionModeSchema.optional(),
+    sshAlias: z.string().min(1).max(128).optional(),
+    remoteShell: z.enum(['posix', 'win-cmd', 'win-pwsh']).optional(),
+    fallbackTransports: z.array(KnownHostTransportSchema).optional(),
+    overlayOnly: z.boolean().optional(),
+    transportOrder: z.array(TransportKindSchema).min(1).max(8).optional(),
+  })
+  .strict();
+
+export const HostEnrollmentPolicyPatchSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    ownerIdentity: IdentityPrincipalSchema.optional(),
+    allowedIdentities: z.array(IdentityMatchRuleSchema).optional(),
+    autoEnrollMaxMode: AutoEnrollPermissionModeSchema.optional(),
+    trustedBrokers: z.array(TrustedBrokerKeySchema).optional(),
+    allowOverlayWhois: z.boolean().optional(),
+  })
+  .strict();
+
+export const HostPolicyPatchSchema = z
+  .object({
+    maxAllowedMode: PermissionModeSchema.optional(),
+    allowTurbo: z.boolean().optional(),
+    allowUnsandboxedTurbo: z.boolean().optional(),
+    unrestrictedTurbo: z.boolean().optional(),
+    allowArbitraryCwd: z.boolean().optional(),
+    allowEphemeralBranchPush: z.boolean().optional(),
+    allowedPushRemote: GitRemoteNameSchema.optional(),
+    auditEnabled: z.boolean().optional(),
+    defaultMode: PermissionModeSchema.optional(),
+    defaultDriver: DriverKindSchema.optional(),
+    allowedDrivers: z.array(DriverKindSchema).optional(),
+    enrollment: HostEnrollmentPolicyPatchSchema.optional(),
+    requirePopOnMtls: z.boolean().optional(),
+    allowRemoteAdmin: z.boolean().optional(),
+    allowRemoteSecurityEscalation: z.boolean().optional(),
+    maxConcurrentSessions: z.number().int().min(0).optional(),
+    maxDepth: z.number().int().min(0).optional(),
+    rateLimitMessagesPerHour: z.number().int().min(0).optional(),
+    approvalTimeoutSec: z.number().int().min(10).max(86400).optional(),
+    maxSnapshotBytes: z.number().int().min(0).optional(),
+    maxPatchBytes: z.number().int().min(0).optional(),
+    maxStageBytes: z.number().int().min(0).optional(),
+    hardDenyPathGlobs: z.array(z.string().min(1).max(512)).optional(),
+    hardDenyCommandRegexes: z.array(z.string().min(1).max(512)).optional(),
+    sandboxAutoEscalateRegexes: z.array(z.string().min(1).max(512)).optional(),
+    hostAskCommandRegexes: z.array(z.string().min(1).max(512)).optional(),
+    workspaces: z.array(WorkspaceExportSchema).optional(),
+    trustedPeers: z.array(TrustedPeerPolicySchema).optional(),
+  })
+  .strict();
+
+export const HostRelayConfigSchema = z
+  .object({
+    enabled: z.boolean(),
+    brokerUrl: z.string().min(1).max(512),
+  })
+  .strict();
+
+export const DaemonConfigPatchSchema = z
+  .object({
+    httpsHost: z.string().min(1).max(255).optional(),
+    httpsPort: z.number().int().min(1).max(65535).optional(),
+    httpsAdvertiseHost: z.string().min(1).max(255).optional(),
+    tlsCert: z.string().min(1).max(1024).optional(),
+    tlsCa: z.string().min(1).max(1024).optional(),
+    allowedClientCertFingerprints: z.array(z.string().regex(/^[a-fA-F0-9]{64}$/)).optional(),
+    requireLeaseHeader: z.boolean().optional(),
+    requirePopOnMtls: z.boolean().optional(),
+    sshEndpoint: z.string().min(1).max(512).optional(),
+    transports: z.array(HostTransportDescriptorSchema).optional(),
+    overlayEnabled: z.boolean().optional(),
+    overlayBindIp: z.string().min(3).max(64).optional(),
+    overlayTlsMode: HttpsTlsModeSchema.optional(),
+    overlayWhoisAuth: z.boolean().optional(),
+    overlayAutoSelfSignedCert: z.boolean().optional(),
+    overlaySocketPath: z.string().min(1).max(1024).optional(),
+    relay: z
+      .object({
+        enabled: z.boolean().optional(),
+        brokerUrl: z.string().min(1).max(512).optional(),
+      })
+      .strict()
+      .optional(),
+    drivers: z
+      .object({
+        a2a: z
+          .object({
+            enabled: z.boolean().optional(),
+            targets: z.array(A2aTargetConfigSchema).optional(),
+          })
+          .strict()
+          .optional(),
+        agySdk: z
+          .object({
+            enabled: z.boolean().optional(),
+            pythonPath: z.string().min(1).max(4096).optional(),
+            profiles: z.array(AgySdkProfileConfigSchema).optional(),
+          })
+          .strict()
+          .optional(),
+        ahp: z
+          .object({
+            enabled: z.boolean().optional(),
+            targets: z
+              .array(AhpTargetConfigSchema)
+              .max(32)
+              .refine((arr) => new Set(arr.map((t) => t.id)).size === arr.length, {
+                message: 'drivers.ahp.targets must have unique target IDs.',
+              })
+              .optional(),
+          })
+          .strict()
+          .optional(),
+      })
+      .strict()
+      .optional(),
+    inboundA2a: z
+      .object({
+        enabled: z.boolean().optional(),
+        publicAgentCard: z.boolean().optional(),
+        authModes: z
+          .array(InboundA2aAuthModeSchema)
+          .min(1)
+          .refine((arr) => new Set(arr).size === arr.length, {
+            message: 'inboundA2a.authModes must not contain duplicates.',
+          })
+          .optional(),
+        bearerTokenEnvVars: z
+          .array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{1,63}$/))
+          .max(8)
+          .optional(),
+        maxConcurrentTasks: z.number().int().min(1).max(32).optional(),
+        rateLimitPerHour: z.number().int().min(1).max(10_000).optional(),
+        skills: z
+          .array(InboundA2aSkillConfigSchema)
+          .max(32)
+          .refine((skills) => new Set(skills.map((s) => s.id)).size === skills.length, {
+            message: 'inboundA2a.skills must have unique skill IDs.',
+          })
+          .optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+
+export const SessionControlUpdateSchema = z
+  .object({
+    sessionId: NonEmptyId,
+    model: z.string().min(1).max(128).optional(),
+    mode: PermissionModeSchema.optional(),
+    actor: ApprovalActorSchema.or(z.literal('mcp_agent')).optional(),
+  })
+  .strict();
+
+export const HostPolicyUpdateParamsSchema = z
+  .object({
+    patch: HostPolicyPatchSchema,
+    actor: ApprovalActorSchema,
+    confirmHostId: NonEmptyId.optional(),
+    expectedConfigHash: z.string().min(8).max(128).optional(),
+  })
+  .strict();
+
+export const DaemonConfigUpdateParamsSchema = z
+  .object({
+    patch: DaemonConfigPatchSchema,
+    actor: ApprovalActorSchema,
+    confirmHostId: NonEmptyId.optional(),
+    expectedConfigHash: z.string().min(8).max(128).optional(),
+  })
+  .strict();
+
+export const HostReloadOrRestartParamsSchema = z
+  .object({
+    action: z.enum(['reload_policy', 'refresh_drivers', 'restart_daemon']),
+    confirmHostId: NonEmptyId,
+    actor: ApprovalActorSchema,
+  })
+  .strict();
+
+// ---------------------------------------------------------------------------
 // UI MCP Tool Input Schemas (Capability-Gated on io.modelcontextprotocol/ui)
 // ---------------------------------------------------------------------------
 
@@ -1456,212 +1664,236 @@ export const UiToolInputSchemas = {
     .strict(),
 
   app_update_config: UpdateConfigPatchSchema,
+
+  // Cockpit parity (v3.1.0) human-only UI tools
+  app_enroll_host: z
+    .object({
+      brokerUrl: z.string().min(1).max(512).optional(),
+      displayName: z.string().min(1).max(128).optional(),
+      allowedIdentities: z.array(IdentityMatchRuleSchema).optional(),
+      transports: z.array(HostTransportDescriptorSchema).optional(),
+      autoEnrollMaxMode: AutoEnrollPermissionModeSchema.optional(),
+    })
+    .strict(),
+
+  app_remove_host: z
+    .object({
+      hostId: NonEmptyId,
+    })
+    .strict(),
+
+  app_list_host_drivers: z
+    .object({
+      hostId: NonEmptyId.optional(),
+      refresh: z.boolean().optional(),
+    })
+    .strict(),
+
+  app_get_hub_config: z.object({}).strict(),
+
+  app_update_hub_config: z
+    .object({
+      patch: HubConfigPatchSchema,
+    })
+    .strict(),
+
+  app_update_known_host: z
+    .object({
+      hostId: NonEmptyId,
+      patch: KnownHostPatchSchema,
+    })
+    .strict(),
+
+  app_get_host_config: z
+    .object({
+      hostId: NonEmptyId,
+    })
+    .strict(),
+
+  app_update_host_policy: z
+    .object({
+      hostId: NonEmptyId,
+      patch: HostPolicyPatchSchema,
+      confirmHostId: NonEmptyId.optional(),
+      expectedConfigHash: z.string().min(8).max(128).optional(),
+    })
+    .strict(),
+
+  app_update_host_daemon_config: z
+    .object({
+      hostId: NonEmptyId,
+      patch: DaemonConfigPatchSchema,
+      confirmHostId: NonEmptyId.optional(),
+      expectedConfigHash: z.string().min(8).max(128).optional(),
+    })
+    .strict(),
+
+  app_reload_or_restart_host: z
+    .object({
+      hostId: NonEmptyId,
+      action: z.enum(['reload_policy', 'refresh_drivers', 'restart_daemon']),
+      confirmHostId: NonEmptyId,
+    })
+    .strict()
+    .refine((v) => v.confirmHostId === v.hostId, {
+      message: 'confirmHostId must exactly match hostId.',
+    }),
+
+  app_get_host_diagnostics: z
+    .object({
+      hostId: NonEmptyId,
+    })
+    .strict(),
+
+  app_get_host_daemon_logs: z
+    .object({
+      hostId: NonEmptyId,
+      limit: z.number().int().min(1).max(200).optional(),
+    })
+    .strict(),
+
+  app_run_fleet_upgrade: z
+    .object({
+      hostIds: z.array(NonEmptyId).max(128).optional(),
+      canaryHost: NonEmptyId.optional(),
+      dryRun: z.boolean().optional(),
+      skipLocal: z.boolean().optional(),
+      expectedVersion: z.string().min(1).max(64).optional(),
+      sourceHostPath: z.string().min(1).max(1024).optional(),
+      sourceCliPath: z.string().min(1).max(1024).optional(),
+      sourceInstallerPath: z.string().min(1).max(1024).optional(),
+    })
+    .strict(),
+
+  app_get_fleet_upgrade_status: z
+    .object({
+      jobId: NonEmptyId.optional(),
+    })
+    .strict(),
+
+  app_create_session: z
+    .object({
+      ...AgentToolInputSchemas.create_remote_session.shape,
+      requestId: NonEmptyId.optional(),
+      prompt: z.string().min(1).max(DEFAULT_MAX_MESSAGE_BYTES).optional(),
+    })
+    .strict()
+    .superRefine((val, ctx) => {
+      if (!val.forkFromSessionId && (!val.prompt || !val.prompt.trim())) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'prompt is required unless forkFromSessionId is provided.',
+        });
+      }
+    }),
+
+  app_send_session_message: z
+    .object({
+      hostId: NonEmptyId.optional(),
+      sessionId: NonEmptyId.optional(),
+      message: z.string().min(1).max(DEFAULT_MAX_MESSAGE_BYTES),
+      requestId: NonEmptyId.optional(),
+      mode: z.enum(['queue', 'steer']).optional(),
+      swarmBoard: z
+        .object({
+          swarmId: SwarmIdSchema,
+          channel: SwarmBoardChannelSchema.optional(),
+          mentions: z.array(z.string().min(1).max(64)).max(16).optional(),
+          workerName: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,23}$/).optional(),
+        })
+        .strict()
+        .optional(),
+    })
+    .strict()
+    .superRefine((val, ctx) => {
+      if (!val.sessionId && !val.swarmBoard) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'app_send_session_message requires either sessionId or swarmBoard.',
+        });
+      }
+      if (val.hostId && !val.sessionId && !val.swarmBoard) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'hostId requires sessionId.',
+        });
+      }
+    }),
+
+  app_update_session_control: z
+    .object({
+      hostId: NonEmptyId.optional(),
+      sessionId: NonEmptyId,
+      model: z.string().min(1).max(128).optional(),
+      mode: PermissionModeSchema.optional(),
+    })
+    .strict()
+    .refine((v) => v.model !== undefined || v.mode !== undefined, {
+      message: 'Session control requires at least model or mode.',
+    }),
+
+  app_get_session_queue: z
+    .object({
+      hostId: NonEmptyId.optional(),
+      sessionId: NonEmptyId,
+    })
+    .strict(),
+
+  app_cancel_queued_turn: z
+    .object({
+      hostId: NonEmptyId.optional(),
+      sessionId: NonEmptyId,
+      turnId: NonEmptyId,
+    })
+    .strict(),
+
+  app_get_session_history: z
+    .object({
+      hostId: NonEmptyId.optional(),
+      sessionId: NonEmptyId,
+      beforeSeq: z.number().int().nonnegative().optional(),
+      limit: z.number().int().min(1).max(500).optional(),
+      types: z.array(z.string().min(1).max(64)).max(32).optional(),
+    })
+    .strict(),
+
+  app_export_patch: z
+    .object({
+      hostId: NonEmptyId.optional(),
+      sessionId: NonEmptyId,
+      baseRef: z.string().min(1).max(128).optional(),
+      maxBytes: z.number().int().min(0).optional(),
+    })
+    .strict(),
+
+  app_push_ephemeral_branch: z
+    .object({
+      hostId: NonEmptyId.optional(),
+      sessionId: NonEmptyId,
+      remoteName: GitRemoteNameSchema.optional(),
+      commitMessage: z.string().min(1).max(512).optional(),
+    })
+    .strict(),
+
+  app_fetch_artifact: z
+    .object({
+      hostId: NonEmptyId.optional(),
+      sessionId: NonEmptyId,
+      relativePath: z
+        .string()
+        .min(1)
+        .max(1024)
+        .refine(
+          (p) =>
+            !p.startsWith('/') &&
+            !p.startsWith('\\') &&
+            !/^[A-Za-z]:/.test(p) &&
+            !p.includes('..') &&
+            !/[\r\n\0]/.test(p),
+          { message: 'Invalid relativePath.' },
+        ),
+      offset: z.number().int().min(0).optional(),
+      length: z.number().int().min(1).optional(),
+    })
+    .strict(),
 } as const;
-
-// ---------------------------------------------------------------------------
-// Stage 4.5 (v2.2.0) Shared Config, Remote Admin & Control Validation Schemas
-// ---------------------------------------------------------------------------
-
-export const HubConfigSchema = z
-  .object({
-    defaultCallerMode: PermissionModeSchema.optional(),
-    defaultMode: PermissionModeSchema.optional(),
-    tlsCertPath: z.string().min(1).max(1024).optional(),
-    tlsKeyPath: z.string().min(1).max(1024).optional(),
-    tlsCaPath: z.string().min(1).max(1024).optional(),
-    defaultTransportOrder: z.array(TransportKindSchema).min(1).max(8).optional(),
-    defaultBrokerUrl: z.string().min(1).max(512).optional(),
-    failbackProbeIntervalMs: z.number().int().min(0).optional(),
-    allowedIdentitiesByHost: z
-      .record(z.string().min(1).max(128), z.array(z.string().min(1).max(320)))
-      .optional(),
-  })
-  .strict();
-
-export const HubConfigPatchSchema = HubConfigSchema;
-
-export const KnownHostPatchSchema = z
-  .object({
-    displayName: z.string().min(1).max(128).optional(),
-    defaultMode: PermissionModeSchema.optional(),
-    sshAlias: z.string().min(1).max(128).optional(),
-    remoteShell: z.enum(['posix', 'win-cmd', 'win-pwsh']).optional(),
-    fallbackTransports: z.array(KnownHostTransportSchema).optional(),
-    overlayOnly: z.boolean().optional(),
-    transportOrder: z.array(TransportKindSchema).min(1).max(8).optional(),
-  })
-  .strict();
-
-export const HostEnrollmentPolicyPatchSchema = z
-  .object({
-    enabled: z.boolean().optional(),
-    ownerIdentity: IdentityPrincipalSchema.optional(),
-    allowedIdentities: z.array(IdentityMatchRuleSchema).optional(),
-    autoEnrollMaxMode: AutoEnrollPermissionModeSchema.optional(),
-    trustedBrokers: z.array(TrustedBrokerKeySchema).optional(),
-    allowOverlayWhois: z.boolean().optional(),
-  })
-  .strict();
-
-export const HostPolicyPatchSchema = z
-  .object({
-    maxAllowedMode: PermissionModeSchema.optional(),
-    allowTurbo: z.boolean().optional(),
-    allowUnsandboxedTurbo: z.boolean().optional(),
-    unrestrictedTurbo: z.boolean().optional(),
-    allowArbitraryCwd: z.boolean().optional(),
-    allowEphemeralBranchPush: z.boolean().optional(),
-    allowedPushRemote: GitRemoteNameSchema.optional(),
-    auditEnabled: z.boolean().optional(),
-    defaultMode: PermissionModeSchema.optional(),
-    defaultDriver: DriverKindSchema.optional(),
-    allowedDrivers: z.array(DriverKindSchema).optional(),
-    enrollment: HostEnrollmentPolicyPatchSchema.optional(),
-    requirePopOnMtls: z.boolean().optional(),
-    allowRemoteAdmin: z.boolean().optional(),
-    allowRemoteSecurityEscalation: z.boolean().optional(),
-    maxConcurrentSessions: z.number().int().min(0).optional(),
-    maxDepth: z.number().int().min(0).optional(),
-    rateLimitMessagesPerHour: z.number().int().min(0).optional(),
-    approvalTimeoutSec: z.number().int().min(10).max(86400).optional(),
-    maxSnapshotBytes: z.number().int().min(0).optional(),
-    maxPatchBytes: z.number().int().min(0).optional(),
-    maxStageBytes: z.number().int().min(0).optional(),
-    hardDenyPathGlobs: z.array(z.string().min(1).max(512)).optional(),
-    hardDenyCommandRegexes: z.array(z.string().min(1).max(512)).optional(),
-    sandboxAutoEscalateRegexes: z.array(z.string().min(1).max(512)).optional(),
-    hostAskCommandRegexes: z.array(z.string().min(1).max(512)).optional(),
-    workspaces: z.array(WorkspaceExportSchema).optional(),
-    trustedPeers: z.array(TrustedPeerPolicySchema).optional(),
-  })
-  .strict();
-
-export const HostRelayConfigSchema = z
-  .object({
-    enabled: z.boolean(),
-    brokerUrl: z.string().min(1).max(512),
-  })
-  .strict();
-
-export const DaemonConfigPatchSchema = z
-  .object({
-    httpsHost: z.string().min(1).max(255).optional(),
-    httpsPort: z.number().int().min(1).max(65535).optional(),
-    httpsAdvertiseHost: z.string().min(1).max(255).optional(),
-    tlsCert: z.string().min(1).max(1024).optional(),
-    tlsCa: z.string().min(1).max(1024).optional(),
-    allowedClientCertFingerprints: z.array(z.string().regex(/^[a-fA-F0-9]{64}$/)).optional(),
-    requireLeaseHeader: z.boolean().optional(),
-    requirePopOnMtls: z.boolean().optional(),
-    sshEndpoint: z.string().min(1).max(512).optional(),
-    transports: z.array(HostTransportDescriptorSchema).optional(),
-    overlayEnabled: z.boolean().optional(),
-    overlayBindIp: z.string().min(3).max(64).optional(),
-    overlayTlsMode: HttpsTlsModeSchema.optional(),
-    overlayWhoisAuth: z.boolean().optional(),
-    overlayAutoSelfSignedCert: z.boolean().optional(),
-    overlaySocketPath: z.string().min(1).max(1024).optional(),
-    relay: z
-      .object({
-        enabled: z.boolean().optional(),
-        brokerUrl: z.string().min(1).max(512).optional(),
-      })
-      .strict()
-      .optional(),
-    drivers: z
-      .object({
-        a2a: z
-          .object({
-            enabled: z.boolean().optional(),
-            targets: z.array(A2aTargetConfigSchema).optional(),
-          })
-          .strict()
-          .optional(),
-        agySdk: z
-          .object({
-            enabled: z.boolean().optional(),
-            pythonPath: z.string().min(1).max(4096).optional(),
-            profiles: z.array(AgySdkProfileConfigSchema).optional(),
-          })
-          .strict()
-          .optional(),
-        ahp: z
-          .object({
-            enabled: z.boolean().optional(),
-            targets: z
-              .array(AhpTargetConfigSchema)
-              .max(32)
-              .refine((arr) => new Set(arr.map((t) => t.id)).size === arr.length, {
-                message: 'drivers.ahp.targets must have unique target IDs.',
-              })
-              .optional(),
-          })
-          .strict()
-          .optional(),
-      })
-      .strict()
-      .optional(),
-    inboundA2a: z
-      .object({
-        enabled: z.boolean().optional(),
-        publicAgentCard: z.boolean().optional(),
-        authModes: z
-          .array(InboundA2aAuthModeSchema)
-          .min(1)
-          .refine((arr) => new Set(arr).size === arr.length, {
-            message: 'inboundA2a.authModes must not contain duplicates.',
-          })
-          .optional(),
-        bearerTokenEnvVars: z
-          .array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{1,63}$/))
-          .max(8)
-          .optional(),
-        maxConcurrentTasks: z.number().int().min(1).max(32).optional(),
-        rateLimitPerHour: z.number().int().min(1).max(10_000).optional(),
-        skills: z
-          .array(InboundA2aSkillConfigSchema)
-          .max(32)
-          .refine((skills) => new Set(skills.map((s) => s.id)).size === skills.length, {
-            message: 'inboundA2a.skills must have unique skill IDs.',
-          })
-          .optional(),
-      })
-      .strict()
-      .optional(),
-  })
-  .strict();
-
-export const SessionControlUpdateSchema = z
-  .object({
-    sessionId: NonEmptyId,
-    model: z.string().min(1).max(128).optional(),
-    mode: PermissionModeSchema.optional(),
-    actor: ApprovalActorSchema.or(z.literal('mcp_agent')).optional(),
-  })
-  .strict();
-
-export const HostPolicyUpdateParamsSchema = z
-  .object({
-    patch: HostPolicyPatchSchema,
-    actor: ApprovalActorSchema,
-    confirmHostId: NonEmptyId.optional(),
-    expectedConfigHash: z.string().min(8).max(128).optional(),
-  })
-  .strict();
-
-export const DaemonConfigUpdateParamsSchema = z
-  .object({
-    patch: DaemonConfigPatchSchema,
-    actor: ApprovalActorSchema,
-    confirmHostId: NonEmptyId.optional(),
-    expectedConfigHash: z.string().min(8).max(128).optional(),
-  })
-  .strict();
-
-export const HostReloadOrRestartParamsSchema = z
-  .object({
-    action: z.enum(['reload_policy', 'refresh_drivers', 'restart_daemon']),
-    confirmHostId: NonEmptyId,
-    actor: ApprovalActorSchema,
-  })
-  .strict();

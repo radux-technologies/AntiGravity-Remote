@@ -1,6 +1,6 @@
 {
   "name": "@ag-remote/pulumi-infra",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "private": true,
   "description": "Declarative Pulumi TypeScript IaC for AntiGravity-Remote Track A (Cloudflare Workers relay) and Track B (self-hosted Headscale on GCP Always Free e2-micro).",
   "main": "index.ts",

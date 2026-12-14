@@ -699,6 +699,7 @@ export function mountSidecarFrontend(rootElement: HTMLElement): MountedSidecarBo
   };
 
   let sseConnectSeq = 0;
+  let sseErrorCount = 0;
 
   const connectSse = () => {
     if (destroyed || isHiddenFrame()) return;
@@ -741,6 +742,7 @@ export function mountSidecarFrontend(rootElement: HTMLElement): MountedSidecarBo
 
       es.onopen = () => {
         if (destroyed) return;
+        sseErrorCount = 0;
         reconnectDelayMs = 1000;
         stopPollingFallback();
         controller.setConnectionStatus('live', 'Live');
@@ -770,7 +772,11 @@ export function mountSidecarFrontend(rootElement: HTMLElement): MountedSidecarBo
 
       es.onerror = () => {
         if (destroyed) return;
+        sseErrorCount += 1;
         controller.setConnectionStatus('reconnecting', 'Reconnecting...');
+        if (sseErrorCount >= 2) {
+          startRemotePollingFallback(2500);
+        }
         if (es.readyState === EventSource.CLOSED) {
           es.close();
           scheduleSseReconnect();

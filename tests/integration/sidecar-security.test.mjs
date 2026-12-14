@@ -359,6 +359,27 @@ describe('Sidecar Security, Live SSE & UI Hardening (Phase 1E)', () => {
     });
     assert.equal(badHost.status, 403);
 
+    // 5b. Antigravity Electron plugin/gateway Host & Origin headers allowed cleanly (200)
+    assert.ok(SIDECAR_CSP.includes('plugin:'), 'SIDECAR_CSP must allow plugin: frame-ancestors');
+    for (const [hostVal, originVal] of [
+      ['antigravity-remote--fleet_board', 'plugin://antigravity-remote--fleet_board'],
+      ['127.0.0.1', 'plugin://antigravity-remote--fleet_board'],
+      ['localhost', 'vscode-webview://sidecar-frame-1'],
+      [`[::1]:${srv.port}`, `http://[::1]:${srv.port}`],
+      ['antigravity-remote.fleet_board', undefined],
+    ]) {
+      const okRes = await rawHttpRequest({
+        port: srv.port,
+        path: '/api/snapshot',
+        headers: {
+          Host: hostVal,
+          ...(originVal ? { Origin: originVal } : {}),
+          'X-Sidecar-Token': TEST_TOKEN,
+        },
+      });
+      assert.equal(okRes.status, 200, `Expected 200 for Host=${hostVal} Origin=${originVal ?? '<none>'}`);
+    }
+
     // 6. Cross-origin Origin header rejected even with valid token -> 403 & no wildcard CORS
     const badOrigin = await rawHttpRequest({
       port: srv.port,

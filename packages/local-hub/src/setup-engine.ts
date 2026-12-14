@@ -331,16 +331,26 @@ export class SetupEngine {
     this.#detectElevation = deps.detectElevationImpl ?? (() => this.#defaultDetectElevation());
   }
 
+  async #execPowerShell(
+    args: readonly string[],
+    opts?: { readonly timeoutMs?: number | undefined; readonly cwd?: string | undefined },
+  ): Promise<CommandExecResult> {
+    const res = await this.#execFile('pwsh', args, opts);
+    if (res.notFound) {
+      return await this.#execFile('powershell', args, opts);
+    }
+    return res;
+  }
+
   async #defaultDetectElevation(): Promise<boolean> {
     if (this.#platform === 'win32') {
-      const res = await this.#execFile(
-        'pwsh',
+      const res = await this.#execPowerShell(
         [
           '-NoProfile',
           '-Command',
           '([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)',
         ],
-        { timeoutMs: 2500 },
+        { timeoutMs: 5000 },
       );
       return res.ok && res.stdout.trim().toLowerCase() === 'true';
     }
@@ -348,20 +358,21 @@ export class SetupEngine {
   }
 
   async #probeFirewallPort(port: number, ruleNameHint: string): Promise<{ ok: boolean; detail: string }> {
+    const safePort = Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 8443;
+    const safeHint = ruleNameHint.replace(/[^a-zA-Z0-9._ -]/g, '').trim();
     if (this.#platform === 'win32') {
-      const res = await this.#execFile(
-        'pwsh',
-        [
-          '-NoProfile',
-          '-Command',
-          `Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like '*${ruleNameHint}*' -or ($_ | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue).LocalPort -contains '${port}' } | Select-Object -First 1 -ExpandProperty DisplayName`,
-        ],
-        { timeoutMs: 3000 },
+      const hintLine = safeHint
+        ? `$r = Get-NetFirewallRule -DisplayName '*${safeHint}*' -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' -and $_.Enabled -eq 'True' -and $_.Action -eq 'Allow' } | Select-Object -First 1 -ExpandProperty DisplayName; `
+        : '$r = $null; ';
+      const psScript = `${hintLine}if (-not $r) { $r = Get-NetFirewallPortFilter -Protocol TCP -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq '${safePort}' -or $_.LocalPort -contains '${safePort}' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' -and $_.Enabled -eq 'True' -and $_.Action -eq 'Allow' } | Select-Object -First 1 -ExpandProperty DisplayName }; if ($r) { $r }`;
+      const res = await this.#execPowerShell(
+        ['-NoProfile', '-Command', psScript],
+        { timeoutMs: 8000 },
       );
       if (res.ok && res.stdout.trim().length > 0) {
-        return { ok: true, detail: `Windows Firewall allows TCP ${port} (${res.stdout.trim()}).` };
+        return { ok: true, detail: `Windows Firewall allows TCP ${safePort} (${res.stdout.trim()}).` };
       }
-      return { ok: false, detail: `No enabled Windows Firewall inbound allow rule detected for TCP ${port}.` };
+      return { ok: false, detail: `No enabled Windows Firewall inbound allow rule detected for TCP ${safePort}.` };
     }
     if (this.#platform === 'linux') {
       const ufw = await this.#execFile('ufw', ['status'], { timeoutMs: 2000 });
@@ -2154,7 +2165,7 @@ export class SetupEngine {
       if (isAlreadyElevated) {
         const res =
           shell === 'pwsh'
-            ? await this.#execFile('pwsh', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], {
+            ? await this.#execPowerShell(['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], {
                 timeoutMs: 120_000,
               })
             : await this.#execFile('bash', [scriptPath], { timeoutMs: 120_000 });
@@ -2177,11 +2188,16 @@ export class SetupEngine {
         }
         const quotedScriptPath = sanitizeSingleQuotedPwsh(`"${scriptPath}"`);
         const argList = `'-NoProfile','-ExecutionPolicy','Bypass','-File',${quotedScriptPath}`;
-        const psCmd =
-          `$p = Start-Process -FilePath 'pwsh' -ArgumentList @(${argList}) -Verb RunAs -PassThru -Wait; exit $p.ExitCode`;
-        const res = await this.#execFile('pwsh', ['-NoProfile', '-Command', psCmd], {
+        const buildPsCmd = (exe: 'pwsh' | 'powershell'): string =>
+          `$p = Start-Process -FilePath '${exe}' -ArgumentList @(${argList}) -Verb RunAs -PassThru -Wait; exit $p.ExitCode`;
+        let res = await this.#execFile('pwsh', ['-NoProfile', '-Command', buildPsCmd('pwsh')], {
           timeoutMs: 180_000,
         });
+        if (res.notFound) {
+          res = await this.#execFile('powershell', ['-NoProfile', '-Command', buildPsCmd('powershell')], {
+            timeoutMs: 180_000,
+          });
+        }
         if (res.ok) {
           return { status: 'completed', message: 'Elevated PowerShell setup completed via UAC consent.' };
         }

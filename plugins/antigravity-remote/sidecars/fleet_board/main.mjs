@@ -10,7 +10,7 @@ import { existsSync as existsSync6, readFileSync as readFileSync2 } from "node:f
 import {
   createServer as createServer2
 } from "node:http";
-import { homedir as homedir4 } from "node:os";
+import { homedir as homedir4, hostname as hostname4 } from "node:os";
 import { delimiter, dirname as dirname6, isAbsolute as isAbsolute3, join as join6, resolve as resolvePath } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
@@ -2840,9 +2840,9 @@ var asciiTabOrNewline = /[\t\n\r]/g;
 function stripTabAndNewline(value) {
   return value.replace(asciiTabOrNewline, "");
 }
-function urlHostnameOk(url2, hostname4) {
-  hostname4.lastIndex = 0;
-  return hostname4.test(url2.hostname);
+function urlHostnameOk(url2, hostname5) {
+  hostname5.lastIndex = 0;
+  return hostname5.test(url2.hostname);
 }
 function urlProtocolOk(url2, protocol) {
   protocol.lastIndex = 0;
@@ -19939,8 +19939,8 @@ var MAX_AHP_FRAME_BYTES = 2 * 1024 * 1024;
 var MAX_AHP_TURN_TEXT_CHARS = 512 * 1024;
 var AhpIdSchema = external_exports.string().min(1).max(64).regex(/^[a-zA-Z0-9._-]+$/);
 var AhpEnvVarNameSchema = external_exports.string().min(1).max(128).regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
-function unbracketHost(hostname4) {
-  const lower = hostname4.toLowerCase();
+function unbracketHost(hostname5) {
+  const lower = hostname5.toLowerCase();
   return lower.startsWith("[") && lower.endsWith("]") ? lower.slice(1, -1) : lower;
 }
 function parseIpv6Hextets(rawHost) {
@@ -21397,6 +21397,144 @@ var AgentToolInputSchemas = {
     ).min(1).max(64)
   }).strict()
 };
+var HubConfigSchema = external_exports.object({
+  defaultCallerMode: PermissionModeSchema.optional(),
+  defaultMode: PermissionModeSchema.optional(),
+  tlsCertPath: external_exports.string().min(1).max(1024).optional(),
+  tlsKeyPath: external_exports.string().min(1).max(1024).optional(),
+  tlsCaPath: external_exports.string().min(1).max(1024).optional(),
+  defaultTransportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional(),
+  defaultBrokerUrl: external_exports.string().min(1).max(512).optional(),
+  failbackProbeIntervalMs: external_exports.number().int().min(0).optional(),
+  allowedIdentitiesByHost: external_exports.record(external_exports.string().min(1).max(128), external_exports.array(external_exports.string().min(1).max(320))).optional()
+}).strict();
+var HubConfigPatchSchema = HubConfigSchema;
+var KnownHostPatchSchema = external_exports.object({
+  displayName: external_exports.string().min(1).max(128).optional(),
+  defaultMode: PermissionModeSchema.optional(),
+  sshAlias: external_exports.string().min(1).max(128).optional(),
+  remoteShell: external_exports.enum(["posix", "win-cmd", "win-pwsh"]).optional(),
+  fallbackTransports: external_exports.array(KnownHostTransportSchema).optional(),
+  overlayOnly: external_exports.boolean().optional(),
+  transportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional()
+}).strict();
+var HostEnrollmentPolicyPatchSchema = external_exports.object({
+  enabled: external_exports.boolean().optional(),
+  ownerIdentity: IdentityPrincipalSchema.optional(),
+  allowedIdentities: external_exports.array(IdentityMatchRuleSchema).optional(),
+  autoEnrollMaxMode: AutoEnrollPermissionModeSchema.optional(),
+  trustedBrokers: external_exports.array(TrustedBrokerKeySchema).optional(),
+  allowOverlayWhois: external_exports.boolean().optional()
+}).strict();
+var HostPolicyPatchSchema = external_exports.object({
+  maxAllowedMode: PermissionModeSchema.optional(),
+  allowTurbo: external_exports.boolean().optional(),
+  allowUnsandboxedTurbo: external_exports.boolean().optional(),
+  unrestrictedTurbo: external_exports.boolean().optional(),
+  allowArbitraryCwd: external_exports.boolean().optional(),
+  allowEphemeralBranchPush: external_exports.boolean().optional(),
+  allowedPushRemote: GitRemoteNameSchema.optional(),
+  auditEnabled: external_exports.boolean().optional(),
+  defaultMode: PermissionModeSchema.optional(),
+  defaultDriver: DriverKindSchema.optional(),
+  allowedDrivers: external_exports.array(DriverKindSchema).optional(),
+  enrollment: HostEnrollmentPolicyPatchSchema.optional(),
+  requirePopOnMtls: external_exports.boolean().optional(),
+  allowRemoteAdmin: external_exports.boolean().optional(),
+  allowRemoteSecurityEscalation: external_exports.boolean().optional(),
+  maxConcurrentSessions: external_exports.number().int().min(0).optional(),
+  maxDepth: external_exports.number().int().min(0).optional(),
+  rateLimitMessagesPerHour: external_exports.number().int().min(0).optional(),
+  approvalTimeoutSec: external_exports.number().int().min(10).max(86400).optional(),
+  maxSnapshotBytes: external_exports.number().int().min(0).optional(),
+  maxPatchBytes: external_exports.number().int().min(0).optional(),
+  maxStageBytes: external_exports.number().int().min(0).optional(),
+  hardDenyPathGlobs: external_exports.array(external_exports.string().min(1).max(512)).optional(),
+  hardDenyCommandRegexes: external_exports.array(external_exports.string().min(1).max(512)).optional(),
+  sandboxAutoEscalateRegexes: external_exports.array(external_exports.string().min(1).max(512)).optional(),
+  hostAskCommandRegexes: external_exports.array(external_exports.string().min(1).max(512)).optional(),
+  workspaces: external_exports.array(WorkspaceExportSchema).optional(),
+  trustedPeers: external_exports.array(TrustedPeerPolicySchema).optional()
+}).strict();
+var HostRelayConfigSchema = external_exports.object({
+  enabled: external_exports.boolean(),
+  brokerUrl: external_exports.string().min(1).max(512)
+}).strict();
+var DaemonConfigPatchSchema = external_exports.object({
+  httpsHost: external_exports.string().min(1).max(255).optional(),
+  httpsPort: external_exports.number().int().min(1).max(65535).optional(),
+  httpsAdvertiseHost: external_exports.string().min(1).max(255).optional(),
+  tlsCert: external_exports.string().min(1).max(1024).optional(),
+  tlsCa: external_exports.string().min(1).max(1024).optional(),
+  allowedClientCertFingerprints: external_exports.array(external_exports.string().regex(/^[a-fA-F0-9]{64}$/)).optional(),
+  requireLeaseHeader: external_exports.boolean().optional(),
+  requirePopOnMtls: external_exports.boolean().optional(),
+  sshEndpoint: external_exports.string().min(1).max(512).optional(),
+  transports: external_exports.array(HostTransportDescriptorSchema).optional(),
+  overlayEnabled: external_exports.boolean().optional(),
+  overlayBindIp: external_exports.string().min(3).max(64).optional(),
+  overlayTlsMode: HttpsTlsModeSchema.optional(),
+  overlayWhoisAuth: external_exports.boolean().optional(),
+  overlayAutoSelfSignedCert: external_exports.boolean().optional(),
+  overlaySocketPath: external_exports.string().min(1).max(1024).optional(),
+  relay: external_exports.object({
+    enabled: external_exports.boolean().optional(),
+    brokerUrl: external_exports.string().min(1).max(512).optional()
+  }).strict().optional(),
+  drivers: external_exports.object({
+    a2a: external_exports.object({
+      enabled: external_exports.boolean().optional(),
+      targets: external_exports.array(A2aTargetConfigSchema).optional()
+    }).strict().optional(),
+    agySdk: external_exports.object({
+      enabled: external_exports.boolean().optional(),
+      pythonPath: external_exports.string().min(1).max(4096).optional(),
+      profiles: external_exports.array(AgySdkProfileConfigSchema).optional()
+    }).strict().optional(),
+    ahp: external_exports.object({
+      enabled: external_exports.boolean().optional(),
+      targets: external_exports.array(AhpTargetConfigSchema).max(32).refine((arr) => new Set(arr.map((t) => t.id)).size === arr.length, {
+        message: "drivers.ahp.targets must have unique target IDs."
+      }).optional()
+    }).strict().optional()
+  }).strict().optional(),
+  inboundA2a: external_exports.object({
+    enabled: external_exports.boolean().optional(),
+    publicAgentCard: external_exports.boolean().optional(),
+    authModes: external_exports.array(InboundA2aAuthModeSchema).min(1).refine((arr) => new Set(arr).size === arr.length, {
+      message: "inboundA2a.authModes must not contain duplicates."
+    }).optional(),
+    bearerTokenEnvVars: external_exports.array(external_exports.string().regex(/^[A-Za-z_][A-Za-z0-9_]{1,63}$/)).max(8).optional(),
+    maxConcurrentTasks: external_exports.number().int().min(1).max(32).optional(),
+    rateLimitPerHour: external_exports.number().int().min(1).max(1e4).optional(),
+    skills: external_exports.array(InboundA2aSkillConfigSchema).max(32).refine((skills) => new Set(skills.map((s) => s.id)).size === skills.length, {
+      message: "inboundA2a.skills must have unique skill IDs."
+    }).optional()
+  }).strict().optional()
+}).strict();
+var SessionControlUpdateSchema = external_exports.object({
+  sessionId: NonEmptyId,
+  model: external_exports.string().min(1).max(128).optional(),
+  mode: PermissionModeSchema.optional(),
+  actor: ApprovalActorSchema.or(external_exports.literal("mcp_agent")).optional()
+}).strict();
+var HostPolicyUpdateParamsSchema = external_exports.object({
+  patch: HostPolicyPatchSchema,
+  actor: ApprovalActorSchema,
+  confirmHostId: NonEmptyId.optional(),
+  expectedConfigHash: external_exports.string().min(8).max(128).optional()
+}).strict();
+var DaemonConfigUpdateParamsSchema = external_exports.object({
+  patch: DaemonConfigPatchSchema,
+  actor: ApprovalActorSchema,
+  confirmHostId: NonEmptyId.optional(),
+  expectedConfigHash: external_exports.string().min(8).max(128).optional()
+}).strict();
+var HostReloadOrRestartParamsSchema = external_exports.object({
+  action: external_exports.enum(["reload_policy", "refresh_drivers", "restart_daemon"]),
+  confirmHostId: NonEmptyId,
+  actor: ApprovalActorSchema
+}).strict();
 var UiToolInputSchemas = {
   open_remote_fleet: external_exports.object({
     tab: external_exports.enum(["fleet", "swarm", "sessions", "approvals", "audit", "setup"]).optional(),
@@ -21545,146 +21683,157 @@ var UiToolInputSchemas = {
   app_rollback_update: external_exports.object({
     version: external_exports.string().regex(/^v?\d+\.\d+\.\d+(?:-[a-zA-Z0-9._-]+)?$/).optional()
   }).strict(),
-  app_update_config: UpdateConfigPatchSchema
-};
-var HubConfigSchema = external_exports.object({
-  defaultCallerMode: PermissionModeSchema.optional(),
-  defaultMode: PermissionModeSchema.optional(),
-  tlsCertPath: external_exports.string().min(1).max(1024).optional(),
-  tlsKeyPath: external_exports.string().min(1).max(1024).optional(),
-  tlsCaPath: external_exports.string().min(1).max(1024).optional(),
-  defaultTransportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional(),
-  defaultBrokerUrl: external_exports.string().min(1).max(512).optional(),
-  failbackProbeIntervalMs: external_exports.number().int().min(0).optional(),
-  allowedIdentitiesByHost: external_exports.record(external_exports.string().min(1).max(128), external_exports.array(external_exports.string().min(1).max(320))).optional()
-}).strict();
-var HubConfigPatchSchema = HubConfigSchema;
-var KnownHostPatchSchema = external_exports.object({
-  displayName: external_exports.string().min(1).max(128).optional(),
-  defaultMode: PermissionModeSchema.optional(),
-  sshAlias: external_exports.string().min(1).max(128).optional(),
-  remoteShell: external_exports.enum(["posix", "win-cmd", "win-pwsh"]).optional(),
-  fallbackTransports: external_exports.array(KnownHostTransportSchema).optional(),
-  overlayOnly: external_exports.boolean().optional(),
-  transportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional()
-}).strict();
-var HostEnrollmentPolicyPatchSchema = external_exports.object({
-  enabled: external_exports.boolean().optional(),
-  ownerIdentity: IdentityPrincipalSchema.optional(),
-  allowedIdentities: external_exports.array(IdentityMatchRuleSchema).optional(),
-  autoEnrollMaxMode: AutoEnrollPermissionModeSchema.optional(),
-  trustedBrokers: external_exports.array(TrustedBrokerKeySchema).optional(),
-  allowOverlayWhois: external_exports.boolean().optional()
-}).strict();
-var HostPolicyPatchSchema = external_exports.object({
-  maxAllowedMode: PermissionModeSchema.optional(),
-  allowTurbo: external_exports.boolean().optional(),
-  allowUnsandboxedTurbo: external_exports.boolean().optional(),
-  unrestrictedTurbo: external_exports.boolean().optional(),
-  allowArbitraryCwd: external_exports.boolean().optional(),
-  allowEphemeralBranchPush: external_exports.boolean().optional(),
-  allowedPushRemote: GitRemoteNameSchema.optional(),
-  auditEnabled: external_exports.boolean().optional(),
-  defaultMode: PermissionModeSchema.optional(),
-  defaultDriver: DriverKindSchema.optional(),
-  allowedDrivers: external_exports.array(DriverKindSchema).optional(),
-  enrollment: HostEnrollmentPolicyPatchSchema.optional(),
-  requirePopOnMtls: external_exports.boolean().optional(),
-  allowRemoteAdmin: external_exports.boolean().optional(),
-  allowRemoteSecurityEscalation: external_exports.boolean().optional(),
-  maxConcurrentSessions: external_exports.number().int().min(0).optional(),
-  maxDepth: external_exports.number().int().min(0).optional(),
-  rateLimitMessagesPerHour: external_exports.number().int().min(0).optional(),
-  approvalTimeoutSec: external_exports.number().int().min(10).max(86400).optional(),
-  maxSnapshotBytes: external_exports.number().int().min(0).optional(),
-  maxPatchBytes: external_exports.number().int().min(0).optional(),
-  maxStageBytes: external_exports.number().int().min(0).optional(),
-  hardDenyPathGlobs: external_exports.array(external_exports.string().min(1).max(512)).optional(),
-  hardDenyCommandRegexes: external_exports.array(external_exports.string().min(1).max(512)).optional(),
-  sandboxAutoEscalateRegexes: external_exports.array(external_exports.string().min(1).max(512)).optional(),
-  hostAskCommandRegexes: external_exports.array(external_exports.string().min(1).max(512)).optional(),
-  workspaces: external_exports.array(WorkspaceExportSchema).optional(),
-  trustedPeers: external_exports.array(TrustedPeerPolicySchema).optional()
-}).strict();
-var HostRelayConfigSchema = external_exports.object({
-  enabled: external_exports.boolean(),
-  brokerUrl: external_exports.string().min(1).max(512)
-}).strict();
-var DaemonConfigPatchSchema = external_exports.object({
-  httpsHost: external_exports.string().min(1).max(255).optional(),
-  httpsPort: external_exports.number().int().min(1).max(65535).optional(),
-  httpsAdvertiseHost: external_exports.string().min(1).max(255).optional(),
-  tlsCert: external_exports.string().min(1).max(1024).optional(),
-  tlsCa: external_exports.string().min(1).max(1024).optional(),
-  allowedClientCertFingerprints: external_exports.array(external_exports.string().regex(/^[a-fA-F0-9]{64}$/)).optional(),
-  requireLeaseHeader: external_exports.boolean().optional(),
-  requirePopOnMtls: external_exports.boolean().optional(),
-  sshEndpoint: external_exports.string().min(1).max(512).optional(),
-  transports: external_exports.array(HostTransportDescriptorSchema).optional(),
-  overlayEnabled: external_exports.boolean().optional(),
-  overlayBindIp: external_exports.string().min(3).max(64).optional(),
-  overlayTlsMode: HttpsTlsModeSchema.optional(),
-  overlayWhoisAuth: external_exports.boolean().optional(),
-  overlayAutoSelfSignedCert: external_exports.boolean().optional(),
-  overlaySocketPath: external_exports.string().min(1).max(1024).optional(),
-  relay: external_exports.object({
-    enabled: external_exports.boolean().optional(),
-    brokerUrl: external_exports.string().min(1).max(512).optional()
-  }).strict().optional(),
-  drivers: external_exports.object({
-    a2a: external_exports.object({
-      enabled: external_exports.boolean().optional(),
-      targets: external_exports.array(A2aTargetConfigSchema).optional()
-    }).strict().optional(),
-    agySdk: external_exports.object({
-      enabled: external_exports.boolean().optional(),
-      pythonPath: external_exports.string().min(1).max(4096).optional(),
-      profiles: external_exports.array(AgySdkProfileConfigSchema).optional()
-    }).strict().optional(),
-    ahp: external_exports.object({
-      enabled: external_exports.boolean().optional(),
-      targets: external_exports.array(AhpTargetConfigSchema).max(32).refine((arr) => new Set(arr.map((t) => t.id)).size === arr.length, {
-        message: "drivers.ahp.targets must have unique target IDs."
-      }).optional()
+  app_update_config: UpdateConfigPatchSchema,
+  // Cockpit parity (v3.1.0) human-only UI tools
+  app_enroll_host: external_exports.object({
+    brokerUrl: external_exports.string().min(1).max(512).optional(),
+    displayName: external_exports.string().min(1).max(128).optional(),
+    allowedIdentities: external_exports.array(IdentityMatchRuleSchema).optional(),
+    transports: external_exports.array(HostTransportDescriptorSchema).optional(),
+    autoEnrollMaxMode: AutoEnrollPermissionModeSchema.optional()
+  }).strict(),
+  app_remove_host: external_exports.object({
+    hostId: NonEmptyId
+  }).strict(),
+  app_list_host_drivers: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    refresh: external_exports.boolean().optional()
+  }).strict(),
+  app_get_hub_config: external_exports.object({}).strict(),
+  app_update_hub_config: external_exports.object({
+    patch: HubConfigPatchSchema
+  }).strict(),
+  app_update_known_host: external_exports.object({
+    hostId: NonEmptyId,
+    patch: KnownHostPatchSchema
+  }).strict(),
+  app_get_host_config: external_exports.object({
+    hostId: NonEmptyId
+  }).strict(),
+  app_update_host_policy: external_exports.object({
+    hostId: NonEmptyId,
+    patch: HostPolicyPatchSchema,
+    confirmHostId: NonEmptyId.optional(),
+    expectedConfigHash: external_exports.string().min(8).max(128).optional()
+  }).strict(),
+  app_update_host_daemon_config: external_exports.object({
+    hostId: NonEmptyId,
+    patch: DaemonConfigPatchSchema,
+    confirmHostId: NonEmptyId.optional(),
+    expectedConfigHash: external_exports.string().min(8).max(128).optional()
+  }).strict(),
+  app_reload_or_restart_host: external_exports.object({
+    hostId: NonEmptyId,
+    action: external_exports.enum(["reload_policy", "refresh_drivers", "restart_daemon"]),
+    confirmHostId: NonEmptyId
+  }).strict().refine((v) => v.confirmHostId === v.hostId, {
+    message: "confirmHostId must exactly match hostId."
+  }),
+  app_get_host_diagnostics: external_exports.object({
+    hostId: NonEmptyId
+  }).strict(),
+  app_get_host_daemon_logs: external_exports.object({
+    hostId: NonEmptyId,
+    limit: external_exports.number().int().min(1).max(200).optional()
+  }).strict(),
+  app_run_fleet_upgrade: external_exports.object({
+    hostIds: external_exports.array(NonEmptyId).max(128).optional(),
+    canaryHost: NonEmptyId.optional(),
+    dryRun: external_exports.boolean().optional(),
+    skipLocal: external_exports.boolean().optional(),
+    expectedVersion: external_exports.string().min(1).max(64).optional(),
+    sourceHostPath: external_exports.string().min(1).max(1024).optional(),
+    sourceCliPath: external_exports.string().min(1).max(1024).optional(),
+    sourceInstallerPath: external_exports.string().min(1).max(1024).optional()
+  }).strict(),
+  app_get_fleet_upgrade_status: external_exports.object({
+    jobId: NonEmptyId.optional()
+  }).strict(),
+  app_create_session: external_exports.object({
+    ...AgentToolInputSchemas.create_remote_session.shape,
+    requestId: NonEmptyId.optional(),
+    prompt: external_exports.string().min(1).max(DEFAULT_MAX_MESSAGE_BYTES).optional()
+  }).strict().superRefine((val, ctx) => {
+    if (!val.forkFromSessionId && (!val.prompt || !val.prompt.trim())) {
+      ctx.addIssue({
+        code: "custom",
+        message: "prompt is required unless forkFromSessionId is provided."
+      });
+    }
+  }),
+  app_send_session_message: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    sessionId: NonEmptyId.optional(),
+    message: external_exports.string().min(1).max(DEFAULT_MAX_MESSAGE_BYTES),
+    requestId: NonEmptyId.optional(),
+    mode: external_exports.enum(["queue", "steer"]).optional(),
+    swarmBoard: external_exports.object({
+      swarmId: SwarmIdSchema,
+      channel: SwarmBoardChannelSchema.optional(),
+      mentions: external_exports.array(external_exports.string().min(1).max(64)).max(16).optional(),
+      workerName: external_exports.string().regex(/^[a-z0-9][a-z0-9_-]{0,23}$/).optional()
     }).strict().optional()
-  }).strict().optional(),
-  inboundA2a: external_exports.object({
-    enabled: external_exports.boolean().optional(),
-    publicAgentCard: external_exports.boolean().optional(),
-    authModes: external_exports.array(InboundA2aAuthModeSchema).min(1).refine((arr) => new Set(arr).size === arr.length, {
-      message: "inboundA2a.authModes must not contain duplicates."
-    }).optional(),
-    bearerTokenEnvVars: external_exports.array(external_exports.string().regex(/^[A-Za-z_][A-Za-z0-9_]{1,63}$/)).max(8).optional(),
-    maxConcurrentTasks: external_exports.number().int().min(1).max(32).optional(),
-    rateLimitPerHour: external_exports.number().int().min(1).max(1e4).optional(),
-    skills: external_exports.array(InboundA2aSkillConfigSchema).max(32).refine((skills) => new Set(skills.map((s) => s.id)).size === skills.length, {
-      message: "inboundA2a.skills must have unique skill IDs."
-    }).optional()
-  }).strict().optional()
-}).strict();
-var SessionControlUpdateSchema = external_exports.object({
-  sessionId: NonEmptyId,
-  model: external_exports.string().min(1).max(128).optional(),
-  mode: PermissionModeSchema.optional(),
-  actor: ApprovalActorSchema.or(external_exports.literal("mcp_agent")).optional()
-}).strict();
-var HostPolicyUpdateParamsSchema = external_exports.object({
-  patch: HostPolicyPatchSchema,
-  actor: ApprovalActorSchema,
-  confirmHostId: NonEmptyId.optional(),
-  expectedConfigHash: external_exports.string().min(8).max(128).optional()
-}).strict();
-var DaemonConfigUpdateParamsSchema = external_exports.object({
-  patch: DaemonConfigPatchSchema,
-  actor: ApprovalActorSchema,
-  confirmHostId: NonEmptyId.optional(),
-  expectedConfigHash: external_exports.string().min(8).max(128).optional()
-}).strict();
-var HostReloadOrRestartParamsSchema = external_exports.object({
-  action: external_exports.enum(["reload_policy", "refresh_drivers", "restart_daemon"]),
-  confirmHostId: NonEmptyId,
-  actor: ApprovalActorSchema
-}).strict();
+  }).strict().superRefine((val, ctx) => {
+    if (!val.sessionId && !val.swarmBoard) {
+      ctx.addIssue({
+        code: "custom",
+        message: "app_send_session_message requires either sessionId or swarmBoard."
+      });
+    }
+    if (val.hostId && !val.sessionId && !val.swarmBoard) {
+      ctx.addIssue({
+        code: "custom",
+        message: "hostId requires sessionId."
+      });
+    }
+  }),
+  app_update_session_control: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    sessionId: NonEmptyId,
+    model: external_exports.string().min(1).max(128).optional(),
+    mode: PermissionModeSchema.optional()
+  }).strict().refine((v) => v.model !== void 0 || v.mode !== void 0, {
+    message: "Session control requires at least model or mode."
+  }),
+  app_get_session_queue: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    sessionId: NonEmptyId
+  }).strict(),
+  app_cancel_queued_turn: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    sessionId: NonEmptyId,
+    turnId: NonEmptyId
+  }).strict(),
+  app_get_session_history: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    sessionId: NonEmptyId,
+    beforeSeq: external_exports.number().int().nonnegative().optional(),
+    limit: external_exports.number().int().min(1).max(500).optional(),
+    types: external_exports.array(external_exports.string().min(1).max(64)).max(32).optional()
+  }).strict(),
+  app_export_patch: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    sessionId: NonEmptyId,
+    baseRef: external_exports.string().min(1).max(128).optional(),
+    maxBytes: external_exports.number().int().min(0).optional()
+  }).strict(),
+  app_push_ephemeral_branch: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    sessionId: NonEmptyId,
+    remoteName: GitRemoteNameSchema.optional(),
+    commitMessage: external_exports.string().min(1).max(512).optional()
+  }).strict(),
+  app_fetch_artifact: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    sessionId: NonEmptyId,
+    relativePath: external_exports.string().min(1).max(1024).refine(
+      (p) => !p.startsWith("/") && !p.startsWith("\\") && !/^[A-Za-z]:/.test(p) && !p.includes("..") && !/[\r\n\0]/.test(p),
+      { message: "Invalid relativePath." }
+    ),
+    offset: external_exports.number().int().min(0).optional(),
+    length: external_exports.number().int().min(1).optional()
+  }).strict()
+};
 
 // packages/protocol/src/permissions.ts
 import { existsSync as existsSync2, lstatSync, readlinkSync, realpathSync } from "node:fs";
@@ -22503,7 +22652,7 @@ var MAX_JSON_BODY_BYTES = 128 * 1024;
 var MAX_SSE_BUFFER_SIZE = 2048;
 var DEFAULT_KEEPALIVE_MS = 15e3;
 var DEFAULT_POLL_INTERVAL_MS = 1e3;
-var SIDECAR_CSP = "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; img-src 'self' data:; frame-ancestors 'self' vscode-webview: file: http://localhost:* https://localhost:* http://127.0.0.1:* https://127.0.0.1:*";
+var SIDECAR_CSP = "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; img-src 'self' data:; frame-ancestors 'self' plugin: vscode-webview: file: http://localhost:* https://localhost:* http://127.0.0.1:* https://127.0.0.1:*";
 var BASE_SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
@@ -23283,18 +23432,79 @@ function sendJson(res, status, body, extraHeaders = {}) {
   });
   res.end(JSON.stringify(redactPayloadValue(body)));
 }
-function isAllowedHostHeader(hostHeader, port) {
+var LOCAL_MACHINE_HOSTNAME = hostname4().trim().toLowerCase();
+var SINGLE_LABEL_HOST_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/;
+var SAFE_HOST_CHARS_RE = /^[a-z0-9][a-z0-9._-]{0,253}$/;
+var INTERNAL_DOTTED_HOST_SUFFIXES = [
+  ".localhost",
+  ".plugin",
+  ".antigravity",
+  ".sidecar",
+  ".local"
+];
+var EXPLICIT_INTERNAL_HOSTS = /* @__PURE__ */ new Set([
+  "127.0.0.1",
+  "localhost",
+  "[::1]",
+  "antigravity-remote.fleet_board",
+  "fleet_board.antigravity-remote",
+  ...LOCAL_MACHINE_HOSTNAME ? [LOCAL_MACHINE_HOSTNAME] : []
+]);
+function splitHostAndOptionalPort(normalized) {
+  if (!normalized || /[\s/@\\?#]/.test(normalized)) return null;
+  if (normalized.startsWith("[")) {
+    const m = /^(\[::1\])(?::(\d{1,5}))?$/.exec(normalized);
+    if (!m) return null;
+    if (m[2] !== void 0) {
+      const p2 = Number.parseInt(m[2], 10);
+      if (!Number.isInteger(p2) || p2 < 1 || p2 > 65535) return null;
+      return { host: m[1], port: p2 };
+    }
+    return { host: m[1] };
+  }
+  const colonIdx = normalized.lastIndexOf(":");
+  if (colonIdx === -1) {
+    return { host: normalized };
+  }
+  if (normalized.indexOf(":") !== colonIdx) return null;
+  const host = normalized.slice(0, colonIdx);
+  const portStr = normalized.slice(colonIdx + 1);
+  if (!host || !/^\d{1,5}$/.test(portStr)) return null;
+  const p = Number.parseInt(portStr, 10);
+  if (!Number.isInteger(p) || p < 1 || p > 65535) return null;
+  return { host, port: p };
+}
+function isAllowedHostHeader(hostHeader, _port) {
   if (!hostHeader) return false;
   const normalized = hostHeader.trim().toLowerCase();
-  return normalized === `127.0.0.1:${port}` || normalized === `localhost:${port}`;
+  const parsed = splitHostAndOptionalPort(normalized);
+  if (!parsed) return false;
+  const { host } = parsed;
+  if (host.startsWith(".") || host.endsWith(".")) return false;
+  if (EXPLICIT_INTERNAL_HOSTS.has(host)) return true;
+  if (SINGLE_LABEL_HOST_RE.test(host)) return true;
+  if (SAFE_HOST_CHARS_RE.test(host) && INTERNAL_DOTTED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix) && host.length > suffix.length)) {
+    return true;
+  }
+  return false;
 }
-function classifyOriginHeader(originHeader, port) {
+function classifyOriginHeader(originHeader, _port) {
   if (originHeader === void 0) return "none";
   const trimmed = originHeader.trim().toLowerCase();
   if (!trimmed) return "none";
   if (trimmed === "null") return "null";
-  if (trimmed === `http://127.0.0.1:${port}` || trimmed === `http://localhost:${port}`) {
-    return "same_loopback";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "plugin:" || parsed.protocol === "vscode-webview:" || parsed.protocol === "antigravity:") {
+      return "same_loopback";
+    }
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      const host = parsed.hostname.toLowerCase();
+      if (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]" || host.endsWith(".localhost")) {
+        return "same_loopback";
+      }
+    }
+  } catch {
   }
   return "foreign";
 }
@@ -23623,7 +23833,12 @@ async function createStandaloneSidecarServer(opts) {
       const method = (req.method ?? "GET").toUpperCase();
       const url2 = new URL(req.url ?? "/", `http://${BIND_HOST}:${boundPort || 80}`);
       const pathname = url2.pathname;
-      if (!isAllowedHostHeader(getHeaderString(req, "host"), boundPort)) {
+      const rawHostHeader = getHeaderString(req, "host");
+      if (!isAllowedHostHeader(rawHostHeader, boundPort)) {
+        console.warn(
+          "[fleet_board] rejected Host header:",
+          redactSidecarText((rawHostHeader ?? "<missing>").slice(0, 128))
+        );
         sendJson(res, 403, { error: "Forbidden: invalid Host header." });
         return;
       }

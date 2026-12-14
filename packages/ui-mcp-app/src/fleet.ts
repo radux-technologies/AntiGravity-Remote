@@ -7,7 +7,13 @@ import {
 import type { McpToolSchemas } from '@ag-remote/protocol';
 import {
   applyMcpHostContextTheme,
+  CockpitClientError,
+  createCockpitRuntimeStore,
   createFleetBoardApp,
+  renderFleetCockpitExtension,
+  renderSessionCockpitExtension,
+  renderSetupCockpitExtension,
+  renderSwarmCockpitExtension,
   type AppApplySetupInput,
   type AppAuthActionInput,
   type AppAuthActionOutput,
@@ -27,8 +33,11 @@ import {
   type AppUpdateHostPolicyUiOutput,
   type ApplyUpdateInput,
   type ApplyUpdateResult,
+  type CockpitApi,
   type DisplaySurface,
   type FleetBoardController,
+  type FleetBoardRenderContext,
+  type FleetOverviewState,
   type FleetStateSnapshot,
   type FleetTab,
   type HostCapabilitiesSummary,
@@ -318,11 +327,14 @@ function readUiSessionNonce(): string | undefined {
   return value ? value : undefined;
 }
 
-export function createMcpAppTransport(
-  app: App,
-  scheduler: ToolCallScheduler = new ToolCallScheduler(3, 4),
-): McpAppTransport {
-  const callRawTool = <TResult>(
+type RawToolCaller = <TResult>(
+  name: string,
+  args: Record<string, unknown>,
+  priority?: SchedulerPriority,
+) => Promise<TResult>;
+
+function createRawToolCaller(app: App, scheduler: ToolCallScheduler): RawToolCaller {
+  return <TResult>(
     name: string,
     args: Record<string, unknown>,
     priority: SchedulerPriority = 'normal',
@@ -334,7 +346,119 @@ export function createMcpAppTransport(
       return parseToolResult<TResult>(res as unknown as CallToolResultLike, name);
     }, priority);
   };
+}
 
+function createMcpCockpitApiFromCaller(
+  callRawTool: RawToolCaller,
+  transport: UiTransportClient,
+): CockpitApi {
+  return {
+    async fetchSnapshotDelta() {
+      const snapshot = await transport.getFleetState({ includeOffline: true });
+      return { modified: true, snapshot };
+    },
+    enrollHost: (input = {}) => callRawTool('app_enroll_host', input as Record<string, unknown>),
+    removeHost: (hostId) => callRawTool('app_remove_host', { hostId }),
+    refreshHostDrivers: (hostId) =>
+      callRawTool('app_list_host_drivers', { ...(hostId ? { hostId } : {}), refresh: true }),
+    getHubConfig: () => callRawTool('app_get_hub_config', {}),
+    updateHubConfig: (patch) => callRawTool('app_update_hub_config', { patch }),
+    updateKnownHost: (hostId, patch) => callRawTool('app_update_known_host', { hostId, patch }),
+    getHostConfig: (hostId) => callRawTool('app_get_host_config', { hostId }),
+    updateHostPolicy: (hostId, patch, opts = {}) =>
+      callRawTool('app_update_host_policy', { hostId, patch, ...opts }),
+    updateHostDaemonConfig: (hostId, patch, opts = {}) =>
+      callRawTool('app_update_host_daemon_config', { hostId, patch, ...opts }),
+    reloadOrRestartHost: (hostId, action, confirmHostId) =>
+      callRawTool('app_reload_or_restart_host', { hostId, action, confirmHostId }),
+    getHostDiagnostics: (hostId) => callRawTool('app_get_host_diagnostics', { hostId }),
+    getHostDaemonLogs: (hostId, limit = 100) =>
+      callRawTool('app_get_host_daemon_logs', { hostId, limit }),
+    async getUpdateConfig() {
+      if (!transport.getUpdateStatus) {
+        throw new CockpitClientError('Update status is unavailable.', 501);
+      }
+      const res = await transport.getUpdateStatus();
+      return { ...res, hasGithubToken: Boolean(res.config?.hasCustomToken) };
+    },
+    async setUpdateConfig(patch) {
+      if (!transport.setUpdateConfig) {
+        throw new CockpitClientError('Update config is unavailable.', 501);
+      }
+      const res = await transport.setUpdateConfig(patch);
+      return { ...res, hasGithubToken: Boolean(res.config?.hasCustomToken) };
+    },
+    runFleetUpgrade: (opts) => callRawTool('app_run_fleet_upgrade', opts as Record<string, unknown>),
+    getFleetUpgradeStatus: (jobId) =>
+      callRawTool('app_get_fleet_upgrade_status', jobId ? { jobId } : {}),
+    createSession: (input) => callRawTool('app_create_session', input as Record<string, unknown>),
+    sendSessionMessage: (sessionId, input) =>
+      callRawTool('app_send_session_message', { sessionId, ...input }),
+    forkSession: (sessionId, input) =>
+      callRawTool('app_create_session', { ...input, forkFromSessionId: sessionId }),
+    updateSessionControl: (sessionId, input) =>
+      callRawTool('app_update_session_control', { sessionId, ...input }),
+    getSessionQueue: (sessionId, hostId) =>
+      callRawTool('app_get_session_queue', { sessionId, ...(hostId ? { hostId } : {}) }),
+    cancelQueuedTurn: (sessionId, turnId, hostId) =>
+      callRawTool('app_cancel_queued_turn', { sessionId, turnId, ...(hostId ? { hostId } : {}) }),
+    getSessionHistory: (sessionId, opts = {}) =>
+      callRawTool('app_get_session_history', { sessionId, ...opts }),
+    exportPatch: (sessionId, opts = {}) =>
+      callRawTool('app_export_patch', { sessionId, ...opts }),
+    pushEphemeralBranch: (sessionId, opts = {}) =>
+      callRawTool('app_push_ephemeral_branch', { sessionId, ...opts }),
+    fetchArtifact: (sessionId, relativePath, opts = {}) =>
+      callRawTool('app_fetch_artifact', { sessionId, relativePath, ...opts }),
+    postSwarmBoardMessage: (swarmId, input) =>
+      callRawTool('app_send_session_message', {
+        message: input.message,
+        swarmBoard: {
+          swarmId,
+          ...(input.channel !== undefined ? { channel: input.channel } : {}),
+          ...(input.mentions !== undefined ? { mentions: input.mentions } : {}),
+        },
+      }),
+    async getAg2Health() {
+      return {
+        available: false,
+        pluginFound: false,
+        mcpServers: [],
+        sidecars: [],
+        drift: { staleFiles: [], syncRecommended: false },
+        reason: 'Antigravity runtime bridge is only available inside the Aux Pane Sidecar.',
+      };
+    },
+    async refreshAg2Mcp() {
+      throw new CockpitClientError(
+        'RefreshMcpServers requires the Aux Pane Sidecar runtime bridge.',
+        501,
+        'SIDECAR_ONLY',
+      );
+    },
+    async nudgeCoordinator() {
+      throw new CockpitClientError(
+        'Nudge Coordinator requires the Aux Pane Sidecar runtime bridge.',
+        501,
+        'SIDECAR_ONLY',
+      );
+    },
+  };
+}
+
+export function createMcpCockpitApi(
+  app: App,
+  scheduler: ToolCallScheduler = new ToolCallScheduler(3, 4),
+  transport: UiTransportClient = createMcpAppTransport(app, scheduler),
+): CockpitApi {
+  return createMcpCockpitApiFromCaller(createRawToolCaller(app, scheduler), transport);
+}
+
+export function createMcpAppTransport(
+  app: App,
+  scheduler: ToolCallScheduler = new ToolCallScheduler(3, 4),
+  callRawTool: RawToolCaller = createRawToolCaller(app, scheduler),
+): McpAppTransport {
   const callTool = <K extends keyof McpToolSchemas>(
     name: K,
     args: Record<string, unknown>,
@@ -602,10 +726,63 @@ export async function mountMcpFleetApp(
   rootElement: HTMLElement,
   opts: { readonly pollIntervalMs?: number } = {},
 ): Promise<MountedMcpFleetApp> {
-  const app = new App({ name: 'Remote Fleet', version: '3.0.0' }, {});
+  const app = new App({ name: 'Remote Fleet', version: '3.1.0' }, {});
   const scheduler = new ToolCallScheduler(3, 4);
-  const transport = createMcpAppTransport(app, scheduler);
-  const controller = createFleetBoardApp(rootElement, transport);
+  const rawCaller = createRawToolCaller(app, scheduler);
+  const transport = createMcpAppTransport(app, scheduler, rawCaller);
+  const cockpitStore = createCockpitRuntimeStore();
+  const cockpitApi = createMcpCockpitApiFromCaller(rawCaller, transport);
+  const controller = createFleetBoardApp(rootElement, transport, {
+    onRenderTabExtension: (
+      tab: FleetTab,
+      panel: HTMLElement,
+      uiState: FleetOverviewState,
+      ctx: FleetBoardRenderContext,
+    ) => {
+      if (typeof document === 'undefined') return;
+      if (tab === 'fleet') {
+        panel.appendChild(
+          renderFleetCockpitExtension({
+            doc: document,
+            state: uiState,
+            api: cockpitApi,
+            store: cockpitStore,
+            ctx,
+          }),
+        );
+      } else if (tab === 'swarm') {
+        panel.appendChild(
+          renderSwarmCockpitExtension({
+            doc: document,
+            state: uiState,
+            api: cockpitApi,
+            store: cockpitStore,
+            ctx,
+          }),
+        );
+      } else if (tab === 'sessions') {
+        panel.appendChild(
+          renderSessionCockpitExtension({
+            doc: document,
+            state: uiState,
+            api: cockpitApi,
+            store: cockpitStore,
+            ctx,
+          }),
+        );
+      } else if (tab === 'setup') {
+        panel.appendChild(
+          renderSetupCockpitExtension({
+            doc: document,
+            state: uiState,
+            api: cockpitApi,
+            store: cockpitStore,
+            ctx,
+          }),
+        );
+      }
+    },
+  });
 
   let destroyed = false;
   let pollInFlight = false;
@@ -632,26 +809,38 @@ export async function mountMcpFleetApp(
     controller.render();
   };
 
+  let secondaryHydrated = false;
+  let retryAttempt = 0;
+  let nextRetryAtMs = 0;
+
+  const hydrateSecondaryIfNeeded = () => {
+    if (secondaryHydrated || destroyed || !controller.state.initialLoadSucceeded) return;
+    secondaryHydrated = true;
+    void controller.refreshLeases();
+    if (!controller.state.authStatus) {
+      void controller.refreshAuth();
+    }
+    void controller.refreshUpdateStatus();
+    if (controller.state.activeTab === 'setup') {
+      void controller.refreshSetupStatus();
+    } else if (controller.state.activeTab === 'swarm') {
+      void controller.refreshSwarmWorkstreams();
+    } else if (
+      controller.state.activeTab === 'sessions' &&
+      controller.state.selectedSessionId
+    ) {
+      void controller.refreshSessionStream(controller.state.selectedSessionId);
+    }
+  };
+
   const ensureInitialRefresh = () => {
     if (initialRefreshDone || destroyed) return;
     initialRefreshDone = true;
     void controller.refresh().then(() => {
-      if (!destroyed) {
-        void controller.refreshLeases();
-        if (!controller.state.authStatus) {
-          void controller.refreshAuth();
-        }
-        void controller.refreshUpdateStatus();
-        if (controller.state.activeTab === 'setup') {
-          void controller.refreshSetupStatus();
-        } else if (controller.state.activeTab === 'swarm') {
-          void controller.refreshSwarmWorkstreams();
-        } else if (
-          controller.state.activeTab === 'sessions' &&
-          controller.state.selectedSessionId
-        ) {
-          void controller.refreshSessionStream(controller.state.selectedSessionId);
-        }
+      if (!destroyed && controller.state.initialLoadSucceeded && !controller.state.lastRefreshError) {
+        retryAttempt = 0;
+        nextRetryAtMs = 0;
+        hydrateSecondaryIfNeeded();
       }
     });
   };
@@ -748,21 +937,61 @@ export async function mountMcpFleetApp(
   controller.setConnectionStatus('live', 'Live');
   ensureInitialRefresh();
 
-  // Gentle delta polling with strict single in-flight guard (never saturates concurrency-3 cap)
+  // Gentle delta polling with strict single in-flight guard + automatic recovery if initial refresh failed
   const pollMs = opts.pollIntervalMs ?? 2500;
+  const REFRESH_RETRY_BACKOFF_MS = [2500, 5000, 10_000, 15_000];
   let pollTickCount = 0;
   if (pollMs > 0) {
     pollTimer = setInterval(() => {
       if (destroyed || pollInFlight) return;
       if (typeof document !== 'undefined' && document.hidden) return;
-      pollInFlight = true;
       pollTickCount += 1;
+
+      if (!controller.state.initialLoadSucceeded || controller.state.lastRefreshError) {
+        const nowMs = Date.now();
+        if (nowMs < nextRetryAtMs) return;
+        pollInFlight = true;
+        const waitMs = REFRESH_RETRY_BACKOFF_MS[Math.min(retryAttempt, REFRESH_RETRY_BACKOFF_MS.length - 1)]!;
+        retryAttempt += 1;
+        nextRetryAtMs = nowMs + waitMs;
+        void controller
+          .refresh()
+          .then(() => {
+            if (destroyed) return;
+            if (controller.state.initialLoadSucceeded && !controller.state.lastRefreshError) {
+              retryAttempt = 0;
+              nextRetryAtMs = 0;
+              hydrateSecondaryIfNeeded();
+            }
+          })
+          .finally(() => {
+            pollInFlight = false;
+          });
+        return;
+      }
+
+      retryAttempt = 0;
+      nextRetryAtMs = 0;
+      pollInFlight = true;
       void transport
         .pollEvents({ afterEventSeq: { ...controller.state.cursors }, limit: 100 })
         .then((res) => {
           if (destroyed) return;
           for (const ev of res.events ?? []) {
             controller.applyEvent(ev);
+            if (ev.type === 'host.config_updated' && ev.hostId && cockpitStore.hostConfigsById[ev.hostId]) {
+              const targetHostId = ev.hostId;
+              void cockpitApi
+                .getHostConfig(targetHostId)
+                .then((cfg) => {
+                  if (destroyed) return;
+                  cockpitStore.hostConfigsById[targetHostId] = cfg;
+                  controller.render();
+                })
+                .catch(() => {
+                  // Ignore transient host config refresh errors during polling
+                });
+            }
           }
           if (res.cursors) {
             for (const [h, seq] of Object.entries(res.cursors)) {

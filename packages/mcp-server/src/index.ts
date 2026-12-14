@@ -224,7 +224,7 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
             return fail(-32603, `MCP App UI bundle not found: ${htmlPath}`);
           }
           const st = lstatSync(htmlPath);
-          if (!st.isFile() || st.isSymbolicLink() || st.size > 1024 * 1024) {
+          if (!st.isFile() || st.isSymbolicLink() || st.size > 2 * 1024 * 1024) {
             return fail(-32603, `MCP App UI bundle invalid or oversized: ${htmlPath}`);
           }
           const rawHtml = readFileSync(htmlPath, 'utf8');

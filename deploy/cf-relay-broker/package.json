@@ -1,6 +1,6 @@
 {
   "name": "@ag-remote/cf-relay-broker",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "private": true,
   "type": "module",
   "description": "Standalone Cloudflare Workers Free confidential Google OIDC attestation broker and zero-SQLite-write hibernating E2EE WSS relay for antigravity-remote.",

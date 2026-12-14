@@ -247,6 +247,8 @@ export function createInitialFleetState(
     busyActions: {},
     toast: null,
     lastUpdatedAt: null,
+    lastRefreshError: null,
+    initialLoadSucceeded: false,
     wizardOpen: 'none',
     pairDraft: {
       pairingToken: '',
@@ -376,6 +378,8 @@ export function applyFleetStateSnapshot(
   }
 
   state.loading = false;
+  state.initialLoadSucceeded = true;
+  state.lastRefreshError = null;
   state.lastUpdatedAt = new Date().toISOString();
 }
 
@@ -1641,11 +1645,12 @@ function renderIdentityBadge(
 ): HTMLSpanElement {
   const badge = el(doc, 'span', 'agr-id-badge');
   badge.setAttribute('data-identity-badge', opts.scope);
-  badge.title = opts.title ?? `${opts.identityText} (${formatIdentityProviderLabel(opts.provider)})`;
+  const providerLabel = formatIdentityProviderLabel(opts.provider);
+  badge.title = opts.title ?? `${opts.identityText} (${providerLabel})`;
   badge.appendChild(el(doc, 'span', undefined, opts.identityText));
-  badge.appendChild(
-    el(doc, 'span', 'agr-id-provider', `· ${formatIdentityProviderLabel(opts.provider)}`),
-  );
+  if (opts.identityText !== providerLabel) {
+    badge.appendChild(el(doc, 'span', 'agr-id-provider', `· ${providerLabel}`));
+  }
   return badge;
 }
 
@@ -1907,11 +1912,10 @@ export function createFleetBoardApp(
       render();
     } catch (err) {
       if (destroyed) return;
+      const msg = err instanceof Error ? err.message : String(err);
       state.loading = false;
-      showToast(
-        `Fleet refresh failed: ${err instanceof Error ? err.message : String(err)}`,
-        'err',
-      );
+      state.lastRefreshError = msg;
+      showToast(`Fleet refresh failed: ${msg}`, 'err');
     }
   };
 
@@ -5539,11 +5543,14 @@ export function createFleetBoardApp(
     const totalPending = swarms.reduce((acc, s) => acc + s.pendingApprovalCount, 0);
     const uniqueHosts = new Set<string>();
     for (const sw of swarms) {
-      for (const w of sw.workers) {
+      const swWorkers = Array.isArray(sw.workers) ? sw.workers : [];
+      const swThreads = Array.isArray(sw.threads) ? sw.threads : [];
+      for (const w of swWorkers) {
         if (w.hostId) uniqueHosts.add(w.hostId);
       }
-      for (const t of sw.threads) {
-        for (const w of t.workers) {
+      for (const t of swThreads) {
+        const tWorkers = Array.isArray(t.workers) ? t.workers : [];
+        for (const w of tWorkers) {
           if (w.hostId) uniqueHosts.add(w.hostId);
         }
       }
@@ -5666,9 +5673,11 @@ export function createFleetBoardApp(
       head.appendChild(headLeft);
 
       const headRight = el(doc, 'div', 'agr-row');
-      const memberCount = swarm.workers.length > 0
-        ? swarm.workers.length
-        : swarm.threads.reduce((acc, t) => acc + t.workers.length, 0);
+      const swarmWorkers = Array.isArray(swarm.workers) ? swarm.workers : [];
+      const swarmThreads = Array.isArray(swarm.threads) ? swarm.threads : [];
+      const memberCount = swarmWorkers.length > 0
+        ? swarmWorkers.length
+        : swarmThreads.reduce((acc, t) => acc + (Array.isArray(t.workers) ? t.workers.length : 0), 0);
       headRight.appendChild(
         el(
           doc,
@@ -5697,13 +5706,14 @@ export function createFleetBoardApp(
 
       // Group workers by SwarmWorkstreamThread, keeping any uncovered workers visible
       const renderedWorkerKeys = new Set<string>();
-      const threadList: SwarmWorkstreamThread[] = [...swarm.threads];
+      const threadList: SwarmWorkstreamThread[] = [...swarmThreads];
       for (const t of threadList) {
-        for (const w of t.workers) {
+        const tWorkers = Array.isArray(t.workers) ? t.workers : [];
+        for (const w of tWorkers) {
           renderedWorkerKeys.add(`${w.workerName}:${w.sessionId ?? ''}`);
         }
       }
-      const extraWorkers = swarm.workers.filter(
+      const extraWorkers = swarmWorkers.filter(
         (w) => !renderedWorkerKeys.has(`${w.workerName}:${w.sessionId ?? ''}`),
       );
       if (extraWorkers.length > 0) {
@@ -5754,10 +5764,11 @@ export function createFleetBoardApp(
         wList.style.marginTop = '0';
         wList.style.borderTop = '0';
         wList.style.paddingTop = '0';
-        if (thread.workers.length === 0) {
+        const tWorkers = Array.isArray(thread.workers) ? thread.workers : [];
+        if (tWorkers.length === 0) {
           wList.appendChild(el(doc, 'div', 'agr-muted', 'No workers assigned to this thread yet.'));
         } else {
-          for (const worker of thread.workers) {
+          for (const worker of tWorkers) {
             wList.appendChild(renderSwarmWorkerRow(worker));
           }
         }
@@ -5779,8 +5790,9 @@ export function createFleetBoardApp(
         sumLeft.appendChild(el(doc, 'strong', 'agr-section-title', 'Distributed Board Feed'));
         const backendLabel = board.backend === 'broker' ? 'Broker E2EE' : 'Overlay E2EE';
         sumLeft.appendChild(el(doc, 'span', 'agr-pill agr-pill-ok', backendLabel));
+        const boardPosts = Array.isArray(board.posts) ? board.posts : [];
         sumLeft.appendChild(
-          el(doc, 'span', 'agr-pill tabular', `head #${board.headSeq} (${board.posts.length})`),
+          el(doc, 'span', 'agr-pill tabular', `head #${board.headSeq} (${boardPosts.length})`),
         );
         summary.appendChild(sumLeft);
         details.appendChild(summary);
@@ -5789,12 +5801,12 @@ export function createFleetBoardApp(
         feedList.style.maxHeight = '280px';
         feedList.style.overflowY = 'auto';
         feedList.style.paddingTop = '6px';
-        if (board.posts.length === 0) {
+        if (boardPosts.length === 0) {
           feedList.appendChild(
             el(doc, 'div', 'agr-muted', 'No encrypted distributed board posts yet.'),
           );
         } else {
-          const orderedPosts = [...board.posts].slice(-50).reverse();
+          const orderedPosts = [...boardPosts].slice(-50).reverse();
           for (const post of orderedPosts) {
             const row = el(doc, 'div', 'agr-card agr-stack-xs');
             row.style.padding = '8px 10px';
@@ -6210,7 +6222,7 @@ export function createFleetBoardApp(
     const metaEntries: Array<[string, string]> = [
       ['Driver', driverDetailLabel],
       ['Workspace', session.workspaceId ?? session.workspacePath ?? 'default'],
-      ['Isolation', session.isolationMode],
+      ['Isolation', session.isolationMode ?? '—'],
       ['Worktree Branch', session.worktreeBranch ?? '—'],
       ['Queued Turns', String(session.queuedCount)],
       ['Delegation Depth', String(session.origin.depth)],
@@ -6637,6 +6649,8 @@ export function createFleetBoardApp(
         return 'Public';
       case 'none':
         return 'None';
+      default:
+        return source ? String(source) : 'Public';
     }
   };
 
@@ -7307,7 +7321,7 @@ export function createFleetBoardApp(
           doc,
           'span',
           'agr-muted mono',
-          `${snap.hostname} · ${snap.platform}/${snap.arch} · hostId ${snap.hostId} · ${snap.isElevated ? 'Elevated' : 'Standard user'}`,
+          `${snap.hostname ?? 'local'} · ${snap.platform ?? 'unknown'}/${snap.arch ?? 'unknown'} · hostId ${snap.hostId ?? 'uninitialized'} · ${snap.isElevated ? 'Elevated' : 'Standard user'}`,
         ),
       );
     } else if (state.setupLoading) {
@@ -7653,26 +7667,37 @@ export function createFleetBoardApp(
     showToast,
   };
 
-  const renderSidecarHandoffBanner = (): HTMLElement => {
-    const banner = el(doc, 'div', 'agr-banner agr-row-between');
-    banner.setAttribute('data-sidecar-handoff', 'true');
-    banner.appendChild(
-      el(
-        doc,
-        'span',
-        'agr-muted',
-        'For live chat/steer, sovereign host config, and topology graph:',
-      ),
-    );
-    const link = el(
+
+
+  const renderRefreshErrorBanner = (): HTMLElement | null => {
+    if (!state.lastRefreshError) return null;
+    const banner = el(doc, 'div', 'agr-banner agr-banner-urgent agr-row-between');
+    banner.setAttribute('data-refresh-error-banner', 'true');
+    banner.setAttribute('role', 'alert');
+    const left = el(doc, 'div', 'agr-stack-xs');
+    left.appendChild(el(doc, 'strong', undefined, 'Fleet refresh failed — retrying automatically'));
+    left.appendChild(el(doc, 'span', 'agr-muted mono', state.lastRefreshError));
+    banner.appendChild(left);
+    const retryBtn = el(
       doc,
-      'a',
+      'button',
       'agr-btn agr-btn-primary agr-btn-sm',
-      'Open Full Cockpit in Sidecar',
+      state.busyActions['refresh:retry'] ? 'Retrying...' : 'Retry Now',
     );
-    link.href = 'sidecar://antigravity-remote/fleet_board/';
-    link.setAttribute('data-action', 'open-sidecar-cockpit');
-    banner.appendChild(link);
+    retryBtn.type = 'button';
+    retryBtn.setAttribute('data-action', 'retry-fleet-refresh');
+    retryBtn.disabled = Boolean(state.busyActions['refresh:retry']);
+    retryBtn.addEventListener('click', () => {
+      void (async () => {
+        setBusy('refresh:retry', true);
+        try {
+          await refresh();
+        } finally {
+          if (!destroyed) setBusy('refresh:retry', false);
+        }
+      })();
+    });
+    banner.appendChild(retryBtn);
     return banner;
   };
 
@@ -7695,11 +7720,10 @@ export function createFleetBoardApp(
     shell.appendChild(renderTopbar());
 
     const main = el(doc, 'main', 'agr-main');
+    const refreshErr = renderRefreshErrorBanner();
+    if (refreshErr) main.appendChild(refreshErr);
     const urgent = renderUrgentApprovalBanner();
     if (urgent) main.appendChild(urgent);
-    if (state.surface === 'mcp_app') {
-      main.appendChild(renderSidecarHandoffBanner());
-    }
 
     const panel = el(doc, 'section', 'agr-tab-panel');
     panel.id = `agr-panel-${state.activeTab}`;

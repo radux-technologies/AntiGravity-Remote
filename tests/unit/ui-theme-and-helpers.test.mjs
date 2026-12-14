@@ -710,8 +710,12 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
     const mcpNodes = collectNodes(mcpDom.root);
     const mcpButtons = mcpNodes.filter((n) => n.tagName === 'BUTTON').map((n) => n.textContent);
     const handoffAnchor = mcpNodes.find((n) => n.getAttribute('data-action') === 'open-sidecar-cockpit');
-    assert.ok(handoffAnchor, 'MCP App must render "Open Full Cockpit in Sidecar" handoff banner');
-    assert.equal(handoffAnchor.href, 'sidecar://antigravity-remote/fleet_board/');
+    assert.equal(handoffAnchor, undefined, 'MCP App must not render deprecated Sidecar handoff banner');
+    assert.equal(
+      mcpNodes.some((n) => n.getAttribute('data-sidecar-handoff') === 'true'),
+      false,
+      'MCP App must not render data-sidecar-handoff banner',
+    );
     assert.ok(mcpNodes.some((n) => n.getAttribute('data-auth-banner') === 'true'));
     assert.ok(mcpButtons.includes('Sign Out'));
     assert.ok(mcpButtons.includes('Discover Fleet'));
@@ -719,6 +723,24 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
     assert.ok(mcpButtons.includes('Revoke Device'));
     assert.ok(mcpButtons.includes('Transport Order'));
     assert.ok(mcpButtons.includes('Allowed Identities'));
+
+    // Verify persistent error banner + Retry Now button on initial load failure
+    mcpApp.state.initialLoadSucceeded = false;
+    mcpApp.state.lastRefreshError = 'Timed out connecting to local hub';
+    mcpApp.render();
+    const errNodes = collectNodes(mcpDom.root);
+    assert.ok(
+      errNodes.some((n) => n.getAttribute('data-refresh-error-banner') === 'true'),
+      'MCP App must render persistent refresh error banner when load fails',
+    );
+    assert.ok(
+      errNodes.some(
+        (n) => n.tagName === 'BUTTON' && n.getAttribute('data-action') === 'retry-fleet-refresh',
+      ),
+      'Refresh error banner must expose Retry Now button',
+    );
+    mcpApp.state.initialLoadSucceeded = true;
+    mcpApp.state.lastRefreshError = null;
 
     // Verify Discover drawer NEVER offers 1-click turbo
     mcpApp.state.discoveredHosts = [

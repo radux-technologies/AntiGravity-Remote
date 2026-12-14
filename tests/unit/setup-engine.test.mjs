@@ -7,10 +7,12 @@ import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import {
   connectLocalIpcClient,
+  generateEd25519KeyPair,
   generateFleetCaCert,
   generateSelfSignedTlsCert,
   inspectX509Cert,
   issueCaSignedTlsCert,
+  signHostCard,
 } from '../../packages/protocol/dist/index.js';
 import { initHostDataDir } from '../../packages/host-daemon/dist/index.js';
 import {
@@ -699,5 +701,163 @@ describe('SetupEngine Preflight, Dry-Run PlanHash Enforcement, Execution & Hybri
       replan.steps.find((s) => s.stepId === 'lan_mtls.configure_daemon_tls')?.alreadySatisfied,
       true,
     );
+  });
+
+  it('probes Windows Firewall with 8000ms timeout & two-stage DisplayName/PortFilter query', async () => {
+    const dir = makeTempDir('ag-fw-probe-');
+    const store = new LocalHubStore(dir);
+    const identity = store.loadOrCreateIdentity();
+    const calls = [];
+    const engine = new SetupEngine({
+      store,
+      identity,
+      platform: 'win32',
+      arch: 'x64',
+      hostname: 'fw-host',
+      nodeVersion: '26.0.0',
+      probePortImpl: async () => true,
+      execFileImpl: async (file, args, execOpts) => {
+        calls.push({ file, args: [...args], execOpts });
+        if (file === 'pwsh' && args.some((a) => a.includes('Get-NetFirewallRule'))) {
+          return { ok: true, exitCode: 0, stdout: 'AntiGravity-Remote-HTTPS-mTLS-In-TCP\n', stderr: '' };
+        }
+        return { ok: true, exitCode: 0, stdout: '', stderr: '' };
+      },
+    });
+    const status = await engine.getSetupStatus({ modes: ['lan_mtls'] });
+    const fwCheck = status.cards[0].checks.find((c) => c.id === 'lan_mtls.firewall');
+    assert.equal(fwCheck?.status, 'pass');
+    assert.match(fwCheck?.detail ?? '', /AntiGravity-Remote-HTTPS-mTLS-In-TCP/);
+    const pwshCall = calls.find((c) => c.file === 'pwsh' && c.args.some((a) => a.includes('Get-NetFirewallPortFilter')));
+    assert.ok(pwshCall, 'Expected two-stage Get-NetFirewallRule / Get-NetFirewallPortFilter probe');
+    assert.equal(pwshCall.execOpts?.timeoutMs, 8000);
+  });
+
+  it('falls back to Windows PowerShell (powershell) when pwsh is not installed for elevation and firewall probes', async () => {
+    const dir = makeTempDir('ag-ps5-fallback-');
+    const store = new LocalHubStore(dir);
+    const identity = store.loadOrCreateIdentity();
+    const calls = [];
+    const engine = new SetupEngine({
+      store,
+      identity,
+      platform: 'win32',
+      arch: 'x64',
+      hostName: 'win-no-pwsh',
+      lanIpsImpl: () => ['10.0.0.2'],
+      probePortImpl: async () => true,
+      execFileImpl: async (file, args) => {
+        calls.push({ file, args: [...args] });
+        if (file === 'pwsh') {
+          return { ok: false, exitCode: 1, stdout: '', stderr: 'spawn pwsh ENOENT', notFound: true };
+        }
+        if (file === 'powershell' && args.some((a) => a.includes('WindowsBuiltInRole]::Administrator'))) {
+          return { ok: true, exitCode: 0, stdout: 'True\r\n', stderr: '' };
+        }
+        if (file === 'powershell' && args.some((a) => a.includes('Get-NetFirewallRule'))) {
+          return { ok: true, exitCode: 0, stdout: 'AntiGravity-Remote-HTTPS-mTLS-In-TCP\r\n', stderr: '' };
+        }
+        return { ok: true, exitCode: 0, stdout: '', stderr: '' };
+      },
+    });
+    const status = await engine.getSetupStatus({ modes: ['lan_mtls'] });
+    assert.equal(status.isElevated, true);
+    const fwCheck = status.cards[0].checks.find((c) => c.id === 'lan_mtls.firewall');
+    assert.equal(fwCheck?.status, 'pass');
+    assert.match(fwCheck?.detail ?? '', /AntiGravity-Remote-HTTPS-mTLS-In-TCP/);
+    assert.ok(calls.some((c) => c.file === 'powershell' && c.args.some((a) => a.includes('WindowsBuiltInRole]::Administrator'))));
+    assert.ok(calls.some((c) => c.file === 'powershell' && c.args.some((a) => a.includes('Get-NetFirewallRule'))));
+  });
+
+  it('probes listHosts in parallel and falls back to cachedCard when a peer hangs past hostProbeTimeoutMs', async () => {
+    const dir = makeTempDir('ag-listhosts-parallel-');
+    const store = new LocalHubStore(dir);
+    const fastKp = generateEd25519KeyPair();
+    const slowKp = generateEd25519KeyPair();
+
+    const makeCard = (kp, name) =>
+      signHostCard(
+        {
+          schemaVersion: 1,
+          hostId: kp.hostId,
+          displayName: name,
+          publicKeyPem: kp.publicKeyPem,
+          daemonVersion: '3.1.0',
+          resources: {
+            platform: 'win32',
+            arch: 'x64',
+            cpuCount: 8,
+            memoryBytes: 16 * 1024 ** 3,
+            freeMemoryBytes: 8 * 1024 ** 3,
+          },
+          drivers: [],
+          transports: [{ kind: 'https-mtls', endpoint: `https://${name}.test:8443` }],
+          workspaces: [],
+          maxAllowedMode: 'turbo',
+          activeSessions: 0,
+          pendingCreations: 0,
+          issuedAt: new Date().toISOString(),
+        },
+        kp.privateKeyPem,
+      );
+
+    const fastCard = makeCard(fastKp, 'FAST-HOST');
+    const slowCard = makeCard(slowKp, 'SLOW-HOST');
+
+    store.saveKnownHosts([
+      {
+        hostId: slowKp.hostId,
+        displayName: 'SLOW-HOST',
+        publicKeyPem: slowKp.publicKeyPem,
+        transport: { kind: 'https-mtls', endpoint: 'https://slow.test:8443' },
+        pairedAt: new Date().toISOString(),
+        cachedCard: slowCard,
+      },
+      {
+        hostId: fastKp.hostId,
+        displayName: 'FAST-HOST',
+        publicKeyPem: fastKp.publicKeyPem,
+        transport: { kind: 'https-mtls', endpoint: 'https://fast.test:8443' },
+        pairedAt: new Date().toISOString(),
+        cachedCard: fastCard,
+      },
+    ]);
+
+    const service = new LocalHubService({
+      store,
+      enableAutoUpdateTimer: false,
+      hostProbeTimeoutMs: 60,
+      transportFactory: (cfg) => ({
+        kind: cfg.kind,
+        async connect() {
+          if (cfg.endpoint.includes('slow.test')) {
+            return await new Promise(() => {});
+          }
+          return fastCard;
+        },
+        async disconnect() {},
+        isConnected() {
+          return !cfg.endpoint.includes('slow.test');
+        },
+        async subscribeEvents() {
+          return () => {};
+        },
+        async invoke() {
+          throw new Error('unused');
+        },
+      }),
+    });
+
+    try {
+      const started = performance.now();
+      const overview = await service.getOverview({ includeOffline: true });
+      const elapsedMs = performance.now() - started;
+      assert.equal(overview.hosts.length, 2, 'Expected both fast and slow cached hosts');
+      assert.ok(elapsedMs < 1500, `Expected bounded parallel probe < 1500ms, took ${elapsedMs}ms`);
+      assert.equal(overview.transportStatus?.[fastKp.hostId]?.connected, true);
+      assert.equal(overview.transportStatus?.[slowKp.hostId]?.connected, false);
+    } finally {
+      await service.stop();
+    }
   });
 });

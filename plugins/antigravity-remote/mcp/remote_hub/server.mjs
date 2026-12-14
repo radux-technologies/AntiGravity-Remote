@@ -21568,6 +21568,144 @@ var AgentToolInputSchemas = {
     ).min(1).max(64)
   }).strict()
 };
+var HubConfigSchema = external_exports.object({
+  defaultCallerMode: PermissionModeSchema.optional(),
+  defaultMode: PermissionModeSchema.optional(),
+  tlsCertPath: external_exports.string().min(1).max(1024).optional(),
+  tlsKeyPath: external_exports.string().min(1).max(1024).optional(),
+  tlsCaPath: external_exports.string().min(1).max(1024).optional(),
+  defaultTransportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional(),
+  defaultBrokerUrl: external_exports.string().min(1).max(512).optional(),
+  failbackProbeIntervalMs: external_exports.number().int().min(0).optional(),
+  allowedIdentitiesByHost: external_exports.record(external_exports.string().min(1).max(128), external_exports.array(external_exports.string().min(1).max(320))).optional()
+}).strict();
+var HubConfigPatchSchema = HubConfigSchema;
+var KnownHostPatchSchema = external_exports.object({
+  displayName: external_exports.string().min(1).max(128).optional(),
+  defaultMode: PermissionModeSchema.optional(),
+  sshAlias: external_exports.string().min(1).max(128).optional(),
+  remoteShell: external_exports.enum(["posix", "win-cmd", "win-pwsh"]).optional(),
+  fallbackTransports: external_exports.array(KnownHostTransportSchema).optional(),
+  overlayOnly: external_exports.boolean().optional(),
+  transportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional()
+}).strict();
+var HostEnrollmentPolicyPatchSchema = external_exports.object({
+  enabled: external_exports.boolean().optional(),
+  ownerIdentity: IdentityPrincipalSchema.optional(),
+  allowedIdentities: external_exports.array(IdentityMatchRuleSchema).optional(),
+  autoEnrollMaxMode: AutoEnrollPermissionModeSchema.optional(),
+  trustedBrokers: external_exports.array(TrustedBrokerKeySchema).optional(),
+  allowOverlayWhois: external_exports.boolean().optional()
+}).strict();
+var HostPolicyPatchSchema = external_exports.object({
+  maxAllowedMode: PermissionModeSchema.optional(),
+  allowTurbo: external_exports.boolean().optional(),
+  allowUnsandboxedTurbo: external_exports.boolean().optional(),
+  unrestrictedTurbo: external_exports.boolean().optional(),
+  allowArbitraryCwd: external_exports.boolean().optional(),
+  allowEphemeralBranchPush: external_exports.boolean().optional(),
+  allowedPushRemote: GitRemoteNameSchema.optional(),
+  auditEnabled: external_exports.boolean().optional(),
+  defaultMode: PermissionModeSchema.optional(),
+  defaultDriver: DriverKindSchema.optional(),
+  allowedDrivers: external_exports.array(DriverKindSchema).optional(),
+  enrollment: HostEnrollmentPolicyPatchSchema.optional(),
+  requirePopOnMtls: external_exports.boolean().optional(),
+  allowRemoteAdmin: external_exports.boolean().optional(),
+  allowRemoteSecurityEscalation: external_exports.boolean().optional(),
+  maxConcurrentSessions: external_exports.number().int().min(0).optional(),
+  maxDepth: external_exports.number().int().min(0).optional(),
+  rateLimitMessagesPerHour: external_exports.number().int().min(0).optional(),
+  approvalTimeoutSec: external_exports.number().int().min(10).max(86400).optional(),
+  maxSnapshotBytes: external_exports.number().int().min(0).optional(),
+  maxPatchBytes: external_exports.number().int().min(0).optional(),
+  maxStageBytes: external_exports.number().int().min(0).optional(),
+  hardDenyPathGlobs: external_exports.array(external_exports.string().min(1).max(512)).optional(),
+  hardDenyCommandRegexes: external_exports.array(external_exports.string().min(1).max(512)).optional(),
+  sandboxAutoEscalateRegexes: external_exports.array(external_exports.string().min(1).max(512)).optional(),
+  hostAskCommandRegexes: external_exports.array(external_exports.string().min(1).max(512)).optional(),
+  workspaces: external_exports.array(WorkspaceExportSchema).optional(),
+  trustedPeers: external_exports.array(TrustedPeerPolicySchema).optional()
+}).strict();
+var HostRelayConfigSchema = external_exports.object({
+  enabled: external_exports.boolean(),
+  brokerUrl: external_exports.string().min(1).max(512)
+}).strict();
+var DaemonConfigPatchSchema = external_exports.object({
+  httpsHost: external_exports.string().min(1).max(255).optional(),
+  httpsPort: external_exports.number().int().min(1).max(65535).optional(),
+  httpsAdvertiseHost: external_exports.string().min(1).max(255).optional(),
+  tlsCert: external_exports.string().min(1).max(1024).optional(),
+  tlsCa: external_exports.string().min(1).max(1024).optional(),
+  allowedClientCertFingerprints: external_exports.array(external_exports.string().regex(/^[a-fA-F0-9]{64}$/)).optional(),
+  requireLeaseHeader: external_exports.boolean().optional(),
+  requirePopOnMtls: external_exports.boolean().optional(),
+  sshEndpoint: external_exports.string().min(1).max(512).optional(),
+  transports: external_exports.array(HostTransportDescriptorSchema).optional(),
+  overlayEnabled: external_exports.boolean().optional(),
+  overlayBindIp: external_exports.string().min(3).max(64).optional(),
+  overlayTlsMode: HttpsTlsModeSchema.optional(),
+  overlayWhoisAuth: external_exports.boolean().optional(),
+  overlayAutoSelfSignedCert: external_exports.boolean().optional(),
+  overlaySocketPath: external_exports.string().min(1).max(1024).optional(),
+  relay: external_exports.object({
+    enabled: external_exports.boolean().optional(),
+    brokerUrl: external_exports.string().min(1).max(512).optional()
+  }).strict().optional(),
+  drivers: external_exports.object({
+    a2a: external_exports.object({
+      enabled: external_exports.boolean().optional(),
+      targets: external_exports.array(A2aTargetConfigSchema).optional()
+    }).strict().optional(),
+    agySdk: external_exports.object({
+      enabled: external_exports.boolean().optional(),
+      pythonPath: external_exports.string().min(1).max(4096).optional(),
+      profiles: external_exports.array(AgySdkProfileConfigSchema).optional()
+    }).strict().optional(),
+    ahp: external_exports.object({
+      enabled: external_exports.boolean().optional(),
+      targets: external_exports.array(AhpTargetConfigSchema).max(32).refine((arr) => new Set(arr.map((t) => t.id)).size === arr.length, {
+        message: "drivers.ahp.targets must have unique target IDs."
+      }).optional()
+    }).strict().optional()
+  }).strict().optional(),
+  inboundA2a: external_exports.object({
+    enabled: external_exports.boolean().optional(),
+    publicAgentCard: external_exports.boolean().optional(),
+    authModes: external_exports.array(InboundA2aAuthModeSchema).min(1).refine((arr) => new Set(arr).size === arr.length, {
+      message: "inboundA2a.authModes must not contain duplicates."
+    }).optional(),
+    bearerTokenEnvVars: external_exports.array(external_exports.string().regex(/^[A-Za-z_][A-Za-z0-9_]{1,63}$/)).max(8).optional(),
+    maxConcurrentTasks: external_exports.number().int().min(1).max(32).optional(),
+    rateLimitPerHour: external_exports.number().int().min(1).max(1e4).optional(),
+    skills: external_exports.array(InboundA2aSkillConfigSchema).max(32).refine((skills) => new Set(skills.map((s) => s.id)).size === skills.length, {
+      message: "inboundA2a.skills must have unique skill IDs."
+    }).optional()
+  }).strict().optional()
+}).strict();
+var SessionControlUpdateSchema = external_exports.object({
+  sessionId: NonEmptyId,
+  model: external_exports.string().min(1).max(128).optional(),
+  mode: PermissionModeSchema.optional(),
+  actor: ApprovalActorSchema.or(external_exports.literal("mcp_agent")).optional()
+}).strict();
+var HostPolicyUpdateParamsSchema = external_exports.object({
+  patch: HostPolicyPatchSchema,
+  actor: ApprovalActorSchema,
+  confirmHostId: NonEmptyId.optional(),
+  expectedConfigHash: external_exports.string().min(8).max(128).optional()
+}).strict();
+var DaemonConfigUpdateParamsSchema = external_exports.object({
+  patch: DaemonConfigPatchSchema,
+  actor: ApprovalActorSchema,
+  confirmHostId: NonEmptyId.optional(),
+  expectedConfigHash: external_exports.string().min(8).max(128).optional()
+}).strict();
+var HostReloadOrRestartParamsSchema = external_exports.object({
+  action: external_exports.enum(["reload_policy", "refresh_drivers", "restart_daemon"]),
+  confirmHostId: NonEmptyId,
+  actor: ApprovalActorSchema
+}).strict();
 var UiToolInputSchemas = {
   open_remote_fleet: external_exports.object({
     tab: external_exports.enum(["fleet", "swarm", "sessions", "approvals", "audit", "setup"]).optional(),
@@ -21716,146 +21854,157 @@ var UiToolInputSchemas = {
   app_rollback_update: external_exports.object({
     version: external_exports.string().regex(/^v?\d+\.\d+\.\d+(?:-[a-zA-Z0-9._-]+)?$/).optional()
   }).strict(),
-  app_update_config: UpdateConfigPatchSchema
-};
-var HubConfigSchema = external_exports.object({
-  defaultCallerMode: PermissionModeSchema.optional(),
-  defaultMode: PermissionModeSchema.optional(),
-  tlsCertPath: external_exports.string().min(1).max(1024).optional(),
-  tlsKeyPath: external_exports.string().min(1).max(1024).optional(),
-  tlsCaPath: external_exports.string().min(1).max(1024).optional(),
-  defaultTransportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional(),
-  defaultBrokerUrl: external_exports.string().min(1).max(512).optional(),
-  failbackProbeIntervalMs: external_exports.number().int().min(0).optional(),
-  allowedIdentitiesByHost: external_exports.record(external_exports.string().min(1).max(128), external_exports.array(external_exports.string().min(1).max(320))).optional()
-}).strict();
-var HubConfigPatchSchema = HubConfigSchema;
-var KnownHostPatchSchema = external_exports.object({
-  displayName: external_exports.string().min(1).max(128).optional(),
-  defaultMode: PermissionModeSchema.optional(),
-  sshAlias: external_exports.string().min(1).max(128).optional(),
-  remoteShell: external_exports.enum(["posix", "win-cmd", "win-pwsh"]).optional(),
-  fallbackTransports: external_exports.array(KnownHostTransportSchema).optional(),
-  overlayOnly: external_exports.boolean().optional(),
-  transportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional()
-}).strict();
-var HostEnrollmentPolicyPatchSchema = external_exports.object({
-  enabled: external_exports.boolean().optional(),
-  ownerIdentity: IdentityPrincipalSchema.optional(),
-  allowedIdentities: external_exports.array(IdentityMatchRuleSchema).optional(),
-  autoEnrollMaxMode: AutoEnrollPermissionModeSchema.optional(),
-  trustedBrokers: external_exports.array(TrustedBrokerKeySchema).optional(),
-  allowOverlayWhois: external_exports.boolean().optional()
-}).strict();
-var HostPolicyPatchSchema = external_exports.object({
-  maxAllowedMode: PermissionModeSchema.optional(),
-  allowTurbo: external_exports.boolean().optional(),
-  allowUnsandboxedTurbo: external_exports.boolean().optional(),
-  unrestrictedTurbo: external_exports.boolean().optional(),
-  allowArbitraryCwd: external_exports.boolean().optional(),
-  allowEphemeralBranchPush: external_exports.boolean().optional(),
-  allowedPushRemote: GitRemoteNameSchema.optional(),
-  auditEnabled: external_exports.boolean().optional(),
-  defaultMode: PermissionModeSchema.optional(),
-  defaultDriver: DriverKindSchema.optional(),
-  allowedDrivers: external_exports.array(DriverKindSchema).optional(),
-  enrollment: HostEnrollmentPolicyPatchSchema.optional(),
-  requirePopOnMtls: external_exports.boolean().optional(),
-  allowRemoteAdmin: external_exports.boolean().optional(),
-  allowRemoteSecurityEscalation: external_exports.boolean().optional(),
-  maxConcurrentSessions: external_exports.number().int().min(0).optional(),
-  maxDepth: external_exports.number().int().min(0).optional(),
-  rateLimitMessagesPerHour: external_exports.number().int().min(0).optional(),
-  approvalTimeoutSec: external_exports.number().int().min(10).max(86400).optional(),
-  maxSnapshotBytes: external_exports.number().int().min(0).optional(),
-  maxPatchBytes: external_exports.number().int().min(0).optional(),
-  maxStageBytes: external_exports.number().int().min(0).optional(),
-  hardDenyPathGlobs: external_exports.array(external_exports.string().min(1).max(512)).optional(),
-  hardDenyCommandRegexes: external_exports.array(external_exports.string().min(1).max(512)).optional(),
-  sandboxAutoEscalateRegexes: external_exports.array(external_exports.string().min(1).max(512)).optional(),
-  hostAskCommandRegexes: external_exports.array(external_exports.string().min(1).max(512)).optional(),
-  workspaces: external_exports.array(WorkspaceExportSchema).optional(),
-  trustedPeers: external_exports.array(TrustedPeerPolicySchema).optional()
-}).strict();
-var HostRelayConfigSchema = external_exports.object({
-  enabled: external_exports.boolean(),
-  brokerUrl: external_exports.string().min(1).max(512)
-}).strict();
-var DaemonConfigPatchSchema = external_exports.object({
-  httpsHost: external_exports.string().min(1).max(255).optional(),
-  httpsPort: external_exports.number().int().min(1).max(65535).optional(),
-  httpsAdvertiseHost: external_exports.string().min(1).max(255).optional(),
-  tlsCert: external_exports.string().min(1).max(1024).optional(),
-  tlsCa: external_exports.string().min(1).max(1024).optional(),
-  allowedClientCertFingerprints: external_exports.array(external_exports.string().regex(/^[a-fA-F0-9]{64}$/)).optional(),
-  requireLeaseHeader: external_exports.boolean().optional(),
-  requirePopOnMtls: external_exports.boolean().optional(),
-  sshEndpoint: external_exports.string().min(1).max(512).optional(),
-  transports: external_exports.array(HostTransportDescriptorSchema).optional(),
-  overlayEnabled: external_exports.boolean().optional(),
-  overlayBindIp: external_exports.string().min(3).max(64).optional(),
-  overlayTlsMode: HttpsTlsModeSchema.optional(),
-  overlayWhoisAuth: external_exports.boolean().optional(),
-  overlayAutoSelfSignedCert: external_exports.boolean().optional(),
-  overlaySocketPath: external_exports.string().min(1).max(1024).optional(),
-  relay: external_exports.object({
-    enabled: external_exports.boolean().optional(),
-    brokerUrl: external_exports.string().min(1).max(512).optional()
-  }).strict().optional(),
-  drivers: external_exports.object({
-    a2a: external_exports.object({
-      enabled: external_exports.boolean().optional(),
-      targets: external_exports.array(A2aTargetConfigSchema).optional()
-    }).strict().optional(),
-    agySdk: external_exports.object({
-      enabled: external_exports.boolean().optional(),
-      pythonPath: external_exports.string().min(1).max(4096).optional(),
-      profiles: external_exports.array(AgySdkProfileConfigSchema).optional()
-    }).strict().optional(),
-    ahp: external_exports.object({
-      enabled: external_exports.boolean().optional(),
-      targets: external_exports.array(AhpTargetConfigSchema).max(32).refine((arr) => new Set(arr.map((t) => t.id)).size === arr.length, {
-        message: "drivers.ahp.targets must have unique target IDs."
-      }).optional()
+  app_update_config: UpdateConfigPatchSchema,
+  // Cockpit parity (v3.1.0) human-only UI tools
+  app_enroll_host: external_exports.object({
+    brokerUrl: external_exports.string().min(1).max(512).optional(),
+    displayName: external_exports.string().min(1).max(128).optional(),
+    allowedIdentities: external_exports.array(IdentityMatchRuleSchema).optional(),
+    transports: external_exports.array(HostTransportDescriptorSchema).optional(),
+    autoEnrollMaxMode: AutoEnrollPermissionModeSchema.optional()
+  }).strict(),
+  app_remove_host: external_exports.object({
+    hostId: NonEmptyId
+  }).strict(),
+  app_list_host_drivers: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    refresh: external_exports.boolean().optional()
+  }).strict(),
+  app_get_hub_config: external_exports.object({}).strict(),
+  app_update_hub_config: external_exports.object({
+    patch: HubConfigPatchSchema
+  }).strict(),
+  app_update_known_host: external_exports.object({
+    hostId: NonEmptyId,
+    patch: KnownHostPatchSchema
+  }).strict(),
+  app_get_host_config: external_exports.object({
+    hostId: NonEmptyId
+  }).strict(),
+  app_update_host_policy: external_exports.object({
+    hostId: NonEmptyId,
+    patch: HostPolicyPatchSchema,
+    confirmHostId: NonEmptyId.optional(),
+    expectedConfigHash: external_exports.string().min(8).max(128).optional()
+  }).strict(),
+  app_update_host_daemon_config: external_exports.object({
+    hostId: NonEmptyId,
+    patch: DaemonConfigPatchSchema,
+    confirmHostId: NonEmptyId.optional(),
+    expectedConfigHash: external_exports.string().min(8).max(128).optional()
+  }).strict(),
+  app_reload_or_restart_host: external_exports.object({
+    hostId: NonEmptyId,
+    action: external_exports.enum(["reload_policy", "refresh_drivers", "restart_daemon"]),
+    confirmHostId: NonEmptyId
+  }).strict().refine((v) => v.confirmHostId === v.hostId, {
+    message: "confirmHostId must exactly match hostId."
+  }),
+  app_get_host_diagnostics: external_exports.object({
+    hostId: NonEmptyId
+  }).strict(),
+  app_get_host_daemon_logs: external_exports.object({
+    hostId: NonEmptyId,
+    limit: external_exports.number().int().min(1).max(200).optional()
+  }).strict(),
+  app_run_fleet_upgrade: external_exports.object({
+    hostIds: external_exports.array(NonEmptyId).max(128).optional(),
+    canaryHost: NonEmptyId.optional(),
+    dryRun: external_exports.boolean().optional(),
+    skipLocal: external_exports.boolean().optional(),
+    expectedVersion: external_exports.string().min(1).max(64).optional(),
+    sourceHostPath: external_exports.string().min(1).max(1024).optional(),
+    sourceCliPath: external_exports.string().min(1).max(1024).optional(),
+    sourceInstallerPath: external_exports.string().min(1).max(1024).optional()
+  }).strict(),
+  app_get_fleet_upgrade_status: external_exports.object({
+    jobId: NonEmptyId.optional()
+  }).strict(),
+  app_create_session: external_exports.object({
+    ...AgentToolInputSchemas.create_remote_session.shape,
+    requestId: NonEmptyId.optional(),
+    prompt: external_exports.string().min(1).max(DEFAULT_MAX_MESSAGE_BYTES).optional()
+  }).strict().superRefine((val, ctx) => {
+    if (!val.forkFromSessionId && (!val.prompt || !val.prompt.trim())) {
+      ctx.addIssue({
+        code: "custom",
+        message: "prompt is required unless forkFromSessionId is provided."
+      });
+    }
+  }),
+  app_send_session_message: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    sessionId: NonEmptyId.optional(),
+    message: external_exports.string().min(1).max(DEFAULT_MAX_MESSAGE_BYTES),
+    requestId: NonEmptyId.optional(),
+    mode: external_exports.enum(["queue", "steer"]).optional(),
+    swarmBoard: external_exports.object({
+      swarmId: SwarmIdSchema,
+      channel: SwarmBoardChannelSchema.optional(),
+      mentions: external_exports.array(external_exports.string().min(1).max(64)).max(16).optional(),
+      workerName: external_exports.string().regex(/^[a-z0-9][a-z0-9_-]{0,23}$/).optional()
     }).strict().optional()
-  }).strict().optional(),
-  inboundA2a: external_exports.object({
-    enabled: external_exports.boolean().optional(),
-    publicAgentCard: external_exports.boolean().optional(),
-    authModes: external_exports.array(InboundA2aAuthModeSchema).min(1).refine((arr) => new Set(arr).size === arr.length, {
-      message: "inboundA2a.authModes must not contain duplicates."
-    }).optional(),
-    bearerTokenEnvVars: external_exports.array(external_exports.string().regex(/^[A-Za-z_][A-Za-z0-9_]{1,63}$/)).max(8).optional(),
-    maxConcurrentTasks: external_exports.number().int().min(1).max(32).optional(),
-    rateLimitPerHour: external_exports.number().int().min(1).max(1e4).optional(),
-    skills: external_exports.array(InboundA2aSkillConfigSchema).max(32).refine((skills) => new Set(skills.map((s) => s.id)).size === skills.length, {
-      message: "inboundA2a.skills must have unique skill IDs."
-    }).optional()
-  }).strict().optional()
-}).strict();
-var SessionControlUpdateSchema = external_exports.object({
-  sessionId: NonEmptyId,
-  model: external_exports.string().min(1).max(128).optional(),
-  mode: PermissionModeSchema.optional(),
-  actor: ApprovalActorSchema.or(external_exports.literal("mcp_agent")).optional()
-}).strict();
-var HostPolicyUpdateParamsSchema = external_exports.object({
-  patch: HostPolicyPatchSchema,
-  actor: ApprovalActorSchema,
-  confirmHostId: NonEmptyId.optional(),
-  expectedConfigHash: external_exports.string().min(8).max(128).optional()
-}).strict();
-var DaemonConfigUpdateParamsSchema = external_exports.object({
-  patch: DaemonConfigPatchSchema,
-  actor: ApprovalActorSchema,
-  confirmHostId: NonEmptyId.optional(),
-  expectedConfigHash: external_exports.string().min(8).max(128).optional()
-}).strict();
-var HostReloadOrRestartParamsSchema = external_exports.object({
-  action: external_exports.enum(["reload_policy", "refresh_drivers", "restart_daemon"]),
-  confirmHostId: NonEmptyId,
-  actor: ApprovalActorSchema
-}).strict();
+  }).strict().superRefine((val, ctx) => {
+    if (!val.sessionId && !val.swarmBoard) {
+      ctx.addIssue({
+        code: "custom",
+        message: "app_send_session_message requires either sessionId or swarmBoard."
+      });
+    }
+    if (val.hostId && !val.sessionId && !val.swarmBoard) {
+      ctx.addIssue({
+        code: "custom",
+        message: "hostId requires sessionId."
+      });
+    }
+  }),
+  app_update_session_control: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    sessionId: NonEmptyId,
+    model: external_exports.string().min(1).max(128).optional(),
+    mode: PermissionModeSchema.optional()
+  }).strict().refine((v) => v.model !== void 0 || v.mode !== void 0, {
+    message: "Session control requires at least model or mode."
+  }),
+  app_get_session_queue: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    sessionId: NonEmptyId
+  }).strict(),
+  app_cancel_queued_turn: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    sessionId: NonEmptyId,
+    turnId: NonEmptyId
+  }).strict(),
+  app_get_session_history: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    sessionId: NonEmptyId,
+    beforeSeq: external_exports.number().int().nonnegative().optional(),
+    limit: external_exports.number().int().min(1).max(500).optional(),
+    types: external_exports.array(external_exports.string().min(1).max(64)).max(32).optional()
+  }).strict(),
+  app_export_patch: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    sessionId: NonEmptyId,
+    baseRef: external_exports.string().min(1).max(128).optional(),
+    maxBytes: external_exports.number().int().min(0).optional()
+  }).strict(),
+  app_push_ephemeral_branch: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    sessionId: NonEmptyId,
+    remoteName: GitRemoteNameSchema.optional(),
+    commitMessage: external_exports.string().min(1).max(512).optional()
+  }).strict(),
+  app_fetch_artifact: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    sessionId: NonEmptyId,
+    relativePath: external_exports.string().min(1).max(1024).refine(
+      (p) => !p.startsWith("/") && !p.startsWith("\\") && !/^[A-Za-z]:/.test(p) && !p.includes("..") && !/[\r\n\0]/.test(p),
+      { message: "Invalid relativePath." }
+    ),
+    offset: external_exports.number().int().min(0).optional(),
+    length: external_exports.number().int().min(1).optional()
+  }).strict()
+};
 
 // packages/protocol/src/permissions.ts
 import { existsSync as existsSync2, lstatSync, readlinkSync, realpathSync } from "node:fs";
@@ -26047,7 +26196,7 @@ import { existsSync as existsSync15 } from "node:fs";
 import { homedir as homedir6 } from "node:os";
 import { dirname as dirname8, join as join15, resolve as resolve10 } from "node:path";
 import { fileURLToPath } from "node:url";
-var DEFAULT_LOCAL_HUB_VERSION = "3.0.0";
+var DEFAULT_LOCAL_HUB_VERSION = "3.1.0";
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -26589,6 +26738,21 @@ ${preview.text}`
 }
 
 // packages/mcp-server/src/handlers-app.ts
+import { randomUUID as randomUUID10 } from "node:crypto";
+import { isAbsolute as isAbsolute4 } from "node:path";
+async function resolveSessionHostId(hub, sessionId, explicitHostId) {
+  const trimmed = explicitHostId?.trim();
+  if (trimmed) return trimmed;
+  const overview = await hub.request(
+    "hub/getOverview",
+    { includeOffline: true }
+  );
+  const match = overview.sessions.find((s) => s.sessionId === sessionId);
+  if (!match?.hostId) {
+    throw new Error(`hostId is required and session ${sessionId} was not found in fleet overview.`);
+  }
+  return match.hostId;
+}
 async function handleAppToolCall(name, rawArgs, hub) {
   const obj = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
   try {
@@ -27073,6 +27237,429 @@ async function handleAppToolCall(name, rawArgs, hub) {
           structuredContent: res
         };
       }
+      case "app_enroll_host": {
+        const args = UiToolInputSchemas.app_enroll_host.parse(obj);
+        const res = await hub.request(
+          "hub/enrollHost",
+          args,
+          3e4
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: res.registered ? `Enrolled local host ${res.hostId}.` : `Host enrollment returned registered=false for ${res.hostId}.`
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_remove_host": {
+        const args = UiToolInputSchemas.app_remove_host.parse(obj);
+        const res = await hub.request(
+          "hub/removeHost",
+          { hostId: args.hostId }
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: res.removed ? `Removed paired host ${res.hostId}.` : `Host ${res.hostId} not found.`
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_list_host_drivers": {
+        const args = UiToolInputSchemas.app_list_host_drivers.parse(obj);
+        const res = await hub.request(
+          "hub/listHostDrivers",
+          args,
+          2e4
+        );
+        return {
+          content: [{ type: "text", text: `Loaded ${res.drivers.length} driver descriptor(s).` }],
+          structuredContent: res
+        };
+      }
+      case "app_get_hub_config": {
+        UiToolInputSchemas.app_get_hub_config.parse(obj);
+        const res = await hub.request(
+          "hub/getHubConfig",
+          {}
+        );
+        return {
+          content: [{ type: "text", text: "Loaded local hub config." }],
+          structuredContent: res
+        };
+      }
+      case "app_update_hub_config": {
+        const args = UiToolInputSchemas.app_update_hub_config.parse(obj);
+        const res = await hub.request(
+          "hub/updateHubConfig",
+          { patch: args.patch, actor: "human_mcp_app" }
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Updated local hub config (${res.updatedFields.join(", ") || "no fields"}).`
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_update_known_host": {
+        const args = UiToolInputSchemas.app_update_known_host.parse(obj);
+        const res = await hub.request(
+          "hub/updateKnownHost",
+          { hostId: args.hostId, patch: args.patch, actor: "human_mcp_app" }
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Updated known-host config for ${res.host.hostId} (${res.updatedFields.join(", ") || "no fields"}).`
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_get_host_config": {
+        const args = UiToolInputSchemas.app_get_host_config.parse(obj);
+        const res = await hub.request(
+          "hub/getHostConfig",
+          { hostId: args.hostId }
+        );
+        return {
+          content: [{ type: "text", text: `Loaded sovereign config for host ${args.hostId}.` }],
+          structuredContent: res
+        };
+      }
+      case "app_update_host_policy": {
+        const args = UiToolInputSchemas.app_update_host_policy.parse(obj);
+        const res = await hub.request(
+          "hub/updateHostPolicy",
+          {
+            hostId: args.hostId,
+            patch: args.patch,
+            actor: "human_mcp_app",
+            ...args.confirmHostId !== void 0 ? { confirmHostId: args.confirmHostId } : {},
+            ...args.expectedConfigHash !== void 0 ? { expectedConfigHash: args.expectedConfigHash } : {}
+          },
+          2e4
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Updated policy for ${args.hostId}: ${res.diffSummary.join(", ") || "applied"}.`
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_update_host_daemon_config": {
+        const args = UiToolInputSchemas.app_update_host_daemon_config.parse(obj);
+        const res = await hub.request(
+          "hub/updateHostDaemonConfig",
+          {
+            hostId: args.hostId,
+            patch: args.patch,
+            actor: "human_mcp_app",
+            ...args.confirmHostId !== void 0 ? { confirmHostId: args.confirmHostId } : {},
+            ...args.expectedConfigHash !== void 0 ? { expectedConfigHash: args.expectedConfigHash } : {}
+          },
+          2e4
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Updated daemon config for ${args.hostId}: ${res.diffSummary.join(", ") || "applied"}.`
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_reload_or_restart_host": {
+        const args = UiToolInputSchemas.app_reload_or_restart_host.parse(obj);
+        const res = await hub.request(
+          "hub/reloadOrRestartHost",
+          {
+            hostId: args.hostId,
+            action: args.action,
+            confirmHostId: args.confirmHostId,
+            actor: "human_mcp_app"
+          },
+          3e4
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: res.message ?? `Host ${args.hostId} ${args.action} completed.`
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_get_host_diagnostics": {
+        const args = UiToolInputSchemas.app_get_host_diagnostics.parse(obj);
+        const res = await hub.request(
+          "hub/getHostDiagnostics",
+          { hostId: args.hostId },
+          2e4
+        );
+        return {
+          content: [{ type: "text", text: `Loaded diagnostics for ${args.hostId}.` }],
+          structuredContent: res
+        };
+      }
+      case "app_get_host_daemon_logs": {
+        const args = UiToolInputSchemas.app_get_host_daemon_logs.parse(obj);
+        const res = await hub.request(
+          "hub/getHostDaemonLogs",
+          {
+            hostId: args.hostId,
+            ...args.limit !== void 0 ? { limit: args.limit } : {}
+          },
+          2e4
+        );
+        return {
+          content: [
+            { type: "text", text: `Loaded ${res.entries.length} log entries for ${args.hostId}.` }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_run_fleet_upgrade": {
+        const args = UiToolInputSchemas.app_run_fleet_upgrade.parse(obj);
+        const res = await hub.request(
+          "hub/runFleetUpgrade",
+          {
+            ...args,
+            actor: "human_mcp_app"
+          },
+          6e4
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Fleet upgrade job ${res.jobId} (${res.status}).`
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_get_fleet_upgrade_status": {
+        const args = UiToolInputSchemas.app_get_fleet_upgrade_status.parse(obj);
+        const res = await hub.request(
+          "hub/getFleetUpgradeStatus",
+          args
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: res.job ? `Fleet upgrade job ${res.job.jobId}: ${res.job.status}.` : "No active fleet upgrade job."
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_create_session": {
+        const args = UiToolInputSchemas.app_create_session.parse(obj);
+        const prompt = typeof args.prompt === "string" && args.prompt.trim().length > 0 ? args.prompt : "Continue from forked parent session.";
+        const res = await hub.request(
+          "hub/createSession",
+          {
+            ...args,
+            prompt,
+            requestId: args.requestId ?? randomUUID10(),
+            actor: "human_mcp_app"
+          },
+          6e4
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Started session ${res.sessionId} on ${res.hostId} (${res.effectiveMode}).`
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_send_session_message": {
+        const args = UiToolInputSchemas.app_send_session_message.parse(obj);
+        let resolvedHostId = args.hostId;
+        if (args.sessionId && !args.swarmBoard) {
+          resolvedHostId = await resolveSessionHostId(hub, args.sessionId, args.hostId);
+        }
+        const res = await hub.request(
+          "hub/sendMessage",
+          {
+            ...args,
+            ...resolvedHostId !== void 0 ? { hostId: resolvedHostId } : {},
+            requestId: args.requestId ?? randomUUID10(),
+            actor: "human_mcp_app"
+          },
+          6e4
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: res.swarmId ? `Posted to swarm board ${res.swarmId} (seq=${res.boardSeq ?? "?"}).` : `Sent message (${res.status}, turn=${res.turnId}).`
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_update_session_control": {
+        const args = UiToolInputSchemas.app_update_session_control.parse(obj);
+        const hostId = await resolveSessionHostId(hub, args.sessionId, args.hostId);
+        const res = await hub.request(
+          "hub/updateSessionControl",
+          {
+            hostId,
+            sessionId: args.sessionId,
+            ...args.model !== void 0 ? { model: args.model } : {},
+            ...args.mode !== void 0 ? { mode: args.mode } : {},
+            actor: "human_mcp_app"
+          },
+          2e4
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Updated session ${res.sessionId} controls.`
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_get_session_queue": {
+        const args = UiToolInputSchemas.app_get_session_queue.parse(obj);
+        const hostId = await resolveSessionHostId(hub, args.sessionId, args.hostId);
+        const res = await hub.request(
+          "hub/getSessionQueue",
+          { hostId, sessionId: args.sessionId }
+        );
+        return {
+          content: [
+            { type: "text", text: `Session ${res.sessionId}: ${res.queue.length} queued turn(s).` }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_cancel_queued_turn": {
+        const args = UiToolInputSchemas.app_cancel_queued_turn.parse(obj);
+        const hostId = await resolveSessionHostId(hub, args.sessionId, args.hostId);
+        const res = await hub.request(
+          "hub/cancelQueuedTurn",
+          {
+            hostId,
+            sessionId: args.sessionId,
+            turnId: args.turnId,
+            actor: "human_mcp_app"
+          }
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: res.cancelled ? `Cancelled queued turn ${res.turnId}.` : `Queued turn ${res.turnId} not cancelled.`
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_get_session_history": {
+        const args = UiToolInputSchemas.app_get_session_history.parse(obj);
+        const hostId = await resolveSessionHostId(hub, args.sessionId, args.hostId);
+        const res = await hub.request(
+          "hub/getSessionHistory",
+          {
+            hostId,
+            sessionId: args.sessionId,
+            ...args.beforeSeq !== void 0 ? { beforeSeq: args.beforeSeq } : {},
+            ...args.limit !== void 0 ? { limit: args.limit } : {},
+            ...args.types !== void 0 ? { types: args.types } : {}
+          }
+        );
+        return {
+          content: [
+            { type: "text", text: `Loaded ${res.events.length} historical session event(s).` }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_export_patch": {
+        const args = UiToolInputSchemas.app_export_patch.parse(obj);
+        const hostId = await resolveSessionHostId(hub, args.sessionId, args.hostId);
+        const res = await hub.request(
+          "hub/exportPatch",
+          {
+            hostId,
+            sessionId: args.sessionId,
+            ...args.baseRef !== void 0 ? { baseRef: args.baseRef } : {},
+            ...args.maxBytes !== void 0 ? { maxBytes: args.maxBytes } : {}
+          },
+          3e4
+        );
+        return {
+          content: [
+            { type: "text", text: `Exported patch (${res.changedFiles.length} file(s)).` }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_push_ephemeral_branch": {
+        const args = UiToolInputSchemas.app_push_ephemeral_branch.parse(obj);
+        const hostId = await resolveSessionHostId(hub, args.sessionId, args.hostId);
+        const res = await hub.request(
+          "hub/pushEphemeralBranch",
+          {
+            hostId,
+            sessionId: args.sessionId,
+            ...args.remoteName !== void 0 ? { remoteName: args.remoteName } : {},
+            ...args.commitMessage !== void 0 ? { commitMessage: args.commitMessage } : {}
+          },
+          3e4
+        );
+        return {
+          content: [
+            { type: "text", text: `Pushed ephemeral branch ${res.branchName} (${res.commitSha}).` }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_fetch_artifact": {
+        const args = UiToolInputSchemas.app_fetch_artifact.parse(obj);
+        if (isAbsolute4(args.relativePath)) {
+          return makeToolError("relativePath must be relative.");
+        }
+        const hostId = await resolveSessionHostId(hub, args.sessionId, args.hostId);
+        const res = await hub.request(
+          "hub/fetchArtifact",
+          {
+            hostId,
+            sessionId: args.sessionId,
+            relativePath: args.relativePath,
+            ...args.offset !== void 0 ? { offset: args.offset } : {},
+            ...args.length !== void 0 ? { length: args.length } : {}
+          },
+          3e4
+        );
+        return {
+          content: [{ type: "text", text: `Fetched artifact ${args.relativePath} (${res.totalBytes} B).` }],
+          structuredContent: res
+        };
+      }
       default:
         return makeToolError(`Unknown UI tool: ${name}`);
     }
@@ -27084,7 +27671,7 @@ async function handleAppToolCall(name, rawArgs, hub) {
 // packages/mcp-server/src/tool-registry.ts
 var MCP_SERVER_INFO = {
   name: "antigravity-remote-hub",
-  version: "3.0.0"
+  version: "3.1.0"
 };
 var DEFAULT_MCP_PROTOCOL_VERSION = "2025-03-26";
 var UI_EXTENSION_ID = "io.modelcontextprotocol/ui";
@@ -27420,10 +28007,7 @@ var UI_TOOL_DEFINITIONS = [
         resourceUri: UI_RESOURCE_URI
       },
       "com.google.antigravity/ui": {
-        entrypoints: [
-          { type: "global", title: "Remote Fleet" },
-          { type: "aux_pane", title: "Remote Fleet" }
-        ]
+        entrypoints: [{ type: "global", title: "Remote Fleet" }]
       }
     }
   },
@@ -27939,6 +28523,393 @@ var UI_TOOL_DEFINITIONS = [
       additionalProperties: false
     },
     _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_enroll_host",
+    title: "Enroll Local Host into Broker (Human UI Only)",
+    description: "App-only human action enrolling the local host daemon with the configured cloud broker.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        brokerUrl: { type: "string" },
+        displayName: { type: "string" },
+        allowedIdentities: { type: "array", items: { type: "object" } },
+        transports: { type: "array", items: { type: "object" } },
+        autoEnrollMaxMode: { type: "string", enum: ["bridged", "sandbox_auto"] }
+      },
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_remove_host",
+    title: "Remove Paired Host (Human UI Only)",
+    description: "App-only human action removing a paired remote host and revoking its local known-host entry.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1 }
+      },
+      required: ["hostId"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_list_host_drivers",
+    title: "List or Refresh Host Drivers (Human UI Only)",
+    description: "App-only human action listing or live-probing available execution drivers for the hub or a remote host.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1 },
+        refresh: { type: "boolean" }
+      },
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_get_hub_config",
+    title: "Get Local Hub Config (Human UI Only)",
+    description: "App-only human action reading local hub defaults, transport order, broker URL, and failback settings.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_update_hub_config",
+    title: "Update Local Hub Config (Human UI Only)",
+    description: "App-only human action updating local hub configuration defaults and transport preferences.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        patch: { type: "object" }
+      },
+      required: ["patch"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_update_known_host",
+    title: "Update Paired Known-Host Settings (Human UI Only)",
+    description: "App-only human action updating hub-side settings (display name, mode, SSH alias, shell, transport order) for a paired host.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1 },
+        patch: { type: "object" }
+      },
+      required: ["hostId", "patch"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_get_host_config",
+    title: "Get Host Sovereign Config Snapshot (Human UI Only)",
+    description: "App-only human action reading a host policy, daemon config, remote admin tier, and config hash.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1 }
+      },
+      required: ["hostId"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_update_host_policy",
+    title: "Update Sovereign Host Policy (Human UI Only)",
+    description: "App-only human action updating remote/local host security policy, workspaces, and limits with optional typed hostId confirmation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1 },
+        patch: { type: "object" },
+        confirmHostId: { type: "string", minLength: 1 },
+        expectedConfigHash: { type: "string", minLength: 8 }
+      },
+      required: ["hostId", "patch"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_update_host_daemon_config",
+    title: "Update Host Daemon Config (Human UI Only)",
+    description: "App-only human action updating host daemon bind/TLS/overlay/relay/driver settings with CAS hash validation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1 },
+        patch: { type: "object" },
+        confirmHostId: { type: "string", minLength: 1 },
+        expectedConfigHash: { type: "string", minLength: 8 }
+      },
+      required: ["hostId", "patch"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_reload_or_restart_host",
+    title: "Reload or Restart Host Daemon (Human UI Only)",
+    description: "App-only human action reloading policy, refreshing drivers, or restarting the host daemon with explicit typed hostId confirmation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1 },
+        action: { type: "string", enum: ["reload_policy", "refresh_drivers", "restart_daemon"] },
+        confirmHostId: { type: "string", minLength: 1 }
+      },
+      required: ["hostId", "action", "confirmHostId"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_get_host_diagnostics",
+    title: "Get Host Runtime Diagnostics (Human UI Only)",
+    description: "App-only human action fetching CPU/memory/uptime/transport/driver diagnostics from a host daemon.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1 }
+      },
+      required: ["hostId"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_get_host_daemon_logs",
+    title: "Get Host Daemon Log Tail (Human UI Only)",
+    description: "App-only human action reading redacted recent daemon log entries for a host.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1 },
+        limit: { type: "integer", minimum: 1, maximum: 200 }
+      },
+      required: ["hostId"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_run_fleet_upgrade",
+    title: "Run Coordinated Fleet Upgrade (Human UI Only)",
+    description: "App-only human action launching a canary-first or multi-host fleet upgrade job.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostIds: { type: "array", items: { type: "string", minLength: 1 } },
+        canaryHost: { type: "string", minLength: 1 },
+        dryRun: { type: "boolean" },
+        skipLocal: { type: "boolean" },
+        expectedVersion: { type: "string" },
+        sourceHostPath: { type: "string" },
+        sourceCliPath: { type: "string" },
+        sourceInstallerPath: { type: "string" }
+      },
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_get_fleet_upgrade_status",
+    title: "Get Fleet Upgrade Job Status (Human UI Only)",
+    description: "App-only human action inspecting active and recent coordinated fleet upgrade jobs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        jobId: { type: "string", minLength: 1 }
+      },
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_create_session",
+    title: "Create or Fork Remote Session (Human UI Only)",
+    description: "App-only human action launching or forking a remote agent session from the Fleet Cockpit.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        requestId: { type: "string", minLength: 1 },
+        prompt: { type: "string" },
+        hostId: { type: "string", minLength: 1 },
+        requirements: { type: "object" },
+        workspaceId: { type: "string" },
+        cwd: { type: "string" },
+        isolationMode: { type: "string", enum: ["worktree", "folder", "none"] },
+        baseBranch: { type: "string" },
+        requestedMode: { type: "string", enum: ["bridged", "sandbox_auto", "turbo"] },
+        agentName: { type: "string" },
+        model: { type: "string" },
+        driverKind: { type: "string", enum: ["agy-acp", "a2a-v1.0", "agy-sdk", "ahp-v1.1"] },
+        driverProfile: { type: "string" },
+        forkFromSessionId: { type: "string", minLength: 1 },
+        onComplete: { type: "string", enum: ["notify_origin", "silent"] },
+        swarmContext: { type: "object" },
+        landingMode: { type: "string", enum: ["patch", "ephemeral_branch"] }
+      },
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_send_session_message",
+    title: "Send Session or Swarm Board Message (Human UI Only)",
+    description: "App-only human action queuing or steering a turn in a remote session or posting to an E2EE swarm board.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1 },
+        sessionId: { type: "string", minLength: 1 },
+        message: { type: "string", minLength: 1 },
+        requestId: { type: "string", minLength: 1 },
+        mode: { type: "string", enum: ["queue", "steer"] },
+        swarmBoard: {
+          type: "object",
+          properties: {
+            swarmId: { type: "string", minLength: 1 },
+            channel: { type: "string", minLength: 1 },
+            mentions: { type: "array", items: { type: "string" } },
+            workerName: { type: "string" }
+          },
+          required: ["swarmId"],
+          additionalProperties: false
+        }
+      },
+      required: ["message"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_update_session_control",
+    title: "Update Live Session Model or Mode (Human UI Only)",
+    description: "App-only human action changing the active model or permission mode on a running session.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1 },
+        sessionId: { type: "string", minLength: 1 },
+        model: { type: "string", minLength: 1 },
+        mode: { type: "string", enum: ["bridged", "sandbox_auto", "turbo"] }
+      },
+      required: ["sessionId"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_get_session_queue",
+    title: "Get Queued Turns for Session (Human UI Only)",
+    description: "App-only human action inspecting queued follow-up turns on a remote session.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1 },
+        sessionId: { type: "string", minLength: 1 }
+      },
+      required: ["sessionId"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_cancel_queued_turn",
+    title: "Cancel Queued Turn on Session (Human UI Only)",
+    description: "App-only human action cancelling a pending queued turn on a remote session.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1 },
+        sessionId: { type: "string", minLength: 1 },
+        turnId: { type: "string", minLength: 1 }
+      },
+      required: ["sessionId", "turnId"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_get_session_history",
+    title: "Get Paginated Session Event History (Human UI Only)",
+    description: "App-only human action paginating backwards through persisted remote session events.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1 },
+        sessionId: { type: "string", minLength: 1 },
+        beforeSeq: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: 500 },
+        types: { type: "array", items: { type: "string" } }
+      },
+      required: ["sessionId"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_export_patch",
+    title: "Export Session Git Patch (Human UI Only)",
+    description: "App-only human action exporting an inspectable diff patch from a remote session worktree.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1 },
+        sessionId: { type: "string", minLength: 1 },
+        baseRef: { type: "string" },
+        maxBytes: { type: "integer", minimum: 0 }
+      },
+      required: ["sessionId"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_push_ephemeral_branch",
+    title: "Push Ephemeral Swarm Branch (Human UI Only)",
+    description: "App-only human action pushing a sovereign non-destructive refs/heads/swarm/* branch from a remote session.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1 },
+        sessionId: { type: "string", minLength: 1 },
+        remoteName: { type: "string" },
+        commitMessage: { type: "string" }
+      },
+      required: ["sessionId"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_fetch_artifact",
+    title: "Fetch Remote Session Artifact (Human UI Only)",
+    description: "App-only human action inspecting a relative artifact file inside a remote session workspace.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1 },
+        sessionId: { type: "string", minLength: 1 },
+        relativePath: { type: "string", minLength: 1 },
+        offset: { type: "integer", minimum: 0 },
+        length: { type: "integer", minimum: 1 }
+      },
+      required: ["sessionId", "relativePath"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
   }
 ];
 var AGENT_TOOL_NAMES = new Set(AGENT_TOOL_DEFINITIONS.map((t) => t.name));
@@ -28114,7 +29085,7 @@ function createMcpSession(opts = {}) {
             return fail(-32603, `MCP App UI bundle not found: ${htmlPath}`);
           }
           const st = lstatSync6(htmlPath);
-          if (!st.isFile() || st.isSymbolicLink() || st.size > 1024 * 1024) {
+          if (!st.isFile() || st.isSymbolicLink() || st.size > 2 * 1024 * 1024) {
             return fail(-32603, `MCP App UI bundle invalid or oversized: ${htmlPath}`);
           }
           const rawHtml = readFileSync9(htmlPath, "utf8");
