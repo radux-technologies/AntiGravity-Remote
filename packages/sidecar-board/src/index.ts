@@ -1,0 +1,36 @@
+export const PACKAGE_NAME = '@ag-remote/sidecar-board' as const;
+
+export {
+  SIDECAR_CSP,
+  createLocalIpcHubBridge,
+  createStandaloneSidecarServer,
+  projectRedactedSidecarSnapshot,
+  redactSidecarAuthStatus,
+  redactSidecarText,
+  resolvePreloadJs,
+  startSidecarFromEnv,
+  type LocalIpcHubBridgeOptions,
+  type ResolvePreloadOptions,
+  type SidecarAg2PlatformHooks,
+  type SidecarHubBridge,
+  type StandaloneSidecarServerHandle,
+  type StandaloneSidecarServerOptions,
+} from './main.js';
+export {
+  Ag2PlatformError,
+  computeAg2PluginDrift,
+  getAg2Health,
+  nudgeLocalCoordinator,
+  refreshAg2McpServer,
+  type Ag2DriftReport,
+  type Ag2ExecFileFn,
+  type Ag2HealthOptions,
+  type Ag2HealthResult,
+  type Ag2McpServerSummary,
+  type Ag2NudgeCoordinatorOptions,
+  type Ag2NudgeCoordinatorResult,
+  type Ag2PluginSummary,
+  type Ag2RefreshMcpOptions,
+  type Ag2RefreshMcpResult,
+  type Ag2SidecarSummary,
+} from './ag2-platform.js';

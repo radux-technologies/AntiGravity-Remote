@@ -1,0 +1,14 @@
+{
+  "name": "antigravity-remote",
+  "displayName": "Remote Fleet",
+  "description": "Orchestrate remote agent sessions across Windows, Linux, and macOS hosts with global Overlay/E2EE Relay failover, sovereign approvals, and live UI.",
+  "version": "3.0.0",
+  "author": "Radux Technologies",
+  "repository": "https://github.com/radux-technologies/AntiGravity-Remote",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "List my paired remote hosts, capacity, active transports, identity status, and available workspaces",
+    "Run an isolated build and test pass on a paired remote host and return the verified patch",
+    "Inspect active remote sessions, pending approvals, and recent cross-host audit activity"
+  ]
+}

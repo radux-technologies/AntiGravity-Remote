@@ -1,0 +1,39 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Template for deploying `ag-remote-broker` on a Cloudflare-managed custom domain.
+  // 1. Copy this file to `wrangler.custom.local.jsonc` (gitignored so your hostname stays out of Git).
+  // 2. Replace `relay.example.com` with your custom domain in your Cloudflare DNS zone.
+  // 3. Add `https://<your-custom-domain>/v1/auth/callback` to Google Cloud Authorized Redirect URIs first.
+  // 4. Deploy via `npm run deploy:custom`.
+  "name": "ag-remote-broker",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-05-01",
+  // Keep `workers_dev: true` during zero-downtime migration from `*.workers.dev`;
+  // optionally set to `false` once all hosts and clients have switched to the custom domain.
+  "workers_dev": true,
+  "routes": [
+    { "pattern": "relay.example.com", "custom_domain": true }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "AUTH_BROKER", "class_name": "AuthBrokerDO" },
+      { "name": "HOST_RELAY", "class_name": "HostRelayDO" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["AuthBrokerDO", "HostRelayDO"]
+    }
+  ],
+  "vars": {
+    "ATTESTATION_TTL_SEC": "2592000",
+    "RELAY_TICKET_TTL_SEC": "60",
+    "MAX_CALLERS_PER_HOST": "16"
+    // Optional comma-separated fail-closed edge identity allowlists (defense-in-depth
+    // alongside per-host HostPolicyEngine). Prefer `npx wrangler secret put ALLOWED_EMAILS`
+    // and `npx wrangler secret put ALLOWED_DOMAINS` so operator allowlists stay out of Git:
+    // "ALLOWED_EMAILS": "user@example.com,personal@gmail.com",
+    // "ALLOWED_DOMAINS": "example.com"
+  }
+}

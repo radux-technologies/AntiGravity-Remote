@@ -1,0 +1,30 @@
+# Dependencies & TypeScript build outputs
+node_modules/
+packages/*/dist/
+*.tsbuildinfo
+
+# Standalone CLI & Remote Host Daemon build outputs (rebuilt via scripts/build.mjs)
+/dist/
+
+# Machine-local overrides, secrets, keys, and logs (never commit)
+*.local.json
+deploy/pulumi/Pulumi.*.yaml
+!deploy/pulumi/Pulumi.example.yaml
+.env
+.env.*
+*.env
+*.log
+*.pem
+*.key
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Temporary and backup files
+*.tmp
+*.bak
+
+# Local Playwright MCP session artifacts
+.playwright-mcp/

@@ -1,0 +1,17 @@
+# Dependencies & TypeScript build outputs
+node_modules/
+bin/
+dist/
+*.tsbuildinfo
+
+# Machine-local overrides, env files, and secret payloads (never commit)
+*.local.*
+*.env
+.env
+.env.*
+.pulumi-secrets*
+
+# Logs and temp artifacts
+*.log
+*.tmp
+*.bak

@@ -1,0 +1,27 @@
+{
+  "mcpServers": {
+    "hub": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/mcp/remote_hub/server.mjs",
+        "--plugin_data_dir=${PLUGIN_DATA}"
+      ],
+      "timeoutSeconds": -1,
+      "tools": {
+        "list_hosts": {
+          "eager": true
+        },
+        "create_remote_session": {
+          "eager": true
+        },
+        "get_remote_session": {
+          "eager": true
+        },
+        "wait_remote_event": {
+          "eager": true,
+          "background": "always"
+        }
+      }
+    }
+  }
+}

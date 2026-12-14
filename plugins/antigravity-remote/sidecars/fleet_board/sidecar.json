@@ -1,0 +1,21 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "Remote Fleet",
+  "description": "Live Remote Fleet Aux Pane view of paired hosts, streaming remote sessions, human Allow/Deny approvals, and audit events.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Remote Fleet",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Remote Fleet"
+      }
+    ]
+  }
+}

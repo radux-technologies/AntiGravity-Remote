@@ -1,0 +1,360 @@
+/* Antigravity 2.0 Onyx Cockpit (Sidecar-only stylesheet; excluded from mcp-app fleet.html) */
+
+.agr-cockpit-root {
+  container-type: inline-size;
+  container-name: cockpit;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-inline-size: 0;
+}
+
+.agr-cockpit-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-inline-size: 0;
+}
+
+@container cockpit (min-width: 520px) {
+  .agr-cockpit-grid-2 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container cockpit (min-width: 760px) {
+  .agr-cockpit-grid-3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.agr-cockpit-card {
+  border: 1px solid var(--agr-line);
+  border-radius: var(--r-xl, 14px);
+  background: var(--agr-card);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-inline-size: 0;
+}
+
+.agr-cockpit-card-accent {
+  border-color: color-mix(in oklab, var(--agr-primary) 42%, var(--agr-line));
+  background: color-mix(in oklab, var(--agr-primary) 6%, var(--agr-card));
+}
+
+.agr-cockpit-card-warn {
+  border-color: color-mix(in oklab, var(--agr-warn-fg) 42%, var(--agr-line));
+  background: color-mix(in oklab, var(--agr-warn-bg) 55%, var(--agr-card));
+}
+
+.agr-cockpit-card-danger {
+  border-color: color-mix(in oklab, var(--agr-danger) 45%, var(--agr-line));
+  background: color-mix(in oklab, var(--agr-danger-bg) 12%, var(--agr-card));
+}
+
+.agr-cockpit-flex {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 0;
+}
+
+.agr-cockpit-between {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-inline-size: 0;
+}
+
+.agr-cockpit-min0 {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.agr-cockpit-seg {
+  display: inline-flex;
+  border: 1px solid var(--agr-line);
+  border-radius: var(--r-md, 8px);
+  overflow: hidden;
+  background: var(--agr-bg);
+}
+
+.agr-cockpit-seg-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--agr-fg-2);
+  padding: 5px 10px;
+  font-size: var(--text-xs, 12px);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.agr-cockpit-seg-btn[aria-pressed="true"],
+.agr-cockpit-seg-btn.active {
+  background: color-mix(in oklab, var(--agr-primary) 22%, var(--agr-card));
+  color: var(--agr-fg);
+  font-weight: 600;
+}
+
+.agr-cockpit-seg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.agr-cockpit-bar-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--agr-fg) 10%, transparent);
+  overflow: hidden;
+}
+
+.agr-cockpit-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--agr-primary);
+}
+
+.agr-cockpit-bar-fill.warn {
+  background: var(--agr-warn-fg);
+}
+
+.agr-cockpit-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--agr-line);
+  border-radius: var(--r-lg, 10px);
+  min-inline-size: 0;
+}
+
+.agr-cockpit-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-xs, 12px);
+  font-variant-numeric: tabular-nums;
+}
+
+.agr-cockpit-table caption {
+  text-align: left;
+  font-weight: 600;
+  color: var(--agr-fg-2);
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--agr-line);
+  background: color-mix(in oklab, var(--agr-fill) 70%, var(--agr-bg));
+}
+
+.agr-cockpit-table th,
+.agr-cockpit-table td {
+  text-align: left;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--agr-line);
+  vertical-align: top;
+}
+
+.agr-cockpit-table th {
+  color: var(--agr-fg-2);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.agr-cockpit-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--agr-line);
+  background: var(--agr-fill);
+  color: var(--agr-fg);
+}
+
+.agr-cockpit-status-pill.ok {
+  border-color: color-mix(in oklab, var(--agr-ok) 45%, var(--agr-line));
+  background: color-mix(in oklab, var(--agr-ok-bg, #22c55e) 18%, var(--agr-card));
+}
+
+.agr-cockpit-status-pill.warn {
+  border-color: var(--agr-warn-bd);
+  background: var(--agr-warn-bg);
+  color: var(--agr-warn-fg);
+}
+
+.agr-cockpit-status-pill.danger {
+  border-color: color-mix(in oklab, var(--agr-danger) 55%, var(--agr-line));
+  background: color-mix(in oklab, var(--agr-danger-bg) 20%, var(--agr-card));
+  color: var(--agr-danger);
+}
+
+/* Native <dialog> Modals & Popover Inspectors */
+dialog.agr-dialog {
+  margin: auto;
+  max-width: min(680px, calc(100vw - 24px));
+  width: 100%;
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  border: 1px solid var(--agr-line);
+  border-radius: var(--r-xl, 14px);
+  background: var(--agr-card);
+  color: var(--agr-fg);
+  padding: 16px;
+  box-shadow: 0 20px 50px color-mix(in oklab, #000000 45%, transparent);
+}
+
+dialog.agr-dialog::backdrop {
+  background: color-mix(in oklab, #000000 58%, transparent);
+  backdrop-filter: blur(2px);
+}
+
+dialog.agr-popover-inspector[popover] {
+  position: fixed;
+  inset: auto 16px 16px auto;
+  margin: 0;
+  max-width: min(560px, calc(100vw - 32px));
+  width: 100%;
+  max-height: 75vh;
+  overflow-y: auto;
+  border: 1px solid color-mix(in oklab, var(--agr-primary) 45%, var(--agr-line));
+  border-radius: var(--r-xl, 14px);
+  background: var(--agr-card);
+  color: var(--agr-fg);
+  padding: 14px;
+  box-shadow: 0 16px 40px color-mix(in oklab, #000000 42%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.agr-dialog[open],
+  dialog.agr-popover-inspector[open] {
+    transition: opacity 150ms ease, transform 150ms ease;
+  }
+
+  @starting-style {
+    dialog.agr-dialog[open],
+    dialog.agr-popover-inspector[open] {
+      opacity: 0;
+      transform: translateY(6px) scale(0.985);
+    }
+  }
+}
+
+.agr-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--agr-line);
+  margin-bottom: 12px;
+}
+
+.agr-dialog-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 12px;
+  margin-top: 12px;
+  border-top: 1px solid var(--agr-line);
+}
+
+.agr-code-textarea {
+  width: 100%;
+  min-height: 110px;
+  font-family: var(--agr-mono);
+  font-size: var(--text-xs, 12px);
+  border: 1px solid var(--agr-line);
+  border-radius: var(--r-md, 8px);
+  background: var(--agr-bg);
+  color: var(--agr-fg);
+  padding: 8px 10px;
+  resize: vertical;
+  min-inline-size: 0;
+}
+
+.agr-diff-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+
+.agr-diff-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--r-md, 8px);
+  border: 1px solid var(--agr-line);
+  background: var(--agr-bg);
+  font-family: var(--agr-mono);
+  font-size: 11px;
+}
+
+/* Pure-DOM SVG Fleet & Swarm Topology Graph */
+.agr-topology-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--agr-line);
+  border-radius: var(--r-lg, 10px);
+  background: color-mix(in oklab, var(--agr-bg) 90%, var(--agr-card));
+  padding: 8px;
+  min-inline-size: 0;
+}
+
+.agr-topology-svg {
+  width: 100%;
+  min-width: 620px;
+  height: auto;
+  display: block;
+}
+
+.agr-topo-node {
+  cursor: pointer;
+}
+
+.agr-topo-node:focus-visible rect {
+  stroke: var(--agr-primary);
+  stroke-width: 2.2;
+}
+
+/* Forced-Colors (Windows High Contrast) Accessibility Fallbacks */
+@media (forced-colors: active) {
+  .agr-cockpit-card,
+  dialog.agr-dialog,
+  dialog.agr-popover-inspector,
+  .agr-cockpit-table-wrap,
+  .agr-cockpit-status-pill,
+  .agr-cockpit-seg {
+    border: 1px solid CanvasText;
+    background: Canvas;
+    color: CanvasText;
+  }
+
+  .agr-cockpit-seg-btn[aria-pressed="true"],
+  .agr-cockpit-seg-btn.active {
+    background: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
+
+  .agr-cockpit-bar-fill {
+    background: Highlight;
+    forced-color-adjust: none;
+  }
+
+  .agr-topo-node rect {
+    stroke: ButtonText;
+    fill: Canvas;
+  }
+
+  .agr-topo-node text {
+    fill: CanvasText;
+  }
+}

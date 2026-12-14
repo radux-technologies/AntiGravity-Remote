@@ -1,0 +1,952 @@
+export const MCP_SERVER_INFO = {
+  name: 'antigravity-remote-hub',
+  version: '3.0.0',
+} as const;
+
+export const DEFAULT_MCP_PROTOCOL_VERSION = '2025-03-26';
+export const UI_EXTENSION_ID = 'io.modelcontextprotocol/ui';
+export const UI_RESOURCE_URI = 'ui://remote-fleet/fleet.html';
+export const UI_RESOURCE_MIME = 'text/html;profile=mcp-app';
+
+export interface McpToolDefinition {
+  readonly name: string;
+  readonly title: string;
+  readonly description: string;
+  readonly inputSchema: Record<string, unknown>;
+  readonly _meta?: Record<string, unknown> | undefined;
+}
+
+export const AGENT_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
+  {
+    name: 'list_hosts',
+    title: 'List Paired Remote Hosts',
+    description:
+      'List paired remote hosts with verified HostCard hardware resources (OS, arch, CPU, RAM), active load, live drivers and advertised profiles, permission ceilings, multi-transport status, identity provider, turbo step-up status, proactive healthAlerts, allowlisted workspaces, and optional cross-session metadata summaries (includeSessions=true).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        includeOffline: { type: 'boolean', description: 'Include cached offline hosts.' },
+        platform: { type: 'string', enum: ['win32', 'linux', 'darwin'] },
+        minMemoryGiB: { type: 'number', minimum: 0 },
+        minCpuCount: { type: 'integer', minimum: 1 },
+        includeSessions: {
+          type: 'boolean',
+          description:
+            'Include metadata-only active/recent remote session summaries across conversations (no untrusted snapshot text).',
+        },
+        swarmId: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 64,
+          description: 'When includeSessions=true, filter sessions to a specific swarmId.',
+        },
+        sessionLifecycles: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 8,
+          items: {
+            type: 'string',
+            enum: ['creating', 'idle', 'running', 'needs_input', 'cancelling', 'completed', 'failed', 'disposed'],
+          },
+          description: 'When includeSessions=true, filter sessions by lifecycle state.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'create_remote_session',
+    title: 'Create Remote Agent Session',
+    description:
+      'Start an asynchronous background agent session on a remote host (auto-placed or pinned). Uses isolated Git worktree by default, clamps permission mode strictly via min(caller, lease, hostPolicy, workspacePolicy), and returns immediately with status="started".',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        requestId: { type: 'string', minLength: 1, description: 'Idempotency key for safe retries.' },
+        prompt: { type: 'string', minLength: 1, description: 'Initial task prompt for the remote agent.' },
+        hostId: { type: 'string', description: 'Optional pinned target hostId.' },
+        requirements: {
+          type: 'object',
+          properties: {
+            platform: { type: 'string', enum: ['win32', 'linux', 'darwin'] },
+            minMemoryGiB: { type: 'number', minimum: 0 },
+            minCpuCount: { type: 'integer', minimum: 1 },
+          },
+          additionalProperties: false,
+        },
+        workspaceId: { type: 'string', description: 'Allowlisted remote workspace ID.' },
+        cwd: {
+          type: 'string',
+          description:
+            'Optional arbitrary working directory path on remote hosts advertising allowArbitraryCwd or unrestrictedTurbo.',
+        },
+        isolationMode: { type: 'string', enum: ['worktree', 'folder', 'none'] },
+        baseBranch: { type: 'string' },
+        requestedMode: { type: 'string', enum: ['bridged', 'sandbox_auto', 'turbo'] },
+        agentName: { type: 'string' },
+        model: { type: 'string' },
+        driverKind: {
+          type: 'string',
+          enum: ['agy-acp', 'a2a-v1.0', 'agy-sdk', 'ahp-v1.1'],
+          description:
+            'Optional remote runtime driver kind (defaults to remote host policy defaultDriver, typically agy-acp). Subject to remote host allowedDrivers[] sovereignty.',
+        },
+        driverProfile: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 64,
+          pattern: '^[a-zA-Z0-9._-]+$',
+          description:
+            'Optional host-configured driver profile ID (allowlisted A2A v1.0 target ID, agy-sdk backend profile ID, or AHP v1.1 target ID advertised by list_hosts).',
+        },
+        forkFromSessionId: { type: 'string' },
+        onComplete: { type: 'string', enum: ['notify_origin', 'silent'] },
+        swarmContext: {
+          type: 'object',
+          description:
+            'Optional swarm correlation metadata tagging this remote session with a local swarmId, workerName, and optional threadId/role/councilMode.',
+          properties: {
+            swarmId: { type: 'string', minLength: 1, maxLength: 64 },
+            threadId: { type: 'string', minLength: 1, maxLength: 128 },
+            workerName: { type: 'string', minLength: 1, maxLength: 24 },
+            role: { type: 'string', minLength: 1, maxLength: 64 },
+            councilMode: { type: 'string', enum: ['orchestrate', 'council-build', 'swarm'] },
+            distributedBoard: {
+              type: 'string',
+              enum: ['auto', 'broker', 'overlay', 'off'],
+              description:
+                'Stage 2 E2EE distributed swarm board backend (auto=broker with overlay fallback, broker, overlay, or off).',
+            },
+            overlayBoardHostId: {
+              type: 'string',
+              description: 'Optional always-on Overlay hostId to host the peer E2EE swarm board.',
+            },
+            channels: {
+              type: 'array',
+              items: { type: 'string', minLength: 1, maxLength: 48 },
+              maxItems: 16,
+              description:
+                'Subscribed swarm board channels for @#channel wakeups (defaults to ["main"]).',
+            },
+          },
+          required: ['swarmId', 'workerName'],
+          additionalProperties: false,
+        },
+        landingMode: {
+          type: 'string',
+          enum: ['patch', 'ephemeral_branch'],
+          description:
+            'Preferred landing workflow: pull-verified patch (default) or opt-in ephemeral swarm branch push.',
+        },
+      },
+      required: ['requestId', 'prompt'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'send_remote_message',
+    title: 'Send Message to Remote Session or Swarm Board',
+    description:
+      'Queue a follow-up message (or steer an active turn when driver supports steering) on an existing remote session, OR publish an E2EE post to a distributed /swarm board when swarmBoard is provided. Rate-limited and requestId-idempotent.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', minLength: 1 },
+        sessionId: { type: 'string', minLength: 1 },
+        message: { type: 'string', minLength: 1 },
+        requestId: { type: 'string', minLength: 1 },
+        mode: { type: 'string', enum: ['queue', 'steer'] },
+        swarmBoard: {
+          type: 'object',
+          description:
+            'Publish directly to an E2EE distributed swarm board (alternative to hostId+sessionId).',
+          properties: {
+            swarmId: { type: 'string', minLength: 1, maxLength: 64 },
+            channel: { type: 'string', minLength: 1, maxLength: 48 },
+            mentions: { type: 'array', items: { type: 'string' }, maxItems: 16 },
+            workerName: { type: 'string', minLength: 1, maxLength: 24 },
+          },
+          required: ['swarmId'],
+          additionalProperties: false,
+        },
+      },
+      required: ['message', 'requestId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_remote_session',
+    title: 'Inspect Remote Session Snapshot',
+    description:
+      'Fetch current remote session lifecycle, effectiveMode, notInherited warnings, swarmContext, landingMode, ephemeralBranch metadata, pending human approvals (inputNeeded), and a 16 KiB bounded untrusted-output-framed snapshot.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', minLength: 1 },
+        sessionId: { type: 'string', minLength: 1 },
+        includePendingApprovals: { type: 'boolean' },
+      },
+      required: ['hostId', 'sessionId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'wait_remote_event',
+    title: 'Wait for Remote Session Event (Background)',
+    description:
+      'Blocks reactively (configured background="always") until a remote turn completes, fails, cancels, or requires human approval. Use instead of polling.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string' },
+        sessionIds: { type: 'array', items: { type: 'string' } },
+        swarmId: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 64,
+          description: 'Filter events to remote sessions correlated with a specific swarmId.',
+        },
+        afterEventSeq: { type: 'object', additionalProperties: { type: 'integer', minimum: 0 } },
+        afterBoardSeq: {
+          type: 'integer',
+          minimum: 0,
+          description:
+            'Filter swarm.board_post events strictly after this distributed board sequence number.',
+        },
+        eventTypes: {
+          type: 'array',
+          items: {
+            type: 'string',
+            enum: [
+              'turn.completed',
+              'turn.failed',
+              'turn.cancelled',
+              'approval.requested',
+              'approval.resolved',
+              'session.disposed',
+              'swarm.board_post',
+            ],
+          },
+        },
+        timeoutSec: { type: 'integer', minimum: 0, maximum: 86400 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'cancel_remote_turn',
+    title: 'Cancel Active Remote Turn',
+    description: 'Send cancellation to an in-flight turn on a remote session via ACP session/cancel.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', minLength: 1 },
+        sessionId: { type: 'string', minLength: 1 },
+        reason: { type: 'string' },
+      },
+      required: ['hostId', 'sessionId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dispose_remote_session',
+    title: 'Dispose Remote Session & Worktree',
+    description:
+      'Terminate the remote ACP worker process tree cleanly and optionally remove its ephemeral Git worktree.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', minLength: 1 },
+        sessionId: { type: 'string', minLength: 1 },
+        removeWorktree: { type: 'boolean' },
+      },
+      required: ['hostId', 'sessionId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'export_remote_patch',
+    title: 'Export Remote Worktree Git Patch',
+    description:
+      'Export a size-bounded (<= 2 MiB) `git diff --binary` patch and changed file list from a remote session worktree, or optionally push an ephemeral swarm branch (`refs/heads/swarm/<swarmId>/<workerName>`) when allowed by remote host policy.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', minLength: 1 },
+        sessionId: { type: 'string', minLength: 1 },
+        baseRef: { type: 'string' },
+        maxBytes: { type: 'integer', minimum: 0 },
+        pushEphemeralBranch: {
+          type: 'boolean',
+          description:
+            'When true, invokes sovereign non-force push to refs/heads/swarm/<swarmId>/<workerName> (fails closed unless remote workspace allows allowEphemeralBranchPush) and returns ephemeralBranch metadata alongside a bounded summary.',
+        },
+        remoteName: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 64,
+          description: 'Optional Git remote name (must match remote host allowedPushRemote).',
+        },
+        commitMessage: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 512,
+          description: 'Optional commit message used when committing uncommitted worktree changes prior to push.',
+        },
+      },
+      required: ['hostId', 'sessionId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'fetch_remote_artifact',
+    title: 'Fetch Path-Jailed Remote Artifact Chunk',
+    description:
+      'Read a byte-ranged slice (<= 256 KiB/chunk, or unlimited when permitted by unrestricted host policy) of a file inside a remote session workspace or worktree.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', minLength: 1 },
+        sessionId: { type: 'string', minLength: 1 },
+        relativePath: { type: 'string', minLength: 1 },
+        offset: { type: 'integer', minimum: 0 },
+        length: { type: 'integer', minimum: 0 },
+      },
+      required: ['hostId', 'sessionId', 'relativePath'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'stage_remote_context',
+    title: 'Stage Bounded Context Files on Remote Worktree',
+    description:
+      'Write explicit size-bounded context files (<= 1 MiB total) into `<worktree>/.ag-remote-staged/` when permitted by workspace policy.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', minLength: 1 },
+        sessionId: { type: 'string', minLength: 1 },
+        files: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 64,
+          items: {
+            type: 'object',
+            properties: {
+              relativePath: { type: 'string', minLength: 1 },
+              content: { type: 'string' },
+              encoding: { type: 'string', enum: ['utf8', 'base64'] },
+            },
+            required: ['relativePath', 'content'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['hostId', 'sessionId', 'files'],
+      additionalProperties: false,
+    },
+  },
+];
+
+export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
+  {
+    name: 'open_remote_fleet',
+    title: 'Remote Fleet',
+    description:
+      'Open the Remote Fleet Hub (paired hosts, correlated swarm workstreams, active sessions, human approval queue, and audit log) and return a compact summary.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: { type: 'string', enum: ['fleet', 'swarm', 'sessions', 'approvals', 'audit', 'setup'] },
+        hostId: { type: 'string' },
+        sessionId: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: {
+        resourceUri: UI_RESOURCE_URI,
+      },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'global', title: 'Remote Fleet' },
+          { type: 'aux_pane', title: 'Remote Fleet' },
+        ],
+      },
+    },
+  },
+  {
+    name: 'app_get_fleet_state',
+    title: 'Get Full Remote Fleet State',
+    description:
+      'App-only UI helper returning hosts, sessions, pending approvals, eventSeq cursors, transport summaries, auth status, and proactive healthAlerts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        includeOffline: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_poll_events',
+    title: 'Poll Remote Fleet Event Deltas',
+    description: 'App-only UI helper polling buffered EventEnvelopes after eventSeq cursors.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        afterEventSeq: { type: 'object', additionalProperties: { type: 'integer', minimum: 0 } },
+        limit: { type: 'integer', minimum: 1, maximum: 500 },
+      },
+      required: ['afterEventSeq'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_resolve_approval',
+    title: 'Resolve Pending Remote Approval (Human UI Only)',
+    description: 'App-only human action submitting a signed Allow/Deny decision for a pending remote approval.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', minLength: 1 },
+        sessionId: { type: 'string', minLength: 1 },
+        approvalId: { type: 'string', minLength: 1 },
+        decision: { type: 'string', enum: ['approve', 'deny'] },
+        optionId: { type: 'string' },
+        answerText: { type: 'string' },
+        reason: { type: 'string' },
+      },
+      required: ['hostId', 'sessionId', 'approvalId', 'decision'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_cancel_or_dispose',
+    title: 'Cancel Turn or Dispose Session (Human UI)',
+    description: 'App-only UI helper to cancel an active turn or dispose a remote session.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', minLength: 1 },
+        sessionId: { type: 'string', minLength: 1 },
+        action: { type: 'string', enum: ['cancel', 'dispose'] },
+        removeWorktree: { type: 'boolean' },
+      },
+      required: ['hostId', 'sessionId', 'action'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_pair_host',
+    title: 'Pair Remote Host (Human UI Only)',
+    description:
+      'App-only human action verifying a signed 5-minute pairing token, pinning a remote host (with optional fallback transports and defaultMode), and optionally minting a permanent lease.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pairingToken: { type: 'string', minLength: 16 },
+        transportKind: {
+          type: 'string',
+          enum: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+        },
+        sshAlias: { type: 'string' },
+        remoteShell: { type: 'string', enum: ['posix', 'win-cmd', 'win-pwsh'] },
+        fallbackTransports: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              kind: {
+                type: 'string',
+                enum: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+              },
+              endpoint: { type: 'string', minLength: 1 },
+              sshAlias: { type: 'string' },
+              remoteShell: { type: 'string', enum: ['posix', 'win-cmd', 'win-pwsh'] },
+              certFingerprintSha256: { type: 'string' },
+            },
+            required: ['kind', 'endpoint'],
+            additionalProperties: false,
+          },
+        },
+        defaultMode: { type: 'string', enum: ['bridged', 'sandbox_auto', 'turbo'] },
+        permanent: { type: 'boolean' },
+        unlimited: { type: 'boolean' },
+        confirmTurbo: { type: 'boolean' },
+      },
+      required: ['pairingToken'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_manage_lease',
+    title: 'Manage Capability Leases (Human UI Only)',
+    description:
+      'App-only human action to list, revoke, or explicitly mint capability leases (including permanent non-expiring leases, unlimited caps, and turbo with confirmTurbo).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'create', 'revoke'] },
+        hostId: { type: 'string' },
+        leaseId: { type: 'string' },
+        allowedWorkspaces: { type: 'array', items: { type: 'string' } },
+        maxMode: { type: 'string', enum: ['bridged', 'sandbox_auto', 'turbo'] },
+        ttlSec: { type: 'integer', minimum: 0, maximum: 31536000 },
+        permanent: { type: 'boolean', description: 'Mint a permanent non-expiring lease (expiresAt: null).' },
+        unlimited: {
+          type: 'boolean',
+          description: 'Set unlimited delegation depth, message rate, and artifact byte caps (0).',
+        },
+        confirmTurbo: { type: 'boolean' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_read_audit_tail',
+    title: 'Read Audit Log Tail',
+    description: 'App-only UI helper returning recent hash-chained audit entries.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 500 },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_auth_status',
+    title: 'Get Broker & Overlay Auth Status (Human UI Only)',
+    description:
+      'App-only UI helper returning redacted signed-in Google account metadata, broker URL, overlay identity, and attestation expiry (never raw tokens).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        refreshOverlay: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_auth_action',
+    title: 'Sign In or Sign Out (Human UI Only)',
+    description:
+      'App-only human action to start Desktop PKCE or headless short-code broker sign-in, poll sign-in completion, or sign out.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['start_login', 'poll_login', 'logout'] },
+        brokerUrl: { type: 'string', minLength: 1 },
+        flowKind: { type: 'string', enum: ['desktop_pkce', 'cli_device'] },
+        headless: { type: 'boolean' },
+        sessionId: { type: 'string', minLength: 1 },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_discover_hosts',
+    title: 'Discover Same-Account & Overlay Hosts (Human UI Only)',
+    description:
+      'App-only UI helper returning merged Google OIDC Broker and Tailscale/Headscale Overlay discovered hosts with auto-enrollment eligibility.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        includePaired: { type: 'boolean' },
+        brokerUrl: { type: 'string', minLength: 1 },
+        includeOverlay: { type: 'boolean' },
+        includeBroker: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_pair_discovered',
+    title: 'Pair Discovered Host (Human UI Only)',
+    description:
+      'App-only human action to auto-enroll and pair a discovered host up to bridged or sandbox_auto (1-year default lease TTL or permanent; NEVER turbo).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', minLength: 1 },
+        maxMode: { type: 'string', enum: ['bridged', 'sandbox_auto'] },
+        ttlSec: { type: 'integer', minimum: 0, maximum: 31536000 },
+        permanent: { type: 'boolean' },
+        brokerUrl: { type: 'string', minLength: 1 },
+        displayName: { type: 'string', minLength: 1 },
+        publicKeyPem: { type: 'string', minLength: 32 },
+        transports: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              kind: {
+                type: 'string',
+                enum: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+              },
+              endpoint: { type: 'string', minLength: 1 },
+              certFingerprintSha256: { type: 'string' },
+              tlsMode: { type: 'string', enum: ['mtls', 'system-ca-pop', 'pinned-pop'] },
+              brokerUrl: { type: 'string' },
+              overlayNodeStableId: { type: 'string' },
+              overlayDnsName: { type: 'string' },
+            },
+            required: ['kind', 'endpoint'],
+            additionalProperties: false,
+          },
+        },
+        identityProvider: { type: 'string', enum: ['google-oidc-broker', 'overlay-whois'] },
+        ownerEmail: { type: 'string' },
+        ownerSub: { type: 'string' },
+        ownerHd: { type: 'string' },
+        overlayNodeStableId: { type: 'string' },
+      },
+      required: ['hostId'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_promote_peer_turbo',
+    title: 'Promote Peer to Turbo via SAS Step-Up (Human UI Only)',
+    description:
+      'App-only human action to initiate a 5-minute 6-digit + 3-word SAS challenge or confirm SAS verification with confirmTurbo=true to promote a peer to turbo.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['challenge', 'confirm'] },
+        hostId: { type: 'string', minLength: 1 },
+        peerHostId: { type: 'string', minLength: 1 },
+        challengeId: { type: 'string', minLength: 1 },
+        sasCode: { type: 'string', minLength: 4 },
+        confirmTurbo: { type: 'boolean' },
+        ttlSec: { type: 'integer', minimum: 0, maximum: 31536000 },
+        permanent: { type: 'boolean' },
+        unlimited: { type: 'boolean' },
+        unrestricted: { type: 'boolean' },
+      },
+      required: ['action', 'hostId'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_revoke_peer',
+    title: 'Emergency Revoke Peer Device (Human UI Only)',
+    description:
+      'App-only urgent human kill-switch revoking a device locally, purging active leases, and triggering immediate broker relay disconnect.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', minLength: 1 },
+        peerHostId: { type: 'string', minLength: 1 },
+        reason: { type: 'string', maxLength: 512 },
+        brokerUrl: { type: 'string', minLength: 1 },
+        removeKnownHost: { type: 'boolean' },
+      },
+      required: ['hostId'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_update_host_policy_ui',
+    title: 'Update Host Transport Order & Allowed Identities (Human UI Only)',
+    description:
+      'App-only human action to read or update per-host ordered transport failover preferences and allowed cross-account identity rules.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', minLength: 1 },
+        transportOrder: {
+          oneOf: [
+            {
+              type: 'array',
+              minItems: 1,
+              items: {
+                type: 'string',
+                enum: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+              },
+            },
+            { type: 'string', enum: ['default'] },
+          ],
+        },
+        allowedIdentities: {
+          type: 'array',
+          items: { type: 'string', minLength: 1 },
+        },
+        addAllowedIdentity: { type: 'string', minLength: 1 },
+        removeAllowedIdentity: { type: 'string', minLength: 1 },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_get_swarm_workstreams',
+    title: 'Get Correlated Swarm Workstreams',
+    description:
+      'App-only read-only UI helper returning correlated local swarm plan/members and active cross-host remote sessions grouped by outcome thread.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        swarmId: { type: 'string', minLength: 1 },
+        includeDisposed: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_get_session_stream',
+    title: 'Get Live Remote Session Stream Entries',
+    description:
+      'App-only read-only UI helper returning ring-buffered turn deltas, tool calls, diffs, and approval events for an active remote session.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', minLength: 1 },
+        sessionId: { type: 'string', minLength: 1 },
+        afterEventSeq: { type: 'integer', minimum: 0 },
+        limit: { type: 'integer', minimum: 1, maximum: 500 },
+      },
+      required: ['sessionId'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_get_setup_status',
+    title: 'Get Local Auto-Configuration Readiness Status (Human UI Only)',
+    description:
+      'App-only human action running read-only preflight probes across Core Runtime, Broker E2EE Relay, LAN mTLS, OpenSSH, and Overlay (Headscale/Tailscale).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        modes: {
+          type: 'array',
+          items: { type: 'string', enum: ['core', 'relay', 'lan_mtls', 'ssh', 'overlay', 'all'] },
+        },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_plan_setup',
+    title: 'Preview Dry-Run Auto-Configuration Plan (Human UI Only)',
+    description:
+      'App-only human action generating a deterministic dry-run SetupPlan with ordered user/admin steps, copyable adminScript, and short-lived confirmation planHash.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        modes: {
+          type: 'array',
+          minItems: 1,
+          items: { type: 'string', enum: ['core', 'relay', 'lan_mtls', 'ssh', 'overlay', 'all'] },
+        },
+        options: {
+          type: 'object',
+          properties: {
+            brokerUrl: { type: 'string' },
+            headscaleUrl: { type: 'string' },
+            httpsPort: { type: 'integer', minimum: 1, maximum: 65535 },
+            sshPort: { type: 'integer', minimum: 1, maximum: 65535 },
+            tlsMode: { type: 'string', enum: ['mtls', 'system-ca-pop', 'pinned-pop'] },
+            sanDnsNames: { type: 'array', items: { type: 'string' } },
+            sanIpAddresses: { type: 'array', items: { type: 'string' } },
+            installDeps: { type: 'boolean' },
+            unrestrictedTurbo: { type: 'boolean' },
+            confirmTurbo: { type: 'boolean' },
+          },
+          additionalProperties: false,
+        },
+      },
+      required: ['modes'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_apply_setup',
+    title: 'Apply Confirmed Auto-Configuration Plan (Human UI Only)',
+    description:
+      'App-only human action executing a previously previewed SetupPlan verified by planHash, running allowlisted user-space steps directly and admin steps via native OS elevation consent or copyable script.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        planHash: { type: 'string', minLength: 16 },
+        confirmPlanHash: { type: 'string', minLength: 16 },
+        includeAdminElevation: { type: 'boolean' },
+        confirmTurbo: { type: 'boolean' },
+        options: {
+          type: 'object',
+          properties: {
+            brokerUrl: { type: 'string' },
+            headscaleUrl: { type: 'string' },
+            httpsPort: { type: 'integer', minimum: 1, maximum: 65535 },
+            sshPort: { type: 'integer', minimum: 1, maximum: 65535 },
+            tlsMode: { type: 'string', enum: ['mtls', 'system-ca-pop', 'pinned-pop'] },
+            sanDnsNames: { type: 'array', items: { type: 'string' } },
+            sanIpAddresses: { type: 'array', items: { type: 'string' } },
+            installDeps: { type: 'boolean' },
+            unrestrictedTurbo: { type: 'boolean' },
+            confirmTurbo: { type: 'boolean' },
+          },
+          additionalProperties: false,
+        },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_get_setup_job',
+    title: 'Get Auto-Configuration Job Progress & Logs (Human UI Only)',
+    description: 'App-only UI helper retrieving step statuses and secret-scrubbed logs for a setup job.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', minLength: 1 },
+      },
+      required: ['jobId'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_get_update_status',
+    title: 'Get Plugin Update Status (Human UI Only)',
+    description:
+      'App-only UI helper returning current/latest GitHub Release version, auth source, auto-apply config, rollback availability, and reload status.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_check_updates',
+    title: 'Check GitHub Releases for Updates (Human UI Only)',
+    description: 'App-only human action checking GitHub Releases (respecting 12h cache unless force=true).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        force: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_apply_update',
+    title: 'Download, Verify & Apply Plugin Update (Human UI Only)',
+    description:
+      'App-only human action downloading a verified GitHub Release, checking SHA256SUMS, snapshotting rollback outside plugins/, and atomically updating components.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        version: { type: 'string' },
+        updatePlugin: { type: 'boolean' },
+        updateHostDaemon: { type: 'boolean' },
+        updateCli: { type: 'boolean' },
+        triggerFleetUpgrade: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_rollback_update',
+    title: 'Rollback Plugin to Previous Snapshot (Human UI Only)',
+    description: 'App-only human action restoring the previous plugin & bin rollback snapshot cleanly.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        version: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_update_config',
+    title: 'Update Plugin Auto-Update Settings (Human UI Only)',
+    description:
+      'App-only human action configuring GitHub repository, channel (stable/prerelease), autoCheck, autoApply, component flags, or optional owner-only PAT.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string' },
+        channel: { type: 'string', enum: ['stable', 'prerelease'] },
+        autoCheck: { type: 'boolean' },
+        autoApply: { type: 'boolean' },
+        checkIntervalHours: { type: 'integer', minimum: 1, maximum: 168 },
+        updatePlugin: { type: 'boolean' },
+        updateHostDaemon: { type: 'boolean' },
+        updateCli: { type: 'boolean' },
+        githubToken: { type: ['string', 'null'] },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+];
+
+const AGENT_TOOL_NAMES = new Set(AGENT_TOOL_DEFINITIONS.map((t) => t.name));
+const UI_TOOL_NAMES = new Set(UI_TOOL_DEFINITIONS.map((t) => t.name));
+
+export function isAgentTool(name: string): boolean {
+  return AGENT_TOOL_NAMES.has(name);
+}
+
+export function isUiOnlyTool(name: string): boolean {
+  return UI_TOOL_NAMES.has(name);
+}
+
+export function isAppOnlyTool(name: string): boolean {
+  return UI_TOOL_NAMES.has(name) && name !== 'open_remote_fleet';
+}
+
+export function getVisibleTools(supportsUiExtension: boolean): readonly McpToolDefinition[] {
+  return supportsUiExtension
+    ? [...AGENT_TOOL_DEFINITIONS, ...UI_TOOL_DEFINITIONS]
+    : [...AGENT_TOOL_DEFINITIONS];
+}
+
+export function getVisibleResources(supportsUiExtension: boolean) {
+  if (!supportsUiExtension) return [];
+  return [
+    {
+      uri: UI_RESOURCE_URI,
+      name: 'Remote Fleet Hub',
+      description: 'Interactive fleet status, remote sessions, human approval queue, and audit viewer',
+      mimeType: UI_RESOURCE_MIME,
+      _meta: {
+        ui: {
+          prefersBorder: false,
+          csp: {
+            connectDomains: [],
+            resourceDomains: [],
+            frameDomains: [],
+          },
+        },
+      },
+    },
+  ];
+}

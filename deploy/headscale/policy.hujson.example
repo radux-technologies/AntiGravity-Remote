@@ -1,0 +1,49 @@
+// Least-Privilege Headscale ACL Policy for AntiGravity-Remote (Track B)
+// Copy to /etc/headscale/policy.hujson and replace operator email addresses.
+//
+// Security Model (Approved Default Q3.4):
+// - Operator workstations stay USER-OWNED (untagged) so `/localapi/v0/whois`
+//   returns their verified Google OIDC email for brokerless auto-enrollment (<= sandbox_auto).
+// - Headless servers are tagged `tag:ag-host`, which disables 180-day WireGuard key expiry
+//   and enables clean peer discovery. Because tagged nodes report synthetic LoginName
+//   "tagged-devices" in `/whois`, AntiGravity-Remote FAILS CLOSED on tagged nodes for
+//   email auto-enrollment; server-to-server delegation authenticates via Broker attestations
+//   or explicit pinned `trustedPeers[]` entries.
+{
+  "groups": {
+    "group:ag-operators": [
+      "you@example.com",
+      "your.personal@gmail.com"
+    ]
+  },
+  "tagOwners": {
+    "tag:ag-host": [
+      "group:ag-operators"
+    ]
+  },
+  "acls": [
+    // Operator workstations (untagged user-owned) can reach tagged headless hosts
+    // and peer workstations on 8443 (overlay-https) and 22 (ssh-stdio rescue).
+    {
+      "action": "accept",
+      "src": [
+        "group:ag-operators"
+      ],
+      "dst": [
+        "tag:ag-host:8443,22",
+        "group:ag-operators:8443,22"
+      ]
+    },
+    // Optional: allow tagged headless hosts to delegate peer-to-peer over overlay-https (8443).
+    // Authenticated via Broker OIDC attestations or pinned `trustedPeers[]` (NEVER email whois).
+    {
+      "action": "accept",
+      "src": [
+        "tag:ag-host"
+      ],
+      "dst": [
+        "tag:ag-host:8443"
+      ]
+    }
+  ]
+}

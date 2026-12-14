@@ -1,0 +1,13 @@
+config:
+  antigravity-remote-infra:gcpProjectId: your-gcp-project-id
+  antigravity-remote-infra:gcpRegion: us-east1
+  antigravity-remote-infra:gcpZone: us-east1-b
+  antigravity-remote-infra:headscaleMagicDnsBaseDomain: tailnet.example.internal
+  antigravity-remote-infra:cloudflareAccountId: 00000000000000000000000000000000
+  antigravity-remote-infra:workerName: ag-remote-broker
+  antigravity-remote-infra:allowedEmails:
+    - operator@example.com
+  # Set secrets interactively via Pulumi CLI (never commit secrets):
+  #   pulumi config set --secret antigravity-remote-infra:cloudflareApiToken <CF_API_TOKEN>
+  #   pulumi config set antigravity-remote-infra:googleClientId <GOOGLE_CLIENT_ID>.apps.googleusercontent.com
+  #   pulumi config set --secret antigravity-remote-infra:googleClientSecret <GOOGLE_CLIENT_SECRET>

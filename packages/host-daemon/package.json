@@ -1,0 +1,18 @@
+{
+  "name": "@ag-remote/host-daemon",
+  "version": "3.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@ag-remote/protocol": "3.0.0",
+    "@ag-remote/drivers": "3.0.0"
+  }
+}

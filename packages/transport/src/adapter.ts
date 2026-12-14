@@ -1,0 +1,169 @@
+import type {
+  CapabilityLease,
+  EventEnvelope,
+  HostCard,
+  HttpsTlsMode,
+  IdentityAttestation,
+  TransportKind,
+} from '@ag-remote/protocol';
+
+export interface TransportRequest {
+  readonly method: string;
+  readonly params: Record<string, unknown>;
+  readonly requestId: string;
+  readonly lease?: CapabilityLease | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
+export class RemoteRpcError extends Error {
+  readonly isRemoteRpcError = true as const;
+  readonly code?: number | undefined;
+
+  constructor(message: string, code?: number) {
+    super(message);
+    this.name = 'RemoteRpcError';
+    this.code = code;
+  }
+}
+
+export function isRemoteRpcError(err: unknown): err is RemoteRpcError {
+  return (
+    err instanceof RemoteRpcError ||
+    (typeof err === 'object' &&
+      err !== null &&
+      (err as { isRemoteRpcError?: unknown }).isRemoteRpcError === true)
+  );
+}
+
+export interface FastSkipTransportError extends Error {
+  readonly fastSkip: true;
+}
+
+export function isFastSkipTransportError(err: unknown): err is FastSkipTransportError {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { fastSkip?: unknown }).fastSkip === true
+  );
+}
+
+export interface QuotaExhaustedTransportErrorOptions {
+  readonly statusCode?: number | undefined;
+  readonly resetAt?: string | undefined;
+  readonly retryAfterSec?: number | undefined;
+}
+
+export class QuotaExhaustedTransportError extends Error implements FastSkipTransportError {
+  readonly fastSkip = true as const;
+  readonly code = 'RELAY_QUOTA_EXHAUSTED' as const;
+  readonly statusCode?: number | undefined;
+  readonly resetAt?: string | undefined;
+  readonly retryAfterSec?: number | undefined;
+
+  constructor(message: string, opts: QuotaExhaustedTransportErrorOptions = {}) {
+    super(message);
+    this.name = 'QuotaExhaustedTransportError';
+    this.statusCode = opts.statusCode;
+    this.resetAt = opts.resetAt;
+    this.retryAfterSec = opts.retryAfterSec;
+  }
+}
+
+/** Alias consumed by Plan 2's Cloudflare Workers Broker & Relay client. */
+export const BrokerQuotaExhaustedError = QuotaExhaustedTransportError;
+export type BrokerQuotaExhaustedError = QuotaExhaustedTransportError;
+
+export function isQuotaExhaustedTransportError(
+  err: unknown,
+): err is QuotaExhaustedTransportError {
+  return (
+    err instanceof QuotaExhaustedTransportError ||
+    (typeof err === 'object' &&
+      err !== null &&
+      (err as { code?: unknown }).code === 'RELAY_QUOTA_EXHAUSTED')
+  );
+}
+
+export interface LocalTransportIdentity {
+  readonly hostId: string;
+  readonly publicKeyPem: string;
+  readonly privateKeyPem: string;
+}
+
+export interface HostConnectionConfig {
+  readonly hostId: string;
+  readonly displayName?: string | undefined;
+  readonly publicKeyPem: string;
+  readonly kind: TransportKind;
+  readonly endpoint: string;
+  readonly localIdentity?: LocalTransportIdentity | undefined;
+  readonly tlsMode?: HttpsTlsMode | undefined;
+  readonly brokerUrl?: string | undefined;
+  readonly overlayNodeStableId?: string | undefined;
+  readonly overlayDnsName?: string | undefined;
+  readonly overlayOnly?: boolean | undefined;
+  readonly identityAttestation?: IdentityAttestation | undefined;
+  readonly sshAlias?: string | undefined;
+  readonly remoteShell?: 'posix' | 'win-cmd' | 'win-pwsh' | undefined;
+  readonly remoteNodePath?: string | undefined;
+  readonly remoteHostScript?: string | undefined;
+  readonly certFingerprintSha256?: string | undefined;
+  readonly clientCertPath?: string | undefined;
+  readonly clientKeyPath?: string | undefined;
+  readonly caCertPath?: string | undefined;
+  readonly defaultCertsDir?: string | undefined;
+  readonly sshBinary?: string | undefined;
+  readonly customCommand?: readonly string[] | undefined;
+  readonly connectTimeoutMs?: number | undefined;
+  readonly transportOrder?: readonly TransportKind[] | undefined;
+  readonly candidateTransports?: readonly HostConnectionConfig[] | undefined;
+  readonly fallbackTransports?: readonly HostConnectionConfig[] | undefined;
+  readonly failoverThreshold?: number | undefined;
+  readonly failbackProbeIntervalMs?: number | undefined;
+  readonly fastSkipProbeMs?: number | undefined;
+  readonly onTransportDrop?: ((reason: string) => void) | undefined;
+}
+
+export interface TransportAdapter {
+  readonly kind: TransportKind;
+  readonly hostId: string;
+  readonly availabilityProbeTimeoutMs?: number | undefined;
+  isAvailable?(): Promise<boolean> | boolean;
+  connect(): Promise<HostCard>;
+  disconnect(): Promise<void>;
+  isConnected(): boolean;
+  getLastEventSeq(): number;
+  getActiveTransportKind?(): TransportKind;
+  getActiveTransportKinds?(): readonly TransportKind[];
+  getTransportOrder?(): readonly TransportKind[];
+  isRelayQuotaExhausted?(): boolean;
+  invoke<TResult = unknown>(req: TransportRequest): Promise<TResult>;
+  subscribeEvents(
+    afterEventSeq: number,
+    onEvent: (ev: EventEnvelope) => void,
+    onGap?: (oldestAvailableSeq: number) => void,
+  ): Promise<() => void>;
+}
+
+export interface BackoffOptions {
+  readonly initialMs?: number | undefined;
+  readonly maxMs?: number | undefined;
+  readonly factor?: number | undefined;
+  readonly jitterRatio?: number | undefined;
+}
+
+export function computeBackoffDelay(attempt: number, opts: BackoffOptions = {}): number {
+  const initialMs = opts.initialMs ?? 500;
+  const maxMs = opts.maxMs ?? 30_000;
+  const factor = opts.factor ?? 2;
+  const jitterRatio = opts.jitterRatio ?? 0.2;
+  const base = Math.min(maxMs, initialMs * Math.pow(factor, Math.max(0, attempt)));
+  const jitter = base * jitterRatio * (Math.random() * 2 - 1);
+  return Math.max(100, Math.round(base + jitter));
+}
+
+export interface TransportEventSub {
+  afterEventSeq: number;
+  readonly onEvent: (ev: EventEnvelope) => void;
+  readonly onGap?: ((oldestAvailableSeq: number) => void) | undefined;
+}

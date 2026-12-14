@@ -1,0 +1,238 @@
+import { existsSync } from 'node:fs';
+import { isIP } from 'node:net';
+import { join } from 'node:path';
+import type { EventEnvelope, HostCard, HttpsTlsMode } from '@ag-remote/protocol';
+import {
+  isRemoteRpcError,
+  type FastSkipTransportError,
+  type HostConnectionConfig,
+  type TransportAdapter,
+  type TransportRequest,
+} from './adapter.js';
+import { HttpsMtlsTransportAdapter } from './https-mtls-adapter.js';
+import {
+  isTailnetIp,
+  normalizeOverlayIp,
+  probeOverlayAvailability,
+  type OverlayProbeOptions,
+} from './overlay-discovery.js';
+
+export class OverlayUnavailableError extends Error implements FastSkipTransportError {
+  readonly fastSkip = true as const;
+  readonly reason: string;
+  readonly probeMs: number;
+
+  constructor(hostId: string, reason: string, probeMs: number) {
+    super(`Overlay unavailable for ${hostId} (${reason}, probed in ${probeMs.toFixed(1)}ms)`);
+    this.name = 'OverlayUnavailableError';
+    this.reason = reason;
+    this.probeMs = probeMs;
+  }
+}
+
+export function isOverlayUnavailableError(err: unknown): err is OverlayUnavailableError {
+  return (
+    err instanceof OverlayUnavailableError ||
+    (typeof err === 'object' &&
+      err !== null &&
+      (err as { name?: unknown; fastSkip?: unknown }).name === 'OverlayUnavailableError' &&
+      (err as { fastSkip?: unknown }).fastSkip === true)
+  );
+}
+
+function hasDefaultFleetCa(defaultCertsDir: string | undefined): boolean {
+  if (!defaultCertsDir) return false;
+  return (
+    existsSync(join(defaultCertsDir, 'ca.crt')) || existsSync(join(defaultCertsDir, 'ca.pem'))
+  );
+}
+
+function resolveDefaultOverlayTlsMode(config: HostConnectionConfig): HttpsTlsMode {
+  if (config.tlsMode) {
+    return config.tlsMode;
+  }
+  const hasFleetCa = Boolean(config.caCertPath) || hasDefaultFleetCa(config.defaultCertsDir);
+  if (hasFleetCa) {
+    return 'mtls';
+  }
+  if (config.certFingerprintSha256) {
+    return 'pinned-pop';
+  }
+  return 'mtls';
+}
+
+/**
+ * Track B WireGuard Mesh Overlay HTTPS transport (`overlay-https`).
+ * - Performs a `<5ms` LocalAPI availability pre-probe before opening any socket so
+ *   Global-first Overlay failover skips instantly to `relay-wss-e2ee` when `tailscaled` is absent.
+ * - Defaults to `tlsMode: 'mtls'` when Fleet `certs/ca.crt` exists, falling back to
+ *   `tlsMode: 'pinned-pop'` (self-signed cert pinned via `certFingerprintSha256` + Ed25519 PoP)
+ *   on new Headscale hosts, plus explicit `tlsMode: 'system-ca-pop'` for Tailscale SaaS `tailscale cert`.
+ */
+export class OverlayHttpsTransportAdapter implements TransportAdapter {
+  readonly kind = 'overlay-https' as const;
+  readonly hostId: string;
+
+  readonly #config: HostConnectionConfig;
+  readonly #probeOpts: OverlayProbeOptions;
+  readonly #inner: HttpsMtlsTransportAdapter;
+  readonly #targetHost: string;
+  readonly #normalizedOverlayDns: string | undefined;
+
+  constructor(config: HostConnectionConfig, probeOpts: OverlayProbeOptions = {}) {
+    this.#config = config;
+    this.#probeOpts = probeOpts;
+    this.hostId = config.hostId;
+
+    const parsed = new URL(config.endpoint);
+    if (parsed.protocol !== 'https:') {
+      throw new Error(
+        `OverlayHttpsTransportAdapter requires https: endpoint (got "${parsed.protocol}").`,
+      );
+    }
+    this.#targetHost = normalizeOverlayIp(parsed.hostname);
+    this.#normalizedOverlayDns = config.overlayDnsName
+      ? config.overlayDnsName.trim().replace(/\.+$/, '').toLowerCase()
+      : undefined;
+
+    const effectiveTlsMode = resolveDefaultOverlayTlsMode(config);
+    this.#inner = new HttpsMtlsTransportAdapter({
+      ...config,
+      tlsMode: effectiveTlsMode,
+    });
+  }
+
+  get tlsMode(): HttpsTlsMode {
+    return this.#inner.tlsMode;
+  }
+
+  getActiveTransportKind(): 'overlay-https' {
+    return this.kind;
+  }
+
+  isConnected(): boolean {
+    return this.#inner.isConnected();
+  }
+
+  getLastEventSeq(): number {
+    return this.#inner.getLastEventSeq();
+  }
+
+  getCachedCard(): HostCard | null {
+    return this.#inner.getCachedCard();
+  }
+
+  /**
+   * Windows/macOS CLI-fallback LocalAPI probes (`tailscale.exe status --json`) still fast-fail
+   * in `<2ms` with zero spawn when `tailscaled` is absent, but need >50ms when the daemon is
+   * present and the CLI fallback executes (~100-300ms, bounded internally by 2000ms).
+   */
+  get availabilityProbeTimeoutMs(): number | undefined {
+    if (
+      this.#probeOpts.socketPath === undefined &&
+      (process.platform === 'win32' ||
+        process.platform === 'darwin' ||
+        this.#probeOpts.cliBinaryPath !== undefined)
+    ) {
+      return 2_500;
+    }
+    return undefined;
+  }
+
+  /**
+   * Plan 1 `MultiTransportAdapter` pre-probe hook: returns `false` in `<5ms` when `tailscaled`
+   * is absent/stopped/offline or the target peer is definitively listed offline in LocalAPI status.
+   */
+  async isAvailable(): Promise<boolean> {
+    const check = await this.#checkOverlayReadiness(false);
+    return check.ok;
+  }
+
+  async #checkOverlayReadiness(
+    forceFreshProbe: boolean,
+  ): Promise<
+    | { readonly ok: true; readonly probeMs: number }
+    | { readonly ok: false; readonly reason: string; readonly probeMs: number }
+  > {
+    const probe = await probeOverlayAvailability({
+      ...this.#probeOpts,
+      timeoutMs: this.#probeOpts.timeoutMs ?? this.#config.fastSkipProbeMs ?? 50,
+      ...(forceFreshProbe ? { bypassCache: true } : {}),
+    });
+
+    if (!probe.available) {
+      return {
+        ok: false,
+        reason: probe.reason ?? 'unavailable',
+        probeMs: probe.probeDurationMs,
+      };
+    }
+
+    const matchedPeer = probe.peers.find(
+      (p) =>
+        (this.#config.overlayNodeStableId !== undefined &&
+          p.overlayNodeStableId === this.#config.overlayNodeStableId) ||
+        (p.dnsName.length > 0 && p.dnsName === this.#targetHost) ||
+        (this.#normalizedOverlayDns !== undefined &&
+          p.dnsName.length > 0 &&
+          p.dnsName === this.#normalizedOverlayDns) ||
+        p.tailscaleIps.some((ip) => normalizeOverlayIp(ip) === this.#targetHost),
+    );
+
+    if (matchedPeer && !matchedPeer.online) {
+      return {
+        ok: false,
+        reason: `peer_offline:${matchedPeer.hostName || matchedPeer.overlayNodeStableId}`,
+        probeMs: probe.probeDurationMs,
+      };
+    }
+
+    // Safety guard: reject non-Tailnet raw IP endpoints misconfigured as overlay-https
+    if (!matchedPeer && isIP(this.#targetHost) !== 0 && !isTailnetIp(this.#targetHost)) {
+      return {
+        ok: false,
+        reason: `non_tailnet_ip:${this.#targetHost}`,
+        probeMs: probe.probeDurationMs,
+      };
+    }
+
+    return { ok: true, probeMs: probe.probeDurationMs };
+  }
+
+  async connect(): Promise<HostCard> {
+    const check = await this.#checkOverlayReadiness(false);
+    if (!check.ok) {
+      throw new OverlayUnavailableError(this.hostId, check.reason, check.probeMs);
+    }
+    return this.#inner.connect();
+  }
+
+  disconnect(): Promise<void> {
+    return this.#inner.disconnect();
+  }
+
+  async invoke<TResult = unknown>(req: TransportRequest): Promise<TResult> {
+    try {
+      return await this.#inner.invoke<TResult>(req);
+    } catch (err) {
+      if (isRemoteRpcError(err)) {
+        throw err;
+      }
+      // If a mid-session network/socket error occurs because tailscaled dropped offline,
+      // surface a fastSkip OverlayUnavailableError so MultiTransportAdapter switches immediately.
+      const check = await this.#checkOverlayReadiness(true);
+      if (!check.ok) {
+        throw new OverlayUnavailableError(this.hostId, check.reason, check.probeMs);
+      }
+      throw err;
+    }
+  }
+
+  subscribeEvents(
+    afterEventSeq: number,
+    onEvent: (ev: EventEnvelope) => void,
+    onGap?: (oldestAvailableSeq: number) => void,
+  ): Promise<() => void> {
+    return this.#inner.subscribeEvents(afterEventSeq, onEvent, onGap);
+  }
+}

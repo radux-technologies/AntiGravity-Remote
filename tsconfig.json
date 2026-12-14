@@ -1,0 +1,15 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/protocol" },
+    { "path": "packages/drivers" },
+    { "path": "packages/transport" },
+    { "path": "packages/host-daemon" },
+    { "path": "packages/local-hub" },
+    { "path": "packages/mcp-server" },
+    { "path": "packages/cli" },
+    { "path": "packages/ui-shared" },
+    { "path": "packages/ui-mcp-app" },
+    { "path": "packages/sidecar-board" }
+  ]
+}

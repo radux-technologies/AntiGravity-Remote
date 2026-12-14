@@ -1,0 +1,91 @@
+# Commercial-Safe Headscale v0.25+ Configuration for AntiGravity-Remote (Track B)
+#
+# Copy to /etc/headscale/config.yaml on your existing server, cloud VM, or
+# Oracle Cloud Always Free ARM VM behind Caddy auto-TLS.
+# Replace all YOUR_* and example domain placeholders before starting Headscale.
+
+server_url: https://hs.example.com
+listen_addr: 127.0.0.1:8080 # Terminate HTTPS on :443 via Caddy / Nginx reverse proxy
+metrics_listen_addr: 127.0.0.1:9090
+grpc_listen_addr: 127.0.0.1:50443
+grpc_allow_insecure: false
+
+noise:
+  private_key_path: /var/lib/headscale/noise_private.key
+
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+    write_ahead_log: true
+
+dns:
+  magic_dns: true
+  base_domain: tailnet.example.internal
+  override_local_dns: false
+
+unix_socket: /var/run/headscale/headscale.sock
+unix_socket_permission: "0770"
+
+# Google OIDC — uses ONLY non-sensitive `openid`, `profile`, `email` scopes
+# (requires ZERO Google App Verification).
+# Configure Authorized Redirect URI in Google Cloud Console:
+#   https://hs.example.com/oidc/callback
+oidc:
+  only_start_if_oidc_is_available: true
+  issuer: "https://accounts.google.com"
+  client_id: "YOUR_GOOGLE_WEB_CLIENT_ID.apps.googleusercontent.com"
+  client_secret: "YOUR_GOOGLE_WEB_CLIENT_SECRET"
+  scope:
+    - openid
+    - profile
+    - email
+  expiry: 180d
+  use_expiry_from_token: false
+  strip_email_domain: false
+  map_legacy_users: false
+  pkce:
+    enabled: true
+    method: S256
+  # WARNING (Headscale v0.25+): If BOTH allowed_domains and allowed_users are non-empty,
+  # Headscale evaluates them with AND semantics (locking out personal @gmail.com users!).
+  # Leave allowed_domains empty (`[]`) when authorizing personal Gmail accounts, or use only one.
+  allowed_domains: []
+  # allowed_domains:
+  #   - example.com
+  allowed_users:
+    - your.personal@gmail.com
+
+# Hybrid DERP (Approved Default Q3.3):
+# - Embedded sovereign DERP server (region_id: 999, UDP 3478 STUN + HTTPS 443)
+# - Tailscale public DERP map for global low-latency POP coverage
+# Note: DERP relays end-to-end WireGuard ChaCha20-Poly1305 ciphertext ONLY.
+derp:
+  server:
+    enabled: true
+    region_id: 999
+    region_code: "ag-embedded-derp"
+    region_name: "AntiGravity-Remote Embedded DERP"
+    stun_listen_addr: "0.0.0.0:3478" # Open UDP 3478 on host/VPS firewall
+    private_key_path: /var/lib/headscale/derp_server_private.key
+    automatically_add_embedded_derp_region: true
+    ipv4: "YOUR_HEADSCALE_PUBLIC_IPV4"
+    ipv6: ""
+  urls:
+    - https://controlplane.tailscale.com/derpmap/default
+  paths: []
+  auto_update_enabled: true
+  update_frequency: 24h
+
+log:
+  format: text
+  level: info
+
+policy:
+  mode: file
+  path: /etc/headscale/policy.hujson
