@@ -110,15 +110,16 @@ jobs:
       - name: Publish immutable GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.verify-and-package.outputs.tag }}
           RELEASE_PRERELEASE: ${{ needs.verify-and-package.outputs.prerelease }}
         shell: bash
         run: |
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             echo "Release $RELEASE_TAG already exists; refusing to overwrite existing assets." >&2
             exit 1
           fi
-          ARGS=(release create "$RELEASE_TAG" release-dist/* --title "AntiGravity Remote ${RELEASE_TAG}" --generate-notes)
+          ARGS=(release create "$RELEASE_TAG" release-dist/* --repo "$GH_REPO" --title "AntiGravity Remote ${RELEASE_TAG}" --generate-notes)
           if [ "$RELEASE_PRERELEASE" = "true" ]; then
             ARGS+=(--prerelease)
           fi
