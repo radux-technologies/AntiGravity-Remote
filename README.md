@@ -1,179 +1,285 @@
+<img src="./plugins/antigravity-remote/assets/logo.svg" alt="Remote Fleet" width="56" />
+
 # Remote Fleet (`antigravity-remote`)
 
-Native cross-host agent-to-agent (A2A) orchestration (`v3.0.0`) for **Antigravity 2.0 Desktop App** and **Antigravity CLI (`agy`)** across Windows, Linux, and macOS, built for **Node.js 26 Active LTS (`>=26.0.0`)**.
+**Native cross-host agent-to-agent orchestration (`v3.1.0`) for Antigravity 2.0 Desktop App and `agy` CLI across Windows, Linux, and macOS.**  
+Built on **Node.js 26 Active LTS (`>=26.0.0`)** with zero-port end-to-end encrypted cloud relay, commercial-safe mesh overlay support, sovereign human-in-the-loop approvals, and a dual-surface Onyx UI.
 
-## Prerequisites
+[Quick Install](#quick-install-v310) · [Architecture Overview](#architecture-overview) · [Graphical Highlights](#graphical-highlights) · [Technical Overview](./docs/TECHNICAL_OVERVIEW.md)
 
-- **Node.js 26 Active LTS (`>=26.0.0`)** on every local workstation and remote host (`engines.node: ">=26.0.0"`, `esbuild` target `node26`, TypeScript `ES2024`).
-- **Antigravity CLI (`agy`)** authenticated on each remote host (cached login auth reused by the `agy-acp` driver).
-- **Git** for isolated per-session worktrees and patch export.
-- **Optional global transports:**
-  - **Track A (Zero-Port Global E2EE Relay & Google OIDC Broker):** Free-tier Cloudflare Workers deployment ([deploy/cf-relay-broker/README.md](./deploy/cf-relay-broker/README.md)).
-  - **Track B (Mesh Overlay):** Self-hosted commercial-safe Headscale or Tailscale WireGuard mesh ([deploy/headscale/README.md](./deploy/headscale/README.md)).
+![Remote Fleet v3.1.0 Cockpit Walkthrough](./docs/media/fleet-cockpit-tour.gif)
 
-## Architecture Overview
+## Highlights
 
-- **Headless Local Hub Daemon (`plugins/antigravity-remote/mcp/remote_hub/local-hub.mjs`):** Singleton local daemon over an authenticated Windows named pipe (`\\.\pipe\antigravity-remote-hub-<hash>`) or `0600` POSIX Unix socket rooted in `$HOME/.gemini/config/antigravity-remote` with mandatory `ipc/hello` `bootToken` handshake. Multiplexes Antigravity 2.0 App, the **Remote Fleet** MCP App UI, the Live SSE Aux Pane Sidecar, `agy` CLI, and the `antigravity-remote` human terminal CLI—surviving UI restarts. Supports optional `<configDir>/hub-config.json` (`defaultCallerMode`, `defaultMode`, `tlsCertPath`, `tlsKeyPath`, `tlsCaPath`).
-- **Global-First 4-Transport `MultiTransportAdapter` (`@ag-remote/transport`):**
-  Automatic ordered failover across up to 4 transports (**default order:** `overlay-https -> relay-wss-e2ee -> https-mtls -> ssh-stdio`, customizable per host via `hosts transport-order`), preserving exact lossless `eventSeq` cursors across failovers:
-  1. **`overlay-https` (Track B — Mesh Overlay):** Direct WireGuard LAN/WAN over self-hosted commercial-safe Headscale (or Tailscale) supporting `mtls`, `pinned-pop`, and `system-ca-pop` TLS modes with local `/localapi/v0/whois` or Ed25519 Proof-of-Possession verification and `<5 ms` fast-skip when no overlay daemon is present. See [deploy/headscale/README.md](./deploy/headscale/README.md).
-  2. **`relay-wss-e2ee` (Track A — Zero-Port E2EE Relay & Confidential Google OIDC Broker):** Outbound-only Cloudflare Workers Free SQLite-backed Durable Objects WebSocket relay (`$0`, zero inbound firewall ports, zero SQLite writes on the frame hot path) with forward-secret X25519 + AES-256-GCM end-to-end encryption and automatic single-step failover on `relay_quota_exhausted`. See [deploy/cf-relay-broker/README.md](./deploy/cf-relay-broker/README.md).
-  3. **`https-mtls` (Direct LAN/Domain mTLS):** Direct TLS 1.3 mutual-auth HTTPS (`POST /rpc` + `GET /events` `text/event-stream` SSE with `Last-Event-ID` replay, CA verification, and SHA-256 certificate fingerprint pinning).
-  4. **`ssh-stdio` (Persistent SSH Fallback):** Zero-setup standalone or automatic fallback attaching to the remote persistent Host Daemon via `--attach-stdio` (SSH drops never kill running remote sessions; reconnect replays missed `eventSeq`; benign remote profile stderr lines are ignored while stdout carries clean NDJSON).
-- **Remote Host Daemon (`dist/antigravity-remote-host.mjs`) & Multi-Driver `DriverRegistry` (`@ag-remote/drivers`):**
-  - Hosts run a pluggable `DriverRegistry` supporting concurrent sessions across multiple drivers on a single `HostDaemon` (with `${driverKind}:${driverSessionId}` collision-isolated routing, sovereign per-host and per-workspace `allowedDrivers[]` / `defaultDriver` policy clamping defaulting to `["agy-acp"]`, live `HostCard.drivers[]` health & sanitized `profiles[]`, and read-only `host/drivers` RPC):
-    1. **`agy-acp` (default):** Wraps `agy acp --process-per-session` (`--sandbox` by default, or `--dangerously-skip-permissions` exclusively when Full Unrestricted Turbo is enabled) across Windows, Linux, and macOS, reusing cached `agy` auth and preserving native `fork`, `steer`/FIFO queue, `cancel`, diffs, and primary/subagent permission callbacks.
-    2. **`a2a-v1.0` (Outbound Google/LF A2A `v1.0` Driver):** Pure-Node-26 outbound `fetch()` driver targeting host-local `daemon-config.json` `drivers.a2a.targets[]` profiles. Performs `/.well-known/agent-card.json` discovery with strict SSRF guards (`https:` default, loopback-only `http:` opt-in, rejects `169.254.*`/`0.0.0.0`/redirects/cross-origin `supportedInterfaces[].url`, `256 KiB` card cap), bounded `512 KiB` SSE streaming (`message/stream` with `message/send` + `tasks/get` fallback), `input-required` elicitation bridging, `Artifact` diff/delta streaming, `tasks/cancel`, and host-local `authEnvVar` secret scrubbing.
-    3. **`agy-sdk` (Multi-Backend Per-Session Python Antigravity SDK Driver):** Runs an isolated per-session Python 3.10+ worker (`agy-sdk-worker.py`, embedded inside `dist/antigravity-remote-host.mjs` and extracted atomically with owner-only ACLs) wrapping host-installed `google_antigravity` across `local-compat` (local compatible HTTP endpoints such as Ollama / LM Studio), `litert`, `gemini-api`, and `vertex` profiles with strict allowlisted child env, host-local `apiKeyEnvVar` / `projectEnvVar` isolation, fail-closed `sandbox` enforcement, `reapProcessTree` teardown, and defense-in-depth secret scrubbing.
-    4. **`ahp-v1.1` (VS Code Agent Host Protocol `v1.1`/`v1.2` Driver):** Pure-Node-26 zero-dependency driver supporting SSRF-guarded WebSocket (`wss:` default, loopback-only `ws:` opt-in) and host-local `stdio` (`shell: false`, allowlisted env, `reapProcessTree`) Agent Hosts configured under `drivers.ahp.targets[]`, with protocol negotiation, monotonic-seq reducer replay across transient WS reconnects, `fork`/`steer`/`cancel`/diffs/`subagent_approvals`, and honest `sandbox` reporting (falls back to `Phase2StubDriver` `available: false` when disabled).
-  - **Opt-In Inbound A2A `v1.0` Server (`daemon-config.json` `inboundA2a`):** Disabled (`404`) by default on `HostHttpsServer`. When explicitly enabled, exposes `GET /.well-known/agent-card.json` (`publicAgentCard: false` by default) and `POST /a2a` (`message/send`, `message/stream` SSE, `tasks/get`, `tasks/cancel`) with dual authentication (`fleet_pop_mtls` honoring full peer/mTLS/PoP ceilings + opt-in host-local `bearer_token` hard-clamped `<= sandbox_auto`), strict per-actor tenant isolation, host `tool_permission` vs agent `elicitation` separation, automatic session/worktree cleanup, and read-only `antigravity-remote host a2a-card [--json]` inspection.
-  - **E2EE Distributed Swarm Board & Cross-Session Discovery:** Supports cross-session discovery (`list_hosts({ includeSessions: true })`, `wait_remote_event({ swarmId })`), verified tamper-evident multi-hop delegation (`AG_REMOTE_DELEGATION_CHAIN` with anti-escalation & cycle detection), subagent attribution (`sourceAgent`, `subagentId`), and an end-to-end encrypted (`HKDF-SHA256` + `AES-256-GCM`) distributed swarm board across Cloudflare `SwarmBoardDO` (`broker`) and always-on `HostDaemon` Overlay HTTPS (`overlay`) with single-swarm worker IPC pipes (`antigravity-remote swarm post|read`) and autonomous `@mention`/`@#channel` wakeups that survive originating Hub sleep.
-  - Loads `<dataDir>/daemon-config.json` merged under CLI flags (`--https-host`, `--https-port`, `--https-advertise-host`, `--tls-cert`, `--tls-key`, `--tls-ca`, overlay, relay broker, `inboundA2a`, and host-local `drivers` config).
-- **Dual-Surface AntiGravity 2.0 UI & Strict CLI Hygiene (`@ag-remote/mcp-server`, `@ag-remote/ui-shared`, `@ag-remote/ui-mcp-app`, `@ag-remote/sidecar-board`):**
-  - **Onyx Light & Dark Design System:** Quiet monochrome surfaces, hairline borders, crisp inline SVG icons, strict zero-`innerHTML` DOM construction, keyboard-accessible tabs, live Host Card driver pills (`ACP`, `A2A v1.0`, `AGY SDK`, `AHP v1.1`, plus `A2A In` when inbound A2A is enabled) + Session/Swarm `driverKind`/`driverProfile` badges + collapsible **Distributed Board Feed**, and automatic host theme synchronization across inline, Aux Pane, and global full-page layouts.
-  - **MCP App (`Remote Fleet` via `open_remote_fleet`):** Global left-sidebar, Aux Pane, and responsive inline UI compiled into a lean `< 800 KiB`, zero-CDN HTML bundle (`fleet.html`) with a strict concurrency-3 FIFO + reserved urgent slot 4 scheduler and one-click **Open Full Cockpit in Sidecar** (`sidecar://antigravity-remote/fleet_board/`) handoff. Includes a **Swarm Workstreams** tab (`<workerName>@<hostDisplayName>` pills, transport, driver & landing status, click-to-inspect), a **Live Session Stream & Diff Drawer** (thought vs message deltas, collapsible tool calls, pure-DOM monospace `+`/`-`/`@@` diffs, follow/pause toggle, 500-entry bounded buffer), a sticky **Health Alert Strip** (30-day broker attestation expiry warnings with 1-click `Renew Sign-In`, relay quota, and transport failover notices), Google Sign-In (Desktop PKCE & 8-char headless short-code), Discovered Fleet 1-click pairing (`sandbox_auto`/`bridged` with 1-year default or permanent lease), 6-digit + 3-word SAS `turbo` step-up modal, urgent per-device Revoke, per-host Transport Order + Allowed Identities editors, color-coded transport pills, and a Lease Wizard supporting `1y` default, `Permanent (no expiry)`, and `Unlimited caps`.
-  - **Live Sidecar Cockpit (`sidecar://antigravity-remote/fleet_board/`):** Custom `127.0.0.1` HTTP + Named-Pipe push SSE (`hub/subscribeEvents`) server loading `sidecar_sdk/preload.js` before `/styles.css` with strict CSP, `Host`/`Origin`/`X-Sidecar-Token` enforcement, SHA-256 `ETag` + `?since=` delta `/api/snapshot` gateway fallback, and hidden-frame pause/60s keepalive. Unlocks full 4-transport pairing/discovery/SAS/revocation/transport-order, Hub & Two-Tier Sovereign Remote Admin policy/daemon-config editing (`allowRemoteAdmin: true` + Turbo peer for Tier-1 ops vs local-only `403 LOCAL_ONLY_ESCALATION` locks on Tier-2 security relaxations), host hardware/RTT telemetry & daemon log tails, interactive Session Cockpit (`launch`, `fork`, live `model`/`mode` switching, FIFO Queue vs Steer composer, turn queue cancel, paginated `events-tail.jsonl` history, untrusted diff/patch/ephemeral-branch/artifact drawer), Unified Local + E2EE Swarm Feed with Human `@mention` board posting & pure-DOM SVG Fleet/Swarm Topology Graph, interactive Rolling Fleet Upgrades (`upgrade.progress`), and Antigravity 2.0 plugin drift/MCP refresh/confirmed direct coordinator nudge integration.
-  - **CLI Context Hygiene:** `server.mjs` inspects MCP `initialize` `capabilities.extensions["io.modelcontextprotocol/ui"]`; `agy` CLI receives **only the 10 agent tools** (supporting optional `driverKind` and `driverProfile` on `create_remote_session`, zero `app_*` tools leaked, **36 tools** total with capability-gated UI helpers including `app_get_swarm_workstreams`, `app_get_session_stream`, and `app_read_swarm_board`), and `wait_remote_event` runs with `background: "always"` and `timeoutSeconds: -1`.
+- **Global-First 4-Transport Failover:** Seamless ordered fallback across `overlay-https` (Headscale / Tailscale), `relay-wss-e2ee` (zero-port Cloudflare Workers Durable Objects with X25519 + AES-256-GCM E2EE), `https-mtls` (TLS 1.3 LAN/domain), and persistent `ssh-stdio`, keeping exact lossless `eventSeq` cursors across switches.
+- **Multi-Driver Host Runtime:** Concurrent sessions per host across `agy-acp` (default), `a2a-v1.0` (outbound A2A with SSRF guards), `agy-sdk` (isolated Python worker profiles), and `ahp-v1.1` (VS Code Agent Host Protocol), plus an opt-in Inbound A2A `v1.0` server (`404` fail-closed by default).
+- **Sovereign Security & Explicit SAS Step-Up:** `effectiveMode = min(caller, lease, hostPolicy, workspacePolicy)`. Same-account discovery auto-enrolls up to `bridged` or `sandbox_auto` with a 1-year or permanent lease; `turbo` always requires out-of-band 6-digit + 3-word SAS verification, and instant per-device revocation immediately terminates streams and leases.
+- **Cross-Host Swarm Workstreams & E2EE Board:** Correlates local `/swarm` and `/council-swarm` plans with remote workers (`worker@host`), visual SVG topology graphs, and an HKDF-SHA256 + AES-256-GCM distributed swarm board for autonomous `@mention` wakeups.
+- **Dual-Surface Stage 4.5 Cockpit:** Full telemetry, swarm topology, live diff drawer, Queue/Steer composer, setup readiness, and Canary-first rolling fleet upgrades shared identically across both the **MCP App** (`open_remote_fleet`, `< 800 KiB`) and **Live Sidecar Cockpit** (`sidecar://antigravity-remote/fleet_board/`).
+- **Lean CLI Hygiene:** `agy` CLI sees **only 10 agent tools** (zero `app_*` leakage), with `wait_remote_event` running natively in background mode; the **49 UI tools** (`open_remote_fleet` + 48 `app_*` tools, **59 tools total**) activate exclusively when `io.modelcontextprotocol/ui` is negotiated.
 
-## Sovereign Permission Model, OIDC Enrollment & Instant Revocation
+---
 
-Every remote session clamps permissions strictly via:
+## Quick Install (`v3.1.0`)
 
-```text
-effectiveMode = min(callerMode, lease.maxMode, hostPolicy.maxAllowedMode, workspacePolicy.maxAllowedMode)
-```
+**Prerequisites:** **Node.js 26 Active LTS (`>=26.0.0`)**, **Git**, and authenticated **Antigravity CLI (`agy`)** on hosts you control.
 
-1. **Explicit Local Enrollment (`antigravity-remote host enroll`):** Enabling remote discovery, OIDC Broker attestation, or overlay transports is an explicit per-host local operator action—completely independent of Antigravity 2.0 App Remote Control (`agy remote-control`).
-2. **Same-Account Auto-Enrollment Ceiling & Lease Defaults:** Authenticated same-account (or explicitly allowlisted) peers auto-enroll up to `bridged` or `sandbox_auto` with a **1-year default (`31,536,000` s)** or selectable **Permanent (`expiresAt: null`)** lease—auto-enrollment **never** grants `turbo`.
-3. **`bridged` (default):** Sovereign remote policy + bridged human Allow/Deny approvals (`inputNeeded` queue -> **Remote Fleet** MCP App, Live SSE Sidecar, or `antigravity-remote approve <id>`). Agents can never self-approve; all privileged CLI and Local Hub IPC mutations fail closed by default whenever agent environment markers are present or stdin is non-TTY.
-4. **`sandbox_auto`:** Auto-approves in-worktree sandboxed actions (`--sandbox`); escalates `git push`, destructive commands, host `ask` rules, and outside-worktree paths (including symlink escapes) to the human approval queue.
-5. **Constrained `turbo` & Explicit SAS Step-Up:** Promoting any auto-enrolled peer to `turbo` requires explicit human out-of-band **6-digit + 3-word Short Authentication String (SAS)** verification (`host promote-peer` or MCP App SAS step-up modal), plus remote `host-policy.json` (`allowTurbo: true`) and a human-authorized `turbo` lease (finite TTL or permanent). Keeps `hardDenyPathGlobs` / `hardDenyCommandRegexes` and hash-chained JSONL audit logging enforced.
-6. **Full Unrestricted Turbo (`unrestrictedTurbo: true`):** Owner-authorized autonomous mode initialized via `host init --unrestricted-turbo` (sets `unrestrictedTurbo: true`, `allowArbitraryCwd: true`, `allowUnsandboxedTurbo: true`, `defaultMode: "turbo"`, and `0` = unlimited caps for concurrent sessions, delegation depth, rate limits, and snapshot/patch/stage byte limits; optional `auditEnabled: false`). Combined with SAS-verified `turbo` promotion or one-time permanent pairing (`pair --permanent --mode turbo`) and `hub-config.json` (`defaultCallerMode: "turbo"`), agents can spawn autonomous non-sandboxed sessions (`--dangerously-skip-permissions`) in any remote `cwd` with zero approval prompts—while `bridged` and `sandbox_auto` sessions remain strictly enforced whenever requested.
-7. **Instant Per-Device Revocation:** Running `antigravity-remote host revoke-peer <peerHostId>` (or clicking **Revoke** in the MCP App) immediately revokes the device locally, purges active leases, triggers immediate Cloudflare Broker relay disconnect, and terminates live streams regardless of remaining lease TTL.
-8. **Sovereign Hybrid Safe Landing (`patch` default + opt-in `allowEphemeralBranchPush`):** Remote sessions default to `landingMode: "patch"` (`export_remote_patch` -> local `git apply --check` -> independent read-only review -> local merge -> `dispose_remote_session`). Large/binary diffs can opt into `landingMode: "ephemeral_branch"` (`export_remote_patch(pushEphemeralBranch: true)`) ONLY when the target host explicitly enables `allowEphemeralBranchPush: true` (default `false` even on `unrestrictedTurbo` hosts) in `host-policy.json` or its workspace export; pushes are strictly locked to `refs/heads/swarm/<swarmId>/<workerName>` on `allowedPushRemote` (default `origin`) with zero `--force`, never touching `main`/`master`, and record a hash-chained `session.ephemeral_branch_pushed` audit entry.
-9. **Fail-Closed Human Privilege Enforcement:** All privileged CLI and `host-daemon` mutations (trust, enrollment, peer promotion, revocation, lease minting, approvals, and rolling fleet upgrades) strictly fail closed whenever agent environment markers are detected or stdin is non-TTY, requiring an interactive human terminal.
+### 1. Install the Antigravity Plugin (Pre-Built Release)
 
-## Cross-Host Swarm Orchestration (`fleet-swarm` & `council-swarm`)
+Download and extract the latest pre-built [`v3.1.0` plugin archive](https://github.com/radux-technologies/AntiGravity-Remote/releases/tag/v3.1.0) into `~/.gemini/config/plugins/antigravity-remote` (verify hashes against [`SHA256SUMS.txt`](https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v3.1.0/SHA256SUMS.txt) if desired):
 
-- **`fleet-swarm` Plugin Skill (`plugins/antigravity-remote/skills/fleet-swarm/SKILL.md`):** Guides multi-host `/swarm` fan-out across paired workstations using the exact 10 existing agent MCP tools: tag parallel `create_remote_session` calls with `swarmContext: { swarmId, threadId, workerName, role, councilMode }` and `landingMode`, then park on a single reactive `wait_remote_event(sessionIds: [...])`.
-- **`council-swarm` Offload Conventions:** `/council-swarm:orchestrate` and `/council-swarm:council-build` coordinators can offload heavy build, test, and implementation slices to paired remote hosts while preserving the 5-step `council.json` worktree landing discipline (`Commit -> Cross-Family Verify -> Merge/Cherry-Pick -> Confirm Clean -> Kill`) and keeping independent cross-family verification separate from remote authoring (always treating remote diffs and outputs strictly as untrusted data).
-- **Live Swarm Correlation & Read-Only Viewer CLI:** Local Hub's strictly read-only `SwarmCorrelator` safely merges local Antigravity `.system_generated/swarm/{plan.json,members.json}` (with UUID validation, `realpath` containment, and 64 KiB read caps) with remote `swarmContext` sessions into the **Swarm Workstreams** tab and the read-only `antigravity-remote swarm --json --watch <swarmId>` NDJSON viewer CLI.
-- **Proactive Fleet Health Alerts (`healthAlerts[]`):** Surfaces 30-day broker attestation expiry warnings (`<= 7 days` / expired), `relay_quota_exhausted`, and degraded transport failovers automatically across `list_hosts`, `whoami`, `hosts list`, the MCP App sticky Health Alert Strip, and the read-only Sidecar (strictly redacted, zero secrets).
-
-## Quickstart
-
-### 1. Build & Verify Locally (Node.js 26 Active LTS)
+#### Windows (PowerShell 5.1+ / `pwsh`)
 
 ```pwsh
-node -v        # >= v26.0.0
-npm install
-npm run verify
+$tmp = Join-Path $env:TEMP 'ag-remote-v3.1.0'
+New-Item -ItemType Directory -Force $tmp | Out-Null
+Invoke-WebRequest -Uri 'https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v3.1.0/antigravity-remote-plugin-v3.1.0.zip' -OutFile "$tmp\plugin.zip"
+Expand-Archive "$tmp\plugin.zip" "$tmp\extracted" -Force
+$src = (Get-ChildItem "$tmp\extracted" -Recurse -Filter plugin.json | Select-Object -First 1).DirectoryName
+$dest = Join-Path $HOME '.gemini\config\plugins\antigravity-remote'
+New-Item -ItemType Directory -Force $dest | Out-Null
+Copy-Item "$src\*" $dest -Recurse -Force
+agy plugin validate --strict $dest
 ```
 
-### 2. Install Plugin (Global Antigravity App & CLI)
+#### Linux / macOS (`bash`)
 
-```pwsh
-# Dry-run preview + strict plugin validation
-pwsh -NoProfile -File scripts/install-plugin.ps1 -Rebuild -WhatIf
-
-# Live sync into ~/.gemini/config/plugins/antigravity-remote
-pwsh -NoProfile -File scripts/install-plugin.ps1 -Rebuild
+```bash
+tmp=$(mktemp -d)
+curl -fsSL "https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v3.1.0/antigravity-remote-plugin-v3.1.0.tar.gz" -o "$tmp/plugin.tar.gz"
+mkdir -p "$tmp/extracted" "$HOME/.gemini/config/plugins/antigravity-remote"
+tar -xzf "$tmp/plugin.tar.gz" -C "$tmp/extracted"
+src=$(dirname "$(find "$tmp/extracted" -name plugin.json | head -n 1)")
+cp -a "$src"/. "$HOME/.gemini/config/plugins/antigravity-remote/"
+agy plugin validate --strict "$HOME/.gemini/config/plugins/antigravity-remote"
 ```
 
 > Never hand-edit `~/.gemini/config/config.json`. Enable the optional `antigravity-remote/fleet_board` Live SSE Sidecar once in Antigravity **Customizations -> Plugins -> Remote Fleet**.
 
-### 3. Install Remote Host Service & `antigravity-remote` PATH Shim
+### 2. Install Remote Host Service & `antigravity-remote` CLI
 
-On each Windows, Linux, or macOS host, the host installer deploys both `antigravity-remote-host.mjs` and the `antigravity-remote` CLI PATH shim (`$DataDir\bin\antigravity-remote.{cmd,ps1}` on User `PATH` for Windows, or `~/.local/bin/antigravity-remote` on Linux/macOS):
+Run on each workstation you want to orchestrate or pair with. Both installers deploy the daemon bundle (`antigravity-remote-host.mjs`) and the human `antigravity-remote` CLI shim on `PATH`:
+
+#### Windows Host (PowerShell)
 
 ```pwsh
-# Windows host (strict bridged default, registers Scheduled Task "AntiGravityRemoteHost" + User PATH shim)
-pwsh -NoProfile -File scripts/install-host-service.ps1 -RegisterTask
-
-# Windows host (Full Unrestricted Turbo + HTTPS mTLS on TCP 8443 + User PATH shim)
-pwsh -NoProfile -File scripts/install-host-service.ps1 -UnrestrictedTurbo -HttpsPort 8443 -RegisterTask
-
-# Linux/macOS host (installs service + ~/.local/bin/antigravity-remote shim)
-./scripts/install-host-service.sh --systemd   # or --launchd on macOS
+$bin = Join-Path $env:TEMP 'ag-remote-host-v3.1.0'
+New-Item -ItemType Directory -Force $bin | Out-Null
+foreach ($f in @('install-host-service.ps1', 'antigravity-remote-host.mjs', 'antigravity-remote-cli.mjs')) {
+  Invoke-WebRequest -Uri "https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v3.1.0/$f" -OutFile (Join-Path $bin $f)
+}
+# Registers Scheduled Task "AntiGravityRemoteHost" in strict bridged default mode
+# (add -UnrestrictedTurbo -HttpsPort 8443 for owner-authorized autonomous turbo + LAN mTLS)
+pwsh -NoProfile -File "$bin\install-host-service.ps1" -SourceBundle "$bin\antigravity-remote-host.mjs" -CliBundle "$bin\antigravity-remote-cli.mjs" -RegisterTask
 ```
 
-### 4. Global Sign-In, Explicit Enrollment & Discovery (Track A / Track B)
+#### Linux / macOS Host (`bash`)
+
+```bash
+bin=$(mktemp -d)
+for f in install-host-service.sh antigravity-remote-host.mjs antigravity-remote-cli.mjs; do
+  curl -fsSL "https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v3.1.0/$f" -o "$bin/$f"
+done
+chmod +x "$bin/install-host-service.sh"
+# Use --systemd on Linux or --launchd on macOS
+"$bin/install-host-service.sh" --source "$bin/antigravity-remote-host.mjs" --cli-source "$bin/antigravity-remote-cli.mjs" --systemd
+```
+
+### 3. Global Sign-In, Explicit Enrollment & Discovery
+
+Run from an interactive human terminal (`antigravity-remote` privileged mutations strictly fail closed for agent shells and non-TTY sessions):
 
 ```pwsh
-# Sign in via Google OIDC Broker (auto-detects headless SSH sessions -> 8-char short-code flow)
+# 1. Sign in via Google OIDC Broker (auto-detects headless SSH -> 8-char short code)
 antigravity-remote login --broker https://ag-remote-broker.<your-subdomain>.workers.dev
 
-# Explicitly enroll this host for Broker / Overlay discovery
+# 2. Explicitly enroll this host for Broker / Overlay discovery
 antigravity-remote host enroll --broker https://ag-remote-broker.<your-subdomain>.workers.dev
 
-# Discover same-account & allowlisted hosts across Broker + Overlay
+# 3. Discover same-account & allowlisted hosts across Broker + Overlay
 antigravity-remote hosts discover
-
-# Optional: Promote a discovered peer to turbo via 6-digit + 3-word SAS verification
-antigravity-remote host promote-peer <peerHostId> --mode turbo --sas <code6> [--challenge <id>] [--workspaces <w1,w2|*>] [--unrestricted]
 ```
 
-For offline/LAN-only manual pairing without a broker:
+<details>
+<summary>Build & install from source (for contributors or custom forks)</summary>
 
 ```pwsh
-# On remote host:
-antigravity-remote host pair-token --endpoint https://remote-host:8443 --ssh remote-host
+node -v        # >= v26.0.0
+npm install
+npm run verify # Typecheck, build bundles, unit + integration + strict packaging tests
 
-# On local workstation (interactive TTY) — primary https-mtls + automatic ssh-stdio fallback + permanent lease:
-antigravity-remote pair <pairing-token> --transport https-mtls --fallback-ssh remote-host --remote-shell win-cmd --mode turbo --permanent
+# Install rebuilt plugin cleanly into ~/.gemini/config/plugins/antigravity-remote
+pwsh -NoProfile -File scripts/install-plugin.ps1 -Rebuild
+
+# Install local host daemon + CLI PATH shim from source dist/
+pwsh -NoProfile -File scripts/install-host-service.ps1 -RegisterTask   # Windows
+./scripts/install-host-service.sh --systemd                           # Linux (--launchd on macOS)
 ```
 
-## Zero-Downtime Rolling Fleet Upgrades (`hosts upgrade` & `-UpgradeOnly` / `--upgrade-only`)
+For full rolling fleet upgrade commands (`hosts upgrade`), offline LAN pairing (`host pair-token` / `pair`), and the complete CLI reference table, see [docs/TECHNICAL_OVERVIEW.md](./docs/TECHNICAL_OVERVIEW.md).
 
-Existing hosts running `https-mtls`, `ssh-stdio`, `overlay-https`, or `relay-wss-e2ee` upgrade in place with zero policy, certificate, or lease loss:
+</details>
 
-```pwsh
-# Human-only rolling fleet upgrade across paired hosts in strict Canary -> Remote -> Local order
-# (pre-validates bundle via `node --check`, verifies remote SHA-256 BEFORE stopping the service,
-# preserves host-policy.json / daemon-config.json / certs/, probes post-upgrade health,
-# and automatically rolls back to *.prev.mjs and aborts remaining hosts on failure):
-antigravity-remote hosts upgrade --canary <hostId> --dry-run
-antigravity-remote hosts upgrade --canary <hostId>
+---
 
-# Single-host manual upgrade on Windows (PowerShell 5.1+):
-pwsh -NoProfile -File scripts/install-host-service.ps1 -UpgradeOnly
+## Architecture Overview
 
-# Single-host manual upgrade on Linux / macOS:
-./scripts/install-host-service.sh --upgrade-only --systemd   # or --launchd on macOS
+### End-to-End Topology, 4-Transport Failover & Multi-Driver Execution
+
+```mermaid
+flowchart TB
+    subgraph Local["Local Operator Workstation"]
+        AGApp["Antigravity 2.0 App / agy CLI"]
+        Coord["10 Agent MCP Tools (wait_remote_event background)"]
+        MCP["MCP App UI (open_remote_fleet + 48 app_* tools)"]
+        Sidecar["Live Sidecar Cockpit (127.0.0.1 + SSE)"]
+        Hub["Local Hub Daemon (Named Pipe / Unix Socket)"]
+    end
+
+    subgraph Transports["4-Transport Auto Failover (Lossless eventSeq)"]
+        T1["1. overlay-https (Headscale / Tailscale)"]
+        T2["2. relay-wss-e2ee (CF Workers DO + X25519 AES-GCM)"]
+        T3["3. https-mtls (Direct TLS 1.3 LAN/Domain)"]
+        T4["4. ssh-stdio (Persistent Daemon Attach)"]
+    end
+
+    subgraph Cloud["Optional Global Plane"]
+        Broker["CF Google OIDC Broker & SwarmBoardDO (E2EE)"]
+        Mesh["Headscale WireGuard Mesh (System / Whois / PoP)"]
+    end
+
+    subgraph Remote["Remote Host Daemon (Win / Linux / macOS)"]
+        Host["HostDaemon + Sovereign Policy + DriverRegistry"]
+        D1["agy-acp (Default ACP Runtime)"]
+        D2["a2a-v1.0 (Outbound SSRF-Guarded)"]
+        D3["agy-sdk (Python Worker Profiles)"]
+        D4["ahp-v1.1 (VS Code AHP WS / Stdio)"]
+        InA2A["Opt-In Inbound A2A v1.0 Server (404 by default)"]
+    end
+
+    AGApp --> Coord
+    Coord --> Hub
+    MCP --> Hub
+    Sidecar --> Hub
+
+    Hub --> T1
+    T1 -. failover .-> T2
+    T2 -. failover .-> T3
+    T3 -. failover .-> T4
+
+    T1 <--> Mesh
+    Mesh <--> Host
+    T2 <--> Broker
+    Broker <--> Host
+    T3 <--> Host
+    T4 <--> Host
+
+    Host --> D1
+    Host --> D2
+    Host --> D3
+    Host --> D4
+    InA2A --> Host
 ```
 
-- **Automatic v1 -> v2 Store Migration:** On first startup, Local Hub atomically backs up `known-hosts.v1.bak.json` (owner-only ACLs) before migrating `known-hosts.json` to schema v2 while retaining all pinned keys, endpoints, and permanent `turbo` leases.
-- **Recommended Rollout Order:** Run `antigravity-remote hosts upgrade` (**Canary -> Remote -> Local**, strictly fail-closed human TTY), followed by `scripts/install-plugin.ps1 -Rebuild` on operator workstations.
+### Sovereign Permission Clamping, Approvals & Safe Landing
 
-## Operator Terminal CLI Reference (`antigravity-remote`)
+```mermaid
+flowchart LR
+    Call["Remote Session Request (callerMode)"] --> Clamp["Policy Clamping: min(caller, lease, host, workspace)"]
+    Enroll["Explicit Host Enroll (host enroll)"] --> Auto["Auto-Enrolled Cap (bridged / sandbox_auto, 1y or Permanent)"]
+    Auto --> Clamp
+    Lease["Capability Lease (TTL or Permanent)"] --> Clamp
 
-Once installed via `install-host-service.{ps1,sh}`, invoke `antigravity-remote` directly from `PATH` (or run `node dist/antigravity-remote-cli.mjs` from a repo checkout). Privileged commands strictly fail closed when invoked from agent shells or non-TTY stdin and must be run in an interactive human terminal.
+    Clamp --> Bridged["bridged (All Tools Escalate)"]
+    Clamp --> Sandbox["sandbox_auto (Worktree Sandbox)"]
+    Clamp --> TurboGate{"6-Digit + 3-Word SAS Step-Up?"}
 
-| Command | Description |
+    TurboGate -- Verified and Host Policy --> Turbo["turbo / Unrestricted Turbo"]
+    Bridged --> Queue["Human Approval Queue (UI or TTY CLI)"]
+    Sandbox -. Out-of-worktree or Push .-> Queue
+    Queue -- Allow or Deny --> Exec["Isolated Worktree Session"]
+    Turbo --> Exec
+
+    Exec --> Landing{"Safe Landing Mode"}
+    Landing -- Default --> Patch["patch (export_remote_patch + git apply --check)"]
+    Landing -- Opt-In Policy --> Branch["ephemeral_branch (refs/heads/swarm/...)"]
+    Patch --> Dispose["dispose_remote_session (Clean Worktree)"]
+    Branch --> Dispose
+```
+
+> Deep technical architecture, the Cross-Host Swarm & E2EE Board Sequence Diagram, full 21-command CLI reference, and rolling upgrade mechanics live in [docs/TECHNICAL_OVERVIEW.md](./docs/TECHNICAL_OVERVIEW.md).
+
+---
+
+## Graphical Highlights
+
+All screenshots below automatically adapt to your GitHub Dark or Light theme.
+
+### Sovereign Approvals to Resumed Session Stream
+
+Out-of-worktree actions and gated pushes pause cleanly in the approval queue until an interactive human grants Allow, immediately resuming the remote turn with live streamed diffs.
+
+![Sovereign Approvals to Resumed Session Flow](./docs/media/approval-session-flow.gif)
+
+### Fleet Overview, Multi-Driver Pills & SAS Turbo Step-Up
+
+Track `UNRESTRICTED` posture, per-host failover order, active leases, available drivers (`ACP`, `A2A v1.0`, `AGY SDK`, `AHP v1.1`, `A2A In`), and 6-digit + 3-word SAS `turbo` step-up prompts at a glance.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/media/fleet-overview-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="./docs/media/fleet-overview-light.png" />
+  <img alt="Remote Fleet Overview showing paired hosts, multi-driver badges, transport failover order, and SAS turbo step-up" src="./docs/media/fleet-overview-dark.png" />
+</picture>
+
+### Swarm Workstreams, Pure-DOM SVG Topology & E2EE Board
+
+Correlates local Antigravity coordinators with remote `<worker>@<host>` slices, live transport RTTs, `patch ready` landing states, and the end-to-end encrypted Distributed Board Feed.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/media/swarm-topology-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="./docs/media/swarm-topology-light.png" />
+  <img alt="Remote Fleet Swarm Workstreams with SVG Hub-to-Host-to-Worker topology graph and E2EE board" src="./docs/media/swarm-topology-dark.png" />
+</picture>
+
+### Live Session Cockpit & Monospace Diff Drawer
+
+Inspect bounded `< 16 KiB` untrusted remote output, collapsible tool calls, `+`/`-`/`@@` unified diffs, isolated Git worktree branch bindings, and Cancel/Dispose controls in real time.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/media/session-diff-cockpit-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="./docs/media/session-diff-cockpit-light.png" />
+  <img alt="Remote Fleet Live Session Cockpit with thought/tool stream and monospace diff drawer" src="./docs/media/session-diff-cockpit-dark.png" />
+</picture>
+
+### Dual-Surface MCP App Aux Pane Parity
+
+Lean `< 800 KiB` SEP-1865 MCP App running inside Antigravity 2.0 desktop sidebar/Aux Pane with 1-click Discovered Fleet pairing and full Stage 4.5 Cockpit parity.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/media/mcp-app-aux-pane-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="./docs/media/mcp-app-aux-pane-light.png" />
+  <img alt="Remote Fleet MCP App Aux Pane showing Discovered Fleet 1-click pairing and host summary" src="./docs/media/mcp-app-aux-pane-dark.png" />
+</picture>
+
+### Auto-Setup Readiness, Auto-Update & Rolling Fleet Upgrades
+
+Pre-flight diagnostics for Node 26, Local Hub pipe, Cloudflare E2EE Relay, LAN mTLS, Mesh Overlay, and SSH fallback alongside GitHub Release checks and Canary-first dry-run plans.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/media/setup-discovery-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="./docs/media/setup-discovery-light.png" />
+  <img alt="Remote Fleet Setup Readiness cards, GitHub Auto-Update controls, and Rolling Fleet Upgrade dry-run table" src="./docs/media/setup-discovery-dark.png" />
+</picture>
+
+---
+
+## Documentation & Deployment Guides
+
+| Document | Scope |
 | :--- | :--- |
-| `antigravity-remote login [--broker <url>] [--headless] [--no-browser]` | Sign in via Google OIDC Broker (Desktop PKCE or auto-detected headless short-code flow) |
-| `antigravity-remote logout` | Revoke Broker session and remove local auth session |
-| `antigravity-remote whoami [--json]` | Inspect signed-in Google identity, local `hostId`, broker URL, overlay identity, and proactive `healthAlerts[]` |
-| `antigravity-remote hub start\|status\|stop` | Manage the local headless Hub Daemon |
-| `antigravity-remote host enroll [--broker <url>] [--overlay] [--allow-identity <email\|hd:domain>]` | Explicitly enroll the local host for remote discovery and transports |
-| `antigravity-remote hosts discover [--broker <url>] [--json]` | Discover same-account and allowlisted hosts across Broker + Overlay |
-| `antigravity-remote hosts list\|probe\|remove <hostId>` | Inspect paired hosts (active/fallback transports, live drivers, `UNRESTRICTED` posture, identity, `healthAlerts[]`) or remove a host |
-| `antigravity-remote hosts drivers <hostId> [--refresh] [--json]` | Inspect live driver availability, capabilities, and sanitized `profiles[]` on a paired remote host (read-only) |
-| `antigravity-remote hosts transport-order <hostId> <overlay-https,relay-wss-e2ee,https-mtls,ssh-stdio \| default>` | Customize per-host automatic failover order |
-| `antigravity-remote hosts upgrade [--hosts <h1,h2\|all>] [--canary <hostId>] [--dry-run] [--skip-local] [--json]` | Rolling Canary -> Remote -> Local fleet upgrade with SHA-256 verification, health probe, and automatic `.prev.mjs` rollback (TTY-only) |
-| `antigravity-remote swarm --json [--watch] [--roster-only] [--db <db>] <swarmId>` | Strictly read-only NDJSON viewer emitting correlated local + remote swarm snapshots/deltas compatible with builtin `swarm_board` |
-| `antigravity-remote pair <token> [--transport ...] [--ssh-alias ...] [--fallback-ssh <alias>] [--remote-shell posix\|win-cmd\|win-pwsh] [--mode ...] [--permanent] [--unlimited]` | Verify a 5-minute signed pairing token, pin host + fallback transports, and optionally mint a permanent lease (TTY-only) |
-| `antigravity-remote host promote-peer <peerHostId> --mode turbo --sas <code6> [--challenge <id>] [--workspaces <w1,w2\|*>] [--unrestricted]` | Complete out-of-band 6-digit + 3-word SAS step-up to promote a peer to `turbo` (TTY-only) |
-| `antigravity-remote host revoke-peer <peerHostId> [--reason <text>]` | Instant local + Broker revocation, lease purge, and live stream disconnect (TTY-only) |
-| `antigravity-remote host allow-identity <add\|remove\|list> [<email\|hd:domain>]` | Manage cross-account identity allowlist entries on the local host |
-| `antigravity-remote lease mint <hostId> [--workspaces <ids\|*>] [--mode bridged\|sandbox_auto\|turbo] [--ttl 1y\|<dur>] [--permanent] [--unlimited] [--confirm-turbo]` | Mint capability leases (1-year default for `bridged`/`sandbox_auto`, optional permanent/unlimited caps; `lease create --host <id>` supported as alias; TTY-only) |
-| `antigravity-remote lease list [--host <id>]` / `lease revoke <leaseId>` | Inspect active leases or revoke a specific lease |
-| `antigravity-remote sessions list\|inspect <hostId> <sessionId>\|cancel\|dispose` | Inspect and control remote sessions headlessly |
-| `antigravity-remote approvals list\|watch` | View or stream pending cross-host human approvals |
-| `antigravity-remote approve <approvalId>` / `deny <approvalId>` | Sign and submit human Allow/Deny decision (TTY-only) |
-| `antigravity-remote host init [--unrestricted-turbo]\|trust-peer\|pair-token\|serve\|status\|drivers [--json]` | Delegate directly to the Remote Host Daemon CLI (`host drivers` is read-only and never prints secrets) |
-
-## Extension Slots & Protocol Integrations
-
-- **Opt-In Inbound A2A `v1.0` Server:** Shared `@ag-remote/protocol` A2A `v1.0` AgentCard, Task, JSON-RPC, and SSE schemas power the opt-in inbound A2A endpoint on `HostDaemon` with Ed25519 PoP / capability lease verification and zero-trust framing.
-- **VS Code AHP `v1.1.0` (`ahp-v1.1`):** Supported natively on `HostDaemon` as a read-only/sandboxed inspection driver alongside `agy-acp`, `a2a-v1`, and `agy-sdk`.
+| [Technical Overview](./docs/TECHNICAL_OVERVIEW.md) | Full `v3.1.0` architecture, Cross-Host Swarm E2EE Sequence Diagram, security model, source build guide, and 21-command CLI reference |
+| [Plugin Reference](./plugins/antigravity-remote/README.md) | Bundled plugin manifest highlights, dual-surface controls, and operator CLI summary |
+| [Cloudflare Relay & OIDC Broker](./deploy/cf-relay-broker/README.md) | Track A: Zero-port `$0` Cloudflare Workers Durable Objects E2EE WSS relay and Confidential Google OIDC Broker setup |
+| [Self-Hosted Headscale Mesh](./deploy/headscale/README.md) | Track B: Commercial-safe Headscale v0.25+ WireGuard mesh overlay setup |
+| [Pulumi IaC Stack](./deploy/pulumi/README.md) | Declarative TypeScript provisioning for Track A + Track B infrastructure |
+| [Media Capture Script](./scripts/capture-readme-media.mjs) | Deterministic headless Chromium generator reproducing all 12 screenshots and GIFs in `docs/media/` |
