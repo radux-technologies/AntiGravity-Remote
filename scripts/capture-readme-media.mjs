@@ -114,8 +114,8 @@ function createFixtureStore() {
         },
         {
           kind: 'relay-wss-e2ee',
-          endpoint: 'wss://ag-remote-broker.example.workers.dev/relay/host-win-01',
-          brokerUrl: 'https://ag-remote-broker.example.workers.dev',
+          endpoint: 'wss://relay-34-73-10-20.sslip.io/v1/relay/connect',
+          brokerUrl: 'https://ag-remote-broker-demo-ue.a.run.app',
         },
         {
           kind: 'https-mtls',
@@ -244,8 +244,8 @@ function createFixtureStore() {
       transports: [
         {
           kind: 'relay-wss-e2ee',
-          endpoint: 'wss://ag-remote-broker.example.workers.dev/relay/host-lin-02',
-          brokerUrl: 'https://ag-remote-broker.example.workers.dev',
+          endpoint: 'wss://relay-34-73-10-20.sslip.io/v1/relay/connect',
+          brokerUrl: 'https://ag-remote-broker-demo-ue.a.run.app',
         },
         {
           kind: 'ssh-stdio',
@@ -898,7 +898,7 @@ function createFixtureStore() {
       ],
       distributedBoard: {
         backend: 'broker',
-        endpointUrl: 'https://ag-remote-broker.example.workers.dev/swarm/swarm-release-qa',
+        endpointUrl: 'https://relay-34-73-10-20.sslip.io/v1/swarm/swarm-release-qa',
         headSeq: 4,
         posts: [
           {
@@ -1090,7 +1090,7 @@ function createFixtureStore() {
     email: 'alex.dev@example.com',
     sub: 'google-sub-demo-001',
     hd: 'example.com',
-    brokerUrl: 'https://ag-remote-broker.example.workers.dev',
+    brokerUrl: 'https://ag-remote-broker-demo-ue.a.run.app',
     signedInAt: isoMinutesAgo(600),
     expiresAt: isoDaysFromNow(28),
     identityProvider: 'google-oidc-broker',
@@ -1109,7 +1109,7 @@ function createFixtureStore() {
     isElevated: false,
     overallStatus: 'needs_config',
     detectedEndpoints: {
-      brokerUrl: 'https://ag-remote-broker.example.workers.dev',
+      brokerUrl: 'https://ag-remote-broker-demo-ue.a.run.app',
       lanIps: ['10.20.4.10'],
       httpsPort: 8443,
       sshPort: 22,
@@ -1134,7 +1134,7 @@ function createFixtureStore() {
       },
       {
         mode: 'relay',
-        title: 'Cloudflare E2EE Relay & OIDC',
+        title: 'GCP Split-Origin E2EE Relay & OIDC',
         description: 'Zero-port outbound WebSocket relay with X25519 + AES-256-GCM encryption.',
         status: 'ready',
         ready: true,

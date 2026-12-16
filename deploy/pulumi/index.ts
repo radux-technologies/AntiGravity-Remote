@@ -1,92 +1,242 @@
-import * as cloudflare from "@pulumi/cloudflare";
 import * as gcp from "@pulumi/gcp";
 import * as pulumi from "@pulumi/pulumi";
-import { deployCloudflareRelay } from "./src/cloudflare-relay";
-import { loadInfraConfig } from "./src/config";
-import { deployGcpHeadscale } from "./src/gcp-headscale";
+import { AgRemoteAuthBroker } from "./src/components/auth-broker";
+import { AgRemoteDns } from "./src/components/dns";
+import { AgRemoteFoundation } from "./src/components/foundation";
+import { AgRemoteGithubCi } from "./src/components/github-ci";
+import { AgRemoteHeadscale } from "./src/components/headscale";
+import { AgRemoteRelayGateway } from "./src/components/relay-gateway";
+import { buildSslipHostname, loadInfraConfig } from "./src/config";
 
 const cfg = loadInfraConfig();
 
+// Single pure-GCP provider (preserving exact logical name `ag-remote-gcp-provider` for stable state parity)
 const gcpProvider = new gcp.Provider("ag-remote-gcp-provider", {
   project: cfg.gcpProjectId,
   region: cfg.gcpRegion,
   zone: cfg.gcpZone,
 });
 
-const cloudflareProvider = new cloudflare.Provider("ag-remote-cloudflare-provider", {
-  apiToken: cfg.cloudflareApiToken,
-});
+const providerOpts: pulumi.ComponentResourceOptions = {
+  providers: { gcp: gcpProvider },
+};
 
-// Track A: Cloudflare Workers Free OIDC Broker & Hibernating E2EE Relay
-const relay = deployCloudflareRelay(cfg, cloudflareProvider);
+const hasCustomDomains = Boolean(
+  cfg.gcpDnsZoneName &&
+    (cfg.customBrokerDomain || cfg.customRelayDomain || cfg.customHeadscaleDomain),
+);
 
-// Track B: Self-Hosted Headscale v0.25.1+ + Caddy Auto-TLS on GCP Always Free e2-micro
-const headscale = deployGcpHeadscale(cfg, gcpProvider, cloudflareProvider);
+// 1. Shared GCP Foundation: APIs, VPC/Subnet, Artifact Registry, Service Accounts, Static Relay IPs
+const foundation = new AgRemoteFoundation(
+  `foundation${cfg.resourceSuffix}`,
+  {
+    channel: cfg.channel,
+    resourceSuffix: cfg.resourceSuffix,
+    gcpProjectId: cfg.gcpProjectId,
+    gcpRegion: cfg.gcpRegion,
+    shareNetworkWithStable: cfg.shareNetworkWithStable,
+    sharedVpcName: cfg.sharedVpcName,
+    sharedSubnetName: cfg.sharedSubnetName,
+    sharedSubnetCidr: cfg.sharedSubnetCidr,
+    artifactRepoId: cfg.artifactRepoId,
+    relayInternalIp: cfg.relayInternalIp,
+    enableCloudDnsApi: hasCustomDomains,
+  },
+  providerOpts,
+);
+
+// Deterministic Relay origins known BEFORE Cloud Run starts (zero circular dependency!)
+const relaySslipOrigin = foundation.relayExternalIp.address.apply(
+  (ip) => `https://${buildSslipHostname(ip, "relay")}`,
+);
+const plannedRelayPublicOrigin = cfg.customRelayDomain
+  ? pulumi.output(`https://${cfg.customRelayDomain}`)
+  : relaySslipOrigin;
+const plannedRelayInternalUrl = pulumi.interpolate`http://${foundation.relayInternalIp.address}:8089`;
+
+// 2. Track A Control Plane: Cloud Run v2 AuthBroker + Firestore Native + Cloud KMS Ed25519
+const authBroker = new AgRemoteAuthBroker(
+  `auth-broker${cfg.resourceSuffix}`,
+  {
+    channel: cfg.channel,
+    resourceSuffix: cfg.resourceSuffix,
+    gcpProjectId: cfg.gcpProjectId,
+    gcpRegion: cfg.gcpRegion,
+    firestoreLocation: cfg.firestoreLocation,
+    firestoreDatabaseId: cfg.firestoreDatabaseId,
+    brokerImageDigest: cfg.brokerImageDigest,
+    relayPublicOrigin: plannedRelayPublicOrigin,
+    relayInternalUrl: plannedRelayInternalUrl,
+    customBrokerDomain: cfg.customBrokerDomain,
+    vpcName: foundation.vpcName,
+    subnetworkName: foundation.subnetworkName,
+    brokerServiceAccount: foundation.brokerServiceAccount,
+    relayServiceAccount: foundation.relayServiceAccount,
+    enableOidc: cfg.enableOidc,
+    googleClientId: cfg.googleClientId,
+    googleClientSecret: cfg.googleClientSecret,
+    allowedEmails: cfg.allowedEmails,
+    allowedDomains: cfg.allowedDomains,
+    apiDependencies: foundation.apis,
+  },
+  providerOpts,
+);
+
+// 3. Track A Data Plane: Auto-Healed COS Managed Instance Group (HostRelay + SwarmBoard + Caddy Auto-TLS)
+const relayGateway = new AgRemoteRelayGateway(
+  `relay-gateway${cfg.resourceSuffix}`,
+  {
+    channel: cfg.channel,
+    resourceSuffix: cfg.resourceSuffix,
+    gcpProjectId: cfg.gcpProjectId,
+    gcpRegion: cfg.gcpRegion,
+    gcpZone: cfg.gcpZone,
+    machineType: cfg.relayMachineType,
+    replicas: cfg.relayReplicas,
+    maxCallersPerHost: cfg.maxCallersPerHost,
+    relayImageDigest: cfg.relayImageDigest,
+    brokerPublicOrigin: authBroker.effectiveBrokerUrl,
+    brokerServiceAccountEmail: foundation.brokerServiceAccount.email,
+    firestoreDatabaseId: authBroker.firestoreDatabase.name,
+    vpcId: foundation.vpcId,
+    subnetworkId: foundation.subnetworkId,
+    subnetworkCidr: foundation.subnetworkCidr,
+    relayServiceAccount: foundation.relayServiceAccount,
+    relayExternalIp: foundation.relayExternalIp,
+    relayInternalIp: foundation.relayInternalIp,
+    customRelayDomain: cfg.customRelayDomain,
+    acmeEmail: cfg.acmeEmail,
+    apiDependencies: foundation.apis,
+  },
+  providerOpts,
+);
+
+// 4. Track B Overlay Mesh: Self-Hosted Headscale + Embedded DERP + Litestream GCS WAL Backup
+//    Preserves live Headscale VM in-place on `stable`; skipped automatically on `canary` (deployHeadscale=false).
+let headscale: AgRemoteHeadscale | undefined;
+if (cfg.deployHeadscale) {
+  headscale = new AgRemoteHeadscale(
+    "headscale",
+    {
+      channel: cfg.channel,
+      gcpProjectId: cfg.gcpProjectId,
+      gcpRegion: cfg.gcpRegion,
+      gcpZone: cfg.gcpZone,
+      gcpMachineType: cfg.gcpMachineType,
+      gcpDiskType: cfg.gcpDiskType,
+      gcpDiskSizeGb: cfg.gcpDiskSizeGb,
+      headscaleVersion: cfg.headscaleVersion,
+      headscaleMagicDnsBaseDomain: cfg.headscaleMagicDnsBaseDomain,
+      enableLitestreamBackup: cfg.enableLitestreamBackup,
+      vpcId: foundation.vpcId,
+      subnetworkId: foundation.subnetworkId,
+      enableOidc: cfg.enableOidc,
+      googleClientId: cfg.googleClientId,
+      googleClientSecret: cfg.googleClientSecret,
+      allowedEmails: cfg.allowedEmails,
+      allowedDomains: cfg.allowedDomains,
+      customHeadscaleDomain: cfg.customHeadscaleDomain,
+      acmeEmail: cfg.acmeEmail,
+      apiDependencies: foundation.apis,
+    },
+    providerOpts,
+  );
+}
+
+// 5. Optional Declarative Keyless GitHub Actions WIF (default enabled on `stable`, disabled on `canary`)
+let githubCi: AgRemoteGithubCi | undefined;
+if (cfg.enableGithubWif) {
+  githubCi = new AgRemoteGithubCi(
+    "github-ci",
+    {
+      gcpProjectId: cfg.gcpProjectId,
+      githubRepository: cfg.githubRepository,
+      apiDependencies: foundation.apis,
+    },
+    providerOpts,
+  );
+}
+
+// 6. Optional 100% Google Cloud DNS Records + Cloud Run Domain Mapping
+if (hasCustomDomains && cfg.gcpDnsZoneName) {
+  new AgRemoteDns(
+    `dns${cfg.resourceSuffix}`,
+    {
+      resourceSuffix: cfg.resourceSuffix,
+      gcpProjectId: cfg.gcpProjectId,
+      gcpRegion: cfg.gcpRegion,
+      gcpDnsZoneName: cfg.gcpDnsZoneName,
+      brokerServiceName: authBroker.service.name,
+      customBrokerDomain: cfg.customBrokerDomain,
+      relayExternalIp: foundation.relayExternalIp.address,
+      customRelayDomain: cfg.customRelayDomain,
+      headscaleExternalIp: headscale?.headscaleIp,
+      customHeadscaleDomain: cfg.customHeadscaleDomain,
+      apiDependencies: foundation.apis,
+    },
+    providerOpts,
+  );
+}
 
 // Compute exact Authorized Redirect URIs to register on the Google Cloud OAuth 2.0 Web Client.
 export const oauthRedirectUris = pulumi
   .all([
-    relay.workersDevUrl,
-    relay.customUrl ?? pulumi.output(undefined),
-    headscale.sslipUrl,
-    headscale.customUrl ?? pulumi.output(undefined),
+    authBroker.runServiceUrl,
+    cfg.customBrokerDomain ? pulumi.output(`https://${cfg.customBrokerDomain}`) : pulumi.output(undefined),
+    headscale ? headscale.sslipUrl : pulumi.output(undefined),
+    headscale?.customUrl ?? pulumi.output(undefined),
   ])
-  .apply(([workersDev, relayCustom, hsSslip, hsCustom]) => {
-    const uris: string[] = [`${workersDev}/v1/auth/callback`];
-    if (relayCustom) {
-      uris.push(`${relayCustom}/v1/auth/callback`);
-    }
-    uris.push(`${hsSslip}/oidc/callback`);
-    if (hsCustom) {
-      uris.push(`${hsCustom}/oidc/callback`);
-    }
+  .apply(([runUrl, customBroker, hsSslip, hsCustom]) => {
+    const uris: string[] = [`${runUrl}/v1/auth/callback`];
+    if (customBroker) uris.push(`${customBroker}/v1/auth/callback`);
+    if (hsSslip) uris.push(`${hsSslip}/oidc/callback`);
+    if (hsCustom) uris.push(`${hsCustom}/oidc/callback`);
     return uris;
   });
 
-export const customDomainFollowUpNote = pulumi
+export const nextStepsNote = pulumi
   .all([
-    relay.workersDevUrl,
-    relay.customUrl ?? pulumi.output(undefined),
-    headscale.sslipUrl,
-    headscale.customUrl ?? pulumi.output(undefined),
+    authBroker.effectiveBrokerUrl,
+    relayGateway.effectiveRelayUrl,
+    headscale ? headscale.headscaleUrl : pulumi.output(undefined),
   ])
-  .apply(([workersDev, relayCustom, hsSslip, hsCustom]) => {
-    const parts: string[] = [];
-
+  .apply(([broker, relay, hs]) => {
+    const notes: string[] = [
+      `GCP ${cfg.channel} stack active: AuthBroker=${broker}, RelayGateway=${relay}${hs ? `, Headscale=${hs}` : " (Track-A-only canary; shares Stable Headscale)"}.`,
+    ];
     if (!cfg.enableOidc) {
-      parts.push(
-        "Phase 1 bootstrap active (OIDC disabled): copy all entries from `oauthRedirectUris` into your Google Cloud OAuth 2.0 Web Client, then run `pulumi config set googleClientId <id>`, `pulumi config set --secret googleClientSecret <secret>`, and `pulumi up` to activate Google OIDC in-place without recreating the Headscale VM.",
+      notes.push(
+        "Phase 1 bootstrap active (OIDC disabled): add all entries from `oauthRedirectUris` to your Google Cloud OAuth 2.0 Web Client, then run `pulumi config set googleClientId <id>`, `pulumi config set --secret googleClientSecret <secret>`, and `pulumi up`.",
       );
     }
-
-    if (relayCustom && hsCustom) {
-      parts.push(
-        `Simultaneous dual-mode active: Track A serves both ${workersDev} and ${relayCustom}; Track B serves both ${hsSslip} and ${hsCustom} (Cloudflare DNS-only A record). Confirm all 4 redirect URIs in \`oauthRedirectUris\` are registered on your Google OAuth Web Client.`,
-      );
-    } else {
-      const missing: string[] = [];
-      if (!relayCustom) missing.push('`pulumi config set customRelayDomain "relay.example.com"`');
-      if (!hsCustom) missing.push('`pulumi config set customHeadscaleDomain "hs.example.com"`');
-      if (!cfg.cloudflareZoneId) missing.push('`pulumi config set cloudflareZoneId "<CF_ZONE_ID>"`');
-      parts.push(
-        `Default zero-cost endpoints active (${workersDev} + ${hsSslip}). To enable simultaneous custom domains later with zero downtime: (1) add the new redirect URIs in Google Cloud Console first, (2) run ${missing.join(", ")}, and (3) run \`pulumi up\`.`,
-      );
-    }
-
-    return parts.join(" ");
+    return notes.join(" ");
   });
 
-// Canonical stack outputs
-export const relayWorkersDevUrl = relay.workersDevUrl;
-export const relayCustomUrl = relay.customUrl ?? null;
-export const relayEffectiveUrl = relay.effectiveUrl;
-
-export const headscaleIp = headscale.headscaleIp;
-export const headscaleSslipUrl = headscale.sslipUrl;
-export const headscaleCustomUrl = headscale.customUrl ?? null;
-export const headscaleUrl = headscale.headscaleUrl;
-
+// Canonical v4.0.0 Pure-GCP Stack Outputs
+export const channel = cfg.channel;
+export const deployHeadscale = cfg.deployHeadscale;
 export const gcpProjectId = cfg.gcpProjectId;
 export const gcpRegion = cfg.gcpRegion;
 export const gcpZone = cfg.gcpZone;
 export const oidcEnabled = cfg.enableOidc;
+
+export const brokerRunUrl = authBroker.runServiceUrl;
+export const brokerUrl = authBroker.effectiveBrokerUrl;
+export const relaySslipUrl = relayGateway.sslipUrl;
+export const relayUrl = relayGateway.effectiveRelayUrl;
+export const relayIp = relayGateway.relayIp;
+export const relayInternalUrl = relayGateway.relayInternalUrl;
+
+export const firestoreDatabase = authBroker.firestoreDatabase.name;
+export const kmsKeyName = authBroker.kmsCryptoKey.id;
+export const artifactRegistryUrl = foundation.artifactRegistryUrl;
+
+export const headscaleIp = headscale ? headscale.headscaleIp : null;
+export const headscaleSslipUrl = headscale ? headscale.sslipUrl : null;
+export const headscaleUrl = headscale ? headscale.headscaleUrl : null;
+export const headscaleBackupBucket = headscale?.backupBucket ? headscale.backupBucket.name : null;
+
+export const githubWorkloadIdentityProvider = githubCi
+  ? githubCi.workloadIdentityProviderName
+  : null;
+export const githubServiceAccountEmail = githubCi ? githubCi.serviceAccountEmail : null;

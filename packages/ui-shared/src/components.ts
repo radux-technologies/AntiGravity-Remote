@@ -33,6 +33,7 @@ import type {
   HostOnlineStatus,
   LeaseWizardDraft,
   SessionFilter,
+  SessionScopeFilter,
   SessionStreamBuffer,
   SessionStreamFilter,
   SetupCardMode,
@@ -207,7 +208,10 @@ export function createInitialFleetState(
     loading: true,
     activeTab: opts.initialTab ?? 'fleet',
     sessionFilter: 'all',
+    sessionScopeFilter: 'all',
     narrowSessionDetailOpen: Boolean(opts.initialSessionId),
+    localHostId: null,
+    localHostCard: null,
     hosts: [],
     hostStatusById: {},
     transportStatusById: {},
@@ -295,6 +299,8 @@ export function applyFleetStateSnapshot(
   state: FleetOverviewState,
   snapshot: FleetStateSnapshot,
 ): void {
+  state.localHostId = snapshot.localHostId ?? null;
+  state.localHostCard = snapshot.localHostCard ?? null;
   state.hosts = Array.isArray(snapshot.hosts) ? [...snapshot.hosts] : [];
   if (snapshot.transportStatus && typeof snapshot.transportStatus === 'object') {
     state.transportStatusById = { ...snapshot.transportStatus };
@@ -1682,33 +1688,56 @@ function renderLifecycleBadge(doc: Document, lifecycle: SessionLifecycle): HTMLS
 }
 
 function hostDisplayName(state: FleetOverviewState, hostId: string): string {
+  if (state.localHostCard && state.localHostCard.hostId === hostId) {
+    return state.localHostCard.displayName;
+  }
   const match = state.hosts.find((h) => h.hostId === hostId);
   return match ? match.displayName : hostId;
 }
 
 function getFilteredSessions(state: FleetOverviewState): RemoteSessionState[] {
+  let list: RemoteSessionState[];
   switch (state.sessionFilter) {
     case 'active':
-      return state.sessions.filter(
+      list = state.sessions.filter(
         (s) =>
           s.lifecycle === 'creating' ||
           s.lifecycle === 'running' ||
           s.lifecycle === 'idle' ||
           s.lifecycle === 'cancelling',
       );
+      break;
     case 'needs_input':
-      return state.sessions.filter(
+      list = state.sessions.filter(
         (s) => s.lifecycle === 'needs_input' || s.inputNeeded.length > 0,
       );
+      break;
     case 'ended':
-      return state.sessions.filter(
+      list = state.sessions.filter(
         (s) =>
           s.lifecycle === 'completed' ||
           s.lifecycle === 'failed' ||
           s.lifecycle === 'disposed',
       );
+      break;
     default:
-      return state.sessions;
+      list = state.sessions;
+      break;
+  }
+
+  switch (state.sessionScopeFilter) {
+    case 'originator':
+      return list.filter(
+        (s) => s.ownerScope === 'originator' || (!s.ownerScope && !s.persistedHistory),
+      );
+    case 'local_inbound':
+      return list.filter((s) => s.ownerScope === 'local_inbound');
+    case 'same_owner_peer':
+      return list.filter((s) => s.ownerScope === 'same_owner_peer');
+    case 'history':
+      return list.filter((s) => s.persistedHistory === true);
+    default:
+      return list;
   }
 }
 
@@ -4260,7 +4289,7 @@ export function createFleetBoardApp(
       brokerInput.style.flex = '1 1 240px';
       brokerInput.placeholder = hasConfiguredBroker
         ? 'Broker URL (configured)'
-        : 'Broker URL (required on first sign-in, e.g. https://broker.workers.dev)';
+        : 'Broker URL (required on first sign-in, e.g. https://ag-remote-broker-xxx.a.run.app)';
       brokerInput.value = state.authBrokerUrlDraft;
       brokerInput.setAttribute('data-field-id', 'auth-broker-url');
       brokerInput.addEventListener('input', () => {
@@ -4923,6 +4952,16 @@ export function createFleetBoardApp(
     }
     if (host.allowArbitraryCwd === true || host.unrestrictedTurbo === true) {
       right.appendChild(el(doc, 'span', 'agr-pill agr-pill-warn mono', 'allowArbitraryCwd'));
+    }
+    if (host.updateChannel) {
+      const chanPill = el(
+        doc,
+        'span',
+        host.updateChannel === 'canary' ? 'agr-pill agr-pill-warn mono' : 'agr-pill agr-pill-ok mono',
+        host.updateChannel.toUpperCase(),
+      );
+      chanPill.setAttribute('data-host-channel', host.updateChannel);
+      right.appendChild(chanPill);
     }
 
     // Shared read-only color-coded Transport Pill (BOTH MCP App and Sidecar)
@@ -6374,6 +6413,33 @@ export function createFleetBoardApp(
     }
     wrap.appendChild(filterRow);
 
+    const scopeRow = el(doc, 'div', 'agr-row');
+    const scopeFilters: Array<[SessionScopeFilter, string]> = [
+      ['all', 'Scope: All'],
+      ['originator', 'Originated Here'],
+      ['local_inbound', 'Hosted Here'],
+      ['same_owner_peer', 'Fleet Peer'],
+      ['history', 'History'],
+    ];
+    for (const [scopeKey, scopeLabel] of scopeFilters) {
+      const sBtn = el(
+        doc,
+        'button',
+        `agr-btn agr-btn-chip${state.sessionScopeFilter === scopeKey ? ' active' : ''}`,
+        scopeLabel,
+      );
+      sBtn.type = 'button';
+      sBtn.setAttribute('data-scope-filter', scopeKey);
+      sBtn.setAttribute('aria-pressed', state.sessionScopeFilter === scopeKey ? 'true' : 'false');
+      sBtn.addEventListener('click', () => {
+        state.sessionScopeFilter = scopeKey;
+        state.narrowSessionDetailOpen = false;
+        render();
+      });
+      scopeRow.appendChild(sBtn);
+    }
+    wrap.appendChild(scopeRow);
+
     const filtered = getFilteredSessions(state);
     if (filtered.length === 0) {
       wrap.appendChild(
@@ -6429,6 +6495,14 @@ export function createFleetBoardApp(
         renderSessionDriverBadge(doc, s.driverKind, s.driverProfile, 'session'),
       );
       meta.appendChild(renderModeBadge(doc, s.effectiveMode));
+      if (s.ownerScope === 'local_inbound') {
+        meta.appendChild(el(doc, 'span', 'agr-pill agr-pill-info', 'Hosted Here'));
+      } else if (s.ownerScope === 'same_owner_peer') {
+        meta.appendChild(el(doc, 'span', 'agr-pill', 'Fleet Peer'));
+      }
+      if (s.persistedHistory === true) {
+        meta.appendChild(el(doc, 'span', 'agr-pill', 'History'));
+      }
       if (s.inputNeeded.length > 0) {
         meta.appendChild(
           el(
@@ -6816,9 +6890,16 @@ export function createFleetBoardApp(
         card.appendChild(renderSafeCodeBlock(doc, upd.latestRelease.releaseNotesPreview));
       }
 
-      // Config controls: Auto-Apply Stable toggle, Channel selector, component checkboxes
+      // Config controls: Auto-Apply toggle, Channel selector (Stable/Canary), polling interval, auto fleet rollout, component checkboxes
       const cfgGrid = el(doc, 'div', 'agr-update-grid');
       const cfgDisabled = Boolean(state.busyActions['updates:config']) || !client.setUpdateConfig;
+      const effMinutes = upd.config.checkIntervalMinutes ?? upd.config.checkIntervalHours * 60;
+      const intervalHuman =
+        effMinutes < 60
+          ? `${effMinutes}m`
+          : effMinutes % 60 === 0
+            ? `${effMinutes / 60}h`
+            : `${effMinutes}m`;
 
       const autoCol = el(doc, 'div', 'agr-stack-xs');
       const autoLabel = el(doc, 'label', 'agr-checkbox-row');
@@ -6831,14 +6912,28 @@ export function createFleetBoardApp(
         void handleUpdateConfig({ autoApply: autoCb.checked });
       });
       autoLabel.appendChild(autoCb);
-      autoLabel.appendChild(doc.createTextNode('Auto-apply stable updates'));
+      autoLabel.appendChild(doc.createTextNode('Auto-apply updates'));
       autoCol.appendChild(autoLabel);
+
+      const rolloutLabel = el(doc, 'label', 'agr-checkbox-row');
+      const rolloutCb = el(doc, 'input');
+      rolloutCb.type = 'checkbox';
+      rolloutCb.checked = upd.config.autoRolloutFleet === true;
+      rolloutCb.disabled = cfgDisabled;
+      rolloutCb.setAttribute('data-field-id', 'update-auto-rollout-fleet');
+      rolloutCb.addEventListener('change', () => {
+        void handleUpdateConfig({ autoRolloutFleet: rolloutCb.checked });
+      });
+      rolloutLabel.appendChild(rolloutCb);
+      rolloutLabel.appendChild(doc.createTextNode('Auto-rollout fleet (Canary -> Remotes -> Local)'));
+      autoCol.appendChild(rolloutLabel);
+
       autoCol.appendChild(
         el(
           doc,
           'span',
           'agr-muted',
-          `Checks every ${upd.config.checkIntervalHours}h with SHA-256 verification and automatic rollback.`,
+          `Checks every ${intervalHuman} (ETag cached) with SHA-256 verification and automatic rollback.`,
         ),
       );
       cfgGrid.appendChild(autoCol);
@@ -6848,20 +6943,52 @@ export function createFleetBoardApp(
       const chanSel = el(doc, 'select', 'agr-select agr-select-inline');
       chanSel.disabled = cfgDisabled;
       chanSel.setAttribute('data-field-id', 'update-channel');
+      const currentChan: UpdateChannel =
+        (upd.config.channel as string) === 'canary' || (upd.config.channel as string) === 'prerelease'
+          ? 'canary'
+          : 'stable';
       for (const optDef of [
         { val: 'stable', label: 'Stable' },
-        { val: 'prerelease', label: 'Prerelease' },
+        { val: 'canary', label: 'Canary' },
       ] as const) {
         const opt = el(doc, 'option', undefined, optDef.label);
         opt.value = optDef.val;
-        opt.selected = upd.config.channel === optDef.val;
+        opt.selected = currentChan === optDef.val;
         chanSel.appendChild(opt);
       }
       chanSel.addEventListener('change', () => {
-        const nextChan: UpdateChannel = chanSel.value === 'prerelease' ? 'prerelease' : 'stable';
+        const nextChan: UpdateChannel = chanSel.value === 'canary' ? 'canary' : 'stable';
         void handleUpdateConfig({ channel: nextChan });
       });
       channelCol.appendChild(chanSel);
+
+      channelCol.appendChild(el(doc, 'label', 'agr-field-label', 'Check Interval'));
+      const intSel = el(doc, 'select', 'agr-select agr-select-inline');
+      intSel.disabled = cfgDisabled;
+      intSel.setAttribute('data-field-id', 'update-check-interval');
+      const intOptions = [
+        { mins: 15, label: '15 minutes (Canary default)' },
+        { mins: 60, label: '1 hour' },
+        { mins: 360, label: '6 hours' },
+        { mins: 720, label: '12 hours (Stable default)' },
+        { mins: 1440, label: '24 hours' },
+      ];
+      if (!intOptions.some((o) => o.mins === effMinutes)) {
+        intOptions.unshift({ mins: effMinutes, label: `${effMinutes} minutes (custom)` });
+      }
+      for (const o of intOptions) {
+        const opt = el(doc, 'option', undefined, o.label);
+        opt.value = String(o.mins);
+        opt.selected = effMinutes === o.mins;
+        intSel.appendChild(opt);
+      }
+      intSel.addEventListener('change', () => {
+        const mins = Number.parseInt(intSel.value, 10);
+        if (Number.isInteger(mins) && mins >= 5) {
+          void handleUpdateConfig({ checkIntervalMinutes: mins });
+        }
+      });
+      channelCol.appendChild(intSel);
       cfgGrid.appendChild(channelCol);
 
       const compCol = el(doc, 'div', 'agr-stack-xs');
@@ -7424,7 +7551,7 @@ export function createFleetBoardApp(
         brokerWrap.appendChild(el(doc, 'label', 'agr-field-label', 'Broker URL'));
         const brokerInput = el(doc, 'input', 'agr-input mono');
         brokerInput.type = 'text';
-        brokerInput.placeholder = 'https://broker.workers.dev';
+        brokerInput.placeholder = 'https://ag-remote-broker-xxx.a.run.app';
         brokerInput.value = state.setupOptionsDraft.brokerUrl;
         brokerInput.setAttribute('data-field-id', 'setup-opt-broker');
         brokerInput.addEventListener('input', () => {

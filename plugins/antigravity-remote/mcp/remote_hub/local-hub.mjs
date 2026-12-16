@@ -28,6 +28,27 @@ var PERMISSION_MODE_RANK = {
   sandbox_auto: 1,
   turbo: 2
 };
+var AGENT_CONTROL_POLICY_RANK = {
+  standard: 0,
+  updates: 1,
+  admin: 2,
+  unrestricted: 3
+};
+function normalizeAgentControlPolicy(raw) {
+  if (raw === "updates" || raw === "admin" || raw === "unrestricted") {
+    return raw;
+  }
+  return "standard";
+}
+function agentControlPolicyAllows(active, required2) {
+  return AGENT_CONTROL_POLICY_RANK[normalizeAgentControlPolicy(active)] >= AGENT_CONTROL_POLICY_RANK[required2];
+}
+function normalizeUpdateChannel(raw) {
+  if (raw === "canary" || raw === "prerelease") {
+    return "canary";
+  }
+  return "stable";
+}
 
 // node_modules/zod/v4/classic/external.js
 var external_exports = {};
@@ -20272,6 +20293,10 @@ var AhpCreateSessionResultSchema = external_exports.object({
 import {
   createCipheriv,
   createDecipheriv,
+  createPrivateKey as createPrivateKey2,
+  createPublicKey as createPublicKey2,
+  diffieHellman,
+  generateKeyPairSync as generateKeyPairSync2,
   hkdfSync,
   randomBytes as randomBytes2
 } from "node:crypto";
@@ -20335,6 +20360,7 @@ function deriveHostId(publicKeyPem) {
   const spkiDer = pubKey.export({ type: "spki", format: "der" });
   return sha256Hex(Buffer.from(spkiDer)).slice(0, 16);
 }
+var STATIC_X25519_SPKI_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
 function generateEd25519KeyPair() {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
@@ -20344,6 +20370,39 @@ function generateEd25519KeyPair() {
     publicKeyPem,
     privateKeyPem
   };
+}
+function generateStaticX25519KeyPair() {
+  const { publicKey, privateKey } = generateKeyPairSync("x25519");
+  const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  return {
+    publicKeyPem,
+    privateKeyPem
+  };
+}
+function validateX25519PublicKeyPem(pem) {
+  if (typeof pem !== "string" || pem.trim().length === 0 || pem.length > 2048) {
+    return false;
+  }
+  try {
+    const key = createPublicKey(pem);
+    if (key.asymmetricKeyType !== "x25519") return false;
+    const spkiDer = Buffer.from(key.export({ type: "spki", format: "der" }));
+    return spkiDer.byteLength === STATIC_X25519_SPKI_PREFIX.byteLength + 32 && spkiDer.subarray(0, STATIC_X25519_SPKI_PREFIX.byteLength).equals(STATIC_X25519_SPKI_PREFIX);
+  } catch {
+    return false;
+  }
+}
+function validateX25519PrivateKeyPem(pem) {
+  if (typeof pem !== "string" || pem.trim().length === 0 || pem.length > 4096) {
+    return false;
+  }
+  try {
+    const key = createPrivateKey(pem);
+    return key.asymmetricKeyType === "x25519";
+  } catch {
+    return false;
+  }
 }
 function signCanonicalPayload(payload, privateKeyPem) {
   const bytes = Buffer.from(canonicalJson(payload), "utf8");
@@ -20721,6 +20780,8 @@ function writeFileAtomic(targetPath, content, opts = {}) {
 }
 
 // packages/protocol/src/swarm-board.ts
+var X25519_SPKI_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
+var SWARM_KEY_WRAP_HKDF_INFO = "ag-remote-swarm-key-wrap-v1";
 var SWARM_BOARD_VERSION = 1;
 var SWARM_BOARD_KEY_BYTES = 32;
 var SWARM_BOARD_IV_BYTES = 12;
@@ -20868,6 +20929,32 @@ var SwarmBoardSummarySnapshotSchema = external_exports.object({
   headSeq: external_exports.number().int().nonnegative(),
   posts: external_exports.array(SwarmBoardDecryptedPostSchema)
 }).strict();
+var WrappedSwarmBoardKeySchema = external_exports.object({
+  version: external_exports.literal(1),
+  recipientHostId: external_exports.string().min(1).max(128),
+  ephemeralPubKeyB64u: external_exports.string().min(40).max(64),
+  ivB64u: external_exports.string().min(12).max(32),
+  ciphertextB64u: external_exports.string().min(40).max(128)
+}).strict();
+var SwarmRegistryEntrySchema = external_exports.object({
+  schemaVersion: external_exports.literal(1),
+  swarmId: SafeSwarmIdSegmentSchema,
+  title: external_exports.string().max(200).optional(),
+  creatorHostId: external_exports.string().min(1).max(128),
+  backend: SwarmBoardBackendSchema,
+  endpointUrl: external_exports.string().min(1).max(512),
+  targetHostId: external_exports.string().min(1).max(128).optional(),
+  certFingerprintSha256: external_exports.string().regex(SHA256_FINGERPRINT_RE).optional(),
+  tlsMode: external_exports.enum(["mtls", "system-ca-pop", "pinned-pop"]).optional(),
+  channels: external_exports.array(SwarmBoardChannelSchema).max(16),
+  participantHostIds: external_exports.array(external_exports.string().min(1).max(128)).max(128),
+  wrappedKeys: external_exports.record(external_exports.string().min(1).max(128), WrappedSwarmBoardKeySchema).refine((val) => Object.keys(val).length <= 64, {
+    message: "Swarm registry wrappedKeys cannot exceed 64 recipients."
+  }),
+  headSeq: external_exports.number().int().nonnegative().optional(),
+  createdAt: external_exports.string().min(10).max(64),
+  updatedAt: external_exports.string().min(10).max(64)
+}).strict();
 function generateSwarmBoardKey() {
   return randomBytes2(SWARM_BOARD_KEY_BYTES).toString("base64url");
 }
@@ -20998,6 +21085,116 @@ function extractSwarmBoardWakeTargets(text, explicitMentions) {
   }
   return out;
 }
+function wrapSwarmBoardKeyForRecipient(input2) {
+  const swarmId = SafeSwarmIdSegmentSchema.parse(input2.swarmId);
+  const recipientHostId = external_exports.string().min(1).max(128).parse(input2.recipientHostId);
+  const boardKeyRaw = decodeSwarmBoardKey(input2.boardKeyB64u);
+  const recipientPub = createPublicKey2(input2.recipientX25519PublicKeyPem);
+  if (recipientPub.asymmetricKeyType !== "x25519") {
+    throw new Error("Recipient encryption public key must be an X25519 key.");
+  }
+  const eph = generateKeyPairSync2("x25519");
+  const ephSpkiDer = Buffer.from(eph.publicKey.export({ type: "spki", format: "der" }));
+  if (ephSpkiDer.byteLength !== X25519_SPKI_PREFIX.byteLength + 32 || !ephSpkiDer.subarray(0, X25519_SPKI_PREFIX.byteLength).equals(X25519_SPKI_PREFIX)) {
+    throw new Error("Unexpected ephemeral X25519 SPKI encoding.");
+  }
+  const ephemeralPubKeyB64u = ephSpkiDer.subarray(X25519_SPKI_PREFIX.byteLength).toString("base64url");
+  const sharedSecret = diffieHellman({ privateKey: eph.privateKey, publicKey: recipientPub });
+  if (sharedSecret.byteLength !== 32 || sharedSecret.every((b) => b === 0)) {
+    throw new Error("X25519 Diffie-Hellman produced an invalid shared secret.");
+  }
+  const kek = Buffer.from(
+    hkdfSync(
+      "sha256",
+      sharedSecret,
+      Buffer.from(swarmId, "utf8"),
+      Buffer.from(SWARM_KEY_WRAP_HKDF_INFO, "utf8"),
+      SWARM_BOARD_KEY_BYTES
+    )
+  );
+  const iv = randomBytes2(SWARM_BOARD_IV_BYTES);
+  const aad = Buffer.from(
+    canonicalJson({
+      v: 1,
+      swarmId,
+      recipientHostId,
+      ephemeralPubKeyB64u
+    }),
+    "utf8"
+  );
+  const cipher = createCipheriv("aes-256-gcm", kek, iv);
+  cipher.setAAD(aad);
+  const encrypted = Buffer.concat([cipher.update(boardKeyRaw), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    version: 1,
+    recipientHostId,
+    ephemeralPubKeyB64u,
+    ivB64u: iv.toString("base64url"),
+    ciphertextB64u: Buffer.concat([encrypted, tag]).toString("base64url")
+  };
+}
+function unwrapSwarmBoardKey(input2) {
+  const swarmId = SafeSwarmIdSegmentSchema.parse(input2.swarmId);
+  const wrapped = WrappedSwarmBoardKeySchema.parse(input2.wrapped);
+  if (wrapped.recipientHostId !== input2.recipientHostId) {
+    throw new Error(
+      `Wrapped swarm key recipientHostId "${wrapped.recipientHostId}" does not match "${input2.recipientHostId}".`
+    );
+  }
+  const ephRaw = Buffer.from(wrapped.ephemeralPubKeyB64u, "base64url");
+  if (ephRaw.byteLength !== 32) {
+    throw new Error(`Invalid wrapped ephemeral X25519 key length: ${ephRaw.byteLength}.`);
+  }
+  const ephPub = createPublicKey2({
+    key: Buffer.concat([X25519_SPKI_PREFIX, ephRaw]),
+    format: "der",
+    type: "spki"
+  });
+  const recipientPriv = createPrivateKey2(input2.recipientX25519PrivateKeyPem);
+  if (recipientPriv.asymmetricKeyType !== "x25519") {
+    throw new Error("Recipient decryption private key must be an X25519 key.");
+  }
+  const sharedSecret = diffieHellman({ privateKey: recipientPriv, publicKey: ephPub });
+  if (sharedSecret.byteLength !== 32 || sharedSecret.every((b) => b === 0)) {
+    throw new Error("X25519 Diffie-Hellman produced an invalid shared secret.");
+  }
+  const kek = Buffer.from(
+    hkdfSync(
+      "sha256",
+      sharedSecret,
+      Buffer.from(swarmId, "utf8"),
+      Buffer.from(SWARM_KEY_WRAP_HKDF_INFO, "utf8"),
+      SWARM_BOARD_KEY_BYTES
+    )
+  );
+  const iv = Buffer.from(wrapped.ivB64u, "base64url");
+  if (iv.byteLength !== SWARM_BOARD_IV_BYTES) {
+    throw new Error(`Invalid wrapped swarm key IV length: ${iv.byteLength}.`);
+  }
+  const combined = Buffer.from(wrapped.ciphertextB64u, "base64url");
+  if (combined.byteLength !== SWARM_BOARD_KEY_BYTES + SWARM_BOARD_TAG_BYTES) {
+    throw new Error(`Invalid wrapped swarm key ciphertext length: ${combined.byteLength}.`);
+  }
+  const ciphertext = combined.subarray(0, SWARM_BOARD_KEY_BYTES);
+  const tag = combined.subarray(SWARM_BOARD_KEY_BYTES);
+  const aad = Buffer.from(
+    canonicalJson({
+      v: 1,
+      swarmId,
+      recipientHostId: wrapped.recipientHostId,
+      ephemeralPubKeyB64u: wrapped.ephemeralPubKeyB64u
+    }),
+    "utf8"
+  );
+  const decipher = createDecipheriv("aes-256-gcm", kek, iv);
+  decipher.setAAD(aad);
+  decipher.setAuthTag(tag);
+  const boardKeyRaw = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  const boardKeyB64u = boardKeyRaw.toString("base64url");
+  decodeSwarmBoardKey(boardKeyB64u);
+  return boardKeyB64u;
+}
 
 // packages/protocol/src/schemas.ts
 var HostPlatformSchema = external_exports.enum(["win32", "linux", "darwin"]);
@@ -21017,6 +21214,9 @@ var TransportKindSchema = external_exports.enum([
 var HttpsTlsModeSchema = external_exports.enum(["mtls", "system-ca-pop", "pinned-pop"]);
 var LandingModeSchema = external_exports.enum(["patch", "ephemeral_branch"]);
 var SwarmCouncilModeSchema = external_exports.enum(["orchestrate", "council-build", "swarm"]);
+var SessionSharingPolicySchema = external_exports.enum(["owner_full", "owner_observe", "peer_isolated"]);
+var DesktopBookmarkMirrorModeSchema = external_exports.enum(["off", "swarms", "all"]);
+var SessionOwnerScopeSchema = external_exports.enum(["originator", "local_inbound", "same_owner_peer"]);
 var AuthHealthWarningKindSchema = external_exports.enum([
   "attestation_expiring",
   "attestation_expired",
@@ -21095,7 +21295,8 @@ var EventTypeSchema = external_exports.enum([
 ]);
 var SetupCardModeSchema = external_exports.enum(["core", "relay", "lan_mtls", "ssh", "overlay"]);
 var SetupModeSchema = external_exports.enum(["core", "relay", "lan_mtls", "ssh", "overlay", "all"]);
-var UpdateChannelSchema = external_exports.enum(["stable", "prerelease"]);
+var AgentControlPolicySchema = external_exports.enum(["standard", "updates", "admin", "unrestricted"]);
+var UpdateChannelSchema = external_exports.enum(["stable", "canary", "prerelease"]).transform((v) => normalizeUpdateChannel(v));
 var SetupPlanOptionsSchema = external_exports.object({
   brokerUrl: external_exports.string().min(1).max(512).optional(),
   headscaleUrl: external_exports.string().min(1).max(512).optional(),
@@ -21117,6 +21318,9 @@ var UpdateConfigPatchSchema = external_exports.object({
   autoCheck: external_exports.boolean().optional(),
   autoApply: external_exports.boolean().optional(),
   checkIntervalHours: external_exports.number().int().min(1).max(168).optional(),
+  checkIntervalMinutes: external_exports.number().int().min(5).max(10080).optional(),
+  autoRolloutFleet: external_exports.boolean().optional(),
+  canaryHostId: external_exports.string().min(1).max(128).nullable().optional(),
   updatePlugin: external_exports.boolean().optional(),
   updateHostDaemon: external_exports.boolean().optional(),
   updateCli: external_exports.boolean().optional(),
@@ -21534,6 +21738,7 @@ var HostCardSchema = external_exports.object({
   hostId: external_exports.string().regex(/^[a-f0-9]{16,64}$/),
   displayName: external_exports.string().min(1).max(128),
   publicKeyPem: external_exports.string().min(32).max(2048),
+  encryptionPublicKeyPem: external_exports.string().min(32).max(2048).optional(),
   daemonVersion: external_exports.string().min(1).max(64),
   resources: HostResourcesSchema,
   drivers: external_exports.array(HostDriverDescriptorSchema),
@@ -21556,6 +21761,9 @@ var HostCardSchema = external_exports.object({
   daemonPid: external_exports.number().int().nonnegative().optional(),
   serviceStatus: DaemonServiceStatusSchema.optional(),
   remoteAdminStatus: RemoteAdminStatusSchema.optional(),
+  agentControlPolicy: AgentControlPolicySchema.optional(),
+  updateChannel: UpdateChannelSchema.optional(),
+  autoUpdateEnabled: external_exports.boolean().optional(),
   transportDiagnostics: external_exports.array(HostTransportDiagnosticSchema).optional(),
   issuedAt: IsoTimestamp,
   signature: external_exports.string().min(16).max(512)
@@ -21597,6 +21805,8 @@ var RemoteSessionSummarySchema = external_exports.object({
     onComplete: external_exports.enum(["notify_origin", "silent"])
   }).strict(),
   delegationDepth: external_exports.number().int().nonnegative(),
+  ownerScope: SessionOwnerScopeSchema.optional(),
+  persistedHistory: external_exports.boolean().optional(),
   createdAt: IsoTimestamp,
   updatedAt: IsoTimestamp
 }).strict();
@@ -21637,7 +21847,9 @@ var TrustedPeerPolicySchema = external_exports.object({
   enrolledAt: IsoTimestamp.optional(),
   turboPromotedAt: IsoTimestamp.optional(),
   turboPromotedBy: external_exports.string().min(1).max(128).optional(),
-  turboSasFingerprint: external_exports.string().min(8).max(128).optional()
+  turboSasFingerprint: external_exports.string().min(8).max(128).optional(),
+  sameOwner: external_exports.boolean().optional(),
+  encryptionPublicKeyPem: external_exports.string().min(32).max(2048).optional()
 }).strict();
 var HostPolicySchema = external_exports.object({
   schemaVersion: external_exports.literal(1),
@@ -21657,6 +21869,8 @@ var HostPolicySchema = external_exports.object({
   requirePopOnMtls: external_exports.boolean().optional(),
   allowRemoteAdmin: external_exports.boolean().default(false),
   allowRemoteSecurityEscalation: external_exports.boolean().default(false),
+  agentControlPolicy: AgentControlPolicySchema.optional(),
+  sessionSharingPolicy: SessionSharingPolicySchema.optional(),
   maxConcurrentSessions: external_exports.number().int().min(0),
   maxDepth: external_exports.number().int().min(0),
   rateLimitMessagesPerHour: external_exports.number().int().min(0),
@@ -21683,10 +21897,17 @@ var PairingTokenSchema = external_exports.object({
   signature: external_exports.string().min(16).max(512)
 }).strict();
 var HumanApprovalActorSchema = external_exports.enum(["human_mcp_app", "human_sidecar", "human_cli"]);
+var ControlApprovalActorSchema = external_exports.enum([
+  "human_mcp_app",
+  "human_sidecar",
+  "human_cli",
+  "mcp_agent"
+]);
 var ApprovalActorSchema = external_exports.enum([
   "human_mcp_app",
   "human_sidecar",
   "human_cli",
+  "mcp_agent",
   "policy_timeout",
   "a2a_elicitation"
 ]);
@@ -21732,7 +21953,7 @@ var ApprovalDecisionSchema = external_exports.object({
   optionId: NonEmptyId.optional(),
   answerText: external_exports.string().max(4096).optional(),
   reason: external_exports.string().max(512).optional(),
-  actor: HumanApprovalActorSchema,
+  actor: ControlApprovalActorSchema,
   signerHostId: NonEmptyId,
   signerPublicKeyPem: external_exports.string().min(32).max(2048),
   decidedAt: IsoTimestamp,
@@ -21791,6 +22012,7 @@ var KnownHostEntrySchema = external_exports.object({
   hostId: external_exports.string().regex(/^[a-f0-9]{16,64}$/),
   displayName: external_exports.string().min(1).max(128),
   publicKeyPem: external_exports.string().min(32).max(2048),
+  encryptionPublicKeyPem: external_exports.string().min(32).max(2048).optional(),
   transport: KnownHostTransportSchema,
   fallbackTransports: external_exports.array(KnownHostTransportSchema).optional(),
   transports: external_exports.array(KnownHostTransportSchema).optional(),
@@ -21825,10 +22047,12 @@ var HubEndpointDescriptorSchema = external_exports.object({
 var AgentToolInputSchemas = {
   list_hosts: external_exports.object({
     includeOffline: external_exports.boolean().optional(),
+    includeLocal: external_exports.boolean().optional(),
     platform: HostPlatformSchema.optional(),
     minMemoryGiB: external_exports.number().nonnegative().optional(),
     minCpuCount: external_exports.number().int().positive().optional(),
     includeSessions: external_exports.boolean().optional(),
+    includeHistory: external_exports.boolean().optional(),
     swarmId: SwarmIdSchema.optional(),
     sessionLifecycles: external_exports.array(SessionLifecycleSchema).min(1).max(8).optional()
   }).strict(),
@@ -21945,6 +22169,56 @@ var AgentToolInputSchemas = {
     ).min(1).max(64)
   }).strict()
 };
+var ManageFleetActionSchema = external_exports.enum([
+  "update_status",
+  "check_updates",
+  "apply_update",
+  "rollback_update",
+  "update_config",
+  "run_fleet_upgrade",
+  "fleet_upgrade_status",
+  "host_update_status",
+  "host_update_config",
+  "host_apply_update",
+  "get_hub_config",
+  "update_hub_config",
+  "get_host_config",
+  "update_host_policy",
+  "update_host_daemon_config",
+  "update_known_host",
+  "reload_or_restart_host",
+  "get_host_diagnostics",
+  "get_host_logs",
+  "update_transport_order",
+  "update_session_control",
+  "get_session_queue",
+  "cancel_queued_turn",
+  "discover_swarms",
+  "discover_hosts",
+  "auth_status",
+  "read_audit",
+  "resolve_approval",
+  "pair_host",
+  "pair_discovered",
+  "remove_host",
+  "enroll_host",
+  "manage_lease",
+  "promote_peer_turbo",
+  "revoke_peer",
+  "get_setup_status",
+  "plan_setup",
+  "apply_setup",
+  "get_setup_job"
+]);
+var ManageFleetInputSchema = external_exports.object({
+  action: ManageFleetActionSchema,
+  hostId: NonEmptyId.optional(),
+  params: external_exports.record(external_exports.string(), external_exports.unknown()).optional()
+}).strict();
+var ChannelBrokerUrlsSchema = external_exports.object({
+  stable: external_exports.string().min(1).max(512).optional(),
+  canary: external_exports.string().min(1).max(512).optional()
+}).strict();
 var HubConfigSchema = external_exports.object({
   defaultCallerMode: PermissionModeSchema.optional(),
   defaultMode: PermissionModeSchema.optional(),
@@ -21953,8 +22227,11 @@ var HubConfigSchema = external_exports.object({
   tlsCaPath: external_exports.string().min(1).max(1024).optional(),
   defaultTransportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional(),
   defaultBrokerUrl: external_exports.string().min(1).max(512).optional(),
+  brokerUrlsByChannel: ChannelBrokerUrlsSchema.optional(),
+  agentControlPolicy: AgentControlPolicySchema.optional(),
   failbackProbeIntervalMs: external_exports.number().int().min(0).optional(),
-  allowedIdentitiesByHost: external_exports.record(external_exports.string().min(1).max(128), external_exports.array(external_exports.string().min(1).max(320))).optional()
+  allowedIdentitiesByHost: external_exports.record(external_exports.string().min(1).max(128), external_exports.array(external_exports.string().min(1).max(320))).optional(),
+  mirrorToDesktopConversations: DesktopBookmarkMirrorModeSchema.optional()
 }).strict();
 var HubConfigPatchSchema = HubConfigSchema;
 var KnownHostPatchSchema = external_exports.object({
@@ -21964,7 +22241,8 @@ var KnownHostPatchSchema = external_exports.object({
   remoteShell: external_exports.enum(["posix", "win-cmd", "win-pwsh"]).optional(),
   fallbackTransports: external_exports.array(KnownHostTransportSchema).optional(),
   overlayOnly: external_exports.boolean().optional(),
-  transportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional()
+  transportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional(),
+  encryptionPublicKeyPem: external_exports.string().min(32).max(2048).optional()
 }).strict();
 var HostEnrollmentPolicyPatchSchema = external_exports.object({
   enabled: external_exports.boolean().optional(),
@@ -21990,6 +22268,8 @@ var HostPolicyPatchSchema = external_exports.object({
   requirePopOnMtls: external_exports.boolean().optional(),
   allowRemoteAdmin: external_exports.boolean().optional(),
   allowRemoteSecurityEscalation: external_exports.boolean().optional(),
+  agentControlPolicy: AgentControlPolicySchema.optional(),
+  sessionSharingPolicy: SessionSharingPolicySchema.optional(),
   maxConcurrentSessions: external_exports.number().int().min(0).optional(),
   maxDepth: external_exports.number().int().min(0).optional(),
   rateLimitMessagesPerHour: external_exports.number().int().min(0).optional(),
@@ -22082,6 +22362,13 @@ var HostReloadOrRestartParamsSchema = external_exports.object({
   action: external_exports.enum(["reload_policy", "refresh_drivers", "restart_daemon"]),
   confirmHostId: NonEmptyId,
   actor: ApprovalActorSchema
+}).strict();
+var HostSetUpdateConfigParamsSchema = external_exports.object({
+  patch: UpdateConfigPatchSchema,
+  actor: ApprovalActorSchema.optional()
+}).strict();
+var HostApplyUpdateParamsSchema = ApplyUpdateInputSchema.extend({
+  actor: ApprovalActorSchema.optional()
 }).strict();
 var UiToolInputSchemas = {
   open_remote_fleet: external_exports.object({
@@ -22380,6 +22667,17 @@ var UiToolInputSchemas = {
     ),
     offset: external_exports.number().int().min(0).optional(),
     length: external_exports.number().int().min(1).optional()
+  }).strict(),
+  app_discover_swarms: external_exports.object({
+    refresh: external_exports.boolean().optional()
+  }).strict(),
+  app_handoff_to_chat: external_exports.object({
+    title: external_exports.string().min(1).max(200),
+    summaryText: external_exports.string().min(1).max(16384),
+    tags: external_exports.array(external_exports.string().min(1).max(64)).max(16).optional(),
+    hostId: NonEmptyId.optional(),
+    sessionId: NonEmptyId.optional(),
+    swarmId: SwarmIdSchema.optional()
   }).strict()
 };
 
@@ -22754,7 +23052,7 @@ async function createLocalIpcServer(opts) {
 // packages/protocol/src/identity.ts
 import {
   createHash as createHash2,
-  createPublicKey as createPublicKey2,
+  createPublicKey as createPublicKey3,
   verify as cryptoVerify2
 } from "node:crypto";
 var GOOGLE_OIDC_ISSUER = "https://accounts.google.com";
@@ -23132,8 +23430,8 @@ function normalizeSasDigits(raw) {
   return raw.replace(/[\s-]/g, "").trim();
 }
 function deriveSasVerificationCode(hostIdA, pubKeyPemA, hostIdB, pubKeyPemB, challengeNonce) {
-  const spkiA = createPublicKey2(pubKeyPemA).export({ type: "spki", format: "der" }).toString("hex");
-  const spkiB = createPublicKey2(pubKeyPemB).export({ type: "spki", format: "der" }).toString("hex");
+  const spkiA = createPublicKey3(pubKeyPemA).export({ type: "spki", format: "der" }).toString("hex");
+  const spkiB = createPublicKey3(pubKeyPemB).export({ type: "spki", format: "der" }).toString("hex");
   const pair = [`${hostIdA}:${spkiA}`, `${hostIdB}:${spkiB}`].sort();
   const preimage = `ag-sas-v1
 ${pair[0]}
@@ -23162,8 +23460,8 @@ ${challengeNonce ?? ""}`;
 // packages/protocol/src/pop.ts
 import {
   createHash as createHash3,
-  createPrivateKey as createPrivateKey2,
-  createPublicKey as createPublicKey3,
+  createPrivateKey as createPrivateKey3,
+  createPublicKey as createPublicKey4,
   randomBytes as randomBytes3,
   sign as cryptoSign2,
   verify as cryptoVerify3
@@ -23172,6 +23470,7 @@ var POP_HEADER_PEER_ID = "x-ag-peer-id";
 var POP_HEADER_TIMESTAMP = "x-ag-timestamp";
 var POP_HEADER_NONCE = "x-ag-nonce";
 var POP_HEADER_SIGNATURE = "x-ag-signature";
+var POP_HEADER_ATTESTATION = "x-ag-attestation";
 var EMPTY_BODY_SHA256_HEX = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 function computePopBodySha256Hex(body) {
   if (body === void 0 || body.length === 0) {
@@ -23204,7 +23503,7 @@ function signHttpPopHeaders(opts) {
     nonce,
     bodySha256Hex
   });
-  const privKey = createPrivateKey2(opts.privateKeyPem);
+  const privKey = createPrivateKey3(opts.privateKeyPem);
   const sig = cryptoSign2(null, Buffer.from(canonical, "utf8"), privKey).toString("base64url");
   return {
     [POP_HEADER_PEER_ID]: opts.peerHostId,
@@ -23276,10 +23575,10 @@ import {
   createCipheriv as createCipheriv2,
   createDecipheriv as createDecipheriv2,
   createHash as createHash4,
-  createPrivateKey as createPrivateKey3,
-  createPublicKey as createPublicKey4,
-  diffieHellman,
-  generateKeyPairSync as generateKeyPairSync2,
+  createPrivateKey as createPrivateKey4,
+  createPublicKey as createPublicKey5,
+  diffieHellman as diffieHellman2,
+  generateKeyPairSync as generateKeyPairSync3,
   hkdfSync as hkdfSync2,
   randomBytes as randomBytes4,
   sign as cryptoSign3,
@@ -23309,7 +23608,7 @@ var E2eeDirection = {
   ClientToServer: 1,
   ServerToClient: 2
 };
-var X25519_SPKI_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
+var X25519_SPKI_PREFIX2 = Buffer.from("302a300506032b656e032100", "hex");
 var E2EE_TRANSCRIPT_DOMAIN = Buffer.from("ag-e2ee-v1", "utf8");
 var E2EE_HKDF_INFO = Buffer.from("ag-e2ee-v1-keys", "utf8");
 var SERVER_SIG_SUFFIX = Buffer.from("server", "utf8");
@@ -23451,10 +23750,10 @@ function decodeControlFrame(frame) {
 }
 function exportRawX25519PublicKey(publicKey) {
   const spkiDer = publicKey.export({ type: "spki", format: "der" });
-  if (!Buffer.isBuffer(spkiDer) || spkiDer.byteLength !== X25519_SPKI_PREFIX.byteLength + 32 || !spkiDer.subarray(0, X25519_SPKI_PREFIX.byteLength).equals(X25519_SPKI_PREFIX)) {
+  if (!Buffer.isBuffer(spkiDer) || spkiDer.byteLength !== X25519_SPKI_PREFIX2.byteLength + 32 || !spkiDer.subarray(0, X25519_SPKI_PREFIX2.byteLength).equals(X25519_SPKI_PREFIX2)) {
     throw new E2eeProtocolError("INVALID_X25519_KEY", "Unexpected X25519 SPKI DER encoding.");
   }
-  return Buffer.from(spkiDer.subarray(X25519_SPKI_PREFIX.byteLength));
+  return Buffer.from(spkiDer.subarray(X25519_SPKI_PREFIX2.byteLength));
 }
 function importRawX25519PublicKey(raw32) {
   if (raw32.byteLength !== 32) {
@@ -23463,11 +23762,11 @@ function importRawX25519PublicKey(raw32) {
       `Expected 32-byte raw X25519 public key, got ${raw32.byteLength}.`
     );
   }
-  const der = Buffer.concat([X25519_SPKI_PREFIX, Buffer.from(raw32)]);
-  return createPublicKey4({ key: der, format: "der", type: "spki" });
+  const der = Buffer.concat([X25519_SPKI_PREFIX2, Buffer.from(raw32)]);
+  return createPublicKey5({ key: der, format: "der", type: "spki" });
 }
 function generateEphemeralX25519KeyPair() {
-  const { publicKey, privateKey } = generateKeyPairSync2("x25519");
+  const { publicKey, privateKey } = generateKeyPairSync3("x25519");
   const rawPublicKey = exportRawX25519PublicKey(publicKey);
   return {
     publicKey,
@@ -23485,7 +23784,7 @@ function isAllZeros(buf) {
 }
 function computeX25519SharedSecret(privateKey, peerRawPublicKey) {
   const peerPubKey = importRawX25519PublicKey(peerRawPublicKey);
-  const shared = diffieHellman({ privateKey, publicKey: peerPubKey });
+  const shared = diffieHellman2({ privateKey, publicKey: peerPubKey });
   if (shared.byteLength !== 32 || isAllZeros(shared)) {
     throw new E2eeProtocolError(
       "WEAK_ECDH_SECRET",
@@ -23548,7 +23847,7 @@ function decodeFixedBase64Url(b64u, expectedBytes, label) {
   return buf;
 }
 function signTranscriptRole(transcriptHash, roleSuffix, privateKeyPem) {
-  const key = createPrivateKey3(privateKeyPem);
+  const key = createPrivateKey4(privateKeyPem);
   const sig = cryptoSign3(null, Buffer.concat([transcriptHash, roleSuffix]), key);
   return sig.toString("base64url");
 }
@@ -23559,7 +23858,7 @@ function verifyTranscriptRole(transcriptHash, roleSuffix, signatureB64u, publicK
     }
     const sig = Buffer.from(signatureB64u, "base64url");
     if (sig.byteLength !== 64) return false;
-    const key = createPublicKey4(publicKeyPem);
+    const key = createPublicKey5(publicKeyPem);
     return cryptoVerify4(null, Buffer.concat([transcriptHash, roleSuffix]), key, sig);
   } catch {
     return false;
@@ -23931,8 +24230,14 @@ function processServerHelloAndCreateClientFinish(input2) {
 }
 
 // packages/protocol/src/broker-client.ts
+import { createPublicKey as createPublicKey6, verify as cryptoVerify5 } from "node:crypto";
 var DEFAULT_BROKER_TIMEOUT_MS = 15e3;
 var MAX_BROKER_RESPONSE_BYTES = 2 * 1024 * 1024;
+var RELAY_TICKET_PREFIX = "agrt1.";
+var SWARM_TICKET_PREFIX = "agst1.";
+var TICKET_HOST_ID_RE = /^[a-f0-9]{16}$/;
+var TICKET_SWARM_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+var TICKET_BOARD_SCOPE_RE = /^[a-f0-9]{64}$/;
 var BrokerQuotaExhaustedError = class extends Error {
   fastSkip = true;
   code = "RELAY_QUOTA_EXHAUSTED";
@@ -23964,6 +24269,15 @@ var BrokerHttpError = class extends Error {
     this.responseBody = responseBody;
   }
 };
+function isLoopbackOrigin(urlOrOrigin) {
+  try {
+    const parsed = new URL(urlOrOrigin.trim());
+    const h = parsed.hostname.toLowerCase();
+    return h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1";
+  } catch {
+    return false;
+  }
+}
 function normalizeBrokerOrigin(brokerUrl) {
   const parsed = new URL(brokerUrl.trim());
   if (parsed.protocol === "ws:") parsed.protocol = "http:";
@@ -23972,9 +24286,7 @@ function normalizeBrokerOrigin(brokerUrl) {
     throw new Error(`Unsupported broker URL protocol: ${parsed.protocol}`);
   }
   if (parsed.protocol === "http:") {
-    const h = parsed.hostname.toLowerCase();
-    const isLoopback = h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1";
-    if (!isLoopback) {
+    if (!isLoopbackOrigin(parsed.origin)) {
       throw new Error(
         `Plaintext http broker URLs are restricted to loopback hosts (got "${parsed.hostname}").`
       );
@@ -23982,11 +24294,307 @@ function normalizeBrokerOrigin(brokerUrl) {
   }
   return parsed.origin;
 }
-function deriveWsOriginFromBrokerUrl(brokerUrl) {
-  const origin = normalizeBrokerOrigin(brokerUrl);
-  const parsed = new URL(origin);
-  parsed.protocol = parsed.protocol === "https:" ? "wss:" : "ws:";
+function normalizeRelayOrigin(relayUrl, opts = {}) {
+  const parsed = validateRemoteSsrfUrl(relayUrl, {
+    allowedProtocols: ["https:", "http:", "wss:", "ws:"],
+    allowLoopbackPlaintext: opts.allowLoopbackPlaintext ?? true,
+    plaintextProtocols: ["http:", "ws:"],
+    label: "Relay origin URL"
+  });
+  const host = parsed.hostname.toLowerCase();
+  if (host === "255.255.255.255") {
+    throw new Error(`SSRF protection rejected broadcast Relay origin URL host "${host}".`);
+  }
+  if (parsed.protocol === "ws:") parsed.protocol = "http:";
+  else if (parsed.protocol === "wss:") parsed.protocol = "https:";
   return parsed.origin;
+}
+function parseSignedTicketEnvelope(ticket, expectedPrefix) {
+  if (typeof ticket !== "string" || !ticket.startsWith(expectedPrefix)) {
+    return { ok: false, reason: `Invalid ticket prefix (expected "${expectedPrefix}").` };
+  }
+  const rest = ticket.slice(expectedPrefix.length);
+  const dotIdx = rest.indexOf(".");
+  if (dotIdx <= 0 || dotIdx !== rest.lastIndexOf(".")) {
+    return { ok: false, reason: "Malformed signed ticket structure." };
+  }
+  const payloadB64u = rest.slice(0, dotIdx);
+  const sigB64u = rest.slice(dotIdx + 1);
+  if (!payloadB64u || !sigB64u || !/^[A-Za-z0-9_-]+$/.test(payloadB64u) || !/^[A-Za-z0-9_-]+$/.test(sigB64u)) {
+    return { ok: false, reason: "Malformed base64url ticket encoding." };
+  }
+  try {
+    const payloadBytes = Buffer.from(payloadB64u, "base64url");
+    const sigBytes = Buffer.from(sigB64u, "base64url");
+    if (sigBytes.byteLength !== 64) {
+      return { ok: false, reason: "Invalid Ed25519 ticket signature length." };
+    }
+    const parsed = JSON.parse(payloadBytes.toString("utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, reason: "Ticket payload must be a JSON object." };
+    }
+    return { ok: true, payloadBytes, sigBytes, parsed };
+  } catch {
+    return { ok: false, reason: "Failed to decode signed ticket payload." };
+  }
+}
+function findMatchingBrokerKeys(brokerOrigin, kid, trustedBrokers) {
+  const normalizedBroker = normalizeBrokerOrigin(brokerOrigin);
+  return trustedBrokers.filter((k) => {
+    try {
+      return k.keyId === kid && normalizeBrokerOrigin(k.brokerUrl) === normalizedBroker;
+    } catch {
+      return false;
+    }
+  });
+}
+function verifyTicketEd25519Signature(payloadBytes, sigBytes, matchingKeys) {
+  for (const key of matchingKeys) {
+    try {
+      const pubKey = createPublicKey6(key.publicKeyPem);
+      if (cryptoVerify5(null, payloadBytes, pubKey, sigBytes)) {
+        return true;
+      }
+    } catch {
+    }
+  }
+  return false;
+}
+function verifyBrokerSignedRelayTicket(opts) {
+  const env = parseSignedTicketEnvelope(opts.ticket, RELAY_TICKET_PREFIX);
+  if (!env.ok) return { valid: false, reason: env.reason };
+  const p = env.parsed;
+  if (p["v"] !== 1 || typeof p["jti"] !== "string" || !p["jti"] || typeof p["kid"] !== "string" || !p["kid"] || p["role"] !== "host" && p["role"] !== "caller" || typeof p["targetHostId"] !== "string" || !TICKET_HOST_ID_RE.test(p["targetHostId"]) || typeof p["peerHostId"] !== "string" || !TICKET_HOST_ID_RE.test(p["peerHostId"]) || typeof p["relayOrigin"] !== "string" || !p["relayOrigin"] || typeof p["iat"] !== "number" || !Number.isFinite(p["iat"]) || typeof p["exp"] !== "number" || !Number.isFinite(p["exp"])) {
+    return { valid: false, reason: "Relay ticket missing required v4.0.0 split-origin claims." };
+  }
+  let normalizedRelayOrigin;
+  try {
+    normalizedRelayOrigin = normalizeRelayOrigin(p["relayOrigin"], {
+      allowLoopbackPlaintext: opts.allowLoopbackPlaintext ?? isLoopbackOrigin(opts.brokerUrl)
+    });
+  } catch (err) {
+    return {
+      valid: false,
+      reason: `Relay ticket relayOrigin failed SSRF/transport check: ${err instanceof Error ? err.message : String(err)}`
+    };
+  }
+  if (opts.expectedTargetHostId !== void 0 && p["targetHostId"] !== opts.expectedTargetHostId) {
+    return { valid: false, reason: "Relay ticket targetHostId mismatch." };
+  }
+  if (opts.expectedRole !== void 0 && p["role"] !== opts.expectedRole) {
+    return { valid: false, reason: "Relay ticket role mismatch." };
+  }
+  if (opts.expectedPeerHostId !== void 0 && p["peerHostId"] !== opts.expectedPeerHostId) {
+    return { valid: false, reason: "Relay ticket peerHostId mismatch." };
+  }
+  if (p["role"] === "host" && p["peerHostId"] !== p["targetHostId"]) {
+    return { valid: false, reason: "Host relay ticket must bind peerHostId === targetHostId." };
+  }
+  const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1e3);
+  if (p["exp"] <= nowSec) {
+    return { valid: false, reason: "Relay ticket has expired." };
+  }
+  if (p["iat"] > nowSec + 60) {
+    return { valid: false, reason: "Relay ticket iat is in the future." };
+  }
+  const kid = p["kid"];
+  const matchingKeys = findMatchingBrokerKeys(opts.brokerUrl, kid, opts.trustedBrokers);
+  if (matchingKeys.length === 0) {
+    return {
+      valid: false,
+      unknownKid: true,
+      kid,
+      reason: `Unknown broker signing key "${kid}" for ${normalizeBrokerOrigin(opts.brokerUrl)}.`
+    };
+  }
+  if (!verifyTicketEd25519Signature(env.payloadBytes, env.sigBytes, matchingKeys)) {
+    return { valid: false, reason: "Relay ticket Ed25519 signature verification failed." };
+  }
+  return {
+    valid: true,
+    claims: {
+      v: 1,
+      jti: p["jti"],
+      kid,
+      role: p["role"],
+      targetHostId: p["targetHostId"],
+      peerHostId: p["peerHostId"],
+      relayOrigin: normalizedRelayOrigin,
+      iat: p["iat"],
+      exp: p["exp"]
+    }
+  };
+}
+function verifyBrokerSignedSwarmTicket(opts) {
+  const env = parseSignedTicketEnvelope(opts.ticket, SWARM_TICKET_PREFIX);
+  if (!env.ok) return { valid: false, reason: env.reason };
+  const p = env.parsed;
+  if (p["v"] !== 1 || typeof p["jti"] !== "string" || !p["jti"] || typeof p["kid"] !== "string" || !p["kid"] || typeof p["swarmId"] !== "string" || !TICKET_SWARM_ID_RE.test(p["swarmId"]) || typeof p["boardScope"] !== "string" || !TICKET_BOARD_SCOPE_RE.test(p["boardScope"]) || typeof p["ownerIss"] !== "string" || !p["ownerIss"] || typeof p["ownerSub"] !== "string" || !p["ownerSub"] || typeof p["peerHostId"] !== "string" || !TICKET_HOST_ID_RE.test(p["peerHostId"]) || typeof p["relayOrigin"] !== "string" || !p["relayOrigin"] || typeof p["iat"] !== "number" || !Number.isFinite(p["iat"]) || typeof p["exp"] !== "number" || !Number.isFinite(p["exp"])) {
+    return { valid: false, reason: "Swarm ticket missing required v4.0.0 split-origin claims." };
+  }
+  let normalizedRelayOrigin;
+  try {
+    normalizedRelayOrigin = normalizeRelayOrigin(p["relayOrigin"], {
+      allowLoopbackPlaintext: opts.allowLoopbackPlaintext ?? isLoopbackOrigin(opts.brokerUrl)
+    });
+  } catch (err) {
+    return {
+      valid: false,
+      reason: `Swarm ticket relayOrigin failed SSRF/transport check: ${err instanceof Error ? err.message : String(err)}`
+    };
+  }
+  if (opts.expectedSwarmId !== void 0 && p["swarmId"] !== opts.expectedSwarmId) {
+    return { valid: false, reason: "Swarm ticket swarmId mismatch." };
+  }
+  if (opts.expectedPeerHostId !== void 0 && p["peerHostId"] !== opts.expectedPeerHostId) {
+    return { valid: false, reason: "Swarm ticket peerHostId mismatch." };
+  }
+  const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1e3);
+  if (p["exp"] <= nowSec) {
+    return { valid: false, reason: "Swarm ticket has expired." };
+  }
+  if (p["iat"] > nowSec + 60) {
+    return { valid: false, reason: "Swarm ticket iat is in the future." };
+  }
+  const kid = p["kid"];
+  const matchingKeys = findMatchingBrokerKeys(opts.brokerUrl, kid, opts.trustedBrokers);
+  if (matchingKeys.length === 0) {
+    return {
+      valid: false,
+      unknownKid: true,
+      kid,
+      reason: `Unknown broker signing key "${kid}" for ${normalizeBrokerOrigin(opts.brokerUrl)}.`
+    };
+  }
+  if (!verifyTicketEd25519Signature(env.payloadBytes, env.sigBytes, matchingKeys)) {
+    return { valid: false, reason: "Swarm ticket Ed25519 signature verification failed." };
+  }
+  const allowedHosts = Array.isArray(p["allowedHosts"]) ? p["allowedHosts"].filter((h) => typeof h === "string") : void 0;
+  return {
+    valid: true,
+    claims: {
+      v: 1,
+      jti: p["jti"],
+      kid,
+      swarmId: p["swarmId"],
+      boardScope: p["boardScope"],
+      ownerIss: p["ownerIss"],
+      ownerSub: p["ownerSub"],
+      peerHostId: p["peerHostId"],
+      relayOrigin: normalizedRelayOrigin,
+      ...allowedHosts !== void 0 ? { allowedHosts } : {},
+      iat: p["iat"],
+      exp: p["exp"]
+    }
+  };
+}
+async function resolveVerifiedSplitOriginWsUrl(opts) {
+  const brokerOrigin = normalizeBrokerOrigin(opts.brokerUrl);
+  const allowLoopback = opts.allowLoopbackPlaintext ?? isLoopbackOrigin(brokerOrigin);
+  const runVerify = (keys) => opts.kind === "relay" ? verifyBrokerSignedRelayTicket({
+    ticket: opts.ticketResponse.ticket,
+    brokerUrl: brokerOrigin,
+    trustedBrokers: keys,
+    expectedTargetHostId: opts.expectedTargetHostId,
+    expectedRole: opts.expectedRole,
+    expectedPeerHostId: opts.expectedPeerHostId,
+    allowLoopbackPlaintext: allowLoopback
+  }) : verifyBrokerSignedSwarmTicket({
+    ticket: opts.ticketResponse.ticket,
+    brokerUrl: brokerOrigin,
+    trustedBrokers: keys,
+    expectedSwarmId: opts.expectedSwarmId,
+    expectedPeerHostId: opts.expectedPeerHostId,
+    allowLoopbackPlaintext: allowLoopback
+  });
+  let refreshedTrustedBrokers;
+  let verifyRes = runVerify(opts.trustedBrokers);
+  if (!verifyRes.valid && verifyRes.unknownKid) {
+    const missingKid = verifyRes.kid ?? "unknown";
+    try {
+      const jwks = await fetchBrokerJwks(brokerOrigin, {
+        fetchImpl: opts.fetchImpl,
+        timeoutMs: opts.timeoutMs
+      });
+      refreshedTrustedBrokers = jwksToTrustedBrokerKeys(jwks, brokerOrigin);
+      verifyRes = runVerify([...opts.trustedBrokers, ...refreshedTrustedBrokers]);
+    } catch (err) {
+      throw new Error(
+        `Broker JWKS refresh failed while verifying rotated ticket key "${missingKid}": ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+  if (!verifyRes.valid) {
+    throw new Error(`Security refusal: ${verifyRes.reason}`);
+  }
+  const signedRelayOrigin = verifyRes.claims.relayOrigin;
+  if (typeof opts.ticketResponse.relayOrigin !== "string" || !opts.ticketResponse.relayOrigin.trim()) {
+    throw new Error("Security refusal: ticket response missing required split-origin relayOrigin field.");
+  }
+  const responseRelayOrigin = normalizeRelayOrigin(opts.ticketResponse.relayOrigin, {
+    allowLoopbackPlaintext: allowLoopback
+  });
+  if (responseRelayOrigin !== signedRelayOrigin) {
+    throw new Error(
+      `Security refusal: ticket response relayOrigin "${responseRelayOrigin}" does not match signed claim "${signedRelayOrigin}".`
+    );
+  }
+  const wsUrl = validateRemoteSsrfUrl(opts.ticketResponse.wsUrl, {
+    allowedProtocols: ["wss:", "ws:"],
+    allowLoopbackPlaintext: allowLoopback,
+    plaintextProtocols: ["ws:"],
+    label: "Split-origin Relay WebSocket URL"
+  });
+  if (wsUrl.hostname.toLowerCase() === "255.255.255.255") {
+    throw new Error('SSRF protection rejected broadcast Relay WebSocket host "255.255.255.255".');
+  }
+  const wsAsHttpOrigin = normalizeRelayOrigin(wsUrl.origin, { allowLoopbackPlaintext: allowLoopback });
+  if (wsAsHttpOrigin !== signedRelayOrigin) {
+    throw new Error(
+      `Security refusal: ticket wsUrl origin "${wsUrl.origin}" does not match broker-signed relayOrigin "${signedRelayOrigin}".`
+    );
+  }
+  return {
+    wsUrl,
+    relayOrigin: signedRelayOrigin,
+    ...refreshedTrustedBrokers !== void 0 ? { refreshedTrustedBrokers } : {}
+  };
+}
+async function resolveVerifiedSplitOriginHttpUrl(opts) {
+  const brokerOrigin = normalizeBrokerOrigin(opts.brokerUrl);
+  const allowLoopback = opts.allowLoopbackPlaintext ?? isLoopbackOrigin(brokerOrigin);
+  const wsVerified = await resolveVerifiedSplitOriginWsUrl({
+    brokerUrl: brokerOrigin,
+    ticketResponse: opts.ticketResponse,
+    kind: "swarm",
+    trustedBrokers: opts.trustedBrokers,
+    expectedSwarmId: opts.expectedSwarmId,
+    expectedPeerHostId: opts.expectedPeerHostId,
+    allowLoopbackPlaintext: allowLoopback,
+    fetchImpl: opts.fetchImpl,
+    timeoutMs: opts.timeoutMs
+  });
+  const postsUrl = validateRemoteSsrfUrl(opts.ticketResponse.postsUrl, {
+    allowedProtocols: ["https:", "http:"],
+    allowLoopbackPlaintext: allowLoopback,
+    plaintextProtocols: ["http:"],
+    label: "Split-origin SwarmBoard HTTP URL"
+  });
+  if (postsUrl.hostname.toLowerCase() === "255.255.255.255") {
+    throw new Error('SSRF protection rejected broadcast SwarmBoard HTTP host "255.255.255.255".');
+  }
+  const postsOrigin = normalizeRelayOrigin(postsUrl.origin, { allowLoopbackPlaintext: allowLoopback });
+  if (postsOrigin !== wsVerified.relayOrigin) {
+    throw new Error(
+      `Security refusal: ticket postsUrl origin "${postsUrl.origin}" does not match broker-signed relayOrigin "${wsVerified.relayOrigin}".`
+    );
+  }
+  return {
+    relayOrigin: wsVerified.relayOrigin,
+    wsUrl: wsVerified.wsUrl,
+    postsUrl,
+    ...wsVerified.refreshedTrustedBrokers !== void 0 ? { refreshedTrustedBrokers: wsVerified.refreshedTrustedBrokers } : {}
+  };
 }
 function jwksToTrustedBrokerKeys(jwks, expectedBrokerUrl) {
   if (!jwks || jwks.schemaVersion !== 1 || typeof jwks.brokerUrl !== "string" || !Array.isArray(jwks.keys)) {
@@ -24137,6 +24745,16 @@ async function brokerRequest(opts) {
   }
   return { status: res.status, headers: res.headers, data };
 }
+async function fetchBrokerJwks(brokerUrl, opts = {}) {
+  const { data } = await brokerRequest({
+    brokerUrl,
+    method: "GET",
+    pathAndQuery: "/.well-known/ag-broker-jwks.json",
+    fetchImpl: opts.fetchImpl,
+    timeoutMs: opts.timeoutMs
+  });
+  return data;
+}
 async function startBrokerAuth(opts) {
   const { data } = await brokerRequest({
     brokerUrl: opts.brokerUrl,
@@ -24231,6 +24849,7 @@ async function registerHost(opts) {
     bodyObj: {
       attestation: opts.attestation,
       displayName: opts.displayName,
+      ...opts.encryptionPublicKeyPem !== void 0 ? { encryptionPublicKeyPem: opts.encryptionPublicKeyPem } : {},
       ...opts.allowedIdentities !== void 0 ? { allowedIdentities: opts.allowedIdentities } : {},
       ...opts.transports !== void 0 ? { transports: opts.transports } : {},
       autoEnrollMaxMode
@@ -24302,13 +24921,78 @@ async function revokeDevice(opts) {
   });
   return data;
 }
+async function publishSwarmRegistryEntry(opts) {
+  try {
+    const { status, data } = await brokerRequest({
+      brokerUrl: opts.brokerUrl,
+      method: "POST",
+      pathAndQuery: "/v1/swarms",
+      identity: opts.identity,
+      extraHeaders: {
+        [POP_HEADER_ATTESTATION]: Buffer.from(JSON.stringify(opts.attestation), "utf8").toString(
+          "base64url"
+        )
+      },
+      bodyObj: {
+        attestation: opts.attestation,
+        entry: opts.entry
+      },
+      allowedStatuses: [404],
+      fetchImpl: opts.fetchImpl,
+      timeoutMs: opts.timeoutMs
+    });
+    if (status === 404) {
+      return { published: false, unsupported: true };
+    }
+    const rec = data ?? {};
+    return {
+      published: true,
+      ...rec.entry !== void 0 ? { entry: rec.entry } : {}
+    };
+  } catch (err) {
+    if (err instanceof BrokerHttpError && err.statusCode === 404) {
+      return { published: false, unsupported: true };
+    }
+    throw err;
+  }
+}
+async function listBrokerSwarms(opts) {
+  try {
+    const { status, data } = await brokerRequest({
+      brokerUrl: opts.brokerUrl,
+      method: "GET",
+      pathAndQuery: "/v1/swarms",
+      identity: opts.identity,
+      extraHeaders: {
+        [POP_HEADER_ATTESTATION]: Buffer.from(JSON.stringify(opts.attestation), "utf8").toString(
+          "base64url"
+        )
+      },
+      allowedStatuses: [404],
+      fetchImpl: opts.fetchImpl,
+      timeoutMs: opts.timeoutMs
+    });
+    if (status === 404) {
+      return { swarms: [], unsupported: true };
+    }
+    const rec = data ?? {};
+    return {
+      swarms: Array.isArray(rec.swarms) ? rec.swarms : []
+    };
+  } catch (err) {
+    if (err instanceof BrokerHttpError && err.statusCode === 404) {
+      return { swarms: [], unsupported: true };
+    }
+    throw err;
+  }
+}
 
 // packages/protocol/src/x509.ts
 import {
   createHash as createHash5,
-  createPrivateKey as createPrivateKey4,
-  createPublicKey as createPublicKey5,
-  generateKeyPairSync as generateKeyPairSync3,
+  createPrivateKey as createPrivateKey5,
+  createPublicKey as createPublicKey7,
+  generateKeyPairSync as generateKeyPairSync4,
   randomBytes as randomBytes5,
   sign as cryptoSign4,
   X509Certificate
@@ -24539,7 +25223,7 @@ function computeCertFingerprintSha256(certPem) {
   return cert.fingerprint256.replace(/:/g, "").toLowerCase();
 }
 function generateSelfSignedTlsCert(opts = {}) {
-  const kp = generateKeyPairSync3("ec", { namedCurve: "prime256v1" });
+  const kp = generateKeyPairSync4("ec", { namedCurve: "prime256v1" });
   const spkiDer = kp.publicKey.export({ type: "spki", format: "der" });
   const sigAlgId = derSeq([derOid("1.2.840.10045.4.3.2")]);
   const cn = opts.commonName?.trim() || hostname3() || "antigravity-remote";
@@ -24593,7 +25277,7 @@ function generateSelfSignedTlsCert(opts = {}) {
   };
 }
 function generateFleetCaCert(opts = {}) {
-  const kp = generateKeyPairSync3("ec", { namedCurve: "prime256v1" });
+  const kp = generateKeyPairSync4("ec", { namedCurve: "prime256v1" });
   const spkiDer = kp.publicKey.export({ type: "spki", format: "der" });
   const sigAlgId = derSeq([derOid("1.2.840.10045.4.3.2")]);
   const cn = opts.commonName?.trim() || "AntiGravity Remote Fleet CA";
@@ -24644,15 +25328,15 @@ function generateFleetCaCert(opts = {}) {
 }
 function issueCaSignedTlsCert(opts) {
   const caCert = new X509Certificate(opts.caCertPem);
-  const caKey = createPrivateKey4(opts.caKeyPem);
-  const caPublicKey = createPublicKey5(caKey);
+  const caKey = createPrivateKey5(opts.caKeyPem);
+  const caPublicKey = createPublicKey7(caKey);
   if (!caCert.checkPrivateKey(caKey)) {
     throw new Error("CA private key does not match the provided CA certificate.");
   }
   const caSpkiDer = caPublicKey.export({ type: "spki", format: "der" });
   const caSki = computeSpkiKeyIdentifier(caSpkiDer);
   const issuerDer = extractSubjectNameDerFromCert(opts.caCertPem);
-  const kp = generateKeyPairSync3("ec", { namedCurve: "prime256v1" });
+  const kp = generateKeyPairSync4("ec", { namedCurve: "prime256v1" });
   const spkiDer = kp.publicKey.export({ type: "spki", format: "der" });
   const leafSki = computeSpkiKeyIdentifier(spkiDer);
   const sigAlgId = derSeq([derOid("1.2.840.10045.4.3.2")]);
@@ -24778,6 +25462,7 @@ var SwarmBoardClient = class {
   #channels;
   #subscribeAll;
   #attestation;
+  #trustedBrokers;
   #allowedHosts;
   #targetHostId;
   #tlsMode;
@@ -24816,6 +25501,19 @@ var SwarmBoardClient = class {
     this.#channels = opts.channels && opts.channels.length > 0 ? [...opts.channels] : ["main"];
     this.#subscribeAll = opts.subscribeAll === true;
     this.#attestation = opts.attestation;
+    this.#trustedBrokers = [...opts.trustedBrokers ?? []];
+    if (opts.attestation) {
+      const attKey = {
+        brokerUrl: normalizeBrokerOrigin(opts.attestation.brokerUrl),
+        keyId: opts.attestation.brokerKeyId,
+        publicKeyPem: opts.attestation.brokerPublicKeyPem
+      };
+      if (!this.#trustedBrokers.some(
+        (k) => k.keyId === attKey.keyId && k.publicKeyPem.trim() === attKey.publicKeyPem.trim()
+      )) {
+        this.#trustedBrokers.push(attKey);
+      }
+    }
     this.#allowedHosts = opts.allowedHosts;
     this.#targetHostId = opts.targetHostId;
     this.#tlsMode = opts.tlsMode ?? (opts.ca ? "mtls" : "pinned-pop");
@@ -25009,7 +25707,7 @@ var SwarmBoardClient = class {
     }
     const nowMs = Date.now();
     if (!forceFresh && this.#cachedTicket && this.#cachedTicket.expiresAtMs - nowMs > 1e4) {
-      return this.#cachedTicket.ticket;
+      return this.#cachedTicket;
     }
     const ticket = await requestSwarmTicket({
       brokerUrl: this.endpointUrl,
@@ -25021,35 +25719,57 @@ var SwarmBoardClient = class {
       fetchImpl: this.#fetchImpl,
       timeoutMs: this.#timeoutMs
     });
+    const verified = await resolveVerifiedSplitOriginHttpUrl({
+      brokerUrl: this.endpointUrl,
+      ticketResponse: ticket,
+      trustedBrokers: this.#trustedBrokers,
+      expectedSwarmId: this.swarmId,
+      expectedPeerHostId: this.#identity.hostId,
+      fetchImpl: this.#fetchImpl,
+      timeoutMs: this.#timeoutMs
+    });
+    if (verified.refreshedTrustedBrokers) {
+      for (const k of verified.refreshedTrustedBrokers) {
+        if (!this.#trustedBrokers.some((existing) => existing.keyId === k.keyId)) {
+          this.#trustedBrokers.push(k);
+        }
+      }
+    }
     const expMs = Date.parse(ticket.expiresAt);
-    this.#cachedTicket = {
+    const entry = {
       ticket,
+      relayOrigin: verified.relayOrigin,
+      wsUrl: verified.wsUrl,
+      postsUrl: verified.postsUrl,
       expiresAtMs: Number.isFinite(expMs) ? expMs : nowMs + 45e3
     };
-    return ticket;
+    this.#cachedTicket = entry;
+    return entry;
   }
   async #brokerFetch(method, pathAndQuery, bodyObj) {
-    const ticket = await this.#getValidBrokerTicket(false);
-    const reqUrl = new URL(pathAndQuery, this.endpointUrl);
+    const verifiedTicket = await this.#getValidBrokerTicket(false);
     const bodyStr = bodyObj !== void 0 ? JSON.stringify(bodyObj) : void 0;
     const doFetch = this.#fetchImpl ?? globalThis.fetch;
     const signal = typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(this.#timeoutMs) : void 0;
-    const execute = async (tok) => doFetch(reqUrl.toString(), {
-      method,
-      redirect: "error",
-      headers: {
-        accept: "application/json",
-        authorization: `Bearer ${tok}`,
-        "x-ag-peer-id": this.#identity.hostId,
-        ...bodyStr !== void 0 ? { "content-type": "application/json; charset=utf-8" } : {}
-      },
-      ...bodyStr !== void 0 ? { body: bodyStr } : {},
-      ...signal !== void 0 ? { signal } : {}
-    });
-    let res = await execute(ticket.ticket);
+    const execute = async (relayOrigin, tok) => {
+      const reqUrl = new URL(pathAndQuery, relayOrigin);
+      return doFetch(reqUrl.toString(), {
+        method,
+        redirect: "error",
+        headers: {
+          accept: "application/json",
+          authorization: `Bearer ${tok}`,
+          "x-ag-peer-id": this.#identity.hostId,
+          ...bodyStr !== void 0 ? { "content-type": "application/json; charset=utf-8" } : {}
+        },
+        ...bodyStr !== void 0 ? { body: bodyStr } : {},
+        ...signal !== void 0 ? { signal } : {}
+      });
+    };
+    let res = await execute(verifiedTicket.relayOrigin, verifiedTicket.ticket.ticket);
     if (res.status === 401) {
       const fresh = await this.#getValidBrokerTicket(true);
-      res = await execute(fresh.ticket);
+      res = await execute(fresh.relayOrigin, fresh.ticket.ticket);
     }
     let text;
     if (res.body && typeof res.body.getReader === "function") {
@@ -25274,26 +25994,15 @@ var SwarmBoardClient = class {
       this.#scheduleReconnect();
       return;
     }
-    let ticket;
+    let verifiedTicket;
     try {
-      ticket = await this.#getValidBrokerTicket(true);
+      verifiedTicket = await this.#getValidBrokerTicket(true);
     } catch {
       this.#scheduleReconnect();
       return;
     }
     if (this.#closed || !this.#started) return;
-    let wsUrl;
-    try {
-      const expectedWsOrigin = deriveWsOriginFromBrokerUrl(this.endpointUrl);
-      wsUrl = new URL(ticket.wsUrl);
-      if (wsUrl.origin !== expectedWsOrigin || wsUrl.protocol !== "wss:" && wsUrl.protocol !== "ws:") {
-        this.#scheduleReconnect();
-        return;
-      }
-    } catch {
-      this.#scheduleReconnect();
-      return;
-    }
+    const wsUrl = new URL(verifiedTicket.wsUrl.toString());
     wsUrl.searchParams.set("worker", this.#workerName);
     wsUrl.searchParams.set("channels", this.#channels.join(","));
     if (this.#subscribeAll) {
@@ -25465,11 +26174,11 @@ var SwarmBoardClient = class {
 };
 
 // packages/local-hub/src/hub-service.ts
-import { randomUUID as randomUUID9 } from "node:crypto";
-import { existsSync as existsSync14, mkdirSync as mkdirSync8, readFileSync as readFileSync8, statSync as statSync3 } from "node:fs";
-import { createConnection as createConnection3 } from "node:net";
+import { randomUUID as randomUUID10 } from "node:crypto";
+import { existsSync as existsSync15, mkdirSync as mkdirSync8, readFileSync as readFileSync9, statSync as statSync3 } from "node:fs";
+import { createConnection as createConnection4 } from "node:net";
 import { arch as osArch2, cpus as osCpus, freemem as osFreemem, platform as osPlatform, totalmem as osTotalmem } from "node:os";
-import { dirname as dirname7, join as join14 } from "node:path";
+import { dirname as dirname7, join as join15 } from "node:path";
 
 // packages/transport/src/https-mtls-adapter.ts
 import { createHash as createHash6, randomUUID as randomUUID4 } from "node:crypto";
@@ -27317,7 +28026,7 @@ var DEFAULT_RELAY_QUOTA_COOLDOWN_MS = 15 * 60 * 1e3;
 var DEFAULT_RELAY_CONNECT_TIMEOUT_MS = 15e3;
 var DEFAULT_RELAY_RPC_TIMEOUT_MS = 3e4;
 function tryDeriveBrokerOrigin(config2) {
-  const raw = config2.brokerUrl?.trim() || config2.endpoint?.trim();
+  const raw = config2.brokerUrl?.trim();
   if (!raw) return null;
   try {
     return normalizeBrokerOrigin(raw);
@@ -27345,6 +28054,7 @@ var RelayWssTransportAdapter = class {
   #webSocketFactory;
   #subs = /* @__PURE__ */ new Set();
   #pendingRpcs = /* @__PURE__ */ new Map();
+  #refreshedBrokerKeys = [];
   #ws = null;
   #cipher = null;
   #connected = false;
@@ -27451,7 +28161,7 @@ var RelayWssTransportAdapter = class {
     }
     const brokerOrigin = this.#brokerOrigin;
     if (!brokerOrigin) {
-      throw new Error(`RelayWssTransportAdapter requires brokerUrl or valid ws/wss endpoint for ${this.hostId}.`);
+      throw new Error(`RelayWssTransportAdapter requires explicit brokerUrl for split-origin relay (${this.hostId}).`);
     }
     const localIdentity = this.#config.localIdentity;
     if (!localIdentity) {
@@ -27476,12 +28186,34 @@ var RelayWssTransportAdapter = class {
         fetchImpl: this.#fetchImpl,
         timeoutMs: connectTimeoutMs
       });
-      if (normalizeBrokerOrigin(ticketRes.wsUrl) !== brokerOrigin) {
-        throw new Error(
-          `Relay ticket wsUrl origin mismatch: expected ${brokerOrigin}, got ${ticketRes.wsUrl}`
-        );
+      const trustedKeys = [
+        ...this.#config.trustedBrokers ?? [],
+        {
+          brokerUrl: normalizeBrokerOrigin(attestation.brokerUrl),
+          keyId: attestation.brokerKeyId,
+          publicKeyPem: attestation.brokerPublicKeyPem
+        },
+        ...this.#refreshedBrokerKeys
+      ];
+      const verifiedWs = await resolveVerifiedSplitOriginWsUrl({
+        brokerUrl: brokerOrigin,
+        ticketResponse: ticketRes,
+        kind: "relay",
+        trustedBrokers: trustedKeys,
+        expectedTargetHostId: this.hostId,
+        expectedRole: "caller",
+        expectedPeerHostId: localIdentity.hostId,
+        fetchImpl: this.#fetchImpl,
+        timeoutMs: connectTimeoutMs
+      });
+      if (verifiedWs.refreshedTrustedBrokers) {
+        for (const k of verifiedWs.refreshedTrustedBrokers) {
+          if (!this.#refreshedBrokerKeys.some((e) => e.keyId === k.keyId)) {
+            this.#refreshedBrokerKeys.push(k);
+          }
+        }
       }
-      ticketWsUrl = ticketRes.wsUrl;
+      ticketWsUrl = verifiedWs.wsUrl.toString();
     } catch (err) {
       if (isBrokerQuotaExhaustedError(err)) {
         throw this.#markQuotaExhausted({
@@ -28511,7 +29243,7 @@ function createTransportAdapter(config2) {
 }
 
 // packages/local-hub/src/store.ts
-import { createPrivateKey as createPrivateKey5, createPublicKey as createPublicKey6 } from "node:crypto";
+import { createPrivateKey as createPrivateKey6, createPublicKey as createPublicKey8 } from "node:crypto";
 import {
   appendFileSync,
   closeSync,
@@ -28524,6 +29256,11 @@ import {
   unlinkSync as unlinkSync3
 } from "node:fs";
 import { join as join8, resolve as resolve4 } from "node:path";
+function resolveBrokerUrlForChannel(hubConfig, channel) {
+  const perChannel = hubConfig.brokerUrlsByChannel?.[channel]?.trim();
+  if (perChannel) return perChannel;
+  return hubConfig.defaultBrokerUrl?.trim() || void 0;
+}
 function getDefaultConfigDir() {
   return resolveCanonicalConfigDir().configDir;
 }
@@ -28582,8 +29319,11 @@ var LocalHubStore = class {
   certsDir;
   auditDir;
   identityPath;
+  encryptionPrivateKeyPath;
+  encryptionPublicKeyPath;
   authSessionPath;
   swarmKeysPath;
+  desktopBookmarksPath;
   revocationsPath;
   hubConfigPath;
   knownHostsPath;
@@ -28601,8 +29341,11 @@ var LocalHubStore = class {
     this.certsDir = join8(this.configDir, "certs");
     this.auditDir = join8(this.configDir, "audit");
     this.identityPath = join8(this.keysDir, "local-identity.json");
+    this.encryptionPrivateKeyPath = join8(this.keysDir, "host-x25519.key");
+    this.encryptionPublicKeyPath = join8(this.keysDir, "host-x25519.pub");
     this.authSessionPath = join8(this.keysDir, "auth-session.json");
     this.swarmKeysPath = join8(this.keysDir, "swarm-keys.json");
+    this.desktopBookmarksPath = join8(this.configDir, "desktop-bookmarks.json");
     this.revocationsPath = join8(this.configDir, "revocations.json");
     this.hubConfigPath = join8(this.configDir, "hub-config.json");
     this.knownHostsPath = join8(this.configDir, "known-hosts.json");
@@ -28626,7 +29369,7 @@ var LocalHubStore = class {
       try {
         const parsed = JSON.parse(readFileSync3(this.identityPath, "utf8"));
         if (parsed.hostId && parsed.publicKeyPem && parsed.privateKeyPem) {
-          const derivedPubPem = createPublicKey6(createPrivateKey5(parsed.privateKeyPem)).export({ type: "spki", format: "pem" }).toString();
+          const derivedPubPem = createPublicKey8(createPrivateKey6(parsed.privateKeyPem)).export({ type: "spki", format: "pem" }).toString();
           if (deriveHostId(derivedPubPem) === parsed.hostId && deriveHostId(parsed.publicKeyPem) === parsed.hostId) {
             return parsed;
           }
@@ -28641,7 +29384,7 @@ var LocalHubStore = class {
         const meta3 = JSON.parse(readFileSync3(hostIdentityMetaPath, "utf8"));
         const privateKeyPem = readFileSync3(hostPrivateKeyPath, "utf8");
         if (typeof meta3.hostId === "string" && typeof meta3.publicKeyPem === "string" && privateKeyPem.includes("PRIVATE KEY")) {
-          const derivedPubPem = createPublicKey6(createPrivateKey5(privateKeyPem)).export({ type: "spki", format: "pem" }).toString();
+          const derivedPubPem = createPublicKey8(createPrivateKey6(privateKeyPem)).export({ type: "spki", format: "pem" }).toString();
           if (deriveHostId(derivedPubPem) === meta3.hostId && deriveHostId(meta3.publicKeyPem) === meta3.hostId) {
             const adopted = {
               hostId: meta3.hostId,
@@ -28659,6 +29402,23 @@ var LocalHubStore = class {
     }
     const fresh = generateEd25519KeyPair();
     writeFileAtomic(this.identityPath, JSON.stringify(fresh, null, 2) + "\n", { ownerOnly: true });
+    return fresh;
+  }
+  loadOrCreateX25519KeyPair() {
+    this.ensureDirs();
+    if (existsSync8(this.encryptionPrivateKeyPath) && existsSync8(this.encryptionPublicKeyPath)) {
+      try {
+        const privateKeyPem = readFileSync3(this.encryptionPrivateKeyPath, "utf8");
+        const publicKeyPem = readFileSync3(this.encryptionPublicKeyPath, "utf8");
+        if (validateX25519PrivateKeyPem(privateKeyPem) && validateX25519PublicKeyPem(publicKeyPem)) {
+          return { publicKeyPem, privateKeyPem };
+        }
+      } catch {
+      }
+    }
+    const fresh = generateStaticX25519KeyPair();
+    writeFileAtomic(this.encryptionPrivateKeyPath, fresh.privateKeyPem, { ownerOnly: true });
+    writeFileAtomic(this.encryptionPublicKeyPath, fresh.publicKeyPem, { ownerOnly: false });
     return fresh;
   }
   loadHubConfig() {
@@ -28686,7 +29446,15 @@ var LocalHubStore = class {
       const parseFailbackMs = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : void 0;
       const transportOrder = parseTransportOrder(raw["defaultTransportOrder"]);
       const brokerUrl = parsePath(raw["defaultBrokerUrl"]);
+      const brokerUrlsParsed = ChannelBrokerUrlsSchema.safeParse(raw["brokerUrlsByChannel"]);
+      const brokerUrlsByChannel = brokerUrlsParsed.success ? brokerUrlsParsed.data : void 0;
+      const agentControlParsed = AgentControlPolicySchema.safeParse(raw["agentControlPolicy"]);
+      const agentControlPolicy = agentControlParsed.success ? agentControlParsed.data : void 0;
       const failbackMs = parseFailbackMs(raw["failbackProbeIntervalMs"]);
+      const mirrorParsed = DesktopBookmarkMirrorModeSchema.safeParse(
+        raw["mirrorToDesktopConversations"]
+      );
+      const mirrorToDesktopConversations = mirrorParsed.success ? mirrorParsed.data : void 0;
       let allowedIdentitiesByHost;
       if (raw["allowedIdentitiesByHost"] && typeof raw["allowedIdentitiesByHost"] === "object" && !Array.isArray(raw["allowedIdentitiesByHost"])) {
         const mapped = {};
@@ -28711,8 +29479,11 @@ var LocalHubStore = class {
         ...parsePath(raw["tlsCaPath"]) !== void 0 ? { tlsCaPath: parsePath(raw["tlsCaPath"]) } : {},
         ...transportOrder !== void 0 ? { defaultTransportOrder: transportOrder } : {},
         ...brokerUrl !== void 0 ? { defaultBrokerUrl: brokerUrl } : {},
+        ...brokerUrlsByChannel !== void 0 ? { brokerUrlsByChannel } : {},
+        ...agentControlPolicy !== void 0 ? { agentControlPolicy } : {},
         ...failbackMs !== void 0 ? { failbackProbeIntervalMs: failbackMs } : {},
-        ...allowedIdentitiesByHost !== void 0 ? { allowedIdentitiesByHost } : {}
+        ...allowedIdentitiesByHost !== void 0 ? { allowedIdentitiesByHost } : {},
+        ...mirrorToDesktopConversations !== void 0 ? { mirrorToDesktopConversations } : {}
       };
     } catch {
       return {};
@@ -28969,6 +29740,9 @@ var LocalHubStore = class {
     if (validated.defaultMode !== void 0 && validated.defaultMode !== existing.defaultMode) {
       updatedFields.push("defaultMode");
     }
+    if (validated.encryptionPublicKeyPem !== void 0 && validated.encryptionPublicKeyPem !== existing.encryptionPublicKeyPem) {
+      updatedFields.push("encryptionPublicKeyPem");
+    }
     let nextTransportOrder = existing.transportOrder ? [...existing.transportOrder] : void 0;
     if (validated.transportOrder !== void 0) {
       const deduped = [];
@@ -29035,6 +29809,7 @@ var LocalHubStore = class {
       ...existing,
       displayName: validated.displayName ?? existing.displayName,
       ...validated.defaultMode !== void 0 ? { defaultMode: validated.defaultMode } : existing.defaultMode !== void 0 ? { defaultMode: existing.defaultMode } : {},
+      ...validated.encryptionPublicKeyPem !== void 0 ? { encryptionPublicKeyPem: validated.encryptionPublicKeyPem } : {},
       ...nextTransportOrder !== void 0 ? { transportOrder: nextTransportOrder } : {},
       transport: nextPrimary,
       transports: [nextPrimary, ...nextFallbacks],
@@ -29106,6 +29881,45 @@ var LocalHubStore = class {
       }
     }
   }
+  loadDesktopBookmarks() {
+    const out = /* @__PURE__ */ Object.create(null);
+    if (!existsSync8(this.desktopBookmarksPath)) return out;
+    try {
+      const parsed = JSON.parse(readFileSync3(this.desktopBookmarksPath, "utf8"));
+      if (parsed && typeof parsed === "object" && parsed.bookmarks && typeof parsed.bookmarks === "object") {
+        for (const [key, val] of Object.entries(parsed.bookmarks)) {
+          if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+          if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+          const rec = val;
+          if (typeof rec["conversationId"] === "string" && typeof rec["title"] === "string" && typeof rec["createdAt"] === "string" && typeof rec["updatedAt"] === "string") {
+            out[key] = {
+              key,
+              conversationId: rec["conversationId"],
+              title: rec["title"],
+              createdAt: rec["createdAt"],
+              updatedAt: rec["updatedAt"]
+            };
+          }
+        }
+      }
+      return out;
+    } catch {
+      return out;
+    }
+  }
+  saveDesktopBookmark(key, record2) {
+    if (!key || key === "__proto__" || key === "constructor" || key === "prototype") {
+      throw new Error("Invalid bookmark key.");
+    }
+    const existing = this.loadDesktopBookmarks();
+    existing[key] = { ...record2, key };
+    this.ensureDirs();
+    writeFileAtomic(
+      this.desktopBookmarksPath,
+      JSON.stringify({ schemaVersion: 1, bookmarks: existing }, null, 2) + "\n",
+      { ownerOnly: true }
+    );
+  }
   #syncAuditChainState() {
     if (this.#auditStateSynced) return;
     this.#auditStateSynced = true;
@@ -29160,10 +29974,246 @@ var LocalHubStore = class {
   }
 };
 
+// packages/local-hub/src/local-attach-client.ts
+import { randomUUID as randomUUID8 } from "node:crypto";
+import { existsSync as existsSync9, readFileSync as readFileSync4 } from "node:fs";
+import { createConnection as createConnection2 } from "node:net";
+import { join as join9 } from "node:path";
+var LocalHostAttachClient = class {
+  #configDir;
+  #onEvent;
+  #onGap;
+  #defaultTimeoutMs;
+  #socket = null;
+  #connected = false;
+  #hostId;
+  #lastEventSeq = 0;
+  #connectPromise = null;
+  #pending = /* @__PURE__ */ new Map();
+  #closed = false;
+  constructor(configDir, onEvent, opts) {
+    this.#configDir = configDir;
+    this.#onEvent = onEvent;
+    this.#onGap = opts?.onGap;
+    this.#defaultTimeoutMs = opts?.timeoutMs ?? 15e3;
+  }
+  isConnected() {
+    return this.#connected && this.#socket !== null && !this.#socket.destroyed;
+  }
+  getHostId() {
+    return this.#hostId;
+  }
+  async connect() {
+    if (this.#closed) return false;
+    if (this.isConnected()) return true;
+    if (this.#connectPromise) return this.#connectPromise;
+    this.#connectPromise = this.#doConnect().finally(() => {
+      this.#connectPromise = null;
+    });
+    return this.#connectPromise;
+  }
+  async #doConnect() {
+    const descPath = join9(this.#configDir, "host-endpoint.json");
+    if (!existsSync9(descPath)) return false;
+    let rawJson;
+    try {
+      rawJson = JSON.parse(readFileSync4(descPath, "utf8"));
+    } catch {
+      return false;
+    }
+    const parsed = HubEndpointDescriptorSchema.safeParse(rawJson);
+    if (!parsed.success) return false;
+    const desc = parsed.data;
+    if (!isProcessAlive(desc.pid)) return false;
+    const endpoint = desc.pipeOrSocket || deriveIpcEndpointPath("host", { configDir: this.#configDir });
+    return new Promise((resolvePromise) => {
+      let settled = false;
+      let authenticated = false;
+      const framer = new NdjsonFramer();
+      const socket = createConnection2(endpoint);
+      const helloId = randomUUID8();
+      const subId = randomUUID8();
+      const cleanupPending = (reason) => {
+        for (const [id, entry] of this.#pending.entries()) {
+          clearTimeout(entry.timer);
+          this.#pending.delete(id);
+          entry.reject(new Error(reason));
+        }
+      };
+      const finishFail = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(handshakeTimer);
+        this.#connected = false;
+        if (this.#socket === socket) this.#socket = null;
+        try {
+          socket.destroy();
+        } catch {
+        }
+        resolvePromise(false);
+      };
+      const handshakeTimer = setTimeout(finishFail, Math.min(5e3, this.#defaultTimeoutMs));
+      handshakeTimer.unref();
+      socket.on("error", () => {
+        this.#connected = false;
+        if (this.#socket === socket) this.#socket = null;
+        if (!settled) {
+          finishFail();
+        } else {
+          cleanupPending("Local Host attach socket error.");
+        }
+      });
+      socket.on("close", () => {
+        this.#connected = false;
+        if (this.#socket === socket) this.#socket = null;
+        if (!settled) {
+          finishFail();
+        } else {
+          cleanupPending("Local Host attach socket closed.");
+        }
+      });
+      socket.on("connect", () => {
+        socket.write(
+          encodeNdjsonLine({
+            jsonrpc: "2.0",
+            id: helloId,
+            method: "attach/hello",
+            params: { bootToken: desc.bootToken }
+          })
+        );
+      });
+      socket.on("data", (chunk) => {
+        let frames;
+        try {
+          frames = framer.push(chunk);
+        } catch {
+          finishFail();
+          return;
+        }
+        for (const raw of frames) {
+          if (!raw || typeof raw !== "object") continue;
+          const msg = raw;
+          const id = typeof msg["id"] === "string" ? msg["id"] : void 0;
+          const method = typeof msg["method"] === "string" ? msg["method"] : void 0;
+          if (!authenticated) {
+            if (id !== helloId) continue;
+            if (msg["error"]) {
+              finishFail();
+              return;
+            }
+            const resObj = msg["result"] ?? {};
+            this.#hostId = typeof resObj.hostId === "string" ? resObj.hostId : desc.hostId;
+            authenticated = true;
+            this.#socket = socket;
+            socket.write(
+              encodeNdjsonLine({
+                jsonrpc: "2.0",
+                id: subId,
+                method: "events/subscribe",
+                params: { afterEventSeq: this.#lastEventSeq }
+              })
+            );
+            continue;
+          }
+          if (!settled && id === subId) {
+            settled = true;
+            clearTimeout(handshakeTimer);
+            this.#connected = true;
+            resolvePromise(true);
+            continue;
+          }
+          if (method === "events/push" && msg["params"] && typeof msg["params"] === "object") {
+            const ev = msg["params"];
+            if (typeof ev.eventSeq === "number" && ev.eventSeq > this.#lastEventSeq) {
+              this.#lastEventSeq = ev.eventSeq;
+            }
+            try {
+              this.#onEvent(ev);
+            } catch {
+            }
+            continue;
+          }
+          if (method === "events/gap") {
+            try {
+              this.#onGap?.();
+            } catch {
+            }
+            continue;
+          }
+          if (id && this.#pending.has(id)) {
+            const pending = this.#pending.get(id);
+            this.#pending.delete(id);
+            clearTimeout(pending.timer);
+            const errObj = msg["error"];
+            if (errObj) {
+              const err = new Error(
+                typeof errObj.message === "string" ? errObj.message : `Local Host attach RPC failed.`
+              );
+              if (errObj.code !== void 0) {
+                err.code = errObj.code;
+              }
+              pending.reject(err);
+            } else {
+              pending.resolve(msg["result"]);
+            }
+          }
+        }
+      });
+    });
+  }
+  async invoke(method, params, timeoutMs = this.#defaultTimeoutMs) {
+    const ok = await this.connect();
+    if (!ok || !this.#socket || this.#socket.destroyed) {
+      const err = new Error("Local Host Daemon attach pipe is not available.");
+      err.code = "LOCAL_HOST_UNAVAILABLE";
+      throw err;
+    }
+    const reqId = randomUUID8();
+    return new Promise((resolvePromise, rejectPromise) => {
+      const timer = setTimeout(() => {
+        if (this.#pending.delete(reqId)) {
+          rejectPromise(new Error(`Local Host attach RPC "${String(method)}" timed out.`));
+        }
+      }, timeoutMs);
+      timer.unref();
+      this.#pending.set(reqId, {
+        timer,
+        resolve: resolvePromise,
+        reject: rejectPromise
+      });
+      this.#socket.write(
+        encodeNdjsonLine({
+          jsonrpc: "2.0",
+          id: reqId,
+          method,
+          params
+        })
+      );
+    });
+  }
+  close() {
+    this.#closed = true;
+    this.#connected = false;
+    for (const [id, entry] of this.#pending.entries()) {
+      clearTimeout(entry.timer);
+      this.#pending.delete(id);
+      entry.reject(new Error("Local Host attach client closed."));
+    }
+    if (this.#socket) {
+      try {
+        this.#socket.end();
+        this.#socket.destroy();
+      } catch {
+      }
+      this.#socket = null;
+    }
+  }
+};
+
 // packages/local-hub/src/fleet-upgrade.ts
 import { execFile as execFile2 } from "node:child_process";
 import { createHash as createHash8 } from "node:crypto";
-import { copyFileSync, existsSync as existsSync9, mkdirSync as mkdirSync4, readFileSync as readFileSync4 } from "node:fs";
+import { copyFileSync, existsSync as existsSync10, mkdirSync as mkdirSync4, readFileSync as readFileSync5 } from "node:fs";
 import { dirname as dirname5, resolve as resolve5 } from "node:path";
 var SAFE_SSH_TARGET_RE3 = /^[A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9][A-Za-z0-9._:-]*)?$/;
 var UNSAFE_UNICODE_CONFUSABLE_RE = /[\u2018-\u201F\u2013-\u2015]/;
@@ -29199,8 +30249,28 @@ function validateSafeRemotePath(raw, platform = "linux") {
 function posixSingleQuote(value) {
   return `'${value.replace(/'/g, `'"'"'`)}'`;
 }
+function pwshSingleQuote(value) {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+function isWindowsRemoteTarget(target) {
+  return target.platform === "win32" || target.remoteShell === "win-pwsh" || target.remoteShell === "win-cmd";
+}
+function resolveDefaultHostScript(target) {
+  if (target.remoteHostScript?.trim()) {
+    return validateSafeRemotePath(target.remoteHostScript, target.platform);
+  }
+  return isWindowsRemoteTarget(target) ? "$HOME/.gemini/config/antigravity-remote/bin/antigravity-remote-host.mjs" : "~/.gemini/config/antigravity-remote/bin/antigravity-remote-host.mjs";
+}
+function buildWindowsPwshCommand(script) {
+  const encoded = Buffer.from(script, "utf16le").toString("base64");
+  return `powershell -NoProfile -NonInteractive -EncodedCommand ${encoded}`;
+}
+function isMethodNotFoundRpcError(err) {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /method not found|unknown method|not implemented|-32601/i.test(msg);
+}
 function sha256FileHex(filePath) {
-  const bytes = readFileSync4(filePath);
+  const bytes = readFileSync5(filePath);
   return createHash8("sha256").update(bytes).digest("hex");
 }
 function defaultExecCommand(file2, args, options) {
@@ -29317,12 +30387,6 @@ function orderFleetUpgradeTargets(targets, canaryHost, skipLocal = false) {
   ordered.push(...remotes, ...locals);
   return ordered;
 }
-function resolveDefaultPosixHostScript(target) {
-  if (target.remoteHostScript?.trim()) {
-    return validateSafeRemotePath(target.remoteHostScript, target.platform);
-  }
-  return target.platform === "win32" ? "$HOME/.ag-remote/bin/remote-host.mjs" : "~/.ag-remote/bin/remote-host.mjs";
-}
 function buildRemoteShaCommand(pathExpr) {
   const quoted = posixSingleQuote(pathExpr);
   return `if command -v sha256sum >/dev/null 2>&1; then sha256sum ${quoted} | awk '{print $1}'; elif command -v shasum >/dev/null 2>&1; then shasum -a 256 ${quoted} | awk '{print $1}'; else node -e 'const fs=require("fs"),c=require("crypto");process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' ${quoted}; fi`;
@@ -29387,7 +30451,7 @@ async function runFleetUpgrade(opts) {
   }
   const resolvedSourceHost = opts.sourceHostPath ? resolve5(opts.sourceHostPath) : void 0;
   let localBundleSha256;
-  if (resolvedSourceHost && existsSync9(resolvedSourceHost)) {
+  if (resolvedSourceHost && existsSync10(resolvedSourceHost)) {
     localBundleSha256 = sha256FileHex(resolvedSourceHost);
   }
   let aborted2 = false;
@@ -29416,7 +30480,7 @@ async function runFleetUpgrade(opts) {
       try {
         emitProgress(host, i, "staging", { detail: "Preparing local hub/host upgrade." });
         if (resolvedSourceHost) {
-          if (!existsSync9(resolvedSourceHost)) {
+          if (!existsSync10(resolvedSourceHost)) {
             throw new Error(`Local upgrade source bundle not found: ${resolvedSourceHost}`);
           }
           if (opts.localTargetHostPath) {
@@ -29491,85 +30555,181 @@ async function runFleetUpgrade(opts) {
     }
     let sha256Verified = false;
     let swappedOnRemote = false;
+    let handledViaRpc = false;
     try {
-      emitProgress(host, i, "staging", { detail: `Staging upgrade bundle on ${host.displayName}.` });
-      if (!host.sshTarget) {
-        throw new Error(`Host "${host.displayName}" (${host.hostId}) has no SSH target configured.`);
+      if (opts.applyRemoteUpdateRpc) {
+        emitProgress(host, i, "upgrading", {
+          detail: `Requesting native host/applyUpdate RPC on ${host.displayName}.`
+        });
+        try {
+          const rpcRes = await opts.applyRemoteUpdateRpc(host, opts.expectedVersion);
+          if (!rpcRes.ok) {
+            throw new Error(rpcRes.error ?? rpcRes.message ?? `Remote host/applyUpdate failed on ${host.displayName}.`);
+          }
+          handledViaRpc = true;
+          sha256Verified = true;
+          if (rpcRes.status === "scheduled_restart") {
+            await new Promise((r) => setTimeout(r, Math.min(1500, Math.max(100, probeTimeoutMs / 5))));
+          }
+        } catch (rpcErr) {
+          if (!isMethodNotFoundRpcError(rpcErr) || !host.sshTarget || !resolvedSourceHost) {
+            throw rpcErr;
+          }
+          log(`RPC host/applyUpdate unavailable on ${host.displayName} (legacy daemon); falling back to SSH/SCP.`);
+        }
       }
-      const sshTarget = validateSafeSshTarget(host.sshTarget);
-      if (!resolvedSourceHost || !existsSync9(resolvedSourceHost)) {
-        throw new Error(
-          resolvedSourceHost ? `Host upgrade bundle does not exist: ${resolvedSourceHost}` : "sourceHostPath is required to execute a non-dry-run remote fleet upgrade."
-        );
+      if (!handledViaRpc) {
+        emitProgress(host, i, "staging", { detail: `Staging upgrade bundle on ${host.displayName}.` });
+        if (!host.sshTarget) {
+          throw new Error(`Host "${host.displayName}" (${host.hostId}) has no SSH target configured.`);
+        }
+        const sshTarget = validateSafeSshTarget(host.sshTarget);
+        if (!resolvedSourceHost || !existsSync10(resolvedSourceHost)) {
+          throw new Error(
+            resolvedSourceHost ? `Host upgrade bundle does not exist: ${resolvedSourceHost}` : "sourceHostPath is required to execute a non-dry-run remote fleet upgrade."
+          );
+        }
+        const expectedSha = localBundleSha256 ?? sha256FileHex(resolvedSourceHost);
+        const remoteTarget = resolveDefaultHostScript(host);
+        const remoteStage = `${remoteTarget}.staging.mjs`;
+        const remoteBackup = `${remoteTarget}.prev.mjs`;
+        const winRemote = isWindowsRemoteTarget(host);
+        if (winRemote) {
+          const psPrep = buildWindowsPwshCommand(
+            `$t = ${pwshSingleQuote(remoteTarget)}; $d = Split-Path -Parent $t; if ($d) { New-Item -ItemType Directory -Force -Path $d | Out-Null }`
+          );
+          const mkdirRes = await execFn("ssh", [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ForwardAgent=no",
+            "--",
+            sshTarget,
+            psPrep
+          ], { timeoutMs: probeTimeoutMs });
+          if (mkdirRes.exitCode !== 0) {
+            throw new Error(`Failed preparing Windows remote directory: ${mkdirRes.stderr || mkdirRes.stdout}`);
+          }
+          const scpRes = await execFn(
+            "scp",
+            ["-o", "BatchMode=yes", "--", resolvedSourceHost, `${sshTarget}:${remoteStage}`],
+            { timeoutMs: Math.max(probeTimeoutMs, 6e4) }
+          );
+          if (scpRes.exitCode !== 0) {
+            throw new Error(`SCP staging transfer failed: ${scpRes.stderr || scpRes.stdout}`);
+          }
+          const psSha = buildWindowsPwshCommand(
+            `(Get-FileHash -Algorithm SHA256 -LiteralPath ${pwshSingleQuote(remoteStage)}).Hash.ToLowerInvariant()`
+          );
+          const shaRes = await execFn("ssh", [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ForwardAgent=no",
+            "--",
+            sshTarget,
+            psSha
+          ], { timeoutMs: probeTimeoutMs });
+          const actualSha = shaRes.stdout.trim().toLowerCase().split(/\s+/)[0] ?? "";
+          if (shaRes.exitCode !== 0 || actualSha !== expectedSha.toLowerCase()) {
+            throw new Error(
+              `Remote SHA-256 mismatch for ${host.displayName}: expected ${expectedSha}, got ${actualSha || "<empty>"}.`
+            );
+          }
+          sha256Verified = true;
+          emitProgress(host, i, "upgrading", {
+            sha256Verified: true,
+            detail: `Applying verified bundle and restarting ${host.displayName} (Windows PowerShell).`
+          });
+          const psSwap = buildWindowsPwshCommand(
+            `$t = ${pwshSingleQuote(remoteTarget)}; $s = ${pwshSingleQuote(remoteStage)}; $b = ${pwshSingleQuote(remoteBackup)}; if (Test-Path -LiteralPath $t) { Copy-Item -Force -LiteralPath $t -Destination $b }; Move-Item -Force -LiteralPath $s -Destination $t`
+          );
+          const swapRes = await execFn("ssh", [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ForwardAgent=no",
+            "--",
+            sshTarget,
+            psSwap
+          ], { timeoutMs: probeTimeoutMs });
+          if (swapRes.exitCode !== 0) {
+            throw new Error(`Windows remote binary swap failed: ${swapRes.stderr || swapRes.stdout}`);
+          }
+          swappedOnRemote = true;
+        } else {
+          const remoteDir = remoteTarget.includes("/") ? remoteTarget.slice(0, remoteTarget.lastIndexOf("/")) || "." : ".";
+          const mkdirRes = await execFn("ssh", [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ForwardAgent=no",
+            "--",
+            sshTarget,
+            `mkdir -p ${posixSingleQuote(remoteDir)}`
+          ], { timeoutMs: probeTimeoutMs });
+          if (mkdirRes.exitCode !== 0) {
+            throw new Error(`Failed preparing remote directory: ${mkdirRes.stderr || mkdirRes.stdout}`);
+          }
+          const scpRes = await execFn("scp", ["-o", "BatchMode=yes", "--", resolvedSourceHost, `${sshTarget}:${remoteStage}`], {
+            timeoutMs: Math.max(probeTimeoutMs, 6e4)
+          });
+          if (scpRes.exitCode !== 0) {
+            throw new Error(`SCP staging transfer failed: ${scpRes.stderr || scpRes.stdout}`);
+          }
+          const shaRes = await execFn("ssh", [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ForwardAgent=no",
+            "--",
+            sshTarget,
+            buildRemoteShaCommand(remoteStage)
+          ], { timeoutMs: probeTimeoutMs });
+          const actualSha = shaRes.stdout.trim().toLowerCase().split(/\s+/)[0] ?? "";
+          if (shaRes.exitCode !== 0 || actualSha !== expectedSha.toLowerCase()) {
+            throw new Error(
+              `Remote SHA-256 mismatch for ${host.displayName}: expected ${expectedSha}, got ${actualSha || "<empty>"}.`
+            );
+          }
+          sha256Verified = true;
+          emitProgress(host, i, "upgrading", {
+            sha256Verified: true,
+            detail: `Applying verified bundle and restarting ${host.displayName}.`
+          });
+          const swapScript = [
+            `if [ -f ${posixSingleQuote(remoteTarget)} ]; then cp ${posixSingleQuote(remoteTarget)} ${posixSingleQuote(remoteBackup)}; fi`,
+            `mv -f ${posixSingleQuote(remoteStage)} ${posixSingleQuote(remoteTarget)}`
+          ].join(" && ");
+          const swapRes = await execFn("ssh", [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ForwardAgent=no",
+            "--",
+            sshTarget,
+            swapScript
+          ], {
+            timeoutMs: probeTimeoutMs
+          });
+          if (swapRes.exitCode !== 0) {
+            throw new Error(`Remote binary swap failed: ${swapRes.stderr || swapRes.stdout}`);
+          }
+          swappedOnRemote = true;
+        }
       }
-      const expectedSha = localBundleSha256 ?? sha256FileHex(resolvedSourceHost);
-      const remoteTarget = resolveDefaultPosixHostScript(host);
-      const remoteStage = `${remoteTarget}.staging.mjs`;
-      const remoteBackup = `${remoteTarget}.prev.mjs`;
-      const remoteDir = remoteTarget.includes("/") ? remoteTarget.slice(0, remoteTarget.lastIndexOf("/")) || "." : ".";
-      const mkdirRes = await execFn("ssh", [
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ClearAllForwardings=yes",
-        "-o",
-        "ForwardAgent=no",
-        "--",
-        sshTarget,
-        `mkdir -p ${posixSingleQuote(remoteDir)}`
-      ], { timeoutMs: probeTimeoutMs });
-      if (mkdirRes.exitCode !== 0) {
-        throw new Error(`Failed preparing remote directory: ${mkdirRes.stderr || mkdirRes.stdout}`);
-      }
-      const scpRes = await execFn("scp", ["-o", "BatchMode=yes", "--", resolvedSourceHost, `${sshTarget}:${remoteStage}`], {
-        timeoutMs: Math.max(probeTimeoutMs, 6e4)
-      });
-      if (scpRes.exitCode !== 0) {
-        throw new Error(`SCP staging transfer failed: ${scpRes.stderr || scpRes.stdout}`);
-      }
-      const shaRes = await execFn("ssh", [
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ClearAllForwardings=yes",
-        "-o",
-        "ForwardAgent=no",
-        "--",
-        sshTarget,
-        buildRemoteShaCommand(remoteStage)
-      ], { timeoutMs: probeTimeoutMs });
-      const actualSha = shaRes.stdout.trim().toLowerCase().split(/\s+/)[0] ?? "";
-      if (shaRes.exitCode !== 0 || actualSha !== expectedSha.toLowerCase()) {
-        throw new Error(
-          `Remote SHA-256 mismatch for ${host.displayName}: expected ${expectedSha}, got ${actualSha || "<empty>"}.`
-        );
-      }
-      sha256Verified = true;
-      emitProgress(host, i, "upgrading", {
-        sha256Verified: true,
-        detail: `Applying verified bundle and restarting ${host.displayName}.`
-      });
-      const swapScript = [
-        `if [ -f ${posixSingleQuote(remoteTarget)} ]; then cp ${posixSingleQuote(remoteTarget)} ${posixSingleQuote(remoteBackup)}; fi`,
-        `mv -f ${posixSingleQuote(remoteStage)} ${posixSingleQuote(remoteTarget)}`
-      ].join(" && ");
-      const swapRes = await execFn("ssh", [
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ClearAllForwardings=yes",
-        "-o",
-        "ForwardAgent=no",
-        "--",
-        sshTarget,
-        swapScript
-      ], {
-        timeoutMs: probeTimeoutMs
-      });
-      if (swapRes.exitCode !== 0) {
-        throw new Error(`Remote binary swap failed: ${swapRes.stderr || swapRes.stdout}`);
-      }
-      swappedOnRemote = true;
       emitProgress(host, i, "probing", {
         sha256Verified: true,
         detail: `Probing upgraded daemon on ${host.displayName}.`
@@ -29617,8 +30777,11 @@ async function runFleetUpgrade(opts) {
         let rollbackOk = false;
         try {
           const sshTarget = validateSafeSshTarget(host.sshTarget);
-          const remoteTarget = resolveDefaultPosixHostScript(host);
+          const remoteTarget = resolveDefaultHostScript(host);
           const remoteBackup = `${remoteTarget}.prev.mjs`;
+          const rbCmd = isWindowsRemoteTarget(host) ? buildWindowsPwshCommand(
+            `$t = ${pwshSingleQuote(remoteTarget)}; $b = ${pwshSingleQuote(remoteBackup)}; if (Test-Path -LiteralPath $b) { Move-Item -Force -LiteralPath $b -Destination $t }`
+          ) : `if [ -f ${posixSingleQuote(remoteBackup)} ]; then mv -f ${posixSingleQuote(remoteBackup)} ${posixSingleQuote(remoteTarget)}; fi`;
           const rbRes = await execFn(
             "ssh",
             [
@@ -29630,7 +30793,7 @@ async function runFleetUpgrade(opts) {
               "ForwardAgent=no",
               "--",
               sshTarget,
-              `if [ -f ${posixSingleQuote(remoteBackup)} ]; then mv -f ${posixSingleQuote(remoteBackup)} ${posixSingleQuote(remoteTarget)}; fi`
+              rbCmd
             ],
             { timeoutMs: probeTimeoutMs }
           );
@@ -29701,18 +30864,18 @@ async function runFleetUpgrade(opts) {
 
 // packages/local-hub/src/setup-engine.ts
 import { execFile as execFile3 } from "node:child_process";
-import { randomUUID as randomUUID8 } from "node:crypto";
+import { randomUUID as randomUUID9 } from "node:crypto";
 import {
-  existsSync as existsSync10,
+  existsSync as existsSync11,
   lstatSync as lstatSync3,
   mkdirSync as mkdirSync5,
-  readFileSync as readFileSync5,
+  readFileSync as readFileSync6,
   unlinkSync as unlinkSync4,
   writeFileSync as writeFileSync2
 } from "node:fs";
-import { createConnection as createConnection2, isIPv4 as isIPv43 } from "node:net";
+import { createConnection as createConnection3, isIPv4 as isIPv43 } from "node:net";
 import { arch as osArch, homedir as homedir3, hostname as hostname4, networkInterfaces } from "node:os";
-import { join as join10, resolve as resolve6 } from "node:path";
+import { join as join11, resolve as resolve6 } from "node:path";
 var ALL_SETUP_CARD_MODES = [
   "core",
   "relay",
@@ -29794,7 +30957,7 @@ function defaultProbePort(host, port, timeoutMs = 1200) {
       settled = true;
       resolvePromise(ok);
     };
-    const sock = createConnection2({ host, port });
+    const sock = createConnection3({ host, port });
     const timer = setTimeout(() => {
       sock.destroy();
       finish(false);
@@ -29839,9 +31002,9 @@ function normalizeArch(raw) {
   return raw === "arm64" ? "arm64" : "x64";
 }
 function safeReadJson(filePath) {
-  if (!existsSync10(filePath)) return null;
+  if (!existsSync11(filePath)) return null;
   try {
-    return JSON.parse(readFileSync5(filePath, "utf8"));
+    return JSON.parse(readFileSync6(filePath, "utf8"));
   } catch {
     return null;
   }
@@ -29969,7 +31132,7 @@ var SetupEngine = class {
     return { ok: true, detail: `macOS firewall detected; ensure incoming TCP ${port} is permitted.` };
   }
   #readDaemonConfig() {
-    const p = join10(this.#store.configDir, "daemon-config.json");
+    const p = join11(this.#store.configDir, "daemon-config.json");
     return safeReadJson(p) ?? {};
   }
   #resolveBrokerUrl(override) {
@@ -30110,7 +31273,7 @@ var SetupEngine = class {
         fixable: false
       });
     }
-    const hostIdentityPath = join10(this.#store.configDir, "host-identity.json");
+    const hostIdentityPath = join11(this.#store.configDir, "host-identity.json");
     const hostIdentity = safeReadJson(hostIdentityPath);
     if (hostIdentity?.hostId === this.#identity.hostId) {
       checks.push({
@@ -30137,12 +31300,12 @@ var SetupEngine = class {
         fixable: true
       });
     }
-    const policyPath = join10(this.#store.configDir, "host-policy.json");
+    const policyPath = join11(this.#store.configDir, "host-policy.json");
     const hostEndpoint = safeReadJson(
-      join10(this.#store.configDir, "host-endpoint.json")
+      join11(this.#store.configDir, "host-endpoint.json")
     );
     const daemonRunning = Boolean(hostEndpoint?.pid && isProcessAlive(hostEndpoint.pid));
-    const hasPolicy = existsSync10(policyPath);
+    const hasPolicy = existsSync11(policyPath);
     const hasDaemonCfg = Object.keys(daemonCfg).length > 0;
     if (hasPolicy && daemonRunning) {
       checks.push({
@@ -30258,7 +31421,7 @@ var SetupEngine = class {
         fixable: false
       });
     }
-    const hostAttPath = join10(this.#store.keysDir, "host-attestation.json");
+    const hostAttPath = join11(this.#store.keysDir, "host-attestation.json");
     const hostAtt = safeReadJson(hostAttPath);
     if (hostAtt?.expiresAt && Date.parse(hostAtt.expiresAt) > now) {
       checks.push({
@@ -30278,7 +31441,7 @@ var SetupEngine = class {
       });
     }
     const policy = safeReadJson(
-      join10(this.#store.configDir, "host-policy.json")
+      join11(this.#store.configDir, "host-policy.json")
     );
     const relayEnabled = daemonCfg.relay?.enabled === true;
     const enrollmentEnabled = policy?.enrollment?.enabled === true;
@@ -30316,21 +31479,21 @@ var SetupEngine = class {
   async #probeLanMtlsCard(httpsPort, lanIps, daemonCfg) {
     const checks = [];
     const missingPrereqs = [];
-    const caCertPath = daemonCfg.tlsCa || daemonCfg.tlsCaPath || join10(this.#store.certsDir, "ca.crt");
-    const caKeyPath = join10(this.#store.certsDir, "ca.key");
-    const hostCertPath = daemonCfg.tlsCert || daemonCfg.tlsCertPath || join10(this.#store.certsDir, "host.crt");
-    const hostKeyPath = daemonCfg.tlsKey || daemonCfg.tlsKeyPath || join10(this.#store.certsDir, "host.key");
+    const caCertPath = daemonCfg.tlsCa || daemonCfg.tlsCaPath || join11(this.#store.certsDir, "ca.crt");
+    const caKeyPath = join11(this.#store.certsDir, "ca.key");
+    const hostCertPath = daemonCfg.tlsCert || daemonCfg.tlsCertPath || join11(this.#store.certsDir, "host.crt");
+    const hostKeyPath = daemonCfg.tlsKey || daemonCfg.tlsKeyPath || join11(this.#store.certsDir, "host.key");
     let caPem;
-    if (existsSync10(caCertPath)) {
+    if (existsSync11(caCertPath)) {
       try {
-        caPem = readFileSync5(caCertPath, "utf8");
+        caPem = readFileSync6(caCertPath, "utf8");
         const info = inspectX509Cert(caPem, { nowMs: this.#nowMs() });
         if (!info.expired && info.isCa && info.daysRemaining > 14) {
           checks.push({
             id: "lan_mtls.ca_cert",
             label: "Fleet Root CA (ca.crt)",
             status: "pass",
-            detail: `Valid Fleet CA (${info.daysRemaining}d remaining, ${existsSync10(caKeyPath) ? "signing key present" : "cert only"}).`,
+            detail: `Valid Fleet CA (${info.daysRemaining}d remaining, ${existsSync11(caKeyPath) ? "signing key present" : "cert only"}).`,
             fixable: false
           });
         } else {
@@ -30360,9 +31523,9 @@ var SetupEngine = class {
         fixable: true
       });
     }
-    if (existsSync10(hostCertPath) && existsSync10(hostKeyPath)) {
+    if (existsSync11(hostCertPath) && existsSync11(hostKeyPath)) {
       try {
-        const certPem = readFileSync5(hostCertPath, "utf8");
+        const certPem = readFileSync6(hostCertPath, "utf8");
         const info = inspectX509Cert(certPem, { caCertPem: caPem, nowMs: this.#nowMs() });
         const sanMatchesLan = lanIps.length === 0 || lanIps.some((ip) => info.ipAddresses.includes(ip));
         if (!info.expired && info.daysRemaining > 14 && (caPem ? info.issuedByCa !== false : true) && sanMatchesLan) {
@@ -30478,11 +31641,11 @@ var SetupEngine = class {
       fixable: true,
       requiresAdmin: true
     });
-    const sshDir = join10(this.#homeDir, ".ssh");
-    const hasKey = existsSync10(join10(sshDir, "id_ed25519")) || existsSync10(join10(sshDir, "id_rsa"));
-    const hasConfig = existsSync10(join10(sshDir, "config"));
-    const authKeysPath = this.#platform === "win32" ? "C:\\ProgramData\\ssh\\administrators_authorized_keys" : join10(sshDir, "authorized_keys");
-    const hasAuthKeys = existsSync10(authKeysPath);
+    const sshDir = join11(this.#homeDir, ".ssh");
+    const hasKey = existsSync11(join11(sshDir, "id_ed25519")) || existsSync11(join11(sshDir, "id_rsa"));
+    const hasConfig = existsSync11(join11(sshDir, "config"));
+    const authKeysPath = this.#platform === "win32" ? "C:\\ProgramData\\ssh\\administrators_authorized_keys" : join11(sshDir, "authorized_keys");
+    const hasAuthKeys = existsSync11(authKeysPath);
     checks.push({
       id: "ssh.keys_and_config",
       label: "SSH Keys & Config",
@@ -30548,9 +31711,9 @@ var SetupEngine = class {
         fixable: false
       });
     }
-    const overlayCertPath = join10(this.#store.certsDir, "overlay-self.crt");
-    const hostCertPath = join10(this.#store.certsDir, "host.crt");
-    const hasOverlayCert = existsSync10(overlayCertPath) || existsSync10(hostCertPath);
+    const overlayCertPath = join11(this.#store.certsDir, "overlay-self.crt");
+    const hostCertPath = join11(this.#store.certsDir, "host.crt");
+    const hasOverlayCert = existsSync11(overlayCertPath) || existsSync11(hostCertPath);
     if (daemonCfg.overlayEnabled === true && hasOverlayCert) {
       checks.push({
         id: "overlay.daemon_config",
@@ -30636,8 +31799,8 @@ var SetupEngine = class {
         adminCommands.push(depsCmd);
       }
       const identityOk = checkPassed("core", "core.identity");
-      const policyExists = existsSync10(join10(this.#store.configDir, "host-policy.json"));
-      const daemonCfgExists = existsSync10(join10(this.#store.configDir, "daemon-config.json"));
+      const policyExists = existsSync11(join11(this.#store.configDir, "host-policy.json"));
+      const daemonCfgExists = existsSync11(join11(this.#store.configDir, "daemon-config.json"));
       const initSatisfied = identityOk && policyExists && daemonCfgExists;
       steps.push({
         stepId: "core.init_host_data",
@@ -30647,10 +31810,10 @@ var SetupEngine = class {
         scope: "user",
         alreadySatisfied: initSatisfied,
         filesTouched: [
-          join10(this.#store.configDir, "host-identity.json"),
-          join10(this.#store.keysDir, "host.key"),
-          join10(this.#store.configDir, "host-policy.json"),
-          join10(this.#store.configDir, "daemon-config.json")
+          join11(this.#store.configDir, "host-identity.json"),
+          join11(this.#store.keysDir, "host.key"),
+          join11(this.#store.configDir, "host-policy.json"),
+          join11(this.#store.configDir, "daemon-config.json")
         ],
         requiresRestart: false
       });
@@ -30669,8 +31832,8 @@ var SetupEngine = class {
         alreadySatisfied: brokerCfgOk,
         filesTouched: [
           this.#store.hubConfigPath,
-          join10(this.#store.configDir, "daemon-config.json"),
-          join10(this.#store.configDir, "host-policy.json")
+          join11(this.#store.configDir, "daemon-config.json"),
+          join11(this.#store.configDir, "host-policy.json")
         ],
         requiresRestart: true
       });
@@ -30684,8 +31847,8 @@ var SetupEngine = class {
         scope: "user",
         alreadySatisfied: attOk || !activeAuth,
         filesTouched: [
-          join10(this.#store.keysDir, "host-attestation.json"),
-          join10(this.#store.configDir, "host-policy.json")
+          join11(this.#store.keysDir, "host-attestation.json"),
+          join11(this.#store.configDir, "host-policy.json")
         ],
         requiresRestart: true
       });
@@ -30701,8 +31864,8 @@ var SetupEngine = class {
           scope: "user",
           alreadySatisfied: caOk,
           filesTouched: [
-            join10(this.#store.certsDir, "ca.crt"),
-            join10(this.#store.certsDir, "ca.key")
+            join11(this.#store.certsDir, "ca.crt"),
+            join11(this.#store.certsDir, "ca.key")
           ],
           requiresRestart: false
         });
@@ -30716,8 +31879,8 @@ var SetupEngine = class {
         scope: "user",
         alreadySatisfied: hostCertOk,
         filesTouched: [
-          join10(this.#store.certsDir, "host.crt"),
-          join10(this.#store.certsDir, "host.key")
+          join11(this.#store.certsDir, "host.crt"),
+          join11(this.#store.certsDir, "host.key")
         ],
         requiresRestart: true
       });
@@ -30732,7 +31895,7 @@ var SetupEngine = class {
         scope: "user",
         alreadySatisfied: tlsConfigured,
         filesTouched: [
-          join10(this.#store.configDir, "daemon-config.json"),
+          join11(this.#store.configDir, "daemon-config.json"),
           this.#store.hubConfigPath
         ],
         requiresRestart: true
@@ -30766,8 +31929,8 @@ var SetupEngine = class {
         alreadySatisfied: keysOk,
         commandPreview: 'ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519',
         filesTouched: [
-          join10(this.#homeDir, ".ssh", "id_ed25519"),
-          join10(this.#homeDir, ".ssh", "config")
+          join11(this.#homeDir, ".ssh", "id_ed25519"),
+          join11(this.#homeDir, ".ssh", "config")
         ],
         requiresRestart: false
       });
@@ -30814,9 +31977,9 @@ var SetupEngine = class {
         scope: "user",
         alreadySatisfied: overlayCfgOk,
         filesTouched: [
-          join10(this.#store.configDir, "daemon-config.json"),
-          join10(this.#store.certsDir, "overlay-self.crt"),
-          join10(this.#store.certsDir, "overlay-self.key")
+          join11(this.#store.configDir, "daemon-config.json"),
+          join11(this.#store.certsDir, "overlay-self.crt"),
+          join11(this.#store.certsDir, "overlay-self.key")
         ],
         requiresRestart: true
       });
@@ -30843,7 +32006,7 @@ var SetupEngine = class {
     const adminScriptShell = this.#platform === "win32" ? "pwsh" : "bash";
     const adminScript = hasAdminSteps ? this.#composeAdminScript(adminScriptShell, adminCommands) : void 0;
     const now = this.#nowMs();
-    const planId = randomUUID8();
+    const planId = randomUUID9();
     const planHash = sha256Hex(
       canonicalJson({
         modes,
@@ -30970,7 +32133,7 @@ var SetupEngine = class {
     }
     this.#plans.delete(requestedHash);
     const includeAdminElevation = input2.includeAdminElevation === true;
-    const jobId = randomUUID8();
+    const jobId = randomUUID9();
     const startedAt = new Date(this.#nowMs()).toISOString();
     const stepResults = plan.steps.map((s) => ({
       stepId: s.stepId,
@@ -31183,15 +32346,15 @@ var SetupEngine = class {
   async #executeUserStep(stepId, options, addLog) {
     this.#store.ensureDirs();
     const configDir = this.#store.configDir;
-    const daemonCfgPath = join10(configDir, "daemon-config.json");
-    const policyPath = join10(configDir, "host-policy.json");
+    const daemonCfgPath = join11(configDir, "daemon-config.json");
+    const policyPath = join11(configDir, "host-policy.json");
     switch (stepId) {
       case "core.init_host_data": {
         ensureOwnerOnlyDir(this.#store.keysDir);
-        const hostIdPath = join10(configDir, "host-identity.json");
-        const hostKeyPath = join10(this.#store.keysDir, "host.key");
-        const hostPubPath = join10(this.#store.keysDir, "host.pub");
-        if (!existsSync10(hostIdPath) || !existsSync10(hostKeyPath)) {
+        const hostIdPath = join11(configDir, "host-identity.json");
+        const hostKeyPath = join11(this.#store.keysDir, "host.key");
+        const hostPubPath = join11(this.#store.keysDir, "host.pub");
+        if (!existsSync11(hostIdPath) || !existsSync11(hostKeyPath)) {
           writeFileAtomic(hostKeyPath, this.#identity.privateKeyPem, { ownerOnly: true });
           writeFileAtomic(hostPubPath, this.#identity.publicKeyPem, { ownerOnly: false });
           writeFileAtomic(
@@ -31209,7 +32372,7 @@ var SetupEngine = class {
             { ownerOnly: true }
           );
         }
-        if (!existsSync10(policyPath)) {
+        if (!existsSync11(policyPath)) {
           const unrestricted = options.unrestrictedTurbo === true;
           const starterPolicy = {
             schemaVersion: 1,
@@ -31239,7 +32402,7 @@ var SetupEngine = class {
             ownerOnly: true
           });
         }
-        if (!existsSync10(daemonCfgPath)) {
+        if (!existsSync11(daemonCfgPath)) {
           const starterDaemonCfg = {
             httpsHost: "0.0.0.0",
             httpsPort: sanitizeSafePort(options.httpsPort, 8443),
@@ -31285,7 +32448,7 @@ var SetupEngine = class {
         if (!authSession) {
           return "Skipped host attestation sync (not signed in with Google yet).";
         }
-        const hostAttPath = join10(this.#store.keysDir, "host-attestation.json");
+        const hostAttPath = join11(this.#store.keysDir, "host-attestation.json");
         writeFileAtomic(hostAttPath, JSON.stringify(authSession.attestation, null, 2) + "\n", {
           ownerOnly: true
         });
@@ -31319,8 +32482,8 @@ var SetupEngine = class {
           validDays: 3650,
           nowMs: this.#nowMs()
         });
-        writeFileAtomic(join10(this.#store.certsDir, "ca.crt"), ca.certPem, { ownerOnly: false });
-        writeFileAtomic(join10(this.#store.certsDir, "ca.key"), ca.keyPem, { ownerOnly: true });
+        writeFileAtomic(join11(this.#store.certsDir, "ca.crt"), ca.certPem, { ownerOnly: false });
+        writeFileAtomic(join11(this.#store.certsDir, "ca.key"), ca.keyPem, { ownerOnly: true });
         return `Generated 10-year pure-Node Fleet Root CA (fingerprint=${ca.certFingerprintSha256.slice(0, 16)}...).`;
       }
       case "lan_mtls.generate_host_cert": {
@@ -31328,13 +32491,13 @@ var SetupEngine = class {
         const tlsMode = options.tlsMode ?? "mtls";
         const dnsNames = [this.#hostname, "localhost", ...options.sanDnsNames ?? []];
         const ipAddresses = ["127.0.0.1", ...this.#lanIps(), ...options.sanIpAddresses ?? []];
-        const caCertPath = join10(this.#store.certsDir, "ca.crt");
-        const caKeyPath = join10(this.#store.certsDir, "ca.key");
+        const caCertPath = join11(this.#store.certsDir, "ca.crt");
+        const caKeyPath = join11(this.#store.certsDir, "ca.key");
         let generated;
-        if (tlsMode === "mtls" && existsSync10(caCertPath) && existsSync10(caKeyPath)) {
+        if (tlsMode === "mtls" && existsSync11(caCertPath) && existsSync11(caKeyPath)) {
           generated = issueCaSignedTlsCert({
-            caCertPem: readFileSync5(caCertPath, "utf8"),
-            caKeyPem: readFileSync5(caKeyPath, "utf8"),
+            caCertPem: readFileSync6(caCertPath, "utf8"),
+            caKeyPem: readFileSync6(caKeyPath, "utf8"),
             commonName: this.#hostname,
             dnsNames,
             ipAddresses,
@@ -31353,23 +32516,23 @@ var SetupEngine = class {
             nowMs: this.#nowMs()
           });
         }
-        writeFileAtomic(join10(this.#store.certsDir, "host.crt"), generated.certPem, { ownerOnly: false });
-        writeFileAtomic(join10(this.#store.certsDir, "host.key"), generated.keyPem, { ownerOnly: true });
+        writeFileAtomic(join11(this.#store.certsDir, "host.crt"), generated.certPem, { ownerOnly: false });
+        writeFileAtomic(join11(this.#store.certsDir, "host.key"), generated.keyPem, { ownerOnly: true });
         return `Issued host TLS certificate (fingerprint=${generated.certFingerprintSha256.slice(0, 16)}..., validTo=${generated.validTo}).`;
       }
       case "lan_mtls.configure_daemon_tls": {
         const httpsPort = sanitizeSafePort(options.httpsPort, 8443);
         const tlsMode = options.tlsMode ?? "mtls";
-        const caCertPath = join10(this.#store.certsDir, "ca.crt");
-        const hostCertPath = join10(this.#store.certsDir, "host.crt");
-        const hostKeyPath = join10(this.#store.certsDir, "host.key");
+        const caCertPath = join11(this.#store.certsDir, "ca.crt");
+        const hostCertPath = join11(this.#store.certsDir, "host.crt");
+        const hostKeyPath = join11(this.#store.certsDir, "host.key");
         const daemonCfg = this.#readDaemonConfig();
         daemonCfg.httpsHost = daemonCfg.httpsHost || "0.0.0.0";
         daemonCfg.httpsPort = httpsPort;
         daemonCfg.overlayTlsMode = tlsMode;
         daemonCfg.tlsCert = hostCertPath;
         daemonCfg.tlsKey = hostKeyPath;
-        if (existsSync10(caCertPath)) {
+        if (existsSync11(caCertPath)) {
           daemonCfg.tlsCa = caCertPath;
         }
         delete daemonCfg.tlsCertPath;
@@ -31384,17 +32547,17 @@ var SetupEngine = class {
           ...hubCfg,
           tlsCertPath: hostCertPath,
           tlsKeyPath: hostKeyPath,
-          ...existsSync10(caCertPath) ? { tlsCaPath: caCertPath } : {}
+          ...existsSync11(caCertPath) ? { tlsCaPath: caCertPath } : {}
         });
         return `Configured HTTPS (${tlsMode}) on port ${httpsPort} in daemon-config.json and hub-config.json.`;
       }
       case "ssh.ensure_user_keys": {
-        const sshDir = join10(this.#homeDir, ".ssh");
-        if (!existsSync10(sshDir)) {
+        const sshDir = join11(this.#homeDir, ".ssh");
+        if (!existsSync11(sshDir)) {
           mkdirSync5(sshDir, { recursive: true, mode: 448 });
         }
-        const keyPath = join10(sshDir, "id_ed25519");
-        if (!existsSync10(keyPath)) {
+        const keyPath = join11(sshDir, "id_ed25519");
+        if (!existsSync11(keyPath)) {
           const gen = await this.#execFile("ssh-keygen", [
             "-t",
             "ed25519",
@@ -31410,8 +32573,8 @@ var SetupEngine = class {
           }
           addLog("info", `Generated user Ed25519 SSH key at ${keyPath}`, stepId);
         }
-        const sshConfigPath = join10(sshDir, "config");
-        if (!existsSync10(sshConfigPath)) {
+        const sshConfigPath = join11(sshDir, "config");
+        if (!existsSync11(sshConfigPath)) {
           writeFileAtomic(
             sshConfigPath,
             "# Managed user SSH config (AntiGravity Remote)\nHost *\n  ServerAliveInterval 30\n  ServerAliveCountMax 3\n",
@@ -31439,9 +32602,9 @@ var SetupEngine = class {
           ...overlayProbe.self?.tailscaleIps ?? [],
           ...options.sanIpAddresses ?? []
         ];
-        const overlayCertPath = join10(this.#store.certsDir, "overlay-self.crt");
-        const overlayKeyPath = join10(this.#store.certsDir, "overlay-self.key");
-        if (!existsSync10(overlayCertPath) || !existsSync10(overlayKeyPath)) {
+        const overlayCertPath = join11(this.#store.certsDir, "overlay-self.crt");
+        const overlayKeyPath = join11(this.#store.certsDir, "overlay-self.key");
+        if (!existsSync11(overlayCertPath) || !existsSync11(overlayKeyPath)) {
           const cert = generateSelfSignedTlsCert({
             commonName: overlayProbe.self?.dnsName || this.#hostname,
             dnsNames,
@@ -31469,7 +32632,7 @@ var SetupEngine = class {
     }
   }
   async #runAdminScriptWithConsent(jobId, adminScript, shell, isAlreadyElevated) {
-    const tmpDir = join10(this.#store.configDir, "tmp");
+    const tmpDir = join11(this.#store.configDir, "tmp");
     ensureOwnerOnlyDir(tmpDir);
     const ext = shell === "pwsh" ? "ps1" : "sh";
     const scriptPath = resolve6(tmpDir, `setup-admin-${jobId}.${ext}`);
@@ -31482,7 +32645,7 @@ var SetupEngine = class {
       if (!st.isFile() || st.isSymbolicLink()) {
         throw new Error(`Refusing to execute non-regular or symlinked admin script: ${scriptPath}`);
       }
-      const actualSha = sha256Hex(readFileSync5(scriptPath));
+      const actualSha = sha256Hex(readFileSync6(scriptPath));
       if (!timingSafeEqualStrings(actualSha, expectedScriptSha)) {
         throw new Error(`Admin setup script SHA-256 verification failed before execution: ${scriptPath}`);
       }
@@ -31561,7 +32724,7 @@ var SetupEngine = class {
       };
     } finally {
       try {
-        if (existsSync10(scriptPath)) unlinkSync4(scriptPath);
+        if (existsSync11(scriptPath)) unlinkSync4(scriptPath);
       } catch {
       }
     }
@@ -31571,35 +32734,36 @@ var SetupEngine = class {
 // packages/local-hub/src/update-engine.ts
 import { execFile as execFile4, spawn as spawn2 } from "node:child_process";
 import {
-  existsSync as existsSync12,
+  existsSync as existsSync13,
   lstatSync as lstatSync5,
   mkdirSync as mkdirSync7,
   readdirSync as readdirSync2,
-  readFileSync as readFileSync7,
-  rmSync as rmSync2
+  readFileSync as readFileSync8,
+  rmSync as rmSync2,
+  unlinkSync as unlinkSync6
 } from "node:fs";
 import { homedir as homedir4 } from "node:os";
-import { basename as basename4, join as join12, resolve as resolve8 } from "node:path";
+import { basename as basename4, join as join13, resolve as resolve8 } from "node:path";
 
 // packages/local-hub/src/updater-worker.ts
 import {
-  existsSync as existsSync11,
+  existsSync as existsSync12,
   lstatSync as lstatSync4,
   mkdirSync as mkdirSync6,
   readdirSync,
-  readFileSync as readFileSync6,
+  readFileSync as readFileSync7,
   rmSync,
   unlinkSync as unlinkSync5
 } from "node:fs";
-import { basename as basename3, dirname as dirname6, join as join11, relative, resolve as resolve7, sep as sep3 } from "node:path";
+import { basename as basename3, dirname as dirname6, join as join12, relative, resolve as resolve7, sep as sep3 } from "node:path";
 function walkRegularFilesStrict(rootDir, opts = {}) {
   const root = resolve7(rootDir);
-  if (!existsSync11(root)) return [];
+  if (!existsSync12(root)) return [];
   const results = [];
   const visit2 = (dir) => {
     const entries = readdirSync(dir, { withFileTypes: true });
     for (const entry of entries) {
-      const fullPath = join11(dir, entry.name);
+      const fullPath = join12(dir, entry.name);
       const stat = lstatSync4(fullPath);
       if (stat.isSymbolicLink()) {
         throw new Error(`Security error: symlink detected inside plugin tree: ${fullPath}`);
@@ -31626,14 +32790,14 @@ function syncDirectoryAtomic(sourceDir, destDir) {
   const dstRoot = resolve7(destDir);
   const srcFiles = walkRegularFilesStrict(srcRoot);
   const srcSet = new Set(srcFiles.map((f) => f.replace(/\\/g, "/")));
-  if (!existsSync11(dstRoot)) {
+  if (!existsSync12(dstRoot)) {
     mkdirSync6(dstRoot, { recursive: true });
   }
   let written = 0;
   for (const rel of srcFiles) {
-    const srcPath = join11(srcRoot, rel);
-    const dstPath = join11(dstRoot, rel);
-    const content = readFileSync6(srcPath);
+    const srcPath = join12(srcRoot, rel);
+    const dstPath = join12(dstRoot, rel);
+    const content = readFileSync7(srcPath);
     writeFileAtomic(dstPath, content, { ownerOnly: false });
     written += 1;
   }
@@ -31642,7 +32806,7 @@ function syncDirectoryAtomic(sourceDir, destDir) {
   for (const rel of existingDstFiles) {
     const norm = rel.replace(/\\/g, "/");
     if (!srcSet.has(norm)) {
-      const stalePath = join11(dstRoot, rel);
+      const stalePath = join12(dstRoot, rel);
       try {
         unlinkSync5(stalePath);
         removed += 1;
@@ -31654,24 +32818,24 @@ function syncDirectoryAtomic(sourceDir, destDir) {
 }
 function snapshotCurrentInstallation(opts) {
   let pluginFiles = 0;
-  if (opts.targetPluginDir && existsSync11(opts.targetPluginDir)) {
-    if (existsSync11(opts.rollbackPluginDir)) {
+  if (opts.targetPluginDir && existsSync12(opts.targetPluginDir)) {
+    if (existsSync12(opts.rollbackPluginDir)) {
       rmSync(opts.rollbackPluginDir, { recursive: true, force: true });
     }
     const res = syncDirectoryAtomic(opts.targetPluginDir, opts.rollbackPluginDir);
     pluginFiles = res.written;
   }
   let binFiles = 0;
-  if (opts.targetBinDir && existsSync11(opts.targetBinDir)) {
-    if (existsSync11(opts.rollbackBinDir)) {
+  if (opts.targetBinDir && existsSync12(opts.targetBinDir)) {
+    if (existsSync12(opts.rollbackBinDir)) {
       rmSync(opts.rollbackBinDir, { recursive: true, force: true });
     }
     mkdirSync6(opts.rollbackBinDir, { recursive: true });
     const names = opts.binFileNames ?? ["antigravity-remote-host.mjs", "antigravity-remote-cli.mjs"];
     for (const name of names) {
-      const src = join11(opts.targetBinDir, name);
-      if (existsSync11(src)) {
-        writeFileAtomic(join11(opts.rollbackBinDir, name), readFileSync6(src), { ownerOnly: false });
+      const src = join12(opts.targetBinDir, name);
+      if (existsSync12(src)) {
+        writeFileAtomic(join12(opts.rollbackBinDir, name), readFileSync7(src), { ownerOnly: false });
         binFiles += 1;
       }
     }
@@ -31680,17 +32844,17 @@ function snapshotCurrentInstallation(opts) {
 }
 function restoreRollbackSnapshot(opts) {
   let restoredPluginFiles = 0;
-  if (opts.targetPluginDir && existsSync11(opts.rollbackPluginDir)) {
+  if (opts.targetPluginDir && existsSync12(opts.rollbackPluginDir)) {
     const res = syncDirectoryAtomic(opts.rollbackPluginDir, opts.targetPluginDir);
     restoredPluginFiles = res.written;
   }
   let restoredBinFiles = 0;
-  if (opts.targetBinDir && existsSync11(opts.rollbackBinDir)) {
+  if (opts.targetBinDir && existsSync12(opts.rollbackBinDir)) {
     mkdirSync6(opts.targetBinDir, { recursive: true });
     for (const name of readdirSync(opts.rollbackBinDir)) {
-      const src = join11(opts.rollbackBinDir, name);
+      const src = join12(opts.rollbackBinDir, name);
       if (lstatSync4(src).isFile()) {
-        writeFileAtomic(join11(opts.targetBinDir, name), readFileSync6(src), { ownerOnly: false });
+        writeFileAtomic(join12(opts.targetBinDir, name), readFileSync7(src), { ownerOnly: false });
         restoredBinFiles += 1;
       }
     }
@@ -31718,8 +32882,8 @@ async function performAtomicPluginSwap(opts) {
         if (!st.isFile() || st.isSymbolicLink()) {
           throw new Error(`Security error: staged bin file is not a regular non-symlink file: "${bf.sourcePath}"`);
         }
-        const dest = join11(opts.targetBinDir, safeName);
-        writeFileAtomic(dest, readFileSync6(bf.sourcePath), { ownerOnly: false });
+        const dest = join12(opts.targetBinDir, safeName);
+        writeFileAtomic(dest, readFileSync7(bf.sourcePath), { ownerOnly: false });
         swappedBinFiles += 1;
       }
     }
@@ -31783,7 +32947,11 @@ function generateDetachedRestartWorkerScript() {
 
 // packages/local-hub/src/update-engine.ts
 var DEFAULT_UPDATE_REPO = "radux-technologies/AntiGravity-Remote";
-var DEFAULT_UPDATE_CHECK_INTERVAL_HOURS = 12;
+var DEFAULT_STABLE_CHECK_INTERVAL_MINUTES = 720;
+var DEFAULT_CANARY_CHECK_INTERVAL_MINUTES = 15;
+var MIN_CHECK_INTERVAL_MINUTES = 5;
+var MAX_CHECK_INTERVAL_MINUTES = 10080;
+var SHARED_UPDATE_LOCK_STALE_MS = 10 * 60 * 1e3;
 var MAX_RELEASE_API_BYTES = 4 * 1024 * 1024;
 var MAX_ASSET_DOWNLOAD_BYTES = 64 * 1024 * 1024;
 var MAX_DOWNLOAD_REDIRECTS = 5;
@@ -31962,9 +33130,9 @@ function defaultExecFile2(file2, args, opts = {}) {
   });
 }
 function safeReadJson2(filePath) {
-  if (!existsSync12(filePath)) return null;
+  if (!existsSync13(filePath)) return null;
   try {
-    return JSON.parse(readFileSync7(filePath, "utf8"));
+    return JSON.parse(readFileSync8(filePath, "utf8"));
   } catch {
     return null;
   }
@@ -31982,12 +33150,14 @@ var UpdateEngine = class {
   #emitEvent;
   #extractArchiveImpl;
   #spawnRestartWorker;
+  #onAutoRolloutFleet;
   #configPath;
   #checkCachePath;
   #statePath;
   #updatesDir;
   #stagingRootDir;
   #rollbackRootDir;
+  #lockPath;
   #inProgressState = null;
   #lastAuthSource = "none";
   #lastError;
@@ -31997,9 +33167,9 @@ var UpdateEngine = class {
     this.#currentVersion = deps.currentVersion;
     this.#platform = deps.platform ?? process.platform;
     this.#pluginInstallDir = resolve8(
-      deps.pluginInstallDir ?? join12(homedir4(), ".gemini", "config", "plugins", "antigravity-remote")
+      deps.pluginInstallDir ?? join13(homedir4(), ".gemini", "config", "plugins", "antigravity-remote")
     );
-    this.#binInstallDir = resolve8(deps.binInstallDir ?? join12(this.#store.configDir, "bin"));
+    this.#binInstallDir = resolve8(deps.binInstallDir ?? join13(this.#store.configDir, "bin"));
     this.#env = deps.env ?? process.env;
     this.#nowMs = deps.nowMs ?? (() => Date.now());
     this.#fetchImpl = deps.fetchImpl ?? fetch;
@@ -32007,12 +33177,14 @@ var UpdateEngine = class {
     this.#emitEvent = deps.emitEvent;
     this.#extractArchiveImpl = deps.extractArchiveImpl;
     this.#spawnRestartWorker = deps.spawnRestartWorker ?? true;
-    this.#configPath = join12(this.#store.configDir, "update-config.json");
-    this.#checkCachePath = join12(this.#store.configDir, "update-check.json");
-    this.#statePath = join12(this.#store.configDir, "update-state.json");
-    this.#updatesDir = join12(this.#store.configDir, "updates");
-    this.#stagingRootDir = join12(this.#updatesDir, "staging");
-    this.#rollbackRootDir = join12(this.#updatesDir, "rollback");
+    this.#onAutoRolloutFleet = deps.onAutoRolloutFleet;
+    this.#configPath = join13(this.#store.configDir, "update-config.json");
+    this.#checkCachePath = join13(this.#store.configDir, "update-check.json");
+    this.#statePath = join13(this.#store.configDir, "update-state.json");
+    this.#updatesDir = join13(this.#store.configDir, "updates");
+    this.#stagingRootDir = join13(this.#updatesDir, "staging");
+    this.#rollbackRootDir = join13(this.#updatesDir, "rollback");
+    this.#lockPath = join13(this.#updatesDir, "update.lock");
   }
   // -------------------------------------------------------------------------
   // Configuration (Owner-Only Storage; PAT Never Echoed Back)
@@ -32020,8 +33192,16 @@ var UpdateEngine = class {
   #loadStoredConfig() {
     const raw = safeReadJson2(this.#configPath);
     const repo = typeof raw?.repo === "string" && isValidGitHubRepoSlug(raw.repo) ? raw.repo : DEFAULT_UPDATE_REPO;
-    const channel = raw?.channel === "prerelease" ? "prerelease" : "stable";
-    const checkIntervalHours = typeof raw?.checkIntervalHours === "number" && Number.isInteger(raw.checkIntervalHours) && raw.checkIntervalHours >= 1 && raw.checkIntervalHours <= 168 ? raw.checkIntervalHours : DEFAULT_UPDATE_CHECK_INTERVAL_HOURS;
+    const channel = normalizeUpdateChannel(raw?.channel);
+    const defaultMinutes = channel === "canary" ? DEFAULT_CANARY_CHECK_INTERVAL_MINUTES : DEFAULT_STABLE_CHECK_INTERVAL_MINUTES;
+    let checkIntervalMinutes = defaultMinutes;
+    if (typeof raw?.checkIntervalMinutes === "number" && Number.isInteger(raw.checkIntervalMinutes) && raw.checkIntervalMinutes >= MIN_CHECK_INTERVAL_MINUTES && raw.checkIntervalMinutes <= MAX_CHECK_INTERVAL_MINUTES) {
+      checkIntervalMinutes = raw.checkIntervalMinutes;
+    } else if (typeof raw?.checkIntervalHours === "number" && Number.isInteger(raw.checkIntervalHours) && raw.checkIntervalHours >= 1 && raw.checkIntervalHours <= 168) {
+      checkIntervalMinutes = raw.checkIntervalHours * 60;
+    }
+    const checkIntervalHours = Math.max(1, Math.round(checkIntervalMinutes / 60));
+    const canaryHostId = typeof raw?.canaryHostId === "string" && raw.canaryHostId.trim().length > 0 ? raw.canaryHostId.trim() : void 0;
     const githubToken = typeof raw?.githubToken === "string" && raw.githubToken.trim().length > 0 ? raw.githubToken.trim() : void 0;
     return {
       schemaVersion: 1,
@@ -32031,6 +33211,9 @@ var UpdateEngine = class {
       autoApply: raw?.autoApply === true,
       // Default OFF: fail-closed until operator opts in
       checkIntervalHours,
+      checkIntervalMinutes,
+      autoRolloutFleet: raw?.autoRolloutFleet === true,
+      ...canaryHostId !== void 0 ? { canaryHostId } : {},
       updatePlugin: raw?.updatePlugin !== false,
       updateHostDaemon: raw?.updateHostDaemon !== false,
       updateCli: raw?.updateCli !== false,
@@ -32039,12 +33222,16 @@ var UpdateEngine = class {
   }
   getPublicConfig() {
     const stored = this.#loadStoredConfig();
+    const minutes = stored.checkIntervalMinutes ?? stored.checkIntervalHours * 60;
     return {
       repo: stored.repo,
       channel: stored.channel,
       autoCheck: stored.autoCheck,
       autoApply: stored.autoApply,
-      checkIntervalHours: stored.checkIntervalHours,
+      checkIntervalHours: Math.max(1, Math.round(minutes / 60)),
+      checkIntervalMinutes: minutes,
+      autoRolloutFleet: stored.autoRolloutFleet === true,
+      ...stored.canaryHostId !== void 0 ? { canaryHostId: stored.canaryHostId } : {},
       updatePlugin: stored.updatePlugin,
       updateHostDaemon: stored.updateHostDaemon,
       updateCli: stored.updateCli,
@@ -32060,14 +33247,32 @@ var UpdateEngine = class {
       }
       return patch.repo;
     })() : prev.repo;
-    let nextIntervalHours = prev.checkIntervalHours;
-    if (patch.checkIntervalHours !== void 0) {
+    const nextChannel = patch.channel !== void 0 ? normalizeUpdateChannel(patch.channel) : prev.channel;
+    let nextIntervalMinutes = prev.checkIntervalMinutes ?? prev.checkIntervalHours * 60;
+    if (patch.checkIntervalMinutes !== void 0) {
+      if (typeof patch.checkIntervalMinutes !== "number" || !Number.isInteger(patch.checkIntervalMinutes) || patch.checkIntervalMinutes < MIN_CHECK_INTERVAL_MINUTES || patch.checkIntervalMinutes > MAX_CHECK_INTERVAL_MINUTES) {
+        throw new Error(
+          `Invalid checkIntervalMinutes: "${String(patch.checkIntervalMinutes)}". Expected an integer between ${MIN_CHECK_INTERVAL_MINUTES} and ${MAX_CHECK_INTERVAL_MINUTES}.`
+        );
+      }
+      nextIntervalMinutes = patch.checkIntervalMinutes;
+    } else if (patch.checkIntervalHours !== void 0) {
       if (typeof patch.checkIntervalHours !== "number" || !Number.isInteger(patch.checkIntervalHours) || patch.checkIntervalHours < 1 || patch.checkIntervalHours > 168) {
         throw new Error(
           `Invalid checkIntervalHours: "${String(patch.checkIntervalHours)}". Expected an integer between 1 and 168.`
         );
       }
-      nextIntervalHours = patch.checkIntervalHours;
+      nextIntervalMinutes = patch.checkIntervalHours * 60;
+    } else if (patch.channel !== void 0 && nextChannel !== prev.channel) {
+      nextIntervalMinutes = nextChannel === "canary" ? DEFAULT_CANARY_CHECK_INTERVAL_MINUTES : DEFAULT_STABLE_CHECK_INTERVAL_MINUTES;
+    }
+    const nextIntervalHours = Math.max(1, Math.round(nextIntervalMinutes / 60));
+    let nextCanaryHostId = prev.canaryHostId;
+    if (patch.canaryHostId === null) {
+      nextCanaryHostId = void 0;
+    } else if (typeof patch.canaryHostId === "string") {
+      const trimmed = patch.canaryHostId.trim();
+      nextCanaryHostId = trimmed.length > 0 ? trimmed : void 0;
     }
     let nextToken = prev.githubToken;
     if (patch.githubToken === null) {
@@ -32079,10 +33284,13 @@ var UpdateEngine = class {
     const next = {
       schemaVersion: 1,
       repo: nextRepo,
-      channel: patch.channel ?? prev.channel,
+      channel: nextChannel,
       autoCheck: patch.autoCheck ?? prev.autoCheck,
       autoApply: patch.autoApply ?? prev.autoApply,
       checkIntervalHours: nextIntervalHours,
+      checkIntervalMinutes: nextIntervalMinutes,
+      autoRolloutFleet: patch.autoRolloutFleet ?? prev.autoRolloutFleet ?? false,
+      ...nextCanaryHostId !== void 0 ? { canaryHostId: nextCanaryHostId } : {},
       updatePlugin: patch.updatePlugin ?? prev.updatePlugin,
       updateHostDaemon: patch.updateHostDaemon ?? prev.updateHostDaemon,
       updateCli: patch.updateCli ?? prev.updateCli,
@@ -32098,6 +33306,9 @@ var UpdateEngine = class {
         autoCheck: next.autoCheck,
         autoApply: next.autoApply,
         checkIntervalHours: next.checkIntervalHours,
+        checkIntervalMinutes: next.checkIntervalMinutes,
+        autoRolloutFleet: next.autoRolloutFleet,
+        canaryHostId: next.canaryHostId ?? null,
         hasCustomToken: Boolean(next.githubToken)
       }
     });
@@ -32133,7 +33344,7 @@ var UpdateEngine = class {
   // Status & Release Checking
   // -------------------------------------------------------------------------
   #listRollbackVersions() {
-    if (!existsSync12(this.#rollbackRootDir)) return [];
+    if (!existsSync13(this.#rollbackRootDir)) return [];
     try {
       return readdirSync2(this.#rollbackRootDir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort((a, b) => compareSemver(b, a));
     } catch {
@@ -32161,7 +33372,8 @@ var UpdateEngine = class {
     const runtime = this.#loadRuntimeState();
     const rollbacks = this.#listRollbackVersions();
     const rollbackVersion = runtime.rollbackVersion && rollbacks.includes(runtime.rollbackVersion) ? runtime.rollbackVersion : rollbacks[0];
-    const latestRelease = cache && cache.repo === config2.repo && cache.channel === config2.channel ? cache.latestRelease : void 0;
+    const cacheChannel = cache ? normalizeUpdateChannel(cache.channel) : void 0;
+    const latestRelease = cache && cache.repo === config2.repo && cacheChannel === config2.channel ? cache.latestRelease : void 0;
     const effectiveCurrent = runtime.appliedVersion && runtime.reloadRequired ? runtime.appliedVersion : this.#currentVersion;
     const updateAvailable = Boolean(
       latestRelease && compareSemver(latestRelease.version, effectiveCurrent) > 0
@@ -32180,7 +33392,7 @@ var UpdateEngine = class {
       state = "up_to_date";
     }
     const lastCheckedMs = cache?.checkedAt ? Date.parse(cache.checkedAt) : NaN;
-    const nextCheckAt = Number.isFinite(lastCheckedMs) && config2.autoCheck ? new Date(lastCheckedMs + config2.checkIntervalHours * 36e5).toISOString() : void 0;
+    const nextCheckAt = Number.isFinite(lastCheckedMs) && config2.autoCheck ? new Date(lastCheckedMs + config2.checkIntervalMinutes * 6e4).toISOString() : void 0;
     return {
       currentVersion: this.#currentVersion,
       ...latestRelease ? { latestVersion: latestRelease.version } : {},
@@ -32205,23 +33417,44 @@ var UpdateEngine = class {
   async checkUpdates(opts = {}) {
     const config2 = this.#loadStoredConfig();
     const cache = safeReadJson2(this.#checkCachePath);
+    const cacheChannel = cache ? normalizeUpdateChannel(cache.channel) : void 0;
     const now = this.#nowMs();
-    const ttlMs = config2.checkIntervalHours * 36e5;
-    if (!opts.force && cache && cache.repo === config2.repo && cache.channel === config2.channel && Number.isFinite(Date.parse(cache.checkedAt)) && now - Date.parse(cache.checkedAt) < ttlMs) {
+    const intervalMinutes = config2.checkIntervalMinutes ?? config2.checkIntervalHours * 60;
+    const ttlMs = intervalMinutes * 6e4;
+    if (!opts.force && cache && cache.repo === config2.repo && cacheChannel === config2.channel && Number.isFinite(Date.parse(cache.checkedAt)) && now - Date.parse(cache.checkedAt) < ttlMs) {
       return this.getUpdateStatus();
     }
     const auth = await this.resolveGitHubAuth();
     this.#lastAuthSource = auth.source;
-    const url2 = `https://api.github.com/repos/${config2.repo}/releases?per_page=20`;
+    const url2 = `https://api.github.com/repos/${config2.repo}/releases?per_page=25`;
+    const reqHeaders = this.#buildGitHubHeaders(auth.token);
+    if (cache && cache.repo === config2.repo && cacheChannel === config2.channel && cache.etag) {
+      reqHeaders["If-None-Match"] = cache.etag;
+    }
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 12e3);
       timer.unref();
       const res = await this.#fetchImpl(url2, {
-        headers: this.#buildGitHubHeaders(auth.token),
+        headers: reqHeaders,
         redirect: "error",
         signal: controller.signal
       }).finally(() => clearTimeout(timer));
+      if (res.status === 304 && cache && cache.repo === config2.repo && cacheChannel === config2.channel) {
+        this.#lastError = void 0;
+        this.#writeCheckCache({
+          schemaVersion: 1,
+          checkedAt: new Date(now).toISOString(),
+          repo: config2.repo,
+          channel: config2.channel,
+          authSource: auth.source,
+          ...cache.etag ? { etag: cache.etag } : {},
+          ...cache.latestRelease ? { latestRelease: cache.latestRelease } : {}
+        });
+        const snap2 = this.getUpdateStatus();
+        this.#emitEvent?.("update.status", { snapshot: snap2 });
+        return snap2;
+      }
       if (!res.ok) {
         const msg = res.status === 404 || res.status === 401 || res.status === 403 ? `GitHub Releases returned HTTP ${res.status} for ${config2.repo} (auth=${auth.source}). Sign in with \`gh auth login\` or configure a GitHub PAT if the repository is private.` : `GitHub Releases check failed with HTTP ${res.status}.`;
         this.#lastError = msg;
@@ -32231,13 +33464,15 @@ var UpdateEngine = class {
           repo: config2.repo,
           channel: config2.channel,
           authSource: auth.source,
-          ...cache?.latestRelease ? { latestRelease: cache.latestRelease } : {},
+          ...cache?.etag && cache.repo === config2.repo && cacheChannel === config2.channel ? { etag: cache.etag } : {},
+          ...cache?.latestRelease && cache.repo === config2.repo && cacheChannel === config2.channel ? { latestRelease: cache.latestRelease } : {},
           lastError: msg
         });
         const snap2 = this.getUpdateStatus();
         this.#emitEvent?.("update.status", { snapshot: snap2 });
         return snap2;
       }
+      const responseEtag = res.headers?.get?.("etag") ?? void 0;
       const rawJsonBytes = await readBoundedResponseBytes(res, MAX_RELEASE_API_BYTES, "GitHub Releases API response");
       const rawList = JSON.parse(rawJsonBytes.toString("utf8"));
       const releases = Array.isArray(rawList) ? rawList : [];
@@ -32275,6 +33510,7 @@ var UpdateEngine = class {
         repo: config2.repo,
         channel: config2.channel,
         authSource: auth.source,
+        ...responseEtag ? { etag: responseEtag } : {},
         ...latestRelease ? { latestRelease } : {}
       });
       const snap = this.getUpdateStatus();
@@ -32289,7 +33525,8 @@ var UpdateEngine = class {
         repo: config2.repo,
         channel: config2.channel,
         authSource: auth.source,
-        ...cache?.latestRelease ? { latestRelease: cache.latestRelease } : {},
+        ...cache?.etag && cache.repo === config2.repo && cacheChannel === config2.channel ? { etag: cache.etag } : {},
+        ...cache?.latestRelease && cache.repo === config2.repo && cacheChannel === config2.channel ? { latestRelease: cache.latestRelease } : {},
         lastError: msg
       });
       const snap = this.getUpdateStatus();
@@ -32312,6 +33549,9 @@ var UpdateEngine = class {
     const status = await this.checkUpdates({ force: false });
     if (cfg.autoApply && status.updateAvailable && status.latestVersion) {
       try {
+        if (cfg.autoRolloutFleet && this.#onAutoRolloutFleet) {
+          await this.#onAutoRolloutFleet(status.latestVersion, cfg.canaryHostId);
+        }
         await this.applyUpdate({
           version: status.latestVersion,
           updatePlugin: cfg.updatePlugin,
@@ -32322,6 +33562,37 @@ var UpdateEngine = class {
       }
     }
   }
+  #acquireSharedLock() {
+    ensureOwnerOnlyDir(this.#updatesDir);
+    if (existsSync13(this.#lockPath)) {
+      const raw = safeReadJson2(this.#lockPath);
+      const ageMs = raw?.startedAt ? this.#nowMs() - Date.parse(raw.startedAt) : SHARED_UPDATE_LOCK_STALE_MS + 1;
+      const alive = typeof raw?.pid === "number" && raw.pid > 0 && isProcessAlive(raw.pid);
+      if (alive && ageMs < SHARED_UPDATE_LOCK_STALE_MS) {
+        return false;
+      }
+      try {
+        unlinkSync6(this.#lockPath);
+      } catch {
+      }
+    }
+    writeFileAtomic(
+      this.#lockPath,
+      JSON.stringify({
+        pid: process.pid,
+        owner: "local-hub",
+        startedAt: new Date(this.#nowMs()).toISOString()
+      }) + "\n",
+      { ownerOnly: true }
+    );
+    return true;
+  }
+  #releaseSharedLock() {
+    try {
+      if (existsSync13(this.#lockPath)) unlinkSync6(this.#lockPath);
+    } catch {
+    }
+  }
   // -------------------------------------------------------------------------
   // Verified Staging, SHA-256 Enforcement, Atomic Apply & Auto-Rollback
   // -------------------------------------------------------------------------
@@ -32329,8 +33600,22 @@ var UpdateEngine = class {
     if (this.#applyLock) {
       return this.#applyLock;
     }
+    if (!this.#acquireSharedLock()) {
+      return {
+        ok: false,
+        status: "failed",
+        fromVersion: this.#currentVersion,
+        toVersion: input2.version ?? this.#currentVersion,
+        updatedComponents: [],
+        reloadRequired: false,
+        mcpRefreshed: false,
+        message: "Another local update process (HostDaemon/CLI) currently holds the shared update lock.",
+        error: "UPDATE_LOCK_HELD"
+      };
+    }
     const task = this.#applyUpdateInternal(input2).finally(() => {
       this.#applyLock = null;
+      this.#releaseSharedLock();
     });
     this.#applyLock = task;
     return task;
@@ -32388,13 +33673,13 @@ var UpdateEngine = class {
     const auth = await this.resolveGitHubAuth();
     this.#inProgressState = "downloading";
     this.#emitEvent?.("update.status", { snapshot: this.getUpdateStatus() });
-    const stagingDir = join12(this.#stagingRootDir, release.version);
-    const extractedDir = join12(stagingDir, "plugin-extracted");
+    const stagingDir = join13(this.#stagingRootDir, release.version);
+    const extractedDir = join13(stagingDir, "plugin-extracted");
     try {
       ensureOwnerOnlyDir(this.#updatesDir);
       ensureOwnerOnlyDir(this.#stagingRootDir);
       ensureOwnerOnlyDir(this.#rollbackRootDir);
-      if (existsSync12(stagingDir)) {
+      if (existsSync13(stagingDir)) {
         rmSync2(stagingDir, { recursive: true, force: true });
       }
       mkdirSync7(stagingDir, { recursive: true });
@@ -32403,7 +33688,7 @@ var UpdateEngine = class {
         throw new Error(`Release v${release.version} is missing mandatory SHA256SUMS.txt checksum manifest.`);
       }
       const sumsBytes = await this.#downloadAssetBytes(sumsAsset.downloadUrl, auth.token);
-      writeFileAtomic(join12(stagingDir, "SHA256SUMS.txt"), sumsBytes, { ownerOnly: true });
+      writeFileAtomic(join13(stagingDir, "SHA256SUMS.txt"), sumsBytes, { ownerOnly: true });
       const expectedSums = parseSha256Sums(sumsBytes.toString("utf8"));
       if (expectedSums.size === 0) {
         throw new Error("SHA256SUMS.txt is empty or invalid.");
@@ -32429,7 +33714,7 @@ var UpdateEngine = class {
         const safeAssetName = assertSafeAssetFileName(pluginAsset.name);
         const archiveBytes = await this.#downloadAssetBytes(pluginAsset.downloadUrl, auth.token);
         verifyAssetBytes(safeAssetName, archiveBytes);
-        const archivePath = join12(stagingDir, safeAssetName);
+        const archivePath = join13(stagingDir, safeAssetName);
         writeFileAtomic(archivePath, archiveBytes, { ownerOnly: true });
         mkdirSync7(extractedDir, { recursive: true });
         await this.#extractAndValidatePluginArchive(archivePath, extractedDir);
@@ -32445,7 +33730,7 @@ var UpdateEngine = class {
           const safeHostName = assertSafeAssetFileName(hostAsset.name);
           const bytes = await this.#downloadAssetBytes(hostAsset.downloadUrl, auth.token);
           verifyAssetBytes(safeHostName, bytes);
-          const dest = join12(stagingDir, safeHostName);
+          const dest = join13(stagingDir, safeHostName);
           writeFileAtomic(dest, bytes, { ownerOnly: true });
           await this.#checkNodeSyntax(dest);
           stagedBinFiles.push({ fileName: safeHostName, sourcePath: dest });
@@ -32458,7 +33743,7 @@ var UpdateEngine = class {
           const safeCliName = assertSafeAssetFileName(cliAsset.name);
           const bytes = await this.#downloadAssetBytes(cliAsset.downloadUrl, auth.token);
           verifyAssetBytes(safeCliName, bytes);
-          const dest = join12(stagingDir, safeCliName);
+          const dest = join13(stagingDir, safeCliName);
           writeFileAtomic(dest, bytes, { ownerOnly: true });
           await this.#checkNodeSyntax(dest);
           stagedBinFiles.push({ fileName: safeCliName, sourcePath: dest });
@@ -32467,9 +33752,9 @@ var UpdateEngine = class {
       }
       this.#inProgressState = "applying";
       this.#emitEvent?.("update.status", { snapshot: this.getUpdateStatus() });
-      const rollbackDir = join12(this.#rollbackRootDir, this.#currentVersion);
-      const rollbackPluginDir = join12(rollbackDir, "plugin");
-      const rollbackBinDir = join12(rollbackDir, "bin");
+      const rollbackDir = join13(this.#rollbackRootDir, this.#currentVersion);
+      const rollbackPluginDir = join13(rollbackDir, "plugin");
+      const rollbackBinDir = join13(rollbackDir, "bin");
       snapshotCurrentInstallation({
         targetPluginDir: updatePlugin ? this.#pluginInstallDir : void 0,
         targetBinDir: stagedBinFiles.length > 0 ? this.#binInstallDir : void 0,
@@ -32477,7 +33762,7 @@ var UpdateEngine = class {
         rollbackBinDir
       });
       writeFileAtomic(
-        join12(rollbackDir, "rollback-meta.json"),
+        join13(rollbackDir, "rollback-meta.json"),
         JSON.stringify(
           {
             schemaVersion: 1,
@@ -32499,11 +33784,11 @@ var UpdateEngine = class {
         rollbackBinDir,
         validateAfterSwap: updatePlugin ? async (targetDir) => this.#validatePluginDirectory(targetDir) : void 0
       });
-      const workerScriptPath = join12(this.#updatesDir, "apply-update.mjs");
+      const workerScriptPath = join13(this.#updatesDir, "apply-update.mjs");
       writeFileAtomic(workerScriptPath, generateDetachedRestartWorkerScript(), { ownerOnly: true });
       if (this.#spawnRestartWorker && updateHostDaemon) {
-        const hostBundlePath = join12(this.#binInstallDir, "antigravity-remote-host.mjs");
-        if (existsSync12(hostBundlePath)) {
+        const hostBundlePath = join13(this.#binInstallDir, "antigravity-remote-host.mjs");
+        if (existsSync13(hostBundlePath)) {
           const child = spawn2(
             process.execPath,
             [
@@ -32584,9 +33869,9 @@ var UpdateEngine = class {
         error: "Rollback snapshot not found."
       };
     }
-    const rollbackDir = join12(this.#rollbackRootDir, targetVer);
-    const rollbackPluginDir = join12(rollbackDir, "plugin");
-    const rollbackBinDir = join12(rollbackDir, "bin");
+    const rollbackDir = join13(this.#rollbackRootDir, targetVer);
+    const rollbackPluginDir = join13(rollbackDir, "plugin");
+    const rollbackBinDir = join13(rollbackDir, "bin");
     try {
       restoreRollbackSnapshot({
         rollbackPluginDir,
@@ -32742,8 +34027,8 @@ var UpdateEngine = class {
     throw new Error(`Unable to extract archive "${archivePath}" (tar unavailable).`);
   }
   #locateExtractedPluginRoot(extractedDir) {
-    const directManifest = join12(extractedDir, "plugin.json");
-    if (existsSync12(directManifest)) {
+    const directManifest = join13(extractedDir, "plugin.json");
+    if (existsSync13(directManifest)) {
       if (lstatSync5(directManifest).isSymbolicLink()) {
         throw new Error("Security error: extracted plugin.json is a symlink.");
       }
@@ -32751,12 +34036,12 @@ var UpdateEngine = class {
     }
     const entries = readdirSync2(extractedDir, { withFileTypes: true }).filter((d) => d.isDirectory());
     if (entries.length === 1) {
-      const nested = join12(extractedDir, entries[0].name);
+      const nested = join13(extractedDir, entries[0].name);
       if (lstatSync5(nested).isSymbolicLink()) {
         throw new Error(`Security error: extracted plugin root directory is a symlink: ${nested}`);
       }
-      const nestedManifest = join12(nested, "plugin.json");
-      if (existsSync12(nestedManifest)) {
+      const nestedManifest = join13(nested, "plugin.json");
+      if (existsSync13(nestedManifest)) {
         if (lstatSync5(nestedManifest).isSymbolicLink()) {
           throw new Error("Security error: extracted plugin.json is a symlink.");
         }
@@ -32773,8 +34058,8 @@ var UpdateEngine = class {
   }
   async #validatePluginDirectory(pluginDir) {
     const files = walkRegularFilesStrict(pluginDir);
-    const manifestPath = join12(pluginDir, "plugin.json");
-    if (!existsSync12(manifestPath)) {
+    const manifestPath = join13(pluginDir, "plugin.json");
+    if (!existsSync13(manifestPath)) {
       throw new Error("Staged plugin directory is missing plugin.json.");
     }
     const manifest = safeReadJson2(manifestPath);
@@ -32785,7 +34070,7 @@ var UpdateEngine = class {
     }
     for (const rel of files) {
       if (rel.endsWith(".mjs")) {
-        await this.#checkNodeSyntax(join12(pluginDir, rel));
+        await this.#checkNodeSyntax(join13(pluginDir, rel));
       }
     }
     const agyRes = await this.#execFile("agy", ["plugin", "validate", "--strict", pluginDir], {
@@ -32839,7 +34124,7 @@ var UpdateEngine = class {
 import {
   closeSync as closeSync2,
   constants,
-  existsSync as existsSync13,
+  existsSync as existsSync14,
   fstatSync as fstatSync2,
   openSync as openSync2,
   readdirSync as readdirSync3,
@@ -32849,7 +34134,7 @@ import {
   watch
 } from "node:fs";
 import { homedir as homedir5, hostname as hostname5 } from "node:os";
-import { isAbsolute as isAbsolute3, join as join13, relative as relative2, resolve as resolve9, sep as sep4 } from "node:path";
+import { isAbsolute as isAbsolute3, join as join14, relative as relative2, resolve as resolve9, sep as sep4 } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 var MAX_SWARM_JSON_BYTES = 64 * 1024;
 var MAX_SWARM_BOARD_TAIL_BYTES = 64 * 1024;
@@ -32947,14 +34232,14 @@ function resolveBrainDirs(opts = {}) {
   const candidates = [];
   const sidecarAppData = env["ANTIGRAVITY_SIDECAR_APP_DATA_DIR"]?.trim();
   if (sidecarAppData) {
-    candidates.push(join13(resolve9(sidecarAppData), "brain"));
+    candidates.push(join14(resolve9(sidecarAppData), "brain"));
   }
   const execDataDir = env["ANTIGRAVITY_EXECUTABLE_DATA_DIR"]?.trim();
   if (execDataDir) {
-    candidates.push(join13(resolve9(execDataDir), "brain"));
+    candidates.push(join14(resolve9(execDataDir), "brain"));
   }
   if (candidates.length === 0) {
-    candidates.push(join13(resolve9(home), ".gemini", "antigravity", "brain"));
+    candidates.push(join14(resolve9(home), ".gemini", "antigravity", "brain"));
   }
   const deduped = [];
   const seen = /* @__PURE__ */ new Set();
@@ -33017,13 +34302,13 @@ function readBoundedFileUtf8(fileReal, maxBytes) {
 }
 function resolveContainedSwarmSubdir(brainDir, swarmId) {
   assertValidSwarmId(swarmId);
-  if (!existsSync13(brainDir)) return null;
+  if (!existsSync14(brainDir)) return null;
   const brainReal = realpathSync3(brainDir);
   const segments = swarmId.split("/");
   let cursor = brainReal;
   for (const segment of segments) {
-    cursor = join13(cursor, segment);
-    if (!existsSync13(cursor)) return null;
+    cursor = join14(cursor, segment);
+    if (!existsSync14(cursor)) return null;
     const cursorReal = realpathSync3(cursor);
     if (!isPathStrictlyInside(brainReal, cursorReal)) {
       throw new SwarmContainmentError(
@@ -33033,8 +34318,8 @@ function resolveContainedSwarmSubdir(brainDir, swarmId) {
     }
     cursor = cursorReal;
   }
-  const swarmDir = join13(cursor, ".system_generated", "swarm");
-  if (!existsSync13(swarmDir)) return null;
+  const swarmDir = join14(cursor, ".system_generated", "swarm");
+  if (!existsSync14(swarmDir)) return null;
   const swarmDirReal = realpathSync3(swarmDir);
   if (!isPathStrictlyInside(brainReal, swarmDirReal)) {
     throw new SwarmContainmentError(
@@ -33048,8 +34333,8 @@ function readContainedSwarmJson(brainDir, swarmId, fileName, maxBytes = MAX_SWAR
   const contained = resolveContainedSwarmSubdir(brainDir, swarmId);
   if (!contained) return null;
   const { brainReal, swarmDirReal } = contained;
-  const targetPath = join13(swarmDirReal, fileName);
-  if (!existsSync13(targetPath)) return null;
+  const targetPath = join14(swarmDirReal, fileName);
+  if (!existsSync14(targetPath)) return null;
   const targetReal = realpathSync3(targetPath);
   if (!isPathStrictlyInside(brainReal, targetReal) || !isPathStrictlyInside(swarmDirReal, targetReal)) {
     throw new SwarmContainmentError(
@@ -33281,14 +34566,14 @@ function discoverLocalSwarmIds(opts = {}) {
   const brainDirs = resolveBrainDirs(opts);
   const found = /* @__PURE__ */ new Set();
   const hasValidSwarmDir = (brainReal, candidateReal) => {
-    const swarmDir = join13(candidateReal, ".system_generated", "swarm");
-    if (!existsSync13(swarmDir)) return false;
+    const swarmDir = join14(candidateReal, ".system_generated", "swarm");
+    if (!existsSync14(swarmDir)) return false;
     const swarmDirReal = realpathSync3(swarmDir);
     if (!isPathStrictlyInside(brainReal, swarmDirReal)) return false;
-    return existsSync13(join13(swarmDirReal, "members.json")) || existsSync13(join13(swarmDirReal, "plan.json")) || existsSync13(join13(swarmDirReal, "board.jsonl"));
+    return existsSync14(join14(swarmDirReal, "members.json")) || existsSync14(join14(swarmDirReal, "plan.json")) || existsSync14(join14(swarmDirReal, "board.jsonl"));
   };
   for (const brainDir of brainDirs) {
-    if (!existsSync13(brainDir)) continue;
+    if (!existsSync14(brainDir)) continue;
     let brainReal;
     try {
       brainReal = realpathSync3(brainDir);
@@ -33305,21 +34590,21 @@ function discoverLocalSwarmIds(opts = {}) {
       if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
       if (ent.name === "v1") {
         try {
-          const v1Real = realpathSync3(join13(brainReal, "v1"));
+          const v1Real = realpathSync3(join14(brainReal, "v1"));
           if (!isPathStrictlyInside(brainReal, v1Real)) continue;
           const realms = readdirSync3(v1Real, { withFileTypes: true });
           for (const realmEnt of realms) {
             if (!realmEnt.isDirectory() && !realmEnt.isSymbolicLink()) continue;
             if (!V1_REALM_RE.test(realmEnt.name)) continue;
             try {
-              const realmReal = realpathSync3(join13(v1Real, realmEnt.name));
+              const realmReal = realpathSync3(join14(v1Real, realmEnt.name));
               if (!isPathStrictlyInside(brainReal, realmReal)) continue;
               const actors = readdirSync3(realmReal, { withFileTypes: true });
               for (const actorEnt of actors) {
                 if (!actorEnt.isDirectory() && !actorEnt.isSymbolicLink()) continue;
                 if (!V1_ACTOR_RE.test(actorEnt.name)) continue;
                 try {
-                  const actorReal = realpathSync3(join13(realmReal, actorEnt.name));
+                  const actorReal = realpathSync3(join14(realmReal, actorEnt.name));
                   if (!isPathStrictlyInside(brainReal, actorReal)) continue;
                   const leaves = readdirSync3(actorReal, { withFileTypes: true });
                   for (const leafEnt of leaves) {
@@ -33327,7 +34612,7 @@ function discoverLocalSwarmIds(opts = {}) {
                     const fullId = `v1/${realmEnt.name}/${actorEnt.name}/${leafEnt.name}`;
                     if (!validateSwarmId(fullId)) continue;
                     try {
-                      const leafReal = realpathSync3(join13(actorReal, leafEnt.name));
+                      const leafReal = realpathSync3(join14(actorReal, leafEnt.name));
                       if (!isPathStrictlyInside(brainReal, leafReal)) continue;
                       if (hasValidSwarmDir(brainReal, leafReal)) {
                         found.add(fullId);
@@ -33347,7 +34632,7 @@ function discoverLocalSwarmIds(opts = {}) {
       }
       if (!validateSwarmId(ent.name)) continue;
       try {
-        const candidateReal = realpathSync3(join13(brainReal, ent.name));
+        const candidateReal = realpathSync3(join14(brainReal, ent.name));
         if (!isPathStrictlyInside(brainReal, candidateReal)) continue;
         if (hasValidSwarmDir(brainReal, candidateReal)) {
           found.add(ent.name);
@@ -33679,7 +34964,7 @@ var SwarmCorrelator = class {
     });
     let needFallbackPoll = false;
     for (const brainDir of brainDirs) {
-      if (!existsSync13(brainDir)) {
+      if (!existsSync14(brainDir)) {
         needFallbackPoll = true;
         continue;
       }
@@ -33809,8 +35094,8 @@ var SwarmCorrelator = class {
         const contained = resolveContainedSwarmSubdir(brainDir, swarmId);
         if (!contained) continue;
         const statTag = (name) => {
-          const p = join13(contained.swarmDirReal, name);
-          if (!existsSync13(p)) return "0:0";
+          const p = join14(contained.swarmDirReal, name);
+          if (!existsSync14(p)) return "0:0";
           const realP = realpathSync3(p);
           if (!isPathStrictlyInside(contained.swarmDirReal, realP)) return "escaped";
           const st = statSync2(realP);
@@ -33869,8 +35154,8 @@ var SwarmCorrelator = class {
       };
     }
     const { brainReal, swarmDirReal } = contained;
-    const boardPath = join13(swarmDirReal, "board.jsonl");
-    if (!existsSync13(boardPath)) {
+    const boardPath = join14(swarmDirReal, "board.jsonl");
+    if (!existsSync14(boardPath)) {
       return {
         messages: [],
         localBoardPosts: [],
@@ -34047,7 +35332,7 @@ var SwarmCorrelator = class {
       homeDir: this.#opts.homeDir
     });
     for (const brainDir of brainDirs) {
-      if (!existsSync13(brainDir)) continue;
+      if (!existsSync14(brainDir)) continue;
       const planRaw = readContainedSwarmJson(brainDir, swarmId, "plan.json", maxBytes);
       const membersRaw = readContainedSwarmJson(brainDir, swarmId, "members.json", maxBytes);
       const board = this.#readBoardTailIncremental(brainDir, swarmId);
@@ -34101,7 +35386,14 @@ var SwarmCorrelator = class {
         env: this.#opts.env,
         homeDir: this.#opts.homeDir
       });
-      targetSwarmIds = [.../* @__PURE__ */ new Set([...localIds, ...remoteBySwarm.keys()])].sort();
+      targetSwarmIds = [
+        .../* @__PURE__ */ new Set([
+          ...localIds,
+          ...remoteBySwarm.keys(),
+          ...input2.distributedBoardsBySwarmId?.keys() ?? [],
+          ...input2.registryEntriesBySwarmId?.keys() ?? []
+        ])
+      ].sort();
     }
     const snapshots = [];
     for (const swarmId of targetSwarmIds) {
@@ -34115,7 +35407,9 @@ var SwarmCorrelator = class {
         local = null;
       }
       const remoteSessions = remoteBySwarm.get(swarmId) ?? [];
-      if (!local && remoteSessions.length === 0) {
+      const distBoard = input2.distributedBoardsBySwarmId?.get(swarmId);
+      const regEntry = input2.registryEntriesBySwarmId?.get(swarmId);
+      if (!local && remoteSessions.length === 0 && !distBoard && !regEntry) {
         continue;
       }
       const snapshot = this.#buildWorkstreamSnapshot(swarmId, local, remoteSessions, input2);
@@ -34258,13 +35552,21 @@ var SwarmCorrelator = class {
     const hasLocal = Boolean(local?.plan || local?.members || local?.hasBoardFile);
     const hasRemote = remoteSessions.length > 0;
     const source = hasLocal && hasRemote ? "correlated" : hasLocal ? "local_only" : "remote_only";
-    const title = local?.members?.title ?? local?.plan?.title ?? `Swarm ${swarmId.slice(0, 12)}`;
+    const distributedBoard = input2.distributedBoardsBySwarmId?.get(swarmId);
+    const registryEntry = input2.registryEntriesBySwarmId?.get(swarmId);
+    const title = local?.members?.title ?? local?.plan?.title ?? registryEntry?.title ?? `Swarm ${swarmId.slice(0, 12)}`;
     const councilMode = councilModes.has("orchestrate") ? "orchestrate" : councilModes.has("council-build") ? "council-build" : councilModes.has("swarm") ? "swarm" : void 0;
     const hostCount = (hasLocal ? 1 : 0) + remoteHostIds.size;
     const pendingApprovalCount = workers.reduce((sum, w) => sum + w.pendingApprovals, 0);
+    const lastDistributedPostIso = distributedBoard?.posts[distributedBoard.posts.length - 1]?.createdAt;
+    if (lastDistributedPostIso) {
+      timestamps.push(lastDistributedPostIso);
+    }
+    if (registryEntry?.updatedAt) {
+      timestamps.push(registryEntry.updatedAt);
+    }
     timestamps.sort();
     const updatedAt = timestamps[timestamps.length - 1] ?? nowIso;
-    const distributedBoard = input2.distributedBoardsBySwarmId?.get(swarmId);
     const delegationEdges = [];
     const seenEdges = /* @__PURE__ */ new Set();
     const addEdge = (edge) => {
@@ -34509,19 +35811,19 @@ function defaultLocalHostPolicy(hostId) {
   });
 }
 function readLocalHostPolicyFile(configDir, hostId) {
-  const p = join14(configDir, "host-policy.json");
-  if (!existsSync14(p)) return defaultLocalHostPolicy(hostId);
+  const p = join15(configDir, "host-policy.json");
+  if (!existsSync15(p)) return defaultLocalHostPolicy(hostId);
   try {
-    return HostPolicySchema.parse(JSON.parse(readFileSync8(p, "utf8")));
+    return HostPolicySchema.parse(JSON.parse(readFileSync9(p, "utf8")));
   } catch {
     return defaultLocalHostPolicy(hostId);
   }
 }
 function readLocalDaemonConfigRaw(configDir) {
-  const p = join14(configDir, "daemon-config.json");
-  if (!existsSync14(p)) return {};
+  const p = join15(configDir, "daemon-config.json");
+  if (!existsSync15(p)) return {};
   try {
-    const parsed = JSON.parse(readFileSync8(p, "utf8"));
+    const parsed = JSON.parse(readFileSync9(p, "utf8"));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
   } catch {
     return {};
@@ -34549,11 +35851,11 @@ function mergeNestedDaemonConfigPatch(base, patch, diffOut, prefix = "") {
   return next;
 }
 async function tryInvokeLocalHostAttachRpc(configDir, method, params) {
-  const descPath = join14(configDir, "host-endpoint.json");
-  if (!existsSync14(descPath)) return { handled: false };
+  const descPath = join15(configDir, "host-endpoint.json");
+  if (!existsSync15(descPath)) return { handled: false };
   let rawJson;
   try {
-    rawJson = JSON.parse(readFileSync8(descPath, "utf8"));
+    rawJson = JSON.parse(readFileSync9(descPath, "utf8"));
   } catch {
     return { handled: false };
   }
@@ -34563,12 +35865,12 @@ async function tryInvokeLocalHostAttachRpc(configDir, method, params) {
   if (!isProcessAlive(desc.pid)) return { handled: false };
   const targetEndpoint = desc.pipeOrSocket || deriveIpcEndpointPath("host", { configDir });
   return new Promise((resolvePromise, rejectPromise) => {
-    const socket = createConnection3(targetEndpoint);
+    const socket = createConnection4(targetEndpoint);
     const framer = new NdjsonFramer();
     let authenticated = false;
     let settled = false;
-    const helloId = randomUUID9();
-    const rpcId = randomUUID9();
+    const helloId = randomUUID10();
+    const rpcId = randomUUID10();
     const cleanup = () => {
       try {
         socket.end();
@@ -34763,6 +36065,34 @@ function mergeOverlayTransportsFromCard(entry, card) {
 function sessionKey(hostId, sessionId) {
   return `${hostId}:${sessionId}`;
 }
+function readLocalHostDaemonId(configDir) {
+  const identityPath = join15(configDir, "host-identity.json");
+  if (!existsSync15(identityPath)) return void 0;
+  try {
+    const st = statSync3(identityPath);
+    if (!st.isFile() || st.size <= 0 || st.size > 16384) return void 0;
+    const parsed = JSON.parse(readFileSync9(identityPath, "utf8"));
+    return typeof parsed.hostId === "string" && parsed.hostId.trim().length > 0 ? parsed.hostId.trim() : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function isKnownHostSameOwner(entry, authSession, card) {
+  const mySub = authSession?.principal.sub?.trim();
+  const peerSub = entry.ownerSub?.trim();
+  if (mySub && peerSub) {
+    return mySub === peerSub;
+  }
+  if (entry.enrolledVia === "google_oidc_auto" || entry.enrolledVia === "overlay_whois_auto") {
+    return true;
+  }
+  const myEmail = authSession?.principal.email?.trim().toLowerCase();
+  const peerEmail = (entry.ownerEmail ?? card?.ownerEmail)?.trim().toLowerCase();
+  if (myEmail && peerEmail && myEmail === peerEmail) {
+    return true;
+  }
+  return false;
+}
 function isUnsupportedHostDriversRpcError(err) {
   const code = err?.code;
   if (code === -32601 || code === "METHOD_NOT_FOUND") return true;
@@ -34783,6 +36113,7 @@ function buildFallbackDriversListFromCard(hostId, card) {
 var LocalHubService = class {
   store;
   identity;
+  x25519Identity;
   hubVersion;
   setupEngine;
   updateEngine;
@@ -34813,6 +36144,7 @@ var LocalHubService = class {
   #lastObservedActiveTransport = /* @__PURE__ */ new Map();
   #stepUpRequiredHosts = /* @__PURE__ */ new Set();
   #discoveredCache = /* @__PURE__ */ new Map();
+  #discoveredEncryptionKeys = /* @__PURE__ */ new Map();
   #eventSubscribers = /* @__PURE__ */ new Set();
   #hubEventLog = [];
   #nextHubEventSeq = 1;
@@ -34821,14 +36153,23 @@ var LocalHubService = class {
   #fleetUpgradeOrder = [];
   #activeFleetUpgradeJobId = null;
   #fleetUpgradeExec;
+  #fleetUpgradeRpc;
   #fleetUpgradeProbe;
+  #autoUpdateTimerEnabled;
   #hostProbeTimeoutMs;
   #pendingAuth = null;
   #leases = [];
+  #localAttachClient = null;
+  #localAttachAdapter = null;
+  #localHostCard = null;
+  #localAttachSyncInFlight = null;
+  #swarmRegistryEntries = /* @__PURE__ */ new Map();
+  #swarmDiscoveryLastAt = 0;
   constructor(opts = {}) {
     this.store = opts.store ?? new LocalHubStore();
     this.identity = this.store.loadOrCreateIdentity();
-    this.hubVersion = opts.hubVersion ?? "3.1.0";
+    this.x25519Identity = this.store.loadOrCreateX25519KeyPair();
+    this.hubVersion = opts.hubVersion ?? "4.0.0-canary.1";
     this.#transportFactory = opts.transportFactory ?? createTransportAdapter;
     this.#fetchImpl = opts.fetchImpl;
     this.#trustedDelegationSignerPublicKeys = [...opts.trustedDelegationSignerPublicKeys ?? []];
@@ -34841,7 +36182,9 @@ var LocalHubService = class {
       } : void 0
     });
     this.#fleetUpgradeExec = opts.fleetUpgradeExec;
+    this.#fleetUpgradeRpc = opts.fleetUpgradeRpc;
     this.#fleetUpgradeProbe = opts.fleetUpgradeProbe;
+    this.#autoUpdateTimerEnabled = opts.enableAutoUpdateTimer !== false && !isAutoUpdateDisabledByEnv();
     this.#hostProbeTimeoutMs = opts.hostProbeTimeoutMs ?? 8e3;
     const emitLocal = (type, payload) => this.#emitLocalEvent(type, payload);
     this.setupEngine = opts.setupEngine ?? new SetupEngine({
@@ -34854,7 +36197,17 @@ var LocalHubService = class {
       store: this.store,
       currentVersion: this.hubVersion,
       fetchImpl: this.#fetchImpl,
-      emitEvent: emitLocal
+      emitEvent: emitLocal,
+      onAutoRolloutFleet: async (version2, canaryHostId) => {
+        const remotes = this.store.loadKnownHosts().filter((h) => h.hostId !== this.identity.hostId);
+        if (remotes.length === 0) return;
+        await this.runFleetUpgrade({
+          expectedVersion: version2,
+          ...canaryHostId ? { canaryHost: canaryHostId } : {},
+          skipLocal: true,
+          actor: "human_cli"
+        });
+      }
     });
     this.#leases = this.store.loadLeases();
     for (const host of this.store.loadKnownHosts()) {
@@ -34870,16 +36223,26 @@ var LocalHubService = class {
         }
       }
     }
-    if (opts.enableAutoUpdateTimer !== false && !isAutoUpdateDisabledByEnv()) {
+    if (this.#autoUpdateTimerEnabled) {
       this.#autoUpdateStartupTimer = setTimeout(() => {
         void this.updateEngine.runPassiveAutoUpdateTick();
       }, 15e3);
       this.#autoUpdateStartupTimer.unref();
-      this.#autoUpdateIntervalTimer = setInterval(() => {
-        void this.updateEngine.runPassiveAutoUpdateTick();
-      }, 6 * 36e5);
-      this.#autoUpdateIntervalTimer.unref();
+      this.#scheduleAutoUpdateInterval();
     }
+  }
+  #scheduleAutoUpdateInterval() {
+    if (this.#autoUpdateIntervalTimer) {
+      clearInterval(this.#autoUpdateIntervalTimer);
+      this.#autoUpdateIntervalTimer = void 0;
+    }
+    if (!this.#autoUpdateTimerEnabled) return;
+    const updateCfg = this.updateEngine.getPublicConfig();
+    const intervalMs = Math.max(5, updateCfg.checkIntervalMinutes) * 6e4;
+    this.#autoUpdateIntervalTimer = setInterval(() => {
+      void this.updateEngine.runPassiveAutoUpdateTick();
+    }, intervalMs);
+    this.#autoUpdateIntervalTimer.unref();
   }
   async stop() {
     if (this.#autoUpdateStartupTimer) {
@@ -34907,6 +36270,12 @@ var LocalHubService = class {
       boardClient.close();
     }
     this.#swarmBoardClients.clear();
+    if (this.#localAttachClient) {
+      this.#localAttachClient.close();
+      this.#localAttachClient = null;
+    }
+    this.#localAttachAdapter = null;
+    this.#localHostCard = null;
     this.#eventSubscribers.clear();
     this.#swarmCorrelator.close();
   }
@@ -34932,14 +36301,7 @@ var LocalHubService = class {
   #transportToConfig(entry, transport, hubConfig, identityAttestation, authSession) {
     const inheritMtlsCerts = transport.tlsMode === void 0 || transport.tlsMode === "mtls";
     const entryOverlayDns = transport.overlayDnsName ?? (transport.kind === "ssh-stdio" && transport.overlayOnly ? entry.transports?.find((t) => t.overlayDnsName)?.overlayDnsName : void 0);
-    let resolvedBrokerUrl = transport.brokerUrl ?? (transport.kind === "relay-wss-e2ee" ? authSession?.brokerUrl : void 0) ?? hubConfig.defaultBrokerUrl;
-    if (!resolvedBrokerUrl && transport.kind === "relay-wss-e2ee") {
-      try {
-        resolvedBrokerUrl = normalizeBrokerOrigin(transport.endpoint);
-      } catch {
-        resolvedBrokerUrl = void 0;
-      }
-    }
+    const resolvedBrokerUrl = transport.brokerUrl ?? (transport.kind === "relay-wss-e2ee" ? authSession?.brokerUrl : void 0) ?? hubConfig.defaultBrokerUrl;
     return {
       hostId: entry.hostId,
       displayName: entry.displayName,
@@ -34950,6 +36312,7 @@ var LocalHubService = class {
       ...identityAttestation !== void 0 ? { identityAttestation } : {},
       ...transport.tlsMode !== void 0 ? { tlsMode: transport.tlsMode } : {},
       ...resolvedBrokerUrl !== void 0 ? { brokerUrl: resolvedBrokerUrl } : {},
+      ...authSession?.trustedBrokers !== void 0 ? { trustedBrokers: authSession.trustedBrokers } : {},
       ...transport.overlayNodeStableId !== void 0 ? { overlayNodeStableId: transport.overlayNodeStableId } : entry.overlayNodeStableId !== void 0 ? { overlayNodeStableId: entry.overlayNodeStableId } : {},
       ...entryOverlayDns !== void 0 ? { overlayDnsName: entryOverlayDns } : {},
       ...transport.overlayOnly !== void 0 ? { overlayOnly: transport.overlayOnly } : {},
@@ -34980,7 +36343,124 @@ var LocalHubService = class {
       ...remaining.length > 0 ? { candidateTransports: remaining, fallbackTransports: remaining } : {}
     };
   }
+  #isLocalHostId(hostId) {
+    if (hostId === this.identity.hostId) return true;
+    if (this.#localHostCard && hostId === this.#localHostCard.hostId) return true;
+    const daemonId = readLocalHostDaemonId(this.store.configDir);
+    return daemonId !== void 0 && daemonId === hostId;
+  }
+  #buildLocalAttachAdapter(card) {
+    const primaryKind = card.transports[0]?.kind ?? "https-mtls";
+    return {
+      kind: primaryKind,
+      hostId: card.hostId,
+      isAvailable: () => Boolean(this.#localAttachClient?.isConnected()),
+      connect: async () => {
+        const attached = await this.#ensureLocalHostAttached();
+        if (!attached || !this.#localAttachClient?.isConnected()) {
+          throw new Error(`Local host daemon (${this.identity.hostId}) is not attached.`);
+        }
+        return attached;
+      },
+      disconnect: async () => {
+        this.#localAttachClient?.close();
+        this.#localAttachClient = null;
+        this.#localAttachAdapter = null;
+      },
+      isConnected: () => Boolean(this.#localAttachClient?.isConnected()),
+      getLastEventSeq: () => this.#cursors.get(card.hostId) ?? 0,
+      getActiveTransportKind: () => primaryKind,
+      getActiveTransportKinds: () => card.transports.map((t) => t.kind),
+      invoke: async (req) => {
+        if (!this.#localAttachClient || !this.#localAttachClient.isConnected()) {
+          const attached = await this.#ensureLocalHostAttached();
+          if (!attached || !this.#localAttachClient?.isConnected()) {
+            throw new Error(`Local host daemon (${this.identity.hostId}) is not attached.`);
+          }
+        }
+        const mergedParams = {
+          ...req.params,
+          ...req.requestId !== void 0 && req.params["requestId"] === void 0 ? { requestId: req.requestId } : {},
+          ...req.lease !== void 0 && req.params["lease"] === void 0 ? { lease: req.lease } : {}
+        };
+        return this.#localAttachClient.invoke(
+          req.method,
+          mergedParams,
+          req.timeoutMs
+        );
+      },
+      subscribeEvents: async () => () => {
+      }
+    };
+  }
+  async #resyncLocalHostSessions() {
+    const client = this.#localAttachClient;
+    if (!client || !client.isConnected()) return;
+    try {
+      const res = await client.invoke("session/list", {
+        includeDisposed: true,
+        includeHistory: true
+      });
+      for (const s of res.sessions) {
+        this.#upsertSession(s);
+      }
+    } catch {
+      try {
+        const res = await client.invoke("session/list", { includeDisposed: false });
+        for (const s of res.sessions) {
+          this.#upsertSession(s);
+        }
+      } catch {
+      }
+    }
+  }
+  async #ensureLocalHostAttached() {
+    if (this.#localAttachClient?.isConnected() && this.#localHostCard) {
+      return this.#localHostCard;
+    }
+    if (this.#localAttachSyncInFlight) {
+      return this.#localAttachSyncInFlight;
+    }
+    this.#localAttachSyncInFlight = (async () => {
+      try {
+        if (!this.#localAttachClient) {
+          this.#localAttachClient = new LocalHostAttachClient(
+            this.store.configDir,
+            (ev) => this.ingestEvent(ev),
+            {
+              onGap: () => {
+                void this.#resyncLocalHostSessions();
+              }
+            }
+          );
+        }
+        const connected = await this.#localAttachClient.connect();
+        if (!connected) {
+          this.#localHostCard = null;
+          this.#localAttachAdapter = null;
+          return null;
+        }
+        const card = await this.#localAttachClient.invoke("host/card", {});
+        this.#localHostCard = card;
+        this.#cards.set(card.hostId, card);
+        this.#localAttachAdapter = this.#buildLocalAttachAdapter(card);
+        await this.#resyncLocalHostSessions();
+        return card;
+      } catch {
+        return null;
+      } finally {
+        this.#localAttachSyncInFlight = null;
+      }
+    })();
+    return this.#localAttachSyncInFlight;
+  }
   async ensureConnected(hostId) {
+    if (this.#isLocalHostId(hostId)) {
+      const attachedCard = await this.#ensureLocalHostAttached();
+      if (attachedCard && this.#localAttachAdapter && this.#localAttachClient?.isConnected() && (hostId === attachedCard.hostId || hostId === this.identity.hostId)) {
+        return { adapter: this.#localAttachAdapter, card: attachedCard };
+      }
+    }
     const entry = this.store.loadKnownHosts().find((h) => h.hostId === hostId);
     if (!entry) {
       throw new Error(`Unknown hostId "${hostId}". Pair the host first using antigravity-remote pair.`);
@@ -35017,6 +36497,7 @@ var LocalHubService = class {
     this.store.upsertKnownHost({
       ...mergedEntry,
       displayName: card.displayName,
+      ...card.encryptionPublicKeyPem !== void 0 ? { encryptionPublicKeyPem: card.encryptionPublicKeyPem } : entry.encryptionPublicKeyPem !== void 0 ? { encryptionPublicKeyPem: entry.encryptionPublicKeyPem } : {},
       lastSeenAt: (/* @__PURE__ */ new Date()).toISOString(),
       ...HostCardSchema.safeParse(card).success ? { cachedCard: card } : {}
     });
@@ -35037,11 +36518,20 @@ var LocalHubService = class {
     const adapter = this.#adapters.get(hostId);
     if (!adapter || !adapter.isConnected()) return;
     try {
-      const res = await adapter.invoke({
-        method: "session/list",
-        params: { includeDisposed: false },
-        requestId: randomUUID9()
-      });
+      let res;
+      try {
+        res = await adapter.invoke({
+          method: "session/list",
+          params: { includeDisposed: true, includeHistory: true },
+          requestId: randomUUID10()
+        });
+      } catch {
+        res = await adapter.invoke({
+          method: "session/list",
+          params: { includeDisposed: false },
+          requestId: randomUUID10()
+        });
+      }
       for (const s of res.sessions) {
         this.#upsertSession(s);
       }
@@ -35063,7 +36553,7 @@ var LocalHubService = class {
     const nextSeq = (this.#cursors.get(this.identity.hostId) ?? 0) + 1;
     this.ingestEvent({
       eventSeq: nextSeq,
-      eventId: randomUUID9(),
+      eventId: randomUUID10(),
       hostId: this.identity.hostId,
       type,
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
@@ -35491,6 +36981,30 @@ var LocalHubService = class {
       return true;
     });
     if (matching) return matching;
+    if (this.#isLocalHostId(hostCard.hostId)) {
+      if (requestedMode && PERMISSION_MODE_RANK[hostCard.maxAllowedMode] < PERMISSION_MODE_RANK[requestedMode]) {
+        throw new Error(
+          `Requested mode "${requestedMode}" exceeds local host maxAllowedMode "${hostCard.maxAllowedMode}".`
+        );
+      }
+      if (requestedMode === "turbo" && readLocalHostPolicyFile(this.store.configDir, hostCard.hostId).allowTurbo !== true) {
+        throw new Error(
+          `Turbo mode is disabled on local host "${hostCard.hostId}" (allowTurbo=false).`
+        );
+      }
+      const localMode = requestedMode ?? hostCard.defaultMode ?? "bridged";
+      return createCapabilityLease({
+        issuerPublicKeyPem: this.identity.publicKeyPem,
+        issuerPrivateKeyPem: this.identity.privateKeyPem,
+        subjectHostId: hostCard.hostId,
+        humanAuthorized: true,
+        allowedWorkspaces: workspaceId ? [workspaceId] : ["*"],
+        allowedIsolations: ["worktree", "folder", "none"],
+        maxMode: localMode,
+        maxDepth: MAX_DELEGATION_DEPTH,
+        ttlSec: 14400
+      });
+    }
     if (requestedMode === "turbo") {
       const entry2 = knownHost ?? this.store.loadKnownHosts().find((h) => h.hostId === hostCard.hostId);
       const isAutoEnrolled2 = entry2?.enrolledVia === "google_oidc_auto" || entry2?.enrolledVia === "overlay_whois_auto";
@@ -35620,6 +37134,7 @@ var LocalHubService = class {
           hostId: card.hostId,
           displayName: card.displayName,
           publicKeyPem: card.publicKeyPem,
+          ...card.encryptionPublicKeyPem !== void 0 ? { encryptionPublicKeyPem: card.encryptionPublicKeyPem } : existing?.encryptionPublicKeyPem !== void 0 ? { encryptionPublicKeyPem: existing.encryptionPublicKeyPem } : {},
           transport: primary,
           transports: mergedList,
           ...fallbacks.length > 0 ? { fallbackTransports: fallbacks } : {},
@@ -35692,6 +37207,12 @@ var LocalHubService = class {
       })
     );
     const cards = probeResults.filter((card) => card !== null);
+    if (params.includeLocal === true) {
+      const localCard = await this.#ensureLocalHostAttached().catch(() => null);
+      if (localCard && !cards.some((c) => c.hostId === localCard.hostId)) {
+        cards.push(localCard);
+      }
+    }
     const filtered = cards.filter((c) => {
       if (params.platform && c.resources.platform !== params.platform) return false;
       if (params.minMemoryGiB !== void 0 && c.resources.memoryBytes < params.minMemoryGiB * 1024 ** 3) {
@@ -35725,7 +37246,8 @@ var LocalHubService = class {
         this.#relayQuotaExhaustedHosts.delete(card.hostId);
       }
       const relayQuotaExhausted = adapter?.isRelayQuotaExhausted?.() === true || this.#relayQuotaExhaustedHosts.has(card.hostId);
-      const connected = Boolean(adapter?.isConnected());
+      const isLocalAttached = this.#isLocalHostId(card.hostId) && Boolean(this.#localAttachClient?.isConnected());
+      const connected = Boolean(adapter?.isConnected()) || isLocalAttached;
       if (adapter) {
         this.#trackHostTransportHealth(entry, card, adapter);
       }
@@ -35741,7 +37263,7 @@ var LocalHubService = class {
       };
       const ownerEmail = entry?.ownerEmail ?? card.ownerEmail;
       const overlayNodeStableId = entry?.overlayNodeStableId ?? card.transports.find((t) => t.overlayNodeStableId)?.overlayNodeStableId;
-      const stepUpRequiredForTurbo = this.#computeStepUpRequiredForTurbo(card.hostId, entry, nowMs);
+      const stepUpRequiredForTurbo = isLocalAttached ? false : this.#computeStepUpRequiredForTurbo(card.hostId, entry, nowMs);
       transportSummaryByHostId[card.hostId] = {
         activeTransport: connected ? activeKind : null,
         availableTransports: availableKinds,
@@ -35762,10 +37284,11 @@ var LocalHubService = class {
       const lifecycleSet = params.sessionLifecycles && params.sessionLifecycles.length > 0 ? new Set(params.sessionLifecycles) : void 0;
       sessions = [...this.#sessions.values()].filter((s) => {
         if (!allowedHostIds.has(s.hostId)) return false;
+        if (!params.includeHistory && s.persistedHistory === true) return false;
         if (params.swarmId && s.swarmContext?.swarmId !== params.swarmId) return false;
         if (lifecycleSet && !lifecycleSet.has(s.lifecycle)) return false;
         return true;
-      }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 100).map((s) => ({
+      }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, params.includeHistory ? 200 : 100).map((s) => ({
         sessionId: s.sessionId,
         hostId: s.hostId,
         driverKind: s.driverKind,
@@ -35783,6 +37306,8 @@ var LocalHubService = class {
           onComplete: "notify_origin"
         },
         delegationDepth: Math.max(s.origin?.depth ?? 0, s.delegationChain?.length ?? 0),
+        ...s.ownerScope !== void 0 ? { ownerScope: s.ownerScope } : {},
+        ...s.persistedHistory !== void 0 ? { persistedHistory: s.persistedHistory } : {},
         createdAt: s.createdAt,
         updatedAt: s.updatedAt
       }));
@@ -35852,13 +37377,13 @@ var LocalHubService = class {
       const earliestExpiresAt = Number.isFinite(attExpMs) && Number.isFinite(sessExpMs) ? attExpMs <= sessExpMs ? authSession.attestation.expiresAt : authSession.expiresAt : Number.isFinite(attExpMs) ? authSession.attestation.expiresAt : authSession.expiresAt;
       checkExpiry(earliestExpiresAt, "local", authSession.hostId);
     }
-    const hostAttestationPath = join14(this.store.keysDir, "host-attestation.json");
-    if (existsSync14(hostAttestationPath)) {
+    const hostAttestationPath = join15(this.store.keysDir, "host-attestation.json");
+    if (existsSync15(hostAttestationPath)) {
       try {
         const st = statSync3(hostAttestationPath);
         if (st.isFile() && st.size <= MAX_SWARM_JSON_BYTES) {
           const parsed = GoogleOidcBrokerAttestationSchema.safeParse(
-            JSON.parse(readFileSync8(hostAttestationPath, "utf8"))
+            JSON.parse(readFileSync9(hostAttestationPath, "utf8"))
           );
           if (parsed.success) {
             checkExpiry(parsed.data.expiresAt, "host_daemon", parsed.data.deviceHostId);
@@ -36052,9 +37577,9 @@ var LocalHubService = class {
     const knownHosts = this.store.loadKnownHosts();
     const allowedHosts = knownHosts.map((h) => h.hostId);
     const readOptionalPem = (p) => {
-      if (!p || !existsSync14(p)) return void 0;
+      if (!p || !existsSync15(p)) return void 0;
       try {
-        return readFileSync8(p);
+        return readFileSync9(p);
       } catch {
         return void 0;
       }
@@ -36068,7 +37593,10 @@ var LocalHubService = class {
       workerName: "coordinator",
       channels: ["main"],
       subscribeAll: true,
-      ...authSession ? { attestation: authSession.attestation } : {},
+      ...authSession ? {
+        attestation: authSession.attestation,
+        trustedBrokers: authSession.trustedBrokers
+      } : {},
       allowedHosts,
       ...target.targetHostId !== void 0 ? { targetHostId: target.targetHostId } : {},
       ...target.tlsMode !== void 0 ? { tlsMode: target.tlsMode } : {},
@@ -36093,7 +37621,297 @@ var LocalHubService = class {
       this.#swarmBoardTargets.delete(swarmId);
       throw err;
     }
+    if (!opts?.skipPublishRegistry) {
+      void this.#publishSwarmRegistry(swarmId, boardKeyB64u, target, {
+        title: opts?.title,
+        channels: opts?.channels,
+        participantHostId: opts?.participantHostId
+      }).catch(() => {
+      });
+    }
     return { client, boardKeyB64u };
+  }
+  #collectSameOwnerRecipientKeys() {
+    const out = /* @__PURE__ */ new Map();
+    out.set(this.identity.hostId, this.x25519Identity.publicKeyPem);
+    if (this.#localHostCard?.encryptionPublicKeyPem) {
+      out.set(this.#localHostCard.hostId, this.#localHostCard.encryptionPublicKeyPem);
+    } else {
+      const localDaemonId = readLocalHostDaemonId(this.store.configDir);
+      if (localDaemonId && !out.has(localDaemonId)) {
+        out.set(localDaemonId, this.x25519Identity.publicKeyPem);
+      }
+    }
+    const authSession = this.#loadActiveAuthSession();
+    for (const entry of this.store.loadKnownHosts()) {
+      const card = this.#cards.get(entry.hostId) ?? entry.cachedCard;
+      const encPub = entry.encryptionPublicKeyPem ?? card?.encryptionPublicKeyPem;
+      if (!encPub) continue;
+      if (isKnownHostSameOwner(entry, authSession, card)) {
+        out.set(entry.hostId, encPub);
+      }
+    }
+    return [...out.entries()].map(([hostId, encryptionPublicKeyPem]) => ({
+      hostId,
+      encryptionPublicKeyPem
+    }));
+  }
+  #mergeSwarmRegistryEntry(incoming) {
+    const prev = this.#swarmRegistryEntries.get(incoming.swarmId);
+    if (!prev) {
+      this.#swarmRegistryEntries.set(incoming.swarmId, incoming);
+      return incoming;
+    }
+    const channels = [.../* @__PURE__ */ new Set([...prev.channels, ...incoming.channels])].slice(0, 16);
+    const participantHostIds = [
+      .../* @__PURE__ */ new Set([...prev.participantHostIds, ...incoming.participantHostIds])
+    ].slice(0, 128);
+    const wrappedKeys = { ...prev.wrappedKeys };
+    for (const [recipientId, wrapped] of Object.entries(incoming.wrappedKeys)) {
+      if (Object.keys(wrappedKeys).length >= 64 && !Object.hasOwn(wrappedKeys, recipientId)) {
+        continue;
+      }
+      wrappedKeys[recipientId] = wrapped;
+    }
+    const headSeq = prev.headSeq !== void 0 || incoming.headSeq !== void 0 ? Math.max(prev.headSeq ?? 0, incoming.headSeq ?? 0) : void 0;
+    const merged = {
+      ...prev,
+      ...incoming,
+      ...(incoming.title ?? prev.title) !== void 0 ? { title: incoming.title ?? prev.title } : {},
+      channels,
+      participantHostIds,
+      wrappedKeys,
+      ...headSeq !== void 0 ? { headSeq } : {},
+      createdAt: prev.createdAt.localeCompare(incoming.createdAt) <= 0 ? prev.createdAt : incoming.createdAt,
+      updatedAt: prev.updatedAt.localeCompare(incoming.updatedAt) >= 0 ? prev.updatedAt : incoming.updatedAt
+    };
+    this.#swarmRegistryEntries.set(incoming.swarmId, merged);
+    return merged;
+  }
+  async #publishSwarmRegistry(swarmId, boardKeyB64u, target, opts) {
+    const prev = this.#swarmRegistryEntries.get(swarmId);
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const channels = [
+      .../* @__PURE__ */ new Set([...prev?.channels ?? [], ...opts?.channels ?? [], "main"])
+    ].slice(0, 16);
+    const participantHostIds = [
+      .../* @__PURE__ */ new Set([
+        ...prev?.participantHostIds ?? [],
+        this.#localHostCard?.hostId ?? this.identity.hostId,
+        ...opts?.participantHostId ? [opts.participantHostId] : [],
+        ...target.targetHostId ? [target.targetHostId] : []
+      ])
+    ].slice(0, 128);
+    const wrappedKeys = {
+      ...prev?.wrappedKeys ?? {}
+    };
+    for (const recipient of this.#collectSameOwnerRecipientKeys()) {
+      if (Object.keys(wrappedKeys).length >= 64 && !Object.hasOwn(wrappedKeys, recipient.hostId)) {
+        break;
+      }
+      try {
+        wrappedKeys[recipient.hostId] = wrapSwarmBoardKeyForRecipient({
+          boardKeyB64u,
+          swarmId,
+          recipientHostId: recipient.hostId,
+          recipientX25519PublicKeyPem: recipient.encryptionPublicKeyPem
+        });
+      } catch {
+      }
+    }
+    const entry = SwarmRegistryEntrySchema.parse({
+      schemaVersion: 1,
+      swarmId,
+      ...opts?.title ?? prev?.title ? { title: opts?.title ?? prev?.title } : {},
+      creatorHostId: prev?.creatorHostId ?? this.#localHostCard?.hostId ?? this.identity.hostId,
+      backend: target.backend,
+      endpointUrl: target.endpointUrl,
+      ...target.targetHostId !== void 0 ? { targetHostId: target.targetHostId } : {},
+      ...target.certFingerprintSha256 !== void 0 ? { certFingerprintSha256: target.certFingerprintSha256 } : {},
+      ...target.tlsMode !== void 0 ? { tlsMode: target.tlsMode } : {},
+      channels,
+      participantHostIds,
+      wrappedKeys,
+      createdAt: prev?.createdAt ?? nowIso,
+      updatedAt: nowIso
+    });
+    const merged = this.#mergeSwarmRegistryEntry(entry);
+    const tasks = [];
+    const authSession = this.#loadActiveAuthSession();
+    const hubConfig = this.store.loadHubConfig();
+    const brokerUrl = authSession?.brokerUrl ?? hubConfig.defaultBrokerUrl;
+    if (authSession && brokerUrl) {
+      tasks.push(
+        publishSwarmRegistryEntry({
+          brokerUrl: normalizeBrokerOrigin(brokerUrl),
+          identity: this.identity,
+          attestation: authSession.attestation,
+          entry: merged,
+          fetchImpl: this.#fetchImpl
+        }).catch(() => {
+        })
+      );
+    }
+    if (this.#localAttachClient?.isConnected()) {
+      tasks.push(
+        this.#localAttachClient.invoke("swarm/announce", { entry: merged }).catch(() => {
+        })
+      );
+    }
+    const knownById = new Map(this.store.loadKnownHosts().map((k) => [k.hostId, k]));
+    for (const [hostId, adapter] of this.#adapters.entries()) {
+      if (!adapter.isConnected() || this.#isLocalHostId(hostId)) continue;
+      const kh = knownById.get(hostId);
+      const card = this.#cards.get(hostId) ?? kh?.cachedCard;
+      if (kh && !isKnownHostSameOwner(kh, authSession, card)) continue;
+      tasks.push(
+        adapter.invoke({
+          method: "swarm/announce",
+          requestId: randomUUID10(),
+          params: { entry: merged }
+        }).catch(() => {
+        })
+      );
+    }
+    await Promise.allSettled(tasks);
+  }
+  async discoverSwarms(params = {}) {
+    const nowMs = Date.now();
+    if (params.refresh !== true && nowMs - this.#swarmDiscoveryLastAt < 15e3 && this.#swarmRegistryEntries.size > 0) {
+      const workstreams2 = this.getSwarmWorkstreams({});
+      return {
+        swarms: workstreams2.swarms,
+        discoveredCount: this.#swarmRegistryEntries.size,
+        updatedAt: workstreams2.updatedAt
+      };
+    }
+    this.#swarmDiscoveryLastAt = nowMs;
+    const localCard = await this.#ensureLocalHostAttached().catch(() => null);
+    const selfRecipientIds = /* @__PURE__ */ new Set([this.identity.hostId]);
+    if (localCard?.hostId) selfRecipientIds.add(localCard.hostId);
+    const diskDaemonId = readLocalHostDaemonId(this.store.configDir);
+    if (diskDaemonId) selfRecipientIds.add(diskDaemonId);
+    const authSession = this.#loadActiveAuthSession();
+    const hubConfig = this.store.loadHubConfig();
+    const brokerUrl = authSession?.brokerUrl ?? hubConfig.defaultBrokerUrl;
+    const discoveredRaw = [];
+    const queryTasks = [];
+    if (authSession && brokerUrl) {
+      queryTasks.push(
+        listBrokerSwarms({
+          brokerUrl: normalizeBrokerOrigin(brokerUrl),
+          identity: this.identity,
+          attestation: authSession.attestation,
+          fetchImpl: this.#fetchImpl
+        }).then((res) => {
+          if (!res.unsupported) {
+            discoveredRaw.push(...res.swarms);
+          }
+        }).catch(() => {
+        })
+      );
+    }
+    if (this.#localAttachClient?.isConnected()) {
+      queryTasks.push(
+        this.#localAttachClient.invoke("swarm/list", {}).then((res) => {
+          if (Array.isArray(res?.swarms)) {
+            discoveredRaw.push(...res.swarms);
+          }
+        }).catch(() => {
+        })
+      );
+    }
+    const probeBudgetMs = Math.min(3e3, Math.max(100, this.#hostProbeTimeoutMs));
+    for (const kh of this.store.loadKnownHosts()) {
+      if (this.#isLocalHostId(kh.hostId)) continue;
+      const card = this.#cards.get(kh.hostId) ?? kh.cachedCard;
+      if (!isKnownHostSameOwner(kh, authSession, card)) continue;
+      const existingAdapter = this.#adapters.get(kh.hostId);
+      if (!existingAdapter?.isConnected() && params.refresh !== true) continue;
+      queryTasks.push(
+        (async () => {
+          let timer;
+          try {
+            const connPromise = existingAdapter?.isConnected() ? Promise.resolve({ adapter: existingAdapter, card }) : this.ensureConnected(kh.hostId);
+            const timeoutPromise = new Promise((resolveTimeout) => {
+              timer = setTimeout(() => resolveTimeout(null), probeBudgetMs);
+              timer.unref();
+            });
+            const conn = await Promise.race([connPromise, timeoutPromise]);
+            if (!conn) return;
+            const res = await conn.adapter.invoke({
+              method: "swarm/list",
+              requestId: randomUUID10(),
+              params: {},
+              timeoutMs: probeBudgetMs
+            });
+            if (Array.isArray(res?.swarms)) {
+              discoveredRaw.push(...res.swarms);
+            }
+          } catch {
+          } finally {
+            if (timer !== void 0) clearTimeout(timer);
+          }
+        })()
+      );
+    }
+    await Promise.allSettled(queryTasks);
+    const attachTasks = [];
+    const existingSwarmKeys = this.store.loadSwarmBoardKeys();
+    for (const rawEntry of discoveredRaw) {
+      const parsed = SwarmRegistryEntrySchema.safeParse(rawEntry);
+      if (!parsed.success) continue;
+      const entry = this.#mergeSwarmRegistryEntry(parsed.data);
+      let boardKeyB64u = Object.hasOwn(existingSwarmKeys, entry.swarmId) ? existingSwarmKeys[entry.swarmId] : void 0;
+      if (!boardKeyB64u) {
+        for (const rid of selfRecipientIds) {
+          if (!Object.hasOwn(entry.wrappedKeys, rid)) continue;
+          const wrapped = entry.wrappedKeys[rid];
+          if (!wrapped) continue;
+          try {
+            boardKeyB64u = unwrapSwarmBoardKey({
+              wrapped,
+              swarmId: entry.swarmId,
+              recipientHostId: rid,
+              recipientX25519PrivateKeyPem: this.x25519Identity.privateKeyPem
+            });
+            this.store.setSwarmBoardKey(entry.swarmId, boardKeyB64u);
+            existingSwarmKeys[entry.swarmId] = boardKeyB64u;
+            break;
+          } catch {
+          }
+        }
+      }
+      if (boardKeyB64u && !this.#swarmBoardClients.has(entry.swarmId) && isAllowedSwarmBoardEndpointUrl(entry.endpointUrl)) {
+        attachTasks.push(
+          this.#ensureHubSwarmBoardClient(
+            entry.swarmId,
+            {
+              backend: entry.backend,
+              endpointUrl: entry.endpointUrl,
+              ...entry.targetHostId !== void 0 ? { targetHostId: entry.targetHostId } : {},
+              ...entry.certFingerprintSha256 !== void 0 ? { certFingerprintSha256: entry.certFingerprintSha256 } : {},
+              ...entry.tlsMode !== void 0 ? { tlsMode: entry.tlsMode } : {}
+            },
+            {
+              failFastInitialSync: true,
+              skipPublishRegistry: true
+            }
+          ).then(() => {
+          }).catch(() => {
+          })
+        );
+      }
+    }
+    if (attachTasks.length > 0) {
+      await Promise.allSettled(attachTasks);
+    }
+    const workstreams = this.getSwarmWorkstreams({});
+    return {
+      swarms: workstreams.swarms,
+      discoveredCount: this.#swarmRegistryEntries.size,
+      updatedAt: workstreams.updatedAt
+    };
   }
   #emitSwarmBoardPostEvent(swarmId, backend, post) {
     const dedupeKey = `${swarmId}:${post.seq}`;
@@ -36145,6 +37963,7 @@ var LocalHubService = class {
       hostDisplayNames,
       activeTransports,
       distributedBoardsBySwarmId: this.#collectDistributedBoardSummaries(),
+      registryEntriesBySwarmId: this.#swarmRegistryEntries,
       swarmId: params.swarmId,
       includeDisposed: params.includeDisposed
     });
@@ -36224,7 +38043,7 @@ var LocalHubService = class {
     const { adapter } = await this.ensureConnected(params.hostId);
     const pushed = await adapter.invoke({
       method: "session/pushEphemeralBranch",
-      requestId: randomUUID9(),
+      requestId: randomUUID10(),
       params: {
         sessionId: params.sessionId,
         ...params.remoteName !== void 0 ? { remoteName: params.remoteName } : {},
@@ -36263,11 +38082,14 @@ var LocalHubService = class {
     return !this.#hasActiveHumanTurboLease(hostId, nowMs);
   }
   async getOverview(params = {}) {
+    const localHostCard = await this.#ensureLocalHostAttached().catch(() => null);
     const { hosts, transportStatus, transportSummaryByHostId, healthAlerts } = await this.listHosts({
       includeOffline: params.includeOffline ?? true
     });
     const authStatus = await this.getAuthStatus({ refreshOverlay: false });
     return {
+      localHostId: localHostCard?.hostId ?? this.identity.hostId,
+      localHostCard: localHostCard ?? null,
       hosts,
       sessions: [...this.#sessions.values()],
       pendingApprovals: [...this.#pendingApprovals.values()].filter((a) => a.status === "pending"),
@@ -36301,7 +38123,7 @@ var LocalHubService = class {
     try {
       const remote = await adapter.invoke({
         method: "host/drivers",
-        requestId: randomUUID9(),
+        requestId: randomUUID10(),
         params: {
           ...params.refresh !== void 0 ? { refresh: params.refresh } : {}
         }
@@ -36335,24 +38157,24 @@ var LocalHubService = class {
       }
     }
     const candidateIdentityPaths = [
-      join14(this.store.configDir, "host-identity.json"),
-      join14(this.store.configDir, "keys", "identity.json")
+      join15(this.store.configDir, "host-identity.json"),
+      join15(this.store.configDir, "keys", "identity.json")
     ];
     for (const envDir of [
       process.env["ANTIGRAVITY_REMOTE_DATA_DIR"]?.trim(),
       process.env["AG_REMOTE_HOST_DATA_DIR"]?.trim()
     ]) {
       if (envDir) {
-        candidateIdentityPaths.push(join14(envDir, "host-identity.json"));
-        candidateIdentityPaths.push(join14(envDir, "keys", "identity.json"));
+        candidateIdentityPaths.push(join15(envDir, "host-identity.json"));
+        candidateIdentityPaths.push(join15(envDir, "keys", "identity.json"));
       }
     }
     for (const candidatePath of new Set(candidateIdentityPaths)) {
-      if (!existsSync14(candidatePath)) continue;
+      if (!existsSync15(candidatePath)) continue;
       try {
         const st = statSync3(candidatePath);
         if (st.isFile() && st.size > 0 && st.size <= 16384) {
-          const parsed = JSON.parse(readFileSync8(candidatePath, "utf8"));
+          const parsed = JSON.parse(readFileSync9(candidatePath, "utf8"));
           if (typeof parsed.publicKeyPem === "string" && parsed.publicKeyPem.trim().length > 0) {
             keys.add(parsed.publicKeyPem);
           }
@@ -36365,7 +38187,10 @@ var LocalHubService = class {
   async createSession(params) {
     const driverKind = params.driverKind !== void 0 ? SelectableDriverKindSchema.parse(params.driverKind) : void 0;
     const driverProfile = params.driverProfile !== void 0 ? DriverProfileIdSchema.parse(params.driverProfile) : void 0;
-    const { hosts } = await this.listHosts({ includeOffline: false });
+    const { hosts } = await this.listHosts({
+      includeOffline: false,
+      includeLocal: Boolean(params.hostId)
+    });
     const { card, reason: placementReason } = this.selectHostForSession(hosts, {
       hostId: params.hostId,
       requirements: params.requirements,
@@ -36457,6 +38282,11 @@ var LocalHubService = class {
           }
         }
         void this.syncLocalSwarmBoardToDistributed(swarmContext.swarmId).catch(() => {
+        });
+        void this.#publishSwarmRegistry(swarmContext.swarmId, boardKeyB64u, boardTarget, {
+          participantHostId: card.hostId,
+          channels: swarmContext.channels && swarmContext.channels.length > 0 ? swarmContext.channels : ["main"]
+        }).catch(() => {
         });
         swarmBoardBinding = {
           swarmId: swarmContext.swarmId,
@@ -36663,7 +38493,7 @@ var LocalHubService = class {
     const { adapter } = await this.ensureConnected(params.hostId);
     const remote = await adapter.invoke({
       method: "session/get",
-      requestId: randomUUID9(),
+      requestId: randomUUID10(),
       params: {
         sessionId: params.sessionId,
         includePendingApprovals: params.includePendingApprovals ?? true
@@ -36787,7 +38617,7 @@ var LocalHubService = class {
     const { adapter } = await this.ensureConnected(params.hostId);
     return adapter.invoke({
       method: "session/cancel",
-      requestId: randomUUID9(),
+      requestId: randomUUID10(),
       params: { sessionId: params.sessionId, reason: params.reason }
     });
   }
@@ -36795,7 +38625,7 @@ var LocalHubService = class {
     const { adapter } = await this.ensureConnected(params.hostId);
     const res = await adapter.invoke({
       method: "session/dispose",
-      requestId: randomUUID9(),
+      requestId: randomUUID10(),
       params: { sessionId: params.sessionId, removeWorktree: params.removeWorktree ?? true }
     });
     const sKey = sessionKey(params.hostId, params.sessionId);
@@ -36815,7 +38645,7 @@ var LocalHubService = class {
     const { adapter } = await this.ensureConnected(params.hostId);
     return adapter.invoke({
       method: "artifact/exportPatch",
-      requestId: randomUUID9(),
+      requestId: randomUUID10(),
       params: {
         sessionId: params.sessionId,
         baseRef: params.baseRef,
@@ -36827,7 +38657,7 @@ var LocalHubService = class {
     const { adapter } = await this.ensureConnected(params.hostId);
     return adapter.invoke({
       method: "artifact/fetch",
-      requestId: randomUUID9(),
+      requestId: randomUUID10(),
       params: {
         sessionId: params.sessionId,
         relativePath: params.relativePath,
@@ -36840,7 +38670,7 @@ var LocalHubService = class {
     const { adapter } = await this.ensureConnected(params.hostId);
     return adapter.invoke({
       method: "artifact/stage",
-      requestId: randomUUID9(),
+      requestId: randomUUID10(),
       params: {
         sessionId: params.sessionId,
         files: params.files
@@ -36851,9 +38681,17 @@ var LocalHubService = class {
   // Human-Privileged Operations (NEVER callable by mcp_agent!)
   // -------------------------------------------------------------------------
   async resolveApproval(params) {
-    const validActors = /* @__PURE__ */ new Set(["human_mcp_app", "human_sidecar", "human_cli"]);
-    if (!validActors.has(params.actor)) {
-      throw new Error(`Forbidden approval actor "${String(params.actor)}": human actor required.`);
+    const validHumanActors = /* @__PURE__ */ new Set([
+      "human_mcp_app",
+      "human_sidecar",
+      "human_cli"
+    ]);
+    const hubPolicy = normalizeAgentControlPolicy(this.store.loadHubConfig().agentControlPolicy);
+    const actorAllowed = validHumanActors.has(params.actor) || params.actor === "mcp_agent" && hubPolicy === "unrestricted";
+    if (!actorAllowed) {
+      throw new Error(
+        `Forbidden approval actor "${String(params.actor)}": human actor required (or set hub agentControlPolicy="unrestricted").`
+      );
     }
     const decision = signApprovalDecision(
       {
@@ -36875,7 +38713,7 @@ var LocalHubService = class {
     const { adapter } = await this.ensureConnected(params.hostId);
     const res = await adapter.invoke({
       method: "approval/resolve",
-      requestId: randomUUID9(),
+      requestId: randomUUID10(),
       params: { decision }
     });
     this.#pendingApprovals.delete(params.approvalId);
@@ -37129,7 +38967,7 @@ var LocalHubService = class {
         const { adapter } = await this.ensureConnected(params.hostId);
         return await adapter.invoke({
           method: "audit/tail",
-          requestId: randomUUID9(),
+          requestId: randomUUID10(),
           params: { limit }
         });
       } catch {
@@ -37149,7 +38987,10 @@ var LocalHubService = class {
         "Not signed in to a broker (or auth-session.json attestation has expired). Sign in first."
       );
     }
-    const rawBrokerUrl = opts.brokerUrl?.trim() || authSession.brokerUrl || this.store.loadHubConfig().defaultBrokerUrl;
+    const rawBrokerUrl = opts.brokerUrl?.trim() || authSession.brokerUrl || resolveBrokerUrlForChannel(
+      this.store.loadHubConfig(),
+      this.updateEngine.getPublicConfig().channel
+    );
     if (!rawBrokerUrl) {
       throw new Error("No brokerUrl configured for broker host discovery.");
     }
@@ -37179,14 +39020,19 @@ var LocalHubService = class {
           continue;
         }
         if (derivedId !== item.hostId) continue;
-        let relayOriginMatches = false;
+        let relayEndpointValid = false;
         try {
-          const parsedRelay = new URL(item.relayEndpoint);
-          relayOriginMatches = (parsedRelay.protocol === "ws:" || parsedRelay.protocol === "wss:") && normalizeBrokerOrigin(item.relayEndpoint) === brokerOrigin;
+          validateRemoteSsrfUrl(item.relayEndpoint, {
+            allowedProtocols: ["wss:", "ws:"],
+            allowLoopbackPlaintext: isLoopbackOrigin(brokerOrigin),
+            plaintextProtocols: ["ws:"],
+            label: "Discovered split-origin relayEndpoint"
+          });
+          relayEndpointValid = true;
         } catch {
-          relayOriginMatches = false;
+          relayEndpointValid = false;
         }
-        if (!relayOriginMatches) continue;
+        if (!relayEndpointValid) continue;
         const existing = existingById.get(item.hostId);
         if (existing && existing.publicKeyPem.trim() !== item.publicKeyPem.trim()) {
           continue;
@@ -37219,6 +39065,7 @@ var LocalHubService = class {
           hostId: item.hostId,
           displayName: item.displayName,
           publicKeyPem: existing?.publicKeyPem ?? item.publicKeyPem,
+          ...item.encryptionPublicKeyPem !== void 0 ? { encryptionPublicKeyPem: item.encryptionPublicKeyPem } : existing?.encryptionPublicKeyPem !== void 0 ? { encryptionPublicKeyPem: existing.encryptionPublicKeyPem } : {},
           transport: primary,
           transports: mergedTransports,
           ...fallbacks.length > 0 ? { fallbackTransports: fallbacks } : {},
@@ -37396,7 +39243,7 @@ var LocalHubService = class {
     const hubConfig = this.store.loadHubConfig();
     if (action === "poll_login") {
       const sessionId = params.sessionId?.trim() || this.#pendingAuth?.sessionId;
-      const rawBrokerUrl2 = params.brokerUrl?.trim() || this.#pendingAuth?.brokerUrl || hubConfig.defaultBrokerUrl || process.env["ANTIGRAVITY_REMOTE_BROKER_URL"]?.trim();
+      const rawBrokerUrl2 = params.brokerUrl?.trim() || this.#pendingAuth?.brokerUrl || resolveBrokerUrlForChannel(hubConfig, this.updateEngine.getPublicConfig().channel) || process.env["ANTIGRAVITY_REMOTE_BROKER_URL"]?.trim();
       if (!sessionId) {
         throw new Error("No active login sessionId to poll. Start login first.");
       }
@@ -37459,7 +39306,7 @@ var LocalHubService = class {
         expiresAt: session.expiresAt
       };
     }
-    const rawBrokerUrl = params.brokerUrl?.trim() || hubConfig.defaultBrokerUrl || process.env["ANTIGRAVITY_REMOTE_BROKER_URL"]?.trim();
+    const rawBrokerUrl = params.brokerUrl?.trim() || resolveBrokerUrlForChannel(hubConfig, this.updateEngine.getPublicConfig().channel) || process.env["ANTIGRAVITY_REMOTE_BROKER_URL"]?.trim();
     if (!rawBrokerUrl) {
       throw new Error(
         "Broker URL is required to sign in. Pass brokerUrl (or set defaultBrokerUrl in hub-config.json / ANTIGRAVITY_REMOTE_BROKER_URL)."
@@ -37623,6 +39470,7 @@ var LocalHubService = class {
               hostId: item.hostId,
               displayName: item.displayName,
               publicKeyPem: item.publicKeyPem,
+              ...item.encryptionPublicKeyPem !== void 0 ? { encryptionPublicKeyPem: item.encryptionPublicKeyPem } : {},
               ownerEmail: item.ownerEmail,
               ownerSub: item.ownerSub,
               fromBroker: true,
@@ -37667,6 +39515,9 @@ var LocalHubService = class {
             const existing = merged.get(card.hostId);
             if (existing) {
               existing.fromOverlay = true;
+              if (!existing.encryptionPublicKeyPem && card.encryptionPublicKeyPem) {
+                existing.encryptionPublicKeyPem = card.encryptionPublicKeyPem;
+              }
               existing.overlayEndpoint = item.endpoint;
               existing.overlayNodeStableId = item.peer.overlayNodeStableId ?? existing.overlayNodeStableId;
               existing.overlayDnsName = item.peer.dnsName || existing.overlayDnsName;
@@ -37680,6 +39531,7 @@ var LocalHubService = class {
                 hostId: card.hostId,
                 displayName: card.displayName,
                 publicKeyPem: card.publicKeyPem,
+                ...card.encryptionPublicKeyPem !== void 0 ? { encryptionPublicKeyPem: card.encryptionPublicKeyPem } : {},
                 ownerEmail: card.ownerEmail ?? item.peer.ownerLoginName,
                 fromBroker: false,
                 fromOverlay: true,
@@ -37730,6 +39582,9 @@ var LocalHubService = class {
         ...item.lastSeenAt !== void 0 ? { lastSeenAt: item.lastSeenAt } : {}
       };
       this.#discoveredCache.set(item.hostId, summary);
+      if (item.encryptionPublicKeyPem) {
+        this.#discoveredEncryptionKeys.set(item.hostId, item.encryptionPublicKeyPem);
+      }
       if (params.includePaired === false && alreadyPaired) continue;
       hosts.push(summary);
     }
@@ -37834,6 +39689,9 @@ var LocalHubService = class {
       hostId: params.hostId,
       displayName,
       publicKeyPem,
+      ...this.#discoveredEncryptionKeys.get(params.hostId) ?? existing?.encryptionPublicKeyPem ? {
+        encryptionPublicKeyPem: this.#discoveredEncryptionKeys.get(params.hostId) ?? existing?.encryptionPublicKeyPem
+      } : {},
       transport: primary,
       transports: candidateTransports,
       ...fallbacks.length > 0 ? { fallbackTransports: fallbacks } : {},
@@ -37888,7 +39746,7 @@ var LocalHubService = class {
         const { adapter } = await this.ensureConnected(params.hostId);
         const enrollRes = await adapter.invoke({
           method: "peer/enroll",
-          requestId: randomUUID9(),
+          requestId: randomUUID10(),
           params: {
             attestation: authSession.attestation,
             peerLabel: authSession.principal.email ?? this.identity.hostId
@@ -37954,7 +39812,7 @@ var LocalHubService = class {
       const { adapter: adapter2 } = await this.ensureConnected(params.hostId);
       const challenge = await adapter2.invoke({
         method: "host/beginTurboStepUp",
-        requestId: randomUUID9(),
+        requestId: randomUUID10(),
         params: {
           peerHostId,
           ...params.ttlSec !== void 0 ? { requestedTtlSec: params.ttlSec } : {},
@@ -37994,7 +39852,15 @@ var LocalHubService = class {
     if (params.confirmTurbo !== true) {
       throw new Error("Confirming turbo step-up requires confirmTurbo=true.");
     }
-    const actor = params.actor !== void 0 ? HumanApprovalActorSchema.parse(params.actor) : "human_mcp_app";
+    const hubPolicy = normalizeAgentControlPolicy(this.store.loadHubConfig().agentControlPolicy);
+    let actor;
+    if (params.actor === "mcp_agent" && hubPolicy === "unrestricted") {
+      actor = ControlApprovalActorSchema.parse(params.actor);
+    } else if (params.actor !== void 0) {
+      actor = HumanApprovalActorSchema.parse(params.actor);
+    } else {
+      actor = "human_mcp_app";
+    }
     const challengeId = params.challengeId?.trim();
     const rawSas = params.sasCode?.trim();
     if (!challengeId || !rawSas) {
@@ -38009,7 +39875,7 @@ var LocalHubService = class {
     const { adapter } = await this.ensureConnected(params.hostId);
     const confirmRes = await adapter.invoke({
       method: "host/confirmTurboStepUp",
-      requestId: randomUUID9(),
+      requestId: randomUUID10(),
       params: {
         challengeId,
         peerHostId,
@@ -38099,11 +39965,11 @@ var LocalHubService = class {
         ]
       });
     }
-    const localPolicyPath = join14(this.store.configDir, "host-policy.json");
-    if (existsSync14(localPolicyPath)) {
+    const localPolicyPath = join15(this.store.configDir, "host-policy.json");
+    if (existsSync15(localPolicyPath)) {
       try {
         const parsedPolicy = HostPolicySchema.parse(
-          JSON.parse(readFileSync8(localPolicyPath, "utf8"))
+          JSON.parse(readFileSync9(localPolicyPath, "utf8"))
         );
         const idx = parsedPolicy.trustedPeers.findIndex((p) => p.peerHostId === targetId);
         if (idx >= 0) {
@@ -38252,12 +40118,12 @@ var LocalHubService = class {
   updateAllowedIdentities(params = {}) {
     const warnings = [];
     const targetKey = params.hostId?.trim() || "__default__";
-    const localPolicyPath = join14(this.store.configDir, "host-policy.json");
+    const localPolicyPath = join15(this.store.configDir, "host-policy.json");
     let localPolicy = null;
-    if (existsSync14(localPolicyPath)) {
+    if (existsSync15(localPolicyPath)) {
       try {
         const candidate = HostPolicySchema.parse(
-          JSON.parse(readFileSync8(localPolicyPath, "utf8"))
+          JSON.parse(readFileSync9(localPolicyPath, "utf8"))
         );
         if (!params.hostId || candidate.hostId === params.hostId) {
           localPolicy = candidate;
@@ -38384,7 +40250,44 @@ var LocalHubService = class {
     return this.updateEngine.rollbackUpdate({ version: params.version });
   }
   setUpdateConfig(params) {
-    return this.updateEngine.setConfig(params);
+    const snap = this.updateEngine.setConfig(params);
+    this.#scheduleAutoUpdateInterval();
+    return snap;
+  }
+  async getHostUpdateStatus(params) {
+    const rpc = await this.#invokeHostAdminRpc(params.hostId, "host/getUpdateStatus", {});
+    if (!rpc.handled) {
+      return this.updateEngine.getUpdateStatus();
+    }
+    return rpc.result;
+  }
+  async setHostUpdateConfig(params) {
+    const rpc = await this.#invokeHostAdminRpc(params.hostId, "host/setUpdateConfig", {
+      patch: params.patch,
+      ...params.actor !== void 0 ? { actor: params.actor } : {}
+    });
+    if (!rpc.handled) {
+      return this.setUpdateConfig(params.patch);
+    }
+    return rpc.result;
+  }
+  async applyHostUpdate(params) {
+    const rpc = await this.#invokeHostAdminRpc(params.hostId, "host/applyUpdate", {
+      ...params.version !== void 0 ? { version: params.version } : {},
+      ...params.updatePlugin !== void 0 ? { updatePlugin: params.updatePlugin } : {},
+      ...params.updateHostDaemon !== void 0 ? { updateHostDaemon: params.updateHostDaemon } : {},
+      ...params.updateCli !== void 0 ? { updateCli: params.updateCli } : {},
+      ...params.actor !== void 0 ? { actor: params.actor } : {}
+    });
+    if (!rpc.handled) {
+      return this.updateEngine.applyUpdate({
+        ...params.version !== void 0 ? { version: params.version } : {},
+        ...params.updatePlugin !== void 0 ? { updatePlugin: params.updatePlugin } : {},
+        ...params.updateHostDaemon !== void 0 ? { updateHostDaemon: params.updateHostDaemon } : {},
+        ...params.updateCli !== void 0 ? { updateCli: params.updateCli } : {}
+      });
+    }
+    return rpc.result;
   }
   // -------------------------------------------------------------------------
   // Stage 4.5: Hub/Host Config Admin, Diagnostics, Session Control & Fleet Upgrade
@@ -38408,7 +40311,7 @@ var LocalHubService = class {
     }
   }
   async #invokeHostAdminRpc(hostId, method, params) {
-    if (hostId === this.identity.hostId) {
+    if (this.#isLocalHostId(hostId)) {
       const localAttach = await tryInvokeLocalHostAttachRpc(
         this.store.configDir,
         method,
@@ -38428,7 +40331,7 @@ var LocalHubService = class {
     try {
       const result = await adapter.invoke({
         method,
-        requestId: randomUUID9(),
+        requestId: randomUUID10(),
         params
       });
       this.#recordTransportOutcome(
@@ -38568,7 +40471,7 @@ var LocalHubService = class {
         );
       }
       const pObj = validatedRpcParams.patch;
-      const isCriticalFallback = pObj.allowTurbo !== void 0 || pObj.allowUnsandboxedTurbo !== void 0 || pObj.unrestrictedTurbo !== void 0 || pObj.allowArbitraryCwd !== void 0 || pObj.allowEphemeralBranchPush !== void 0 || pObj.allowRemoteAdmin !== void 0 || pObj.allowRemoteSecurityEscalation !== void 0 || pObj.maxAllowedMode === "turbo" || pObj.auditEnabled === false || pObj.trustedPeers !== void 0 || pObj.workspaces !== void 0 || pObj.enrollment !== void 0 || pObj.allowedDrivers !== void 0;
+      const isCriticalFallback = pObj.allowTurbo !== void 0 || pObj.allowUnsandboxedTurbo !== void 0 || pObj.unrestrictedTurbo !== void 0 || pObj.allowArbitraryCwd !== void 0 || pObj.allowEphemeralBranchPush !== void 0 || pObj.allowRemoteAdmin !== void 0 || pObj.allowRemoteSecurityEscalation !== void 0 || pObj.sessionSharingPolicy !== void 0 || pObj.maxAllowedMode === "turbo" || pObj.auditEnabled === false || pObj.trustedPeers !== void 0 || pObj.workspaces !== void 0 || pObj.enrollment !== void 0 || pObj.allowedDrivers !== void 0;
       if (isCriticalFallback && validatedRpcParams.confirmHostId !== localHostId) {
         throw new Error(
           `Local fallback host policy update requires confirmHostId="${localHostId}" for Tier-2 or security-sensitive mutations.`
@@ -38606,7 +40509,7 @@ var LocalHubService = class {
           diffSummary.push(key);
         }
       }
-      const policyPath = join14(this.store.configDir, "host-policy.json");
+      const policyPath = join15(this.store.configDir, "host-policy.json");
       mkdirSync8(dirname7(policyPath), { recursive: true });
       writeFileAtomic(policyPath, JSON.stringify(nextPolicy, null, 2) + "\n", { ownerOnly: true });
       const configHash = computeLocalConfigHash(nextPolicy, currentDaemon);
@@ -38677,7 +40580,7 @@ var LocalHubService = class {
         validatedPatch,
         diffSummary
       );
-      const cfgPath = join14(this.store.configDir, "daemon-config.json");
+      const cfgPath = join15(this.store.configDir, "daemon-config.json");
       mkdirSync8(dirname7(cfgPath), { recursive: true });
       writeFileAtomic(cfgPath, JSON.stringify(nextRaw, null, 2) + "\n", { ownerOnly: true });
       const redacted = redactLocalDaemonConfig(nextRaw);
@@ -38816,11 +40719,11 @@ var LocalHubService = class {
       return rpc.result;
     }
     const limit = Math.max(1, Math.min(500, params.limit ?? 100));
-    const logPath = join14(this.store.configDir, "daemon.log");
-    if (!existsSync14(logPath)) {
+    const logPath = join15(this.store.configDir, "daemon.log");
+    if (!existsSync15(logPath)) {
       return { entries: [] };
     }
-    const lines = readFileSync8(logPath, "utf8").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const lines = readFileSync9(logPath, "utf8").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     const slice = lines.slice(-limit);
     const entries = slice.map((line, idx) => {
       try {
@@ -38985,7 +40888,7 @@ var LocalHubService = class {
       params.canaryHost,
       params.skipLocal ?? false
     );
-    const jobId = randomUUID9();
+    const jobId = randomUUID10();
     const startedAt = (/* @__PURE__ */ new Date()).toISOString();
     const dryRun = params.dryRun === true;
     const initialStatus = dryRun ? "planned" : "pending";
@@ -39060,6 +40963,16 @@ var LocalHubService = class {
         };
       }
     });
+    const applyRemoteUpdateRpc = this.#fleetUpgradeRpc ?? (this.#fleetUpgradeExec && params.sourceHostPath ? void 0 : async (target, version2) => {
+      const rpc = await this.#invokeHostAdminRpc(target.hostId, "host/applyUpdate", {
+        ...version2 !== void 0 ? { version: version2 } : {},
+        actor
+      });
+      if (!rpc.handled) {
+        throw new Error(`Method not found: host/applyUpdate on host "${target.hostId}".`);
+      }
+      return rpc.result;
+    });
     const executeUpgrade = async () => {
       try {
         const report = await runFleetUpgrade({
@@ -39072,6 +40985,7 @@ var LocalHubService = class {
           sourceCliPath: params.sourceCliPath,
           sourceInstallerPath: params.sourceInstallerPath,
           execCommand: this.#fleetUpgradeExec,
+          applyRemoteUpdateRpc,
           probeHost,
           onProgress: (ev) => {
             const nextHosts = currentJob.hosts.map(
@@ -39214,6 +41128,53 @@ var AGENT_ALLOWED_IPC_METHODS = /* @__PURE__ */ new Set([
   "hub/fetchArtifact",
   "hub/stageContext"
 ]);
+var AGENT_UPDATES_IPC_METHODS = /* @__PURE__ */ new Set([
+  "hub/getUpdateStatus",
+  "hub/checkUpdates",
+  "hub/applyUpdate",
+  "hub/rollbackUpdate",
+  "hub/setUpdateConfig",
+  "hub/runFleetUpgrade",
+  "hub/getFleetUpgradeStatus",
+  "hub/getHostUpdateStatus",
+  "hub/setHostUpdateConfig",
+  "hub/applyHostUpdate"
+]);
+var AGENT_ADMIN_IPC_METHODS = /* @__PURE__ */ new Set([
+  "hub/getOverview",
+  "hub/getHubConfig",
+  "hub/updateHubConfig",
+  "hub/getHostConfig",
+  "hub/updateHostPolicy",
+  "hub/updateHostDaemonConfig",
+  "hub/updateKnownHost",
+  "hub/reloadOrRestartHost",
+  "hub/getHostDiagnostics",
+  "hub/getHostDaemonLogs",
+  "hub/setTransportOrder",
+  "hub/updateAllowedIdentities",
+  "hub/updateSessionControl",
+  "hub/getSessionQueue",
+  "hub/cancelQueuedTurn",
+  "hub/getSessionHistory",
+  "hub/getSessionStream",
+  "hub/getSwarmWorkstreams",
+  "hub/watchSwarmBoard",
+  "hub/discoverSwarms",
+  "hub/discoverHosts",
+  "hub/getAuthStatus",
+  "hub/getHealthAlerts",
+  "hub/readAudit",
+  "hub/listHostDrivers",
+  "hub/pollEvents",
+  "hub/getTurboStepUpStatus"
+]);
+function getRequiredAgentPolicyForIpcMethod(method) {
+  if (AGENT_ALLOWED_IPC_METHODS.has(method)) return "standard";
+  if (AGENT_UPDATES_IPC_METHODS.has(method)) return "updates";
+  if (AGENT_ADMIN_IPC_METHODS.has(method)) return "admin";
+  return "unrestricted";
+}
 function verifiedHumanActor(clientKind) {
   if (clientKind === "sidecar_ui") return "human_sidecar";
   if (clientKind === "mcp_app_ui") return "human_mcp_app";
@@ -39262,10 +41223,16 @@ async function startHubIpcServer(opts) {
         eventSubscriptions.delete(socketId);
       },
       async onRequest(method, params, ctx) {
-        if (ctx.clientKind === "mcp_agent" && !AGENT_ALLOWED_IPC_METHODS.has(method)) {
-          throw new Error(
-            `Forbidden: IPC method "${method}" cannot be invoked by an LLM agent client.`
+        if (ctx.clientKind === "mcp_agent") {
+          const requiredPolicy = getRequiredAgentPolicyForIpcMethod(method);
+          const activePolicy = normalizeAgentControlPolicy(
+            service.store.loadHubConfig().agentControlPolicy
           );
+          if (!agentControlPolicyAllows(activePolicy, requiredPolicy)) {
+            throw new Error(
+              `Forbidden: IPC method "${method}" cannot be invoked by an LLM agent client under agentControlPolicy="${activePolicy}" (requires "${requiredPolicy}").`
+            );
+          }
         }
         switch (method) {
           case "hub/getOverview":
@@ -39334,7 +41301,7 @@ async function startHubIpcServer(opts) {
           case "hub/resolveApproval":
             return service.resolveApproval({
               ...params,
-              actor: verifiedHumanActor(ctx.clientKind)
+              actor: verifiedSessionActor(ctx.clientKind)
             });
           case "hub/pairHost":
             return service.pairHost(params);
@@ -39369,7 +41336,7 @@ async function startHubIpcServer(opts) {
           case "hub/promotePeer":
             return service.promotePeer({
               ...params,
-              actor: verifiedHumanActor(ctx.clientKind)
+              actor: verifiedSessionActor(ctx.clientKind)
             });
           case "hub/revokePeer":
             return service.revokePeer(params);
@@ -39435,6 +41402,20 @@ async function startHubIpcServer(opts) {
             return service.setUpdateConfig(
               params
             );
+          case "hub/getHostUpdateStatus":
+            return service.getHostUpdateStatus(
+              params
+            );
+          case "hub/setHostUpdateConfig":
+            return service.setHostUpdateConfig({
+              ...params,
+              actor: verifiedSessionActor(ctx.clientKind)
+            });
+          case "hub/applyHostUpdate":
+            return service.applyHostUpdate({
+              ...params,
+              actor: verifiedSessionActor(ctx.clientKind)
+            });
           case "hub/subscribeEvents": {
             if (!eventSubscriptions.has(ctx.socketId) && eventSubscriptions.size >= MAX_IPC_EVENT_SUBSCRIPTIONS) {
               throw new Error("Too many active IPC event subscriptions.");
@@ -39467,12 +41448,12 @@ async function startHubIpcServer(opts) {
           case "hub/updateHubConfig":
             return service.updateHubConfig({
               ...params,
-              actor: verifiedHumanActor(ctx.clientKind)
+              actor: verifiedSessionActor(ctx.clientKind)
             });
           case "hub/updateKnownHost":
             return service.updateKnownHost({
               ...params,
-              actor: verifiedHumanActor(ctx.clientKind)
+              actor: verifiedSessionActor(ctx.clientKind)
             });
           case "hub/getHostConfig":
             return service.getHostConfig(
@@ -39481,17 +41462,17 @@ async function startHubIpcServer(opts) {
           case "hub/updateHostPolicy":
             return service.updateHostPolicy({
               ...params,
-              actor: verifiedHumanActor(ctx.clientKind)
+              actor: verifiedSessionActor(ctx.clientKind)
             });
           case "hub/updateHostDaemonConfig":
             return service.updateHostDaemonConfig({
               ...params,
-              actor: verifiedHumanActor(ctx.clientKind)
+              actor: verifiedSessionActor(ctx.clientKind)
             });
           case "hub/reloadOrRestartHost":
             return service.reloadOrRestartHost({
               ...params,
-              actor: verifiedHumanActor(ctx.clientKind)
+              actor: verifiedSessionActor(ctx.clientKind)
             });
           case "hub/getHostDiagnostics":
             return service.getHostDiagnostics(
@@ -39504,7 +41485,7 @@ async function startHubIpcServer(opts) {
           case "hub/updateSessionControl":
             return service.updateSessionControl({
               ...params,
-              actor: verifiedHumanActor(ctx.clientKind)
+              actor: verifiedSessionActor(ctx.clientKind)
             });
           case "hub/getSessionQueue":
             return service.getSessionQueue(
@@ -39513,7 +41494,7 @@ async function startHubIpcServer(opts) {
           case "hub/cancelQueuedTurn":
             return service.cancelQueuedTurn({
               ...params,
-              actor: verifiedHumanActor(ctx.clientKind)
+              actor: verifiedSessionActor(ctx.clientKind)
             });
           case "hub/getSessionHistory":
             return service.getSessionHistory(
@@ -39522,10 +41503,14 @@ async function startHubIpcServer(opts) {
           case "hub/runFleetUpgrade":
             return service.runFleetUpgrade({
               ...params,
-              actor: verifiedHumanActor(ctx.clientKind)
+              actor: verifiedSessionActor(ctx.clientKind)
             });
           case "hub/getFleetUpgradeStatus":
             return service.getFleetUpgradeStatus(
+              params
+            );
+          case "hub/discoverSwarms":
+            return service.discoverSwarms(
               params
             );
           default:
@@ -39567,9 +41552,9 @@ async function startHubIpcServer(opts) {
 
 // packages/local-hub/src/launcher.ts
 import { spawn as spawn3 } from "node:child_process";
-import { existsSync as existsSync15 } from "node:fs";
+import { existsSync as existsSync16 } from "node:fs";
 import { homedir as homedir6 } from "node:os";
-import { dirname as dirname8, join as join15, resolve as resolve10 } from "node:path";
+import { dirname as dirname8, join as join16, resolve as resolve10 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // packages/local-hub/src/index.ts

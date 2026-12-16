@@ -443,6 +443,24 @@ function createMcpCockpitApiFromCaller(
         'SIDECAR_ONLY',
       );
     },
+    discoverSwarms: (refresh = true) =>
+      callRawTool<McpToolSchemas['app_discover_swarms']['output']>('app_discover_swarms', {
+        refresh,
+      }),
+    async handoffToChat(input) {
+      const res = await callRawTool<McpToolSchemas['app_handoff_to_chat']['output']>(
+        'app_handoff_to_chat',
+        { ...input },
+      );
+      if (res.fallbackToHostSendMessage && transport.sendChatMessage) {
+        const sent = await transport.sendChatMessage(res.prompt);
+        return {
+          ...res,
+          ok: sent.ok,
+        };
+      }
+      return res;
+    },
   };
 }
 
@@ -726,7 +744,7 @@ export async function mountMcpFleetApp(
   rootElement: HTMLElement,
   opts: { readonly pollIntervalMs?: number } = {},
 ): Promise<MountedMcpFleetApp> {
-  const app = new App({ name: 'Remote Fleet', version: '3.1.0' }, {});
+  const app = new App({ name: 'Remote Fleet', version: '4.0.0-canary.1' }, {});
   const scheduler = new ToolCallScheduler(3, 4);
   const rawCaller = createRawToolCaller(app, scheduler);
   const transport = createMcpAppTransport(app, scheduler, rawCaller);

@@ -7,7 +7,7 @@ description: Orchestrate multi-host /swarm and council-swarm workstreams across 
 
 Use this skill when fanning out `/swarm` or `council-swarm` workstreams across multiple paired remote Windows, Linux, and macOS hosts via the `antigravity-remote_hub` MCP server (**Remote Fleet**).
 
-Cross-host Swarm orchestration uses the **exact 10 agent MCP tools** (`list_hosts`, `create_remote_session`, `send_remote_message`, `get_remote_session`, `wait_remote_event`, `cancel_remote_turn`, `dispose_remote_session`, `export_remote_patch`, `fetch_remote_artifact`, `stage_remote_context`). It requires zero edits to Antigravity's builtin `swarm` plugin—the Local Hub correlates local `<appData>/brain/<swarmId>/.system_generated/swarm/{plan.json,members.json}` strictly **read-only** with live remote sessions.
+Cross-host Swarm orchestration uses the **exact 10 agent MCP tools** (`list_hosts`, `create_remote_session`, `send_remote_message`, `get_remote_session`, `wait_remote_event`, `cancel_remote_turn`, `dispose_remote_session`, `export_remote_patch`, `fetch_remote_artifact`, `stage_remote_context`). It requires zero edits to Antigravity's builtin `swarm` plugin—the Local Hub correlates local `<appData>/brain/<swarmId>/.system_generated/swarm/{plan.json,members.json}` strictly **read-only** with live remote sessions, same-owner local-inbound sessions (`local_inbound` under `sessionSharingPolicy: "owner_full" | "owner_observe"`), durable `sessions-history.jsonl` ledgers, and Federated Mesh zero-knowledge swarm registry entries (`POST/GET /v1/swarms` + `GET /swarm` with `X25519` wrapped swarm board keys).
 
 ## 1. Preflight Fleet Discovery & Proactive `healthAlerts`
 
@@ -28,7 +28,7 @@ Before fanning out workers, call `list_hosts` to inspect:
      - `threadId` (optional): local outcome thread ID from `plan.json` for grouping in the **Swarm** tab.
      - `role` (optional): e.g., `"remote-worker"`, `"builder"`, `"verifier"`.
      - `councilMode` (optional): `"swarm" | "orchestrate" | "council-build"`.
-     - `distributedBoard` (optional): `"auto" | "broker" | "overlay" | "off"` — binds the remote worker to an E2EE (`HKDF-SHA256` + `AES-256-GCM`) distributed swarm board backed by Cloudflare `SwarmBoardDO` (`broker`) or an always-on Overlay HTTPS host (`overlay`), enabling autonomous cross-host `@mention` / `@#channel` wakeups that survive originating workstation sleep.
+     - `distributedBoard` (optional): `"auto" | "broker" | "overlay" | "off"` — binds the remote worker to an E2EE (`HKDF-SHA256` + `AES-256-GCM`) distributed swarm board backed by the GCP Split-Origin Relay Gateway (`broker`, Cloud KMS-signed `agst1.` tickets + Firestore Native TTL) or an always-on Overlay HTTPS host (`overlay`), enabling autonomous cross-host `@mention` / `@#channel` wakeups that survive originating workstation sleep.
      - `overlayBoardHostId` (optional): pin a specific always-on Overlay host to store opaque board ciphertext.
      - `channels` (optional): subscribed board channels for `@#channel` wakeups (defaults to `["main"]`).
    - `landingMode`: `"patch"` (default pull-verified staging) or `"ephemeral_branch"` (opt-in only for large/binary diffs on hosts explicitly advertising `allowEphemeralBranchPush: true`).
@@ -57,7 +57,7 @@ Before fanning out workers, call `list_hosts` to inspect:
 4. **Supervise approvals & step-up boundaries:**
    - If `approval.requested` fires on a `bridged` or `sandbox_auto` host, report `approvalId`, `hostId`, `sessionId`, `toolSummary`, and `reasonForEscalation` for Allow/Deny in the **Remote Fleet** MCP App (`open_remote_fleet`), Sidecar (when enabled and running), or interactive human terminal (`antigravity-remote approve <id>`), then re-arm `wait_remote_event`. Never attempt to self-approve or run privileged CLI commands from an agent shell.
    - If `TURBO_STEP_UP_REQUIRED` or `stepUpRequiredForTurbo: true` applies, proceed in `sandbox_auto` if sufficient or request human SAS step-up in the **Remote Fleet** MCP App or interactive terminal.
-   - Operators can observe correlated swarm progress in the **Swarm** tab (with Unified Local + E2EE Feed, Human `@mention` board composer, confirmed local coordinator nudge, and Interactive Topology Graph) and live `turn.delta`, `turn.tool_call`, and `turn.diff` output in the **Sessions** Cockpit of the **Remote Fleet** MCP App or Sidecar Cockpit.
+   - Operators can observe correlated swarm progress in the **Swarm** tab (with **Discover Fleet Swarms** `app_discover_swarms` X25519 key unwrapping, Unified Local + E2EE Feed, Human `@mention` board composer, confirmed local coordinator nudge, and Interactive Topology Graph), inspect `Hosted Here` (`local_inbound`), `Fleet Peer` (`same_owner_peer`), and `History` (`sessions-history.jsonl`) sessions via scope filter chips, or click **Hand Off to Chat** (`app_handoff_to_chat`) / enable `mirrorToDesktopConversations` to create a local Antigravity 2.0 conversation bookmark linking live `turn.delta`, `turn.tool_call`, and `turn.diff` output.
 
 ## 3. Hybrid Safe Landing Decision Tree
 
@@ -116,20 +116,23 @@ When `/council-swarm:orchestrate` or `/council-swarm:council-build` coordinators
 Operators (or external read-only viewers) can stream correlated local + remote swarm state in the exact NDJSON schema expected by builtin `swarm_board`:
 
 ```text
+antigravity-remote swarm list [--refresh] [--json]
 antigravity-remote swarm --json [--watch] [--roster-only] [--db <db>] <swarmId>
+antigravity-remote sessions list [--host <id>] [--local] [--history] [--json]
 ```
 
-- Emits NDJSON snapshot and delta frames (`swarm_id`, `title`, `since`, `members` with `node_id` / `owner_kind` / `owner_label`, `messages`) and exits cleanly on stdin EOF.
+- `swarm list [--refresh]` queries the GCP AuthBroker `GET /v1/swarms`, Overlay peers, and `This Host` (`HostDaemon`), unwrapping verified same-owner `X25519` swarm keys into local Hub key storage automatically.
+- `swarm --json [--watch] <swarmId>` emits NDJSON snapshot and delta frames (`swarm_id`, `title`, `since`, `members` with `node_id` / `owner_kind` / `owner_label`, `messages`) and exits cleanly on stdin EOF.
 - Strictly read-only: never modifies `.system_generated/swarm/` or remote host state.
 - For visual inspection, open the **Swarm** tab in the **Remote Fleet** Onyx MCP App (`open_remote_fleet` with `tab: "swarm"`) or—only when enabled and running—the read-only Sidecar (`sidecar://antigravity-remote/fleet_board/?tab=swarm`).
 
-### Rolling Fleet Upgrade CLI (Fail-Closed Human TTY Only)
+### Rolling Fleet Upgrade CLI & `agentControlPolicy`
 
-Fleet-wide daemon and CLI rolling upgrades are **strictly fail-closed (human TTY-only)**:
+Fleet-wide daemon and CLI rolling upgrades execute **Canary -> Remaining Remote Hosts -> Local** natively over `host/applyUpdate` RPC across all 4 transports (with POSIX + Windows PowerShell SSH fallback for legacy pre-`v3.3.0` hosts):
 
 ```text
 antigravity-remote hosts upgrade [--hosts <h1,h2|all>] [--canary <hostId>] [--source-host <path>] [--source-cli <path>] [--dry-run] [--skip-local] [--json]
 ```
 
-- Executes ordered rolling rollout (**Canary -> Remaining Remote Hosts -> Local**) with SHA-256 verification before stopping services, non-destructive `-UpgradeOnly` / `--upgrade-only` policy/cert preservation, post-upgrade `host/card` health probing, and automatic `.prev.mjs` rollback on failure.
-- **Privilege Gate:** Registered in `PRIVILEGED_CLI_COMMANDS`, so `assertHumanCliPrivilege()` strictly fails closed in agent shells and non-TTY sessions. Report version drift and provide the command for the human operator to execute in an interactive terminal.
+- Verifies `SHA256SUMS.txt` before stopping services, preserves host policy/certificates, probes post-upgrade `host/card` health, and rolls back automatically on failure.
+- **Privilege Gate:** In default `agentControlPolicy: "standard"` mode, `hosts upgrade` fails closed in agent shells and non-TTY sessions; when the fleet owner explicitly sets `agentControlPolicy` to `"updates"`, `"admin"`, or `"unrestricted"`, agents may also trigger upgrades via CLI or `manage_fleet({ action: "run_fleet_upgrade", ... })` with truthful `actor: "mcp_agent"` audit attribution.

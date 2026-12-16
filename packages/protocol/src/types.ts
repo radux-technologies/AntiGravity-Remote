@@ -20,6 +20,7 @@ import type {
   SwarmBoardMode,
   SwarmBoardSessionBinding,
   SwarmBoardSummarySnapshot,
+  SwarmRegistryEntry,
 } from './swarm-board.js';
 
 export type HostPlatform = 'win32' | 'linux' | 'darwin';
@@ -35,6 +36,9 @@ export type TransportKind = 'overlay-https' | 'relay-wss-e2ee' | 'https-mtls' | 
 export type HttpsTlsMode = 'mtls' | 'system-ca-pop' | 'pinned-pop';
 export type LandingMode = 'patch' | 'ephemeral_branch';
 export type SwarmCouncilMode = 'orchestrate' | 'council-build' | 'swarm';
+export type SessionSharingPolicy = 'owner_full' | 'owner_observe' | 'peer_isolated';
+export type DesktopBookmarkMirrorMode = 'off' | 'swarms' | 'all';
+export type SessionOwnerScope = 'originator' | 'local_inbound' | 'same_owner_peer';
 
 export interface SwarmSessionContext {
   readonly swarmId: string;
@@ -256,6 +260,120 @@ export const PERMISSION_MODE_RANK: Readonly<Record<PermissionMode, 0 | 1 | 2>> =
   turbo: 2,
 };
 
+export type AgentControlPolicy = 'standard' | 'updates' | 'admin' | 'unrestricted';
+
+export const AGENT_CONTROL_POLICY_RANK: Readonly<Record<AgentControlPolicy, 0 | 1 | 2 | 3>> = {
+  standard: 0,
+  updates: 1,
+  admin: 2,
+  unrestricted: 3,
+};
+
+export function normalizeAgentControlPolicy(raw: unknown): AgentControlPolicy {
+  if (raw === 'updates' || raw === 'admin' || raw === 'unrestricted') {
+    return raw;
+  }
+  return 'standard';
+}
+
+export function agentControlPolicyAllows(
+  active: AgentControlPolicy | undefined,
+  required: AgentControlPolicy,
+): boolean {
+  return (
+    AGENT_CONTROL_POLICY_RANK[normalizeAgentControlPolicy(active)] >=
+    AGENT_CONTROL_POLICY_RANK[required]
+  );
+}
+
+export type ManageFleetAction =
+  | 'update_status'
+  | 'check_updates'
+  | 'apply_update'
+  | 'rollback_update'
+  | 'update_config'
+  | 'run_fleet_upgrade'
+  | 'fleet_upgrade_status'
+  | 'host_update_status'
+  | 'host_update_config'
+  | 'host_apply_update'
+  | 'get_hub_config'
+  | 'update_hub_config'
+  | 'get_host_config'
+  | 'update_host_policy'
+  | 'update_host_daemon_config'
+  | 'update_known_host'
+  | 'reload_or_restart_host'
+  | 'get_host_diagnostics'
+  | 'get_host_logs'
+  | 'update_transport_order'
+  | 'update_session_control'
+  | 'get_session_queue'
+  | 'cancel_queued_turn'
+  | 'discover_swarms'
+  | 'discover_hosts'
+  | 'auth_status'
+  | 'read_audit'
+  | 'resolve_approval'
+  | 'pair_host'
+  | 'pair_discovered'
+  | 'remove_host'
+  | 'enroll_host'
+  | 'manage_lease'
+  | 'promote_peer_turbo'
+  | 'revoke_peer'
+  | 'get_setup_status'
+  | 'plan_setup'
+  | 'apply_setup'
+  | 'get_setup_job';
+
+export const MANAGE_FLEET_ACTION_REQUIRED_POLICY: Readonly<
+  Record<ManageFleetAction, Exclude<AgentControlPolicy, 'standard'>>
+> = {
+  // Tier 1: updates
+  update_status: 'updates',
+  check_updates: 'updates',
+  apply_update: 'updates',
+  rollback_update: 'updates',
+  update_config: 'updates',
+  run_fleet_upgrade: 'updates',
+  fleet_upgrade_status: 'updates',
+  host_update_status: 'updates',
+  host_update_config: 'updates',
+  host_apply_update: 'updates',
+  // Tier 2: admin
+  get_hub_config: 'admin',
+  update_hub_config: 'admin',
+  get_host_config: 'admin',
+  update_host_policy: 'admin',
+  update_host_daemon_config: 'admin',
+  update_known_host: 'admin',
+  reload_or_restart_host: 'admin',
+  get_host_diagnostics: 'admin',
+  get_host_logs: 'admin',
+  update_transport_order: 'admin',
+  update_session_control: 'admin',
+  get_session_queue: 'admin',
+  cancel_queued_turn: 'admin',
+  discover_swarms: 'admin',
+  discover_hosts: 'admin',
+  auth_status: 'admin',
+  read_audit: 'admin',
+  // Tier 3: unrestricted
+  resolve_approval: 'unrestricted',
+  pair_host: 'unrestricted',
+  pair_discovered: 'unrestricted',
+  remove_host: 'unrestricted',
+  enroll_host: 'unrestricted',
+  manage_lease: 'unrestricted',
+  promote_peer_turbo: 'unrestricted',
+  revoke_peer: 'unrestricted',
+  get_setup_status: 'unrestricted',
+  plan_setup: 'unrestricted',
+  apply_setup: 'unrestricted',
+  get_setup_job: 'unrestricted',
+};
+
 export interface WorkspaceExport {
   readonly id: string;
   readonly rootPath: string;
@@ -385,6 +503,7 @@ export interface HostCard {
   readonly hostId: string;
   readonly displayName: string;
   readonly publicKeyPem: string;
+  readonly encryptionPublicKeyPem?: string | undefined;
   readonly daemonVersion: string;
   readonly resources: HostResources;
   readonly drivers: readonly HostDriverDescriptor[];
@@ -407,6 +526,9 @@ export interface HostCard {
   readonly daemonPid?: number | undefined;
   readonly serviceStatus?: DaemonServiceStatus | undefined;
   readonly remoteAdminStatus?: RemoteAdminStatus | undefined;
+  readonly agentControlPolicy?: AgentControlPolicy | undefined;
+  readonly updateChannel?: UpdateChannel | undefined;
+  readonly autoUpdateEnabled?: boolean | undefined;
   readonly transportDiagnostics?: readonly HostTransportDiagnostic[] | undefined;
   readonly issuedAt: string;
   readonly signature: string;
@@ -445,6 +567,8 @@ export interface RemoteSessionSummary {
   readonly pendingApprovals: number;
   readonly origin: SessionOrigin;
   readonly delegationDepth: number;
+  readonly ownerScope?: SessionOwnerScope | undefined;
+  readonly persistedHistory?: boolean | undefined;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -492,6 +616,8 @@ export interface TrustedPeerPolicy {
   readonly turboPromotedAt?: string | undefined;
   readonly turboPromotedBy?: string | undefined;
   readonly turboSasFingerprint?: string | undefined;
+  readonly sameOwner?: boolean | undefined;
+  readonly encryptionPublicKeyPem?: string | undefined;
 }
 
 export interface HostPolicy {
@@ -514,6 +640,10 @@ export interface HostPolicy {
   readonly allowRemoteAdmin?: boolean | undefined;
   /** Opt-in flag allowing remote operators to raise security ceilings (`false` when omitted). */
   readonly allowRemoteSecurityEscalation?: boolean | undefined;
+  /** Controls which fleet control-plane operations agents may invoke (`standard` default). */
+  readonly agentControlPolicy?: AgentControlPolicy | undefined;
+  /** Controls visibility/control across verified same-owner fleet peers (`owner_full` default). */
+  readonly sessionSharingPolicy?: SessionSharingPolicy | undefined;
   /** `0` means unlimited concurrent sessions. */
   readonly maxConcurrentSessions: number;
   /** `0` means unlimited delegation depth. */
@@ -551,10 +681,12 @@ export type ApprovalActor =
   | 'human_mcp_app'
   | 'human_sidecar'
   | 'human_cli'
+  | 'mcp_agent'
   | 'policy_timeout'
   | 'a2a_elicitation';
 
-export type HumanApprovalActor = Exclude<ApprovalActor, 'policy_timeout' | 'a2a_elicitation'>;
+export type HumanApprovalActor = 'human_mcp_app' | 'human_sidecar' | 'human_cli';
+export type ControlApprovalActor = HumanApprovalActor | 'mcp_agent';
 
 export interface ApprovalOption {
   readonly optionId: string;
@@ -600,7 +732,7 @@ export interface ApprovalDecision {
   readonly optionId?: string | undefined;
   readonly answerText?: string | undefined;
   readonly reason?: string | undefined;
-  readonly actor: HumanApprovalActor;
+  readonly actor: ControlApprovalActor;
   readonly signerHostId: string;
   readonly signerPublicKeyPem: string;
   readonly decidedAt: string;
@@ -666,6 +798,8 @@ export interface RemoteSessionState {
   readonly supportedModes?: readonly PermissionMode[] | undefined;
   readonly queuedTurnCount?: number | undefined;
   readonly initiatedByActor?: ApprovalActor | 'mcp_agent' | 'swarm_worker' | undefined;
+  readonly ownerScope?: SessionOwnerScope | undefined;
+  readonly persistedHistory?: boolean | undefined;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -727,6 +861,7 @@ export interface KnownHostEntry {
   readonly hostId: string;
   readonly displayName: string;
   readonly publicKeyPem: string;
+  readonly encryptionPublicKeyPem?: string | undefined;
   readonly transport: KnownHostTransport;
   readonly fallbackTransports?: readonly KnownHostTransport[] | undefined;
   readonly transports?: readonly KnownHostTransport[] | undefined;
@@ -1027,7 +1162,16 @@ export interface SetupJob {
 // In-Plugin GitHub Update Checker & Auto-Updater (UpdateEngine)
 // ---------------------------------------------------------------------------
 
-export type UpdateChannel = 'stable' | 'prerelease';
+export type UpdateChannel = 'stable' | 'canary';
+export type UpdateChannelInput = UpdateChannel | 'prerelease';
+
+export function normalizeUpdateChannel(raw: unknown): UpdateChannel {
+  if (raw === 'canary' || raw === 'prerelease') {
+    return 'canary';
+  }
+  return 'stable';
+}
+
 export type UpdateAuthSource = 'gh_cli' | 'env_token' | 'config_pat' | 'public' | 'none';
 export type UpdateStateKind =
   | 'up_to_date'
@@ -1044,6 +1188,9 @@ export interface UpdateConfig {
   readonly autoCheck: boolean;
   readonly autoApply: boolean;
   readonly checkIntervalHours: number;
+  readonly checkIntervalMinutes: number;
+  readonly autoRolloutFleet: boolean;
+  readonly canaryHostId?: string | undefined;
   readonly updatePlugin: boolean;
   readonly updateHostDaemon: boolean;
   readonly updateCli: boolean;
@@ -1052,10 +1199,13 @@ export interface UpdateConfig {
 
 export interface UpdateConfigPatch {
   readonly repo?: string | undefined;
-  readonly channel?: UpdateChannel | undefined;
+  readonly channel?: UpdateChannelInput | undefined;
   readonly autoCheck?: boolean | undefined;
   readonly autoApply?: boolean | undefined;
   readonly checkIntervalHours?: number | undefined;
+  readonly checkIntervalMinutes?: number | undefined;
+  readonly autoRolloutFleet?: boolean | undefined;
+  readonly canaryHostId?: string | null | undefined;
   readonly updatePlugin?: boolean | undefined;
   readonly updateHostDaemon?: boolean | undefined;
   readonly updateCli?: boolean | undefined;
@@ -1140,10 +1290,12 @@ export interface McpToolSchemas {
   list_hosts: {
     input: {
       includeOffline?: boolean | undefined;
+      includeLocal?: boolean | undefined;
       platform?: HostPlatform | undefined;
       minMemoryGiB?: number | undefined;
       minCpuCount?: number | undefined;
       includeSessions?: boolean | undefined;
+      includeHistory?: boolean | undefined;
       swarmId?: string | undefined;
       sessionLifecycles?: readonly SessionLifecycle[] | undefined;
     };
@@ -1309,6 +1461,15 @@ export interface McpToolSchemas {
     };
     output: { stagedPaths: string[]; totalBytes: number };
   };
+  // Conditional 11th agent tool (exposed ONLY when agentControlPolicy !== 'standard')
+  manage_fleet: {
+    input: {
+      action: ManageFleetAction;
+      hostId?: string | undefined;
+      params?: Record<string, unknown> | undefined;
+    };
+    output: Record<string, unknown>;
+  };
 
   // UI tools (exposed ONLY when MCP client advertises io.modelcontextprotocol/ui)
   open_remote_fleet: {
@@ -1327,6 +1488,8 @@ export interface McpToolSchemas {
   app_get_fleet_state: {
     input: { includeOffline?: boolean | undefined };
     output: {
+      localHostId?: string | undefined;
+      localHostCard?: HostCard | null | undefined;
       hosts: HostCard[];
       sessions: RemoteSessionState[];
       pendingApprovals: ApprovalRequest[];
@@ -1800,6 +1963,33 @@ export interface McpToolSchemas {
     };
     output: McpToolSchemas['fetch_remote_artifact']['output'];
   };
+  app_discover_swarms: {
+    input: {
+      refresh?: boolean | undefined;
+    };
+    output: {
+      swarms: SwarmWorkstreamSnapshot[];
+      discoveredCount: number;
+      updatedAt: string;
+    };
+  };
+  app_handoff_to_chat: {
+    input: {
+      title: string;
+      summaryText: string;
+      tags?: readonly string[] | undefined;
+      hostId?: string | undefined;
+      sessionId?: string | undefined;
+      swarmId?: string | undefined;
+    };
+    output: {
+      ok: boolean;
+      conversationId?: string | undefined;
+      fallbackToHostSendMessage?: boolean | undefined;
+      title: string;
+      prompt: string;
+    };
+  };
 }
 
 export type FleetSnapshot = McpToolSchemas['app_get_fleet_state']['output'];
@@ -1807,6 +1997,11 @@ export type FleetSnapshot = McpToolSchemas['app_get_fleet_state']['output'];
 // ---------------------------------------------------------------------------
 // Stage 4.5 (v2.2.0) Shared Config, Remote Admin, Diagnostics & Control Types
 // ---------------------------------------------------------------------------
+
+export interface ChannelBrokerUrls {
+  readonly stable?: string | undefined;
+  readonly canary?: string | undefined;
+}
 
 export interface HubConfig {
   readonly defaultCallerMode?: PermissionMode | undefined;
@@ -1816,8 +2011,11 @@ export interface HubConfig {
   readonly tlsCaPath?: string | undefined;
   readonly defaultTransportOrder?: readonly TransportKind[] | undefined;
   readonly defaultBrokerUrl?: string | undefined;
+  readonly brokerUrlsByChannel?: ChannelBrokerUrls | undefined;
+  readonly agentControlPolicy?: AgentControlPolicy | undefined;
   readonly failbackProbeIntervalMs?: number | undefined;
   readonly allowedIdentitiesByHost?: Readonly<Record<string, readonly string[]>> | undefined;
+  readonly mirrorToDesktopConversations?: DesktopBookmarkMirrorMode | undefined;
 }
 
 export interface HubConfigPatch {
@@ -1828,8 +2026,11 @@ export interface HubConfigPatch {
   readonly tlsCaPath?: string | undefined;
   readonly defaultTransportOrder?: readonly TransportKind[] | undefined;
   readonly defaultBrokerUrl?: string | undefined;
+  readonly brokerUrlsByChannel?: ChannelBrokerUrls | undefined;
+  readonly agentControlPolicy?: AgentControlPolicy | undefined;
   readonly failbackProbeIntervalMs?: number | undefined;
   readonly allowedIdentitiesByHost?: Readonly<Record<string, readonly string[]>> | undefined;
+  readonly mirrorToDesktopConversations?: DesktopBookmarkMirrorMode | undefined;
 }
 
 export interface KnownHostPatch {
@@ -1840,6 +2041,7 @@ export interface KnownHostPatch {
   readonly fallbackTransports?: readonly KnownHostTransport[] | undefined;
   readonly overlayOnly?: boolean | undefined;
   readonly transportOrder?: readonly TransportKind[] | undefined;
+  readonly encryptionPublicKeyPem?: string | undefined;
 }
 
 export interface HostEnrollmentPolicyPatch {
@@ -1867,6 +2069,8 @@ export interface HostPolicyPatch {
   readonly requirePopOnMtls?: boolean | undefined;
   readonly allowRemoteAdmin?: boolean | undefined;
   readonly allowRemoteSecurityEscalation?: boolean | undefined;
+  readonly agentControlPolicy?: AgentControlPolicy | undefined;
+  readonly sessionSharingPolicy?: SessionSharingPolicy | undefined;
   readonly maxConcurrentSessions?: number | undefined;
   readonly maxDepth?: number | undefined;
   readonly rateLimitMessagesPerHour?: number | undefined;
@@ -2185,7 +2389,7 @@ export interface LocalHubIpcMessages {
     result: McpToolSchemas['stage_remote_context']['output'];
   };
   'hub/resolveApproval': {
-    params: McpToolSchemas['app_resolve_approval']['input'] & { actor: HumanApprovalActor };
+    params: McpToolSchemas['app_resolve_approval']['input'] & { actor: ControlApprovalActor };
     result: McpToolSchemas['app_resolve_approval']['output'];
   };
   'hub/pairHost': {
@@ -2264,7 +2468,7 @@ export interface LocalHubIpcMessages {
   };
   'hub/promotePeer': {
     params: McpToolSchemas['app_promote_peer_turbo']['input'] & {
-      actor?: HumanApprovalActor | undefined;
+      actor?: ControlApprovalActor | undefined;
     };
     result: McpToolSchemas['app_promote_peer_turbo']['output'];
   };
@@ -2380,6 +2584,18 @@ export interface LocalHubIpcMessages {
   'hub/setUpdateConfig': {
     params: McpToolSchemas['app_update_config']['input'];
     result: McpToolSchemas['app_update_config']['output'];
+  };
+  'hub/getHostUpdateStatus': {
+    params: { hostId: string };
+    result: UpdateStatusSnapshot;
+  };
+  'hub/setHostUpdateConfig': {
+    params: { hostId: string; patch: UpdateConfigPatch; actor?: ApprovalActor | undefined };
+    result: UpdateStatusSnapshot;
+  };
+  'hub/applyHostUpdate': {
+    params: { hostId: string } & ApplyUpdateInput & { actor?: ApprovalActor | undefined };
+    result: ApplyUpdateResult;
   };
   // Stage 4.5 (v2.2.0): Event subscriptions, Hub/Host config & policy admin, diagnostics, session controls & fleet upgrade
   'hub/subscribeEvents': {
@@ -2518,6 +2734,14 @@ export interface LocalHubIpcMessages {
       recentJobs?: readonly FleetUpgradeJobState[] | undefined;
     };
   };
+  'hub/discoverSwarms': {
+    params: { refresh?: boolean | undefined };
+    result: {
+      swarms: SwarmWorkstreamSnapshot[];
+      discoveredCount: number;
+      updatedAt: string;
+    };
+  };
 }
 
 export interface SessionCreateParams {
@@ -2585,7 +2809,7 @@ export interface RemoteRpcMethods {
       peerHostId: string;
       sasDigits: string;
       confirmTurbo: true;
-      actor: HumanApprovalActor;
+      actor: ControlApprovalActor;
       ttlSec?: number | undefined;
       permanent?: boolean | undefined;
     };
@@ -2633,7 +2857,10 @@ export interface RemoteRpcMethods {
     result: RemoteSessionState;
   };
   'session/list': {
-    params: { includeDisposed?: boolean | undefined };
+    params: {
+      includeDisposed?: boolean | undefined;
+      includeHistory?: boolean | undefined;
+    };
     result: { sessions: RemoteSessionState[] };
   };
   'session/cancel': {
@@ -2772,5 +2999,25 @@ export interface RemoteRpcMethods {
       oldestSeq?: number | undefined;
       newestSeq?: number | undefined;
     };
+  };
+  'swarm/list': {
+    params: { includeArchived?: boolean | undefined };
+    result: { swarms: SwarmRegistryEntry[] };
+  };
+  'swarm/announce': {
+    params: { entry: SwarmRegistryEntry };
+    result: { stored: true; entry: SwarmRegistryEntry };
+  };
+  'host/getUpdateStatus': {
+    params: Record<string, never>;
+    result: UpdateStatusSnapshot;
+  };
+  'host/setUpdateConfig': {
+    params: { patch: UpdateConfigPatch; actor?: ApprovalActor | undefined };
+    result: UpdateStatusSnapshot;
+  };
+  'host/applyUpdate': {
+    params: ApplyUpdateInput & { actor?: ApprovalActor | undefined };
+    result: ApplyUpdateResult;
   };
 }

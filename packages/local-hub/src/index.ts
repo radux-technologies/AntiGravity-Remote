@@ -4,6 +4,7 @@ import { startHubIpcServer, type RunningHubIpcServer } from './ipc-server.js';
 import { LocalHubStore } from './store.js';
 
 export * from './store.js';
+export * from './local-attach-client.js';
 export * from './swarm-correlator.js';
 export * from './hub-service.js';
 export * from './ipc-server.js';

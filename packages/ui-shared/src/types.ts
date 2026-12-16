@@ -25,6 +25,12 @@ export type DisplaySurface = 'inline' | 'aux_pane' | 'global';
 export type ConnectionStatus = 'connecting' | 'live' | 'reconnecting' | 'disconnected' | 'error';
 export type HostOnlineStatus = 'online' | 'offline' | 'degraded';
 export type SessionFilter = 'all' | 'active' | 'needs_input' | 'ended';
+export type SessionScopeFilter =
+  | 'all'
+  | 'originator'
+  | 'local_inbound'
+  | 'same_owner_peer'
+  | 'history';
 export type SwarmFilter = 'all' | 'active' | 'history';
 export type SessionStreamFilter = 'all' | 'message' | 'thought' | 'tools' | 'diff';
 export type WizardKind =
@@ -387,7 +393,8 @@ export interface AppApplySetupInput {
   readonly options?: SetupPlanOptions | undefined;
 }
 
-export type UpdateChannel = 'stable' | 'prerelease';
+export type UpdateChannel = 'stable' | 'canary';
+export type UpdateChannelInput = UpdateChannel | 'prerelease';
 export type UpdateAuthSource = 'gh_cli' | 'env_token' | 'config_pat' | 'public' | 'none';
 export type UpdateStateKind =
   | 'up_to_date'
@@ -404,6 +411,9 @@ export interface UpdateConfig {
   readonly autoCheck: boolean;
   readonly autoApply: boolean;
   readonly checkIntervalHours: number;
+  readonly checkIntervalMinutes?: number | undefined;
+  readonly autoRolloutFleet?: boolean | undefined;
+  readonly canaryHostId?: string | undefined;
   readonly updatePlugin: boolean;
   readonly updateHostDaemon: boolean;
   readonly updateCli: boolean;
@@ -412,10 +422,13 @@ export interface UpdateConfig {
 
 export interface UpdateConfigPatch {
   readonly repo?: string | undefined;
-  readonly channel?: UpdateChannel | undefined;
+  readonly channel?: UpdateChannelInput | undefined;
   readonly autoCheck?: boolean | undefined;
   readonly autoApply?: boolean | undefined;
   readonly checkIntervalHours?: number | undefined;
+  readonly checkIntervalMinutes?: number | undefined;
+  readonly autoRolloutFleet?: boolean | undefined;
+  readonly canaryHostId?: string | null | undefined;
   readonly updatePlugin?: boolean | undefined;
   readonly updateHostDaemon?: boolean | undefined;
   readonly updateCli?: boolean | undefined;
@@ -553,7 +566,10 @@ export interface FleetOverviewState {
   loading: boolean;
   activeTab: FleetTab;
   sessionFilter: SessionFilter;
+  sessionScopeFilter: SessionScopeFilter;
   narrowSessionDetailOpen: boolean;
+  localHostId: string | null;
+  localHostCard: HostCard | null;
   hosts: HostCard[];
   hostStatusById: Record<string, HostOnlineStatus>;
   transportStatusById: Record<string, HostTransportStatus>;

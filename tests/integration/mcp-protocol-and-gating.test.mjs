@@ -347,7 +347,7 @@ async function runStdioRpcSequence(env, messages) {
 }
 
 describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
-  it('live stdio MCP server exposes 59 tools + ui:// resource to App 2.0 and ONLY 10 agent tools to agy CLI', async () => {
+  it('live stdio MCP server exposes 61 tools + ui:// resource to App 2.0 and ONLY 10 agent tools to agy CLI', async () => {
     const { htmlPath } = createMockHubFixture();
 
     // 1. App 2.0 client advertising io.modelcontextprotocol/ui
@@ -370,7 +370,7 @@ describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
     );
 
     const appTools = appResponses.find((r) => r.id === 2).result.tools;
-    assert.equal(appTools.length, 59);
+    assert.equal(appTools.length, 61);
     assert.ok(appTools.some((t) => t.name === 'open_remote_fleet'));
     assert.ok(appTools.some((t) => t.name === 'app_resolve_approval'));
     const newAppToolNames = [
@@ -415,6 +415,8 @@ describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
       'app_export_patch',
       'app_push_ephemeral_branch',
       'app_fetch_artifact',
+      'app_discover_swarms',
+      'app_handoff_to_chat',
     ];
     for (const toolName of newAppToolNames) {
       const def = appTools.find((t) => t.name === toolName);

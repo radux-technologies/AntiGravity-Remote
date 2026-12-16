@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type {
+  ApplyUpdateResult,
   FleetUpgradeHostProgressStatus,
   FleetUpgradeRole,
   HostPlatform,
@@ -88,6 +89,9 @@ export interface FleetUpgradeRunOptions {
   readonly localTargetHostPath?: string | undefined;
   readonly probeTimeoutMs?: number | undefined;
   readonly probeHost?: (target: FleetUpgradeTarget) => Promise<FleetUpgradeProbeResult>;
+  readonly applyRemoteUpdateRpc?:
+    | ((target: FleetUpgradeTarget, version?: string) => Promise<ApplyUpdateResult>)
+    | undefined;
   readonly execCommand?: FleetUpgradeExecFn | undefined;
   readonly onProgress?: ((event: FleetUpgradeProgressEvent) => void) | undefined;
 }
@@ -137,6 +141,37 @@ export function validateSafeRemotePath(raw: string, platform: HostPlatform = 'li
 
 export function posixSingleQuote(value: string): string {
   return `'${value.replace(/'/g, "'\"'\"'")}'`;
+}
+
+export function pwshSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+function isWindowsRemoteTarget(target: FleetUpgradeTarget): boolean {
+  return (
+    target.platform === 'win32' ||
+    target.remoteShell === 'win-pwsh' ||
+    target.remoteShell === 'win-cmd'
+  );
+}
+
+function resolveDefaultHostScript(target: FleetUpgradeTarget): string {
+  if (target.remoteHostScript?.trim()) {
+    return validateSafeRemotePath(target.remoteHostScript, target.platform);
+  }
+  return isWindowsRemoteTarget(target)
+    ? '$HOME/.gemini/config/antigravity-remote/bin/antigravity-remote-host.mjs'
+    : '~/.gemini/config/antigravity-remote/bin/antigravity-remote-host.mjs';
+}
+
+function buildWindowsPwshCommand(script: string): string {
+  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  return `powershell -NoProfile -NonInteractive -EncodedCommand ${encoded}`;
+}
+
+function isMethodNotFoundRpcError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /method not found|unknown method|not implemented|-32601/i.test(msg);
 }
 
 function sha256FileHex(filePath: string): string {
@@ -309,15 +344,6 @@ export function orderFleetUpgradeTargets(
   }
   ordered.push(...remotes, ...locals);
   return ordered;
-}
-
-function resolveDefaultPosixHostScript(target: FleetUpgradeTarget): string {
-  if (target.remoteHostScript?.trim()) {
-    return validateSafeRemotePath(target.remoteHostScript, target.platform);
-  }
-  return target.platform === 'win32'
-    ? '$HOME/.ag-remote/bin/remote-host.mjs'
-    : '~/.ag-remote/bin/remote-host.mjs';
 }
 
 function buildRemoteShaCommand(pathExpr: string): string {
@@ -517,97 +543,197 @@ export async function runFleetUpgrade(opts: FleetUpgradeRunOptions): Promise<Fle
       continue;
     }
 
-    // Remote host rollout
+    // Remote host rollout (Native RPC `host/applyUpdate` first; SSH/SCP fallback for pre-v3.3.0 hosts)
     let sha256Verified = false;
     let swappedOnRemote = false;
+    let handledViaRpc = false;
     try {
-      emitProgress(host, i, 'staging', { detail: `Staging upgrade bundle on ${host.displayName}.` });
-      if (!host.sshTarget) {
-        throw new Error(`Host "${host.displayName}" (${host.hostId}) has no SSH target configured.`);
-      }
-      const sshTarget = validateSafeSshTarget(host.sshTarget);
-      if (!resolvedSourceHost || !existsSync(resolvedSourceHost)) {
-        throw new Error(
-          resolvedSourceHost
-            ? `Host upgrade bundle does not exist: ${resolvedSourceHost}`
-            : 'sourceHostPath is required to execute a non-dry-run remote fleet upgrade.',
-        );
-      }
-      const expectedSha = localBundleSha256 ?? sha256FileHex(resolvedSourceHost);
-      const remoteTarget = resolveDefaultPosixHostScript(host);
-      const remoteStage = `${remoteTarget}.staging.mjs`;
-      const remoteBackup = `${remoteTarget}.prev.mjs`;
-
-      const remoteDir = remoteTarget.includes('/')
-        ? remoteTarget.slice(0, remoteTarget.lastIndexOf('/')) || '.'
-        : '.';
-
-      const mkdirRes = await execFn('ssh', [
-        '-o',
-        'BatchMode=yes',
-        '-o',
-        'ClearAllForwardings=yes',
-        '-o',
-        'ForwardAgent=no',
-        '--',
-        sshTarget,
-        `mkdir -p ${posixSingleQuote(remoteDir)}`,
-      ], { timeoutMs: probeTimeoutMs });
-      if (mkdirRes.exitCode !== 0) {
-        throw new Error(`Failed preparing remote directory: ${mkdirRes.stderr || mkdirRes.stdout}`);
+      if (opts.applyRemoteUpdateRpc) {
+        emitProgress(host, i, 'upgrading', {
+          detail: `Requesting native host/applyUpdate RPC on ${host.displayName}.`,
+        });
+        try {
+          const rpcRes = await opts.applyRemoteUpdateRpc(host, opts.expectedVersion);
+          if (!rpcRes.ok) {
+            throw new Error(rpcRes.error ?? rpcRes.message ?? `Remote host/applyUpdate failed on ${host.displayName}.`);
+          }
+          handledViaRpc = true;
+          sha256Verified = true;
+          if (rpcRes.status === 'scheduled_restart') {
+            await new Promise((r) => setTimeout(r, Math.min(1500, Math.max(100, probeTimeoutMs / 5))));
+          }
+        } catch (rpcErr) {
+          if (!isMethodNotFoundRpcError(rpcErr) || !host.sshTarget || !resolvedSourceHost) {
+            throw rpcErr;
+          }
+          log(`RPC host/applyUpdate unavailable on ${host.displayName} (legacy daemon); falling back to SSH/SCP.`);
+        }
       }
 
-      const scpRes = await execFn('scp', ['-o', 'BatchMode=yes', '--', resolvedSourceHost, `${sshTarget}:${remoteStage}`], {
-        timeoutMs: Math.max(probeTimeoutMs, 60_000),
-      });
-      if (scpRes.exitCode !== 0) {
-        throw new Error(`SCP staging transfer failed: ${scpRes.stderr || scpRes.stdout}`);
-      }
+      if (!handledViaRpc) {
+        emitProgress(host, i, 'staging', { detail: `Staging upgrade bundle on ${host.displayName}.` });
+        if (!host.sshTarget) {
+          throw new Error(`Host "${host.displayName}" (${host.hostId}) has no SSH target configured.`);
+        }
+        const sshTarget = validateSafeSshTarget(host.sshTarget);
+        if (!resolvedSourceHost || !existsSync(resolvedSourceHost)) {
+          throw new Error(
+            resolvedSourceHost
+              ? `Host upgrade bundle does not exist: ${resolvedSourceHost}`
+              : 'sourceHostPath is required to execute a non-dry-run remote fleet upgrade.',
+          );
+        }
+        const expectedSha = localBundleSha256 ?? sha256FileHex(resolvedSourceHost);
+        const remoteTarget = resolveDefaultHostScript(host);
+        const remoteStage = `${remoteTarget}.staging.mjs`;
+        const remoteBackup = `${remoteTarget}.prev.mjs`;
+        const winRemote = isWindowsRemoteTarget(host);
 
-      const shaRes = await execFn('ssh', [
-        '-o',
-        'BatchMode=yes',
-        '-o',
-        'ClearAllForwardings=yes',
-        '-o',
-        'ForwardAgent=no',
-        '--',
-        sshTarget,
-        buildRemoteShaCommand(remoteStage),
-      ], { timeoutMs: probeTimeoutMs });
-      const actualSha = shaRes.stdout.trim().toLowerCase().split(/\s+/)[0] ?? '';
-      if (shaRes.exitCode !== 0 || actualSha !== expectedSha.toLowerCase()) {
-        throw new Error(
-          `Remote SHA-256 mismatch for ${host.displayName}: expected ${expectedSha}, got ${actualSha || '<empty>'}.`,
-        );
-      }
-      sha256Verified = true;
+        if (winRemote) {
+          const psPrep = buildWindowsPwshCommand(
+            `$t = ${pwshSingleQuote(remoteTarget)}; $d = Split-Path -Parent $t; if ($d) { New-Item -ItemType Directory -Force -Path $d | Out-Null }`,
+          );
+          const mkdirRes = await execFn('ssh', [
+            '-o',
+            'BatchMode=yes',
+            '-o',
+            'ClearAllForwardings=yes',
+            '-o',
+            'ForwardAgent=no',
+            '--',
+            sshTarget,
+            psPrep,
+          ], { timeoutMs: probeTimeoutMs });
+          if (mkdirRes.exitCode !== 0) {
+            throw new Error(`Failed preparing Windows remote directory: ${mkdirRes.stderr || mkdirRes.stdout}`);
+          }
 
-      emitProgress(host, i, 'upgrading', {
-        sha256Verified: true,
-        detail: `Applying verified bundle and restarting ${host.displayName}.`,
-      });
-      const swapScript = [
-        `if [ -f ${posixSingleQuote(remoteTarget)} ]; then cp ${posixSingleQuote(remoteTarget)} ${posixSingleQuote(remoteBackup)}; fi`,
-        `mv -f ${posixSingleQuote(remoteStage)} ${posixSingleQuote(remoteTarget)}`,
-      ].join(' && ');
-      const swapRes = await execFn('ssh', [
-        '-o',
-        'BatchMode=yes',
-        '-o',
-        'ClearAllForwardings=yes',
-        '-o',
-        'ForwardAgent=no',
-        '--',
-        sshTarget,
-        swapScript,
-      ], {
-        timeoutMs: probeTimeoutMs,
-      });
-      if (swapRes.exitCode !== 0) {
-        throw new Error(`Remote binary swap failed: ${swapRes.stderr || swapRes.stdout}`);
+          const scpRes = await execFn(
+            'scp',
+            ['-o', 'BatchMode=yes', '--', resolvedSourceHost, `${sshTarget}:${remoteStage}`],
+            { timeoutMs: Math.max(probeTimeoutMs, 60_000) },
+          );
+          if (scpRes.exitCode !== 0) {
+            throw new Error(`SCP staging transfer failed: ${scpRes.stderr || scpRes.stdout}`);
+          }
+
+          const psSha = buildWindowsPwshCommand(
+            `(Get-FileHash -Algorithm SHA256 -LiteralPath ${pwshSingleQuote(remoteStage)}).Hash.ToLowerInvariant()`,
+          );
+          const shaRes = await execFn('ssh', [
+            '-o',
+            'BatchMode=yes',
+            '-o',
+            'ClearAllForwardings=yes',
+            '-o',
+            'ForwardAgent=no',
+            '--',
+            sshTarget,
+            psSha,
+          ], { timeoutMs: probeTimeoutMs });
+          const actualSha = shaRes.stdout.trim().toLowerCase().split(/\s+/)[0] ?? '';
+          if (shaRes.exitCode !== 0 || actualSha !== expectedSha.toLowerCase()) {
+            throw new Error(
+              `Remote SHA-256 mismatch for ${host.displayName}: expected ${expectedSha}, got ${actualSha || '<empty>'}.`,
+            );
+          }
+          sha256Verified = true;
+
+          emitProgress(host, i, 'upgrading', {
+            sha256Verified: true,
+            detail: `Applying verified bundle and restarting ${host.displayName} (Windows PowerShell).`,
+          });
+          const psSwap = buildWindowsPwshCommand(
+            `$t = ${pwshSingleQuote(remoteTarget)}; $s = ${pwshSingleQuote(remoteStage)}; $b = ${pwshSingleQuote(remoteBackup)}; if (Test-Path -LiteralPath $t) { Copy-Item -Force -LiteralPath $t -Destination $b }; Move-Item -Force -LiteralPath $s -Destination $t`,
+          );
+          const swapRes = await execFn('ssh', [
+            '-o',
+            'BatchMode=yes',
+            '-o',
+            'ClearAllForwardings=yes',
+            '-o',
+            'ForwardAgent=no',
+            '--',
+            sshTarget,
+            psSwap,
+          ], { timeoutMs: probeTimeoutMs });
+          if (swapRes.exitCode !== 0) {
+            throw new Error(`Windows remote binary swap failed: ${swapRes.stderr || swapRes.stdout}`);
+          }
+          swappedOnRemote = true;
+        } else {
+          const remoteDir = remoteTarget.includes('/')
+            ? remoteTarget.slice(0, remoteTarget.lastIndexOf('/')) || '.'
+            : '.';
+
+          const mkdirRes = await execFn('ssh', [
+            '-o',
+            'BatchMode=yes',
+            '-o',
+            'ClearAllForwardings=yes',
+            '-o',
+            'ForwardAgent=no',
+            '--',
+            sshTarget,
+            `mkdir -p ${posixSingleQuote(remoteDir)}`,
+          ], { timeoutMs: probeTimeoutMs });
+          if (mkdirRes.exitCode !== 0) {
+            throw new Error(`Failed preparing remote directory: ${mkdirRes.stderr || mkdirRes.stdout}`);
+          }
+
+          const scpRes = await execFn('scp', ['-o', 'BatchMode=yes', '--', resolvedSourceHost, `${sshTarget}:${remoteStage}`], {
+            timeoutMs: Math.max(probeTimeoutMs, 60_000),
+          });
+          if (scpRes.exitCode !== 0) {
+            throw new Error(`SCP staging transfer failed: ${scpRes.stderr || scpRes.stdout}`);
+          }
+
+          const shaRes = await execFn('ssh', [
+            '-o',
+            'BatchMode=yes',
+            '-o',
+            'ClearAllForwardings=yes',
+            '-o',
+            'ForwardAgent=no',
+            '--',
+            sshTarget,
+            buildRemoteShaCommand(remoteStage),
+          ], { timeoutMs: probeTimeoutMs });
+          const actualSha = shaRes.stdout.trim().toLowerCase().split(/\s+/)[0] ?? '';
+          if (shaRes.exitCode !== 0 || actualSha !== expectedSha.toLowerCase()) {
+            throw new Error(
+              `Remote SHA-256 mismatch for ${host.displayName}: expected ${expectedSha}, got ${actualSha || '<empty>'}.`,
+            );
+          }
+          sha256Verified = true;
+
+          emitProgress(host, i, 'upgrading', {
+            sha256Verified: true,
+            detail: `Applying verified bundle and restarting ${host.displayName}.`,
+          });
+          const swapScript = [
+            `if [ -f ${posixSingleQuote(remoteTarget)} ]; then cp ${posixSingleQuote(remoteTarget)} ${posixSingleQuote(remoteBackup)}; fi`,
+            `mv -f ${posixSingleQuote(remoteStage)} ${posixSingleQuote(remoteTarget)}`,
+          ].join(' && ');
+          const swapRes = await execFn('ssh', [
+            '-o',
+            'BatchMode=yes',
+            '-o',
+            'ClearAllForwardings=yes',
+            '-o',
+            'ForwardAgent=no',
+            '--',
+            sshTarget,
+            swapScript,
+          ], {
+            timeoutMs: probeTimeoutMs,
+          });
+          if (swapRes.exitCode !== 0) {
+            throw new Error(`Remote binary swap failed: ${swapRes.stderr || swapRes.stdout}`);
+          }
+          swappedOnRemote = true;
+        }
       }
-      swappedOnRemote = true;
 
       emitProgress(host, i, 'probing', {
         sha256Verified: true,
@@ -660,8 +786,13 @@ export async function runFleetUpgrade(opts: FleetUpgradeRunOptions): Promise<Fle
         let rollbackOk = false;
         try {
           const sshTarget = validateSafeSshTarget(host.sshTarget);
-          const remoteTarget = resolveDefaultPosixHostScript(host);
+          const remoteTarget = resolveDefaultHostScript(host);
           const remoteBackup = `${remoteTarget}.prev.mjs`;
+          const rbCmd = isWindowsRemoteTarget(host)
+            ? buildWindowsPwshCommand(
+                `$t = ${pwshSingleQuote(remoteTarget)}; $b = ${pwshSingleQuote(remoteBackup)}; if (Test-Path -LiteralPath $b) { Move-Item -Force -LiteralPath $b -Destination $t }`,
+              )
+            : `if [ -f ${posixSingleQuote(remoteBackup)} ]; then mv -f ${posixSingleQuote(remoteBackup)} ${posixSingleQuote(remoteTarget)}; fi`;
           const rbRes = await execFn(
             'ssh',
             [
@@ -673,7 +804,7 @@ export async function runFleetUpgrade(opts: FleetUpgradeRunOptions): Promise<Fle
               'ForwardAgent=no',
               '--',
               sshTarget,
-              `if [ -f ${posixSingleQuote(remoteBackup)} ]; then mv -f ${posixSingleQuote(remoteBackup)} ${posixSingleQuote(remoteTarget)}; fi`,
+              rbCmd,
             ],
             { timeoutMs: probeTimeoutMs },
           );

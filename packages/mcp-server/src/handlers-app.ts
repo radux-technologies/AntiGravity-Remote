@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import {
+  buildHandoffConversationPrompt,
+  createAg2Conversation,
   DEFAULT_TRANSPORT_ORDER,
   UiToolInputSchemas,
   type LocalHubIpcMessages,
@@ -1039,6 +1041,61 @@ export async function handleAppToolCall(
         return {
           content: [{ type: 'text', text: `Fetched artifact ${args.relativePath} (${res.totalBytes} B).` }],
           structuredContent: res,
+        };
+      }
+
+      case 'app_discover_swarms': {
+        const args = UiToolInputSchemas.app_discover_swarms.parse(obj);
+        const res = await hub.request<LocalHubIpcMessages['hub/discoverSwarms']['result']>(
+          'hub/discoverSwarms',
+          args as Record<string, unknown>,
+          30_000,
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Discovered ${res.discoveredCount} federated swarm(s) (${res.swarms.length} workstream(s)).`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_handoff_to_chat': {
+        const args = UiToolInputSchemas.app_handoff_to_chat.parse(obj);
+        const prompt = buildHandoffConversationPrompt({
+          title: args.title,
+          summaryText: args.summaryText,
+          hostId: args.hostId,
+          sessionId: args.sessionId,
+          swarmId: args.swarmId,
+        });
+        const created = await createAg2Conversation({
+          lsAddress: process.env['ANTIGRAVITY_LS_ADDRESS'],
+          csrfToken: process.env['ANTIGRAVITY_CSRF_TOKEN'],
+          projectId: process.env['ANTIGRAVITY_PROJECT_ID'],
+          title: args.title,
+          tags: args.tags ?? ['antigravity-remote', 'handoff'],
+          promptText: prompt,
+        });
+        const out: McpToolSchemas['app_handoff_to_chat']['output'] = {
+          ok: created.ok,
+          ...(created.conversationId !== undefined ? { conversationId: created.conversationId } : {}),
+          fallbackToHostSendMessage: !created.ok,
+          title: created.title,
+          prompt,
+        };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: out.ok
+                ? `Created chat conversation "${out.title}" (${out.conversationId}).`
+                : `Direct ConversationService unavailable; prepared host-chat handoff for "${out.title}".`,
+            },
+          ],
+          structuredContent: out,
         };
       }
 

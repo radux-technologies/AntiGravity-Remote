@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import {
   createServer,
   type IncomingMessage,
@@ -14,9 +14,12 @@ import { z } from 'zod';
 import {
   AgentToolInputSchemas,
   AutoEnrollPermissionModeSchema,
+  buildHandoffConversationPrompt,
   connectLocalIpcClient,
+  createAg2Conversation,
   DaemonConfigPatchSchema,
   DEFAULT_TRANSPORT_ORDER,
+  DesktopBookmarkSyncer,
   GitRemoteNameSchema,
   HostPolicyPatchSchema,
   HostReloadOrRestartParamsSchema,
@@ -26,15 +29,19 @@ import {
   IdentityMatchRuleSchema,
   KnownHostPatchSchema,
   KnownHostTransportSchema,
+  listAg2Conversations,
   PermissionModeSchema,
   SessionControlUpdateSchema,
   timingSafeEqualStrings,
   TransportKindSchema,
   UiToolInputSchemas,
+  writeFileAtomic,
   type ApprovalActor,
   type AuthHealthWarning,
   type AuthHealthWarningKind,
   type DaemonConfigPatch,
+  type DesktopBookmarkMirrorMode,
+  type DesktopBookmarkRecord,
   type EventEnvelope,
   type HostCard,
   type HostIdentityAndTransportSummary,
@@ -190,6 +197,10 @@ export interface SidecarHubBridge {
   getSwarmWorkstreams?(
     input?: McpToolSchemas['app_get_swarm_workstreams']['input'],
   ): Promise<McpToolSchemas['app_get_swarm_workstreams']['output']>;
+  /** Federated swarm discovery across broker, local daemon & same-owner peers. */
+  discoverSwarms?(
+    input?: LocalHubIpcMessages['hub/discoverSwarms']['params'],
+  ): Promise<LocalHubIpcMessages['hub/discoverSwarms']['result']>;
   /** Strictly read-only bounded session stream entries (Plan C). */
   getSessionStream?(
     input: McpToolSchemas['app_get_session_stream']['input'],
@@ -555,6 +566,9 @@ export function createLocalIpcHubBridge(opts: LocalIpcHubBridgeOptions = {}): Si
     getSwarmWorkstreams(input) {
       return callHub('hub/getSwarmWorkstreams', input ? { ...input } : {});
     },
+    discoverSwarms(input) {
+      return callHub('hub/discoverSwarms', input ?? {}, 30_000);
+    },
     getSessionStream(input) {
       return callHub('hub/getSessionStream', { ...input });
     },
@@ -740,6 +754,8 @@ export interface SidecarAg2PlatformHooks {
   readonly getAg2Health?: typeof getAg2Health | undefined;
   readonly refreshAg2McpServer?: typeof refreshAg2McpServer | undefined;
   readonly nudgeLocalCoordinator?: typeof nudgeLocalCoordinator | undefined;
+  readonly createAg2Conversation?: typeof createAg2Conversation | undefined;
+  readonly listAg2Conversations?: typeof listAg2Conversations | undefined;
 }
 
 export interface StandaloneSidecarServerOptions {
@@ -747,6 +763,7 @@ export interface StandaloneSidecarServerOptions {
   readonly uiToken: string;
   readonly bridge: SidecarHubBridge;
   readonly staticDir?: string | undefined;
+  readonly configDir?: string | undefined;
   readonly allowNullOrigin?: boolean | undefined;
   readonly keepaliveMs?: number | undefined;
   readonly pollIntervalMs?: number | undefined;
@@ -1385,6 +1402,8 @@ export function projectRedactedSidecarSnapshot(overview: FleetStateSnapshot): Fl
       : undefined;
 
   return redactPayloadValue({
+    ...(overview.localHostId !== undefined ? { localHostId: overview.localHostId } : {}),
+    ...(overview.localHostCard !== undefined ? { localHostCard: overview.localHostCard } : {}),
     hosts,
     sessions: Array.isArray(overview.sessions) ? overview.sessions : [],
     pendingApprovals: Array.isArray(overview.pendingApprovals) ? overview.pendingApprovals : [],
@@ -1762,7 +1781,103 @@ export async function createStandaloneSidecarServer(
   const keepaliveMs = opts.keepaliveMs ?? DEFAULT_KEEPALIVE_MS;
   const pollIntervalMs = opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   const staticDir = opts.staticDir ?? __dirname;
+  const sidecarConfigDir =
+    opts.configDir ?? join(homedir(), '.gemini', 'config', 'antigravity-remote');
+  const bookmarksPath = join(sidecarConfigDir, 'desktop-bookmarks.json');
   const preload = resolvePreloadJs(opts.preloadOptions);
+
+  let cachedMirrorMode: DesktopBookmarkMirrorMode = 'off';
+  let cachedMirrorModeAt = 0;
+  const resolveMirrorMode = async (): Promise<DesktopBookmarkMirrorMode> => {
+    const now = Date.now();
+    if (now - cachedMirrorModeAt < 5_000) {
+      return cachedMirrorMode;
+    }
+    cachedMirrorModeAt = now;
+    if (!opts.bridge.getHubConfig) {
+      cachedMirrorMode = 'off';
+      return cachedMirrorMode;
+    }
+    try {
+      const cfg = await opts.bridge.getHubConfig();
+      const mode = cfg?.config?.mirrorToDesktopConversations;
+      cachedMirrorMode = mode === 'swarms' || mode === 'all' ? mode : 'off';
+    } catch {
+      cachedMirrorMode = 'off';
+    }
+    return cachedMirrorMode;
+  };
+
+  const loadDesktopBookmarks = (): Record<string, DesktopBookmarkRecord> => {
+    if (!existsSync(bookmarksPath)) return {};
+    try {
+      const raw = JSON.parse(readFileSync(bookmarksPath, 'utf8')) as {
+        bookmarks?: Record<string, DesktopBookmarkRecord>;
+      };
+      if (raw && typeof raw === 'object' && raw.bookmarks && typeof raw.bookmarks === 'object') {
+        return raw.bookmarks;
+      }
+      return {};
+    } catch {
+      return {};
+    }
+  };
+
+  const saveDesktopBookmark = (key: string, record: DesktopBookmarkRecord): void => {
+    mkdirSync(dirname(bookmarksPath), { recursive: true, mode: 0o700 });
+    const next = { ...loadDesktopBookmarks(), [key]: record };
+    writeFileAtomic(
+      bookmarksPath,
+      JSON.stringify({ schemaVersion: 1, bookmarks: next }, null, 2) + '\n',
+      { ownerOnly: true },
+    );
+  };
+
+  const bookmarkSyncer = new DesktopBookmarkSyncer({
+    getMode: resolveMirrorMode,
+    loadBookmarks: loadDesktopBookmarks,
+    saveBookmark: saveDesktopBookmark,
+    getLsEnv: () => ({
+      lsAddress: process.env['ANTIGRAVITY_LS_ADDRESS'],
+      csrfToken: process.env['ANTIGRAVITY_CSRF_TOKEN'],
+      projectId: process.env['ANTIGRAVITY_PROJECT_ID'],
+    }),
+  });
+
+  const handleBookmarkMirrorEvent = (event: EventEnvelope): void => {
+    const payload =
+      event.payload && typeof event.payload === 'object' && !Array.isArray(event.payload)
+        ? (event.payload as Record<string, unknown>)
+        : {};
+    if (event.type === 'host.config_updated' && payload['scope'] === 'hub') {
+      cachedMirrorModeAt = 0;
+      return;
+    }
+    if (event.type === 'swarm.board_post' || event.type === 'swarm.local_updated') {
+      const swarmId = typeof payload['swarmId'] === 'string' ? payload['swarmId'].trim() : '';
+      if (swarmId) {
+        const title = typeof payload['title'] === 'string' ? payload['title'].trim() : undefined;
+        void bookmarkSyncer.syncForSwarm({ swarmId, title }).catch(() => {});
+      }
+      return;
+    }
+    if (event.type === 'session.created' && event.sessionId) {
+      const sess =
+        payload['session'] && typeof payload['session'] === 'object' && !Array.isArray(payload['session'])
+          ? (payload['session'] as Record<string, unknown>)
+          : {};
+      const workspaceId =
+        typeof sess['workspaceId'] === 'string' ? sess['workspaceId'] : undefined;
+      void bookmarkSyncer
+        .syncForSession({
+          hostId: event.hostId,
+          sessionId: event.sessionId,
+          workspaceId,
+          lifecycle: typeof sess['lifecycle'] === 'string' ? sess['lifecycle'] : undefined,
+        })
+        .catch(() => {});
+    }
+  };
 
   const eventBuffer: EventEnvelope[] = [];
   const sseClients = new Set<ServerResponse>();
@@ -1807,6 +1922,7 @@ export async function createStandaloneSidecarServer(
         client.write(frame);
       }
     }
+    handleBookmarkMirrorEvent(event);
   };
 
   const unsubscribeBridge = opts.bridge.subscribeEvents?.((ev) => {
@@ -2640,6 +2756,61 @@ export async function createStandaloneSidecarServer(
                 refresh: parsed.data.refresh ?? true,
               }),
             );
+            return;
+          }
+
+          if (pathname === '/api/actions/discover-swarms') {
+            if (!opts.bridge.discoverSwarms) {
+              sendJson(res, 501, { error: 'Swarm discovery is not supported by this hub bridge.' });
+              return;
+            }
+            const parsed = UiToolInputSchemas.app_discover_swarms.safeParse(body);
+            if (!parsed.success) {
+              sendJson(res, 400, {
+                error: `Invalid discover-swarms payload: ${parsed.error.message}`,
+              });
+              return;
+            }
+            const resSwarms = await opts.bridge.discoverSwarms(parsed.data);
+            sendJson(res, 200, {
+              swarms: sanitizeSidecarSwarmWorkstreams(resSwarms.swarms),
+              discoveredCount: resSwarms.discoveredCount,
+              updatedAt: resSwarms.updatedAt,
+            });
+            return;
+          }
+
+          if (pathname === '/api/actions/handoff-chat') {
+            const parsed = UiToolInputSchemas.app_handoff_to_chat.safeParse(body);
+            if (!parsed.success) {
+              sendJson(res, 400, {
+                error: `Invalid handoff-chat payload: ${parsed.error.message}`,
+              });
+              return;
+            }
+            const prompt = buildHandoffConversationPrompt({
+              title: parsed.data.title,
+              summaryText: parsed.data.summaryText,
+              hostId: parsed.data.hostId,
+              sessionId: parsed.data.sessionId,
+              swarmId: parsed.data.swarmId,
+            });
+            const createFn = opts.ag2Platform?.createAg2Conversation ?? createAg2Conversation;
+            const created = await createFn({
+              lsAddress: process.env['ANTIGRAVITY_LS_ADDRESS'],
+              csrfToken: process.env['ANTIGRAVITY_CSRF_TOKEN'],
+              projectId: process.env['ANTIGRAVITY_PROJECT_ID'],
+              title: parsed.data.title,
+              tags: parsed.data.tags ?? ['antigravity-remote', 'handoff'],
+              promptText: prompt,
+            });
+            sendJson(res, 200, {
+              ok: created.ok,
+              ...(created.conversationId !== undefined ? { conversationId: created.conversationId } : {}),
+              fallbackToHostSendMessage: !created.ok,
+              title: created.title,
+              prompt,
+            });
             return;
           }
 

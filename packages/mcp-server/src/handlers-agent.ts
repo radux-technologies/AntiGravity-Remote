@@ -1,15 +1,21 @@
 import {
+  agentControlPolicyAllows,
   AgentToolInputSchemas,
   decodeDelegationToken,
   DEFAULT_SNAPSHOT_MAX_BYTES,
   DELEGATION_ENV_VAR,
   frameUntrustedRemoteOutput,
   isWellFormedEncodedDelegationToken,
+  MANAGE_FLEET_ACTION_REQUIRED_POLICY,
+  ManageFleetInputSchema,
+  normalizeAgentControlPolicy,
   truncateSnapshot,
   UNTRUSTED_REMOTE_NOTICE,
   UNTRUSTED_SWARM_POST_NOTICE,
+  type AgentControlPolicy,
   type HostDriverDescriptor,
   type LocalHubIpcMessages,
+  type ManageFleetAction,
   type McpToolSchemas,
 } from '@ag-remote/protocol';
 
@@ -57,10 +63,57 @@ export function makeToolError(message: string): McpToolCallResult {
   };
 }
 
+const MANAGE_FLEET_ACTION_TO_IPC: Readonly<Record<ManageFleetAction, string>> = {
+  update_status: 'hub/getUpdateStatus',
+  check_updates: 'hub/checkUpdates',
+  apply_update: 'hub/applyUpdate',
+  rollback_update: 'hub/rollbackUpdate',
+  update_config: 'hub/setUpdateConfig',
+  run_fleet_upgrade: 'hub/runFleetUpgrade',
+  fleet_upgrade_status: 'hub/getFleetUpgradeStatus',
+  host_update_status: 'hub/getHostUpdateStatus',
+  host_update_config: 'hub/setHostUpdateConfig',
+  host_apply_update: 'hub/applyHostUpdate',
+  get_hub_config: 'hub/getHubConfig',
+  update_hub_config: 'hub/updateHubConfig',
+  get_host_config: 'hub/getHostConfig',
+  update_host_policy: 'hub/updateHostPolicy',
+  update_host_daemon_config: 'hub/updateHostDaemonConfig',
+  update_known_host: 'hub/updateKnownHost',
+  reload_or_restart_host: 'hub/reloadOrRestartHost',
+  get_host_diagnostics: 'hub/getHostDiagnostics',
+  get_host_logs: 'hub/getHostDaemonLogs',
+  update_transport_order: 'hub/setTransportOrder',
+  update_session_control: 'hub/updateSessionControl',
+  get_session_queue: 'hub/getSessionQueue',
+  cancel_queued_turn: 'hub/cancelQueuedTurn',
+  discover_swarms: 'hub/discoverSwarms',
+  discover_hosts: 'hub/discoverHosts',
+  auth_status: 'hub/getAuthStatus',
+  read_audit: 'hub/readAudit',
+  resolve_approval: 'hub/resolveApproval',
+  pair_host: 'hub/pairHost',
+  pair_discovered: 'hub/pairDiscoveredHost',
+  remove_host: 'hub/removeHost',
+  enroll_host: 'hub/enrollHost',
+  manage_lease: 'hub/manageLease',
+  promote_peer_turbo: 'hub/promotePeer',
+  revoke_peer: 'hub/revokePeer',
+  get_setup_status: 'hub/getSetupStatus',
+  plan_setup: 'hub/planSetup',
+  apply_setup: 'hub/applySetup',
+  get_setup_job: 'hub/getSetupJob',
+};
+
+export interface HandleAgentToolCallOptions {
+  readonly agentControlPolicy?: AgentControlPolicy | undefined;
+}
+
 export async function handleAgentToolCall(
   name: string,
   rawArgs: unknown,
   hub: HubRpcClient,
+  opts?: HandleAgentToolCallOptions,
 ): Promise<McpToolCallResult> {
   const obj = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
 
@@ -562,6 +615,39 @@ export async function handleAgentToolCall(
             {
               type: 'text',
               text: `Staged ${res.stagedPaths.length} file(s) (${res.totalBytes} bytes): ${res.stagedPaths.join(', ')}`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'manage_fleet': {
+        const activePolicy = normalizeAgentControlPolicy(opts?.agentControlPolicy);
+        const args = ManageFleetInputSchema.parse(obj);
+        const requiredTier = MANAGE_FLEET_ACTION_REQUIRED_POLICY[args.action];
+        if (!agentControlPolicyAllows(activePolicy, requiredTier)) {
+          return makeToolError(
+            `Forbidden: manage_fleet action "${args.action}" requires agentControlPolicy="${requiredTier}" (active="${activePolicy}").`,
+          );
+        }
+        const ipcMethod = MANAGE_FLEET_ACTION_TO_IPC[args.action];
+        const mergedParams: Record<string, unknown> = {
+          ...(args.params ?? {}),
+          ...(args.hostId !== undefined ? { hostId: args.hostId } : {}),
+        };
+        const timeoutMs =
+          args.action === 'apply_update' ||
+          args.action === 'host_apply_update' ||
+          args.action === 'run_fleet_upgrade' ||
+          args.action === 'apply_setup'
+            ? 120_000
+            : 30_000;
+        const res = await hub.request<Record<string, unknown>>(ipcMethod, mergedParams, timeoutMs);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `manage_fleet(${args.action}) succeeded${args.hostId ? ` [host=${args.hostId}]` : ''}.`,
             },
           ],
           structuredContent: res,

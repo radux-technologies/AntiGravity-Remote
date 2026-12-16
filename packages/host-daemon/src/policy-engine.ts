@@ -8,8 +8,10 @@ import {
   type DriverPermissionPrompt,
 } from '@ag-remote/drivers';
 import {
+  AGENT_CONTROL_POLICY_RANK,
   canonicalJson,
   computeEffectiveMode,
+  normalizeAgentControlPolicy,
   DEFAULT_ALLOWED_DRIVERS,
   DEFAULT_HARD_DENY_COMMAND_REGEXES,
   DEFAULT_HARD_DENY_PATH_GLOBS,
@@ -30,6 +32,7 @@ import {
   matchIdentityAgainstEnrollment,
   MAX_DELEGATION_DEPTH,
   minPositive,
+  normalizeIssuer,
   OverlayWhoisAttestationSchema,
   PERMISSION_MODE_RANK,
   SlidingWindowRateLimiter,
@@ -93,6 +96,37 @@ export function isLocalOnlyEscalationError(err: unknown): err is LocalOnlyEscala
   if (err instanceof LocalOnlyEscalationError) return true;
   if (!err || typeof err !== 'object') return false;
   return (err as { code?: unknown }).code === LOCAL_ONLY_ESCALATION;
+}
+
+function normalizeIssuerForOwnership(iss: string | undefined): string {
+  if (typeof iss !== 'string') return '';
+  const trimmed = iss.trim().replace(/\/+$/, '');
+  return normalizeIssuer(trimmed).toLowerCase();
+}
+
+export function isSameOwnerPrincipal(
+  a: { readonly iss?: string | undefined; readonly sub?: string | undefined } | undefined,
+  b: { readonly iss?: string | undefined; readonly sub?: string | undefined } | undefined,
+): boolean {
+  const issA = normalizeIssuerForOwnership(a?.iss);
+  const issB = normalizeIssuerForOwnership(b?.iss);
+  const subA = typeof a?.sub === 'string' ? a.sub.trim() : '';
+  const subB = typeof b?.sub === 'string' ? b.sub.trim() : '';
+  return Boolean(issA && issB && subA && subB && issA === issB && subA === subB);
+}
+
+/**
+ * Returns `true` ONLY when `peer` is non-revoked and either explicitly flagged
+ * `sameOwner: true` or carries a verified `identityIss`/`identitySub` matching
+ * `policy.enrollment.ownerIdentity`. Un-attested manually paired peers return `false`.
+ */
+export function isSameOwnerPeer(peer: TrustedPeerPolicy, policy: HostPolicy): boolean {
+  if (peer.revoked === true) return false;
+  if (peer.sameOwner === true) return true;
+  return isSameOwnerPrincipal(
+    { iss: peer.identityIss, sub: peer.identitySub },
+    policy.enrollment?.ownerIdentity,
+  );
 }
 
 export function isHttpForbiddenAdminError(err: unknown): err is RemoteAdminForbiddenError {
@@ -349,6 +383,21 @@ export function classifyAndValidatePolicyPatch(
     }
   }
 
+  const SHARING_OPENNESS_RANK: Record<'peer_isolated' | 'owner_observe' | 'owner_full', number> = {
+    peer_isolated: 0,
+    owner_observe: 1,
+    owner_full: 2,
+  };
+  const sharingBefore = current.sessionSharingPolicy ?? 'owner_full';
+  const sharingAfter = candidate.sessionSharingPolicy ?? 'owner_full';
+  if (sharingBefore !== sharingAfter) {
+    changedFields.push('sessionSharingPolicy');
+    diffSummary.push(`sessionSharingPolicy: ${sharingBefore} -> ${sharingAfter}`);
+    if (SHARING_OPENNESS_RANK[sharingAfter] > SHARING_OPENNESS_RANK[sharingBefore]) {
+      tier2Reasons.push(`broaden sessionSharingPolicy (${sharingBefore} -> ${sharingAfter})`);
+    }
+  }
+
   const remoteAdminBefore = current.allowRemoteAdmin ?? false;
   const remoteAdminAfter = candidate.allowRemoteAdmin ?? false;
   if (remoteAdminBefore !== remoteAdminAfter) {
@@ -363,6 +412,16 @@ export function classifyAndValidatePolicyPatch(
     diffSummary.push(
       `allowRemoteSecurityEscalation: ${String(remoteEscBefore)} -> ${String(remoteEscAfter)}`,
     );
+  }
+
+  const agentCtrlBefore = normalizeAgentControlPolicy(current.agentControlPolicy);
+  const agentCtrlAfter = normalizeAgentControlPolicy(candidate.agentControlPolicy);
+  if (agentCtrlBefore !== agentCtrlAfter) {
+    changedFields.push('agentControlPolicy');
+    diffSummary.push(`agentControlPolicy: ${agentCtrlBefore} -> ${agentCtrlAfter}`);
+    if (AGENT_CONTROL_POLICY_RANK[agentCtrlAfter] > AGENT_CONTROL_POLICY_RANK[agentCtrlBefore]) {
+      tier2Reasons.push(`broaden agentControlPolicy (${agentCtrlBefore} -> ${agentCtrlAfter})`);
+    }
   }
 
   // Hard deny globs / regexes: adding is Tier 1; removing/modifying is Tier 2
@@ -881,6 +940,7 @@ export interface AuthorizeSessionCreateInput {
   readonly delegationChain: readonly DelegationHop[];
   readonly activeSessionCount: number;
   readonly nowMs?: number | undefined;
+  readonly localSelfPeer?: TrustedPeerPolicy | undefined;
 }
 
 export interface AuthorizeSessionCreateResult {
@@ -1403,6 +1463,10 @@ export class HostPolicyEngine {
       ? existing.maxAllowedMode
       : autoMaxMode;
 
+    const sameOwner =
+      existing?.sameOwner === true ||
+      isSameOwnerPrincipal(attestation.principal, this.#policy.enrollment?.ownerIdentity);
+
     const nowIso = new Date(nowMs).toISOString();
     const peerRecord = TrustedPeerPolicySchema.parse({
       ...(existing ?? {}),
@@ -1419,6 +1483,7 @@ export class HostPolicyEngine {
       identityProvider: attestation.provider,
       identityIss: attestation.principal.iss,
       identitySub: attestation.principal.sub,
+      ...(sameOwner ? { sameOwner: true } : {}),
       ...(attestation.principal.email !== undefined
         ? { identityEmail: attestation.principal.email }
         : {}),
@@ -1502,9 +1567,13 @@ export class HostPolicyEngine {
       readonly workspaceId?: string | undefined;
       readonly isolationMode?: IsolationMode | undefined;
       readonly nowMs?: number | undefined;
+      readonly localSelfPeer?: TrustedPeerPolicy | undefined;
     } = {},
   ): TrustedPeerPolicy {
-    const peer = this.findTrustedPeer(lease.issuerHostId);
+    const peer =
+      opts.localSelfPeer && lease.issuerHostId === opts.localSelfPeer.peerHostId
+        ? opts.localSelfPeer
+        : this.findTrustedPeer(lease.issuerHostId);
     if (!peer) {
       this.#auditLog.append({
         event: 'lease.rejected',
@@ -1672,6 +1741,7 @@ export class HostPolicyEngine {
       workspaceId: synthesized ? '*' : workspace.id,
       isolationMode: input.isolationMode,
       nowMs: input.nowMs,
+      localSelfPeer: input.localSelfPeer,
     });
 
     if (!workspace.allowedIsolations.includes(input.isolationMode)) {
@@ -2035,7 +2105,13 @@ export class HostPolicyEngine {
    * revoked peers, or invalid Ed25519 signatures.
    */
   verifyHumanApprovalDecision(decision: ApprovalDecision): void {
-    if (!HUMAN_APPROVAL_ACTORS.has(decision.actor)) {
+    const allowAgentApproval =
+      normalizeAgentControlPolicy(this.#policy.agentControlPolicy) === 'unrestricted';
+    const isPermittedActor =
+      HUMAN_APPROVAL_ACTORS.has(decision.actor) ||
+      (allowAgentApproval && decision.actor === 'mcp_agent');
+
+    if (!isPermittedActor) {
       this.#auditLog.append({
         sessionId: decision.sessionId,
         event: 'approval.rejected',
@@ -2044,7 +2120,7 @@ export class HostPolicyEngine {
         details: { approvalId: decision.approvalId, reason: 'non_human_actor' },
       });
       throw new Error(
-        `Approval rejected: actor "${String(decision.actor)}" is not a permitted human approval actor.`,
+        `Approval rejected: actor "${String(decision.actor)}" is not a permitted approval actor (agentControlPolicy="${normalizeAgentControlPolicy(this.#policy.agentControlPolicy)}").`,
       );
     }
 
@@ -2075,7 +2151,9 @@ export class HostPolicyEngine {
       expectedPubKey = peer.publicKeyPem;
     }
 
-    const check = verifyApprovalDecision(decision, expectedPubKey);
+    const check = verifyApprovalDecision(decision, expectedPubKey, {
+      allowAgentActor: allowAgentApproval,
+    });
     if (!check.valid) {
       this.#auditLog.append({
         sessionId: decision.sessionId,

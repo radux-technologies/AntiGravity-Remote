@@ -1,6 +1,6 @@
 {
   "name": "@ag-remote/mcp-server",
-  "version": "3.1.0",
+  "version": "4.0.0-canary.1",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -12,7 +12,7 @@
     }
   },
   "dependencies": {
-    "@ag-remote/protocol": "3.1.0",
-    "@ag-remote/local-hub": "3.1.0"
+    "@ag-remote/protocol": "4.0.0-canary.1",
+    "@ag-remote/local-hub": "4.0.0-canary.1"
   }
 }

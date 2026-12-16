@@ -97,6 +97,13 @@ export interface Ed25519KeyPair {
   readonly privateKeyPem: string;
 }
 
+export interface X25519KeyPair {
+  readonly publicKeyPem: string;
+  readonly privateKeyPem: string;
+}
+
+const STATIC_X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
+
 export function generateEd25519KeyPair(): Ed25519KeyPair {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
@@ -106,6 +113,45 @@ export function generateEd25519KeyPair(): Ed25519KeyPair {
     publicKeyPem,
     privateKeyPem,
   };
+}
+
+export function generateStaticX25519KeyPair(): X25519KeyPair {
+  const { publicKey, privateKey } = generateKeyPairSync('x25519');
+  const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  return {
+    publicKeyPem,
+    privateKeyPem,
+  };
+}
+
+export function validateX25519PublicKeyPem(pem: string): boolean {
+  if (typeof pem !== 'string' || pem.trim().length === 0 || pem.length > 2048) {
+    return false;
+  }
+  try {
+    const key = createPublicKey(pem);
+    if (key.asymmetricKeyType !== 'x25519') return false;
+    const spkiDer = Buffer.from(key.export({ type: 'spki', format: 'der' }));
+    return (
+      spkiDer.byteLength === STATIC_X25519_SPKI_PREFIX.byteLength + 32 &&
+      spkiDer.subarray(0, STATIC_X25519_SPKI_PREFIX.byteLength).equals(STATIC_X25519_SPKI_PREFIX)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function validateX25519PrivateKeyPem(pem: string): boolean {
+  if (typeof pem !== 'string' || pem.trim().length === 0 || pem.length > 4096) {
+    return false;
+  }
+  try {
+    const key = createPrivateKey(pem);
+    return key.asymmetricKeyType === 'x25519';
+  } catch {
+    return false;
+  }
 }
 
 export function signCanonicalPayload(payload: unknown, privateKeyPem: string): string {
@@ -623,10 +669,18 @@ export function signApprovalDecision(
 export function verifyApprovalDecision(
   decision: ApprovalDecision,
   expectedSignerPublicKeyPem?: string,
+  opts?: { readonly allowAgentActor?: boolean | undefined },
 ): { valid: boolean; reason?: string } {
   const parsed = ApprovalDecisionSchema.safeParse(decision);
   if (!parsed.success) {
     return { valid: false, reason: `Invalid ApprovalDecision schema: ${parsed.error.message}` };
+  }
+  if (decision.actor === 'mcp_agent' && opts?.allowAgentActor !== true) {
+    return {
+      valid: false,
+      reason:
+        'ApprovalDecision actor "mcp_agent" is rejected unless host agentControlPolicy is "unrestricted".',
+    };
   }
   const pubKey = expectedSignerPublicKeyPem ?? decision.signerPublicKeyPem;
   if (

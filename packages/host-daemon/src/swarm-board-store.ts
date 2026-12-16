@@ -1,7 +1,8 @@
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   ensureOwnerOnlyDir,
+  SWARM_BOARD_DEFAULT_TTL_MS,
   SWARM_BOARD_MAX_CIPHERTEXT_BYTES,
   SWARM_BOARD_MAX_RETAINED_POSTS,
   SWARM_BOARD_MAX_WAKE_TARGETS,
@@ -9,11 +10,18 @@ import {
   SwarmBoardMemberRecordSchema,
   SwarmBoardPostSubmitSchema,
   SwarmIdSchema,
+  SwarmRegistryEntrySchema,
   writeFileAtomic,
   type SwarmBoardEncryptedEntry,
   type SwarmBoardMemberRecord,
   type SwarmBoardPostSubmit,
+  type SwarmRegistryEntry,
+  type WrappedSwarmBoardKey,
 } from '@ag-remote/protocol';
+
+const SWARM_REGISTRY_MAX_ENTRIES = 256;
+const SWARM_REGISTRY_META_SUFFIX = '.meta.json';
+const FORBIDDEN_WRAPPED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export type SwarmBoardStoreListener = (entry: SwarmBoardEncryptedEntry) => void;
 
@@ -34,7 +42,7 @@ const MAX_SWARM_BOARDS = 64;
  * Overlay Peer-Hosted E2EE Distributed Swarm Board store persisted under
  * `<dataDir>/swarm-boards/<swarmId>.jsonl` with owner-only ACLs.
  *
- * Implements the exact same zero-knowledge E2EE board contract as Cloudflare `SwarmBoardDO`
+ * Implements the exact same zero-knowledge E2EE board contract as the GCP `SwarmBoard` gateway
  * so fleets can coordinate autonomously over Overlay/LAN HTTPS even when the broker is
  * offline or quota-exhausted.
  */
@@ -248,5 +256,149 @@ export class SwarmBoardStore {
     return () => {
       state.listeners.delete(listener);
     };
+  }
+
+  #metaFilePathFor(swarmId: string): string {
+    const path = resolve(this.boardsDir, `${swarmId}${SWARM_REGISTRY_META_SUFFIX}`);
+    const base = resolve(this.boardsDir);
+    if (!path.startsWith(base)) {
+      throw new Error(`Invalid swarm metadata path for "${swarmId}".`);
+    }
+    return path;
+  }
+
+  #loadMetaEntryIfExists(swarmId: string): SwarmRegistryEntry | null {
+    const metaPath = this.#metaFilePathFor(swarmId);
+    if (!existsSync(metaPath)) return null;
+    try {
+      const stat = lstatSync(metaPath);
+      if (stat.isSymbolicLink() || !stat.isFile()) return null;
+      const parsed = SwarmRegistryEntrySchema.safeParse(JSON.parse(readFileSync(metaPath, 'utf8')));
+      return parsed.success ? (parsed.data as SwarmRegistryEntry) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  #isRegistryEntryExpired(entry: SwarmRegistryEntry, nowMs: number): boolean {
+    const updatedMs = Date.parse(entry.updatedAt);
+    if (!Number.isFinite(updatedMs)) return false;
+    return nowMs - updatedMs > SWARM_BOARD_DEFAULT_TTL_MS;
+  }
+
+  upsertRegistryEntry(rawEntry: SwarmRegistryEntry): SwarmRegistryEntry {
+    const incoming = SwarmRegistryEntrySchema.parse(rawEntry) as SwarmRegistryEntry;
+    const swarmId = this.#validateSwarmId(incoming.swarmId);
+    const nowMs = Date.now();
+    const existing = this.#loadMetaEntryIfExists(swarmId);
+
+    let merged: SwarmRegistryEntry = {
+      ...incoming,
+      swarmId,
+      updatedAt: new Date(
+        Math.max(
+          Date.parse(incoming.updatedAt) || 0,
+          existing ? Date.parse(existing.updatedAt) || 0 : 0,
+          nowMs,
+        ),
+      ).toISOString(),
+    };
+
+    if (existing && !this.#isRegistryEntryExpired(existing, nowMs)) {
+      const channels = [...new Set([...existing.channels, ...incoming.channels])].slice(0, 16);
+      const participantHostIds = [
+        ...new Set([...existing.participantHostIds, ...incoming.participantHostIds]),
+      ].slice(0, 128);
+      const wrappedKeys: Record<string, WrappedSwarmBoardKey> = Object.create(null) as Record<
+        string,
+        WrappedSwarmBoardKey
+      >;
+      for (const [k, v] of Object.entries(existing.wrappedKeys)) {
+        if (!FORBIDDEN_WRAPPED_KEYS.has(k)) wrappedKeys[k] = v;
+      }
+      for (const [k, v] of Object.entries(incoming.wrappedKeys)) {
+        if (!FORBIDDEN_WRAPPED_KEYS.has(k)) wrappedKeys[k] = v;
+      }
+      const wrappedEntries = Object.entries(wrappedKeys).slice(0, 64);
+      const boundedWrapped: Record<string, WrappedSwarmBoardKey> = Object.create(null) as Record<
+        string,
+        WrappedSwarmBoardKey
+      >;
+      for (const [k, v] of wrappedEntries) {
+        boundedWrapped[k] = v;
+      }
+
+      const headSeq =
+        existing.headSeq !== undefined || incoming.headSeq !== undefined
+          ? Math.max(existing.headSeq ?? 0, incoming.headSeq ?? 0)
+          : undefined;
+
+      const resolvedTitle = incoming.title ?? existing.title;
+      const resolvedTargetHostId = incoming.targetHostId ?? existing.targetHostId;
+      const resolvedFingerprint =
+        incoming.certFingerprintSha256 ?? existing.certFingerprintSha256;
+      const resolvedTlsMode = incoming.tlsMode ?? existing.tlsMode;
+
+      merged = SwarmRegistryEntrySchema.parse({
+        schemaVersion: 1,
+        swarmId,
+        ...(resolvedTitle !== undefined ? { title: resolvedTitle } : {}),
+        creatorHostId: existing.creatorHostId,
+        backend: incoming.backend,
+        endpointUrl: incoming.endpointUrl,
+        ...(resolvedTargetHostId !== undefined ? { targetHostId: resolvedTargetHostId } : {}),
+        ...(resolvedFingerprint !== undefined
+          ? { certFingerprintSha256: resolvedFingerprint }
+          : {}),
+        ...(resolvedTlsMode !== undefined ? { tlsMode: resolvedTlsMode } : {}),
+        channels,
+        participantHostIds,
+        wrappedKeys: boundedWrapped,
+        ...(headSeq !== undefined ? { headSeq } : {}),
+        createdAt: existing.createdAt,
+        updatedAt: merged.updatedAt,
+      }) as SwarmRegistryEntry;
+    }
+
+    ensureOwnerOnlyDir(this.boardsDir);
+    const metaPath = this.#metaFilePathFor(swarmId);
+    writeFileAtomic(metaPath, `${JSON.stringify(merged, null, 2)}\n`, { ownerOnly: true });
+
+    // Enforce bounded active count (evicting expired and oldest entries beyond 256).
+    const active = this.listRegistryEntries();
+    if (active.length > SWARM_REGISTRY_MAX_ENTRIES) {
+      for (const overflowEntry of active.slice(SWARM_REGISTRY_MAX_ENTRIES)) {
+        try {
+          unlinkSync(this.#metaFilePathFor(overflowEntry.swarmId));
+        } catch {
+          // ignore best-effort eviction
+        }
+      }
+    }
+
+    return merged;
+  }
+
+  listRegistryEntries(): SwarmRegistryEntry[] {
+    if (!existsSync(this.boardsDir)) return [];
+    const nowMs = Date.now();
+    const entries: SwarmRegistryEntry[] = [];
+    for (const fileName of readdirSync(this.boardsDir)) {
+      if (!fileName.endsWith(SWARM_REGISTRY_META_SUFFIX)) continue;
+      const swarmId = fileName.slice(0, -SWARM_REGISTRY_META_SUFFIX.length);
+      if (!SwarmIdSchema.safeParse(swarmId).success) continue;
+      const loaded = this.#loadMetaEntryIfExists(swarmId);
+      if (!loaded) continue;
+      if (this.#isRegistryEntryExpired(loaded, nowMs)) {
+        try {
+          unlinkSync(this.#metaFilePathFor(swarmId));
+        } catch {
+          // ignore cleanup
+        }
+        continue;
+      }
+      entries.push(loaded);
+    }
+    return entries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 }

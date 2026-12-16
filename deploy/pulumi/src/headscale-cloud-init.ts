@@ -8,6 +8,16 @@ export const HEADSCALE_DEB_SHA256: Readonly<Record<string, string>> = {
   "0.25.1": "eae66279f985a131338856193e88d0731391375961e3e75b27d1762380c594b3",
 };
 
+/**
+ * Verified SHA-256 checksum for official Litestream v0.3.13 Linux amd64 .deb
+ * from https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-linux-amd64.deb
+ */
+export const LITESTREAM_VERSION = "0.3.13";
+export const LITESTREAM_DEB_URL =
+  "https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-linux-amd64.deb";
+export const LITESTREAM_DEB_SHA256 =
+  "19b7d75242797e0557eb583a2477c85c51eb660c457e8a9c4a6b52ff57eb55fb";
+
 export interface HeadscaleConfigRenderParams {
   readonly primaryHostname: string;
   readonly staticIpv4: string;
@@ -28,6 +38,34 @@ export interface CaddyfileRenderParams {
 export interface HeadscaleConfigBundle {
   readonly bundleBase64: string;
   readonly bundleSha256: string;
+}
+
+export interface LitestreamConfigRenderParams {
+  readonly gcsBucketName: string;
+  readonly dbPath?: string;
+  readonly objectPath?: string;
+}
+
+/**
+ * Renders `/etc/litestream.yml` for continuous SQLite WAL replication of Headscale's
+ * `/var/lib/headscale/db.sqlite` into a private, versioned GCS bucket.
+ */
+export function renderLitestreamConfigYaml(params: LitestreamConfigRenderParams): string {
+  const dbPath = params.dbPath ?? "/var/lib/headscale/db.sqlite";
+  const objectPath = params.objectPath ?? "headscale/db.sqlite";
+  return [
+    "# Managed by Pulumi (antigravity-remote-infra). Do not edit manually.",
+    "dbs:",
+    `  - path: ${JSON.stringify(dbPath)}`,
+    "    replicas:",
+    "      - type: gcs",
+    `        bucket: ${JSON.stringify(params.gcsBucketName)}`,
+    `        path: ${JSON.stringify(objectPath)}`,
+    "        sync-interval: 10s",
+    "        retention: 168h",
+    "        snapshot-interval: 24h",
+    "",
+  ].join("\n");
 }
 
 function yamlString(value: string): string {
@@ -244,11 +282,15 @@ export function renderCaddyfile(params: CaddyfileRenderParams): string {
 export function buildHeadscaleConfigBundle(
   configParams: HeadscaleConfigRenderParams,
   caddyParams: CaddyfileRenderParams,
+  litestreamBucketName?: string,
 ): HeadscaleConfigBundle {
   const payload = JSON.stringify({
     configYaml: renderHeadscaleConfigYaml(configParams),
     policyHujson: renderHeadscalePolicyHujson(configParams.allowedEmails),
     caddyfile: renderCaddyfile(caddyParams),
+    litestreamYaml: litestreamBucketName
+      ? renderLitestreamConfigYaml({ gcsBucketName: litestreamBucketName })
+      : "",
     secretDigest: configParams.googleClientSecretDigest ?? "",
   });
 
@@ -431,6 +473,7 @@ fi
 jq -r '.configYaml' "\${TMPDIR}/bundle.json" > "\${TMPDIR}/config.yaml"
 jq -r '.policyHujson' "\${TMPDIR}/bundle.json" > "\${TMPDIR}/policy.hujson"
 jq -r '.caddyfile' "\${TMPDIR}/bundle.json" > "\${TMPDIR}/Caddyfile"
+jq -r '.litestreamYaml // ""' "\${TMPDIR}/bundle.json" > "\${TMPDIR}/litestream.yml"
 
 OIDC_SECRET_NAME="$(fetch_meta "ag-headscale-oidc-secret-name" 2>/dev/null || true)"
 if [ -n "$OIDC_SECRET_NAME" ]; then
@@ -466,6 +509,26 @@ mv -f /etc/headscale/policy.hujson.new /etc/headscale/policy.hujson
 
 install -o root -g root -m 0644 "\${TMPDIR}/Caddyfile" /etc/caddy/Caddyfile.new
 mv -f /etc/caddy/Caddyfile.new /etc/caddy/Caddyfile
+
+if [ -s "\${TMPDIR}/litestream.yml" ]; then
+  if ! command -v litestream >/dev/null 2>&1; then
+    log "Installing Litestream v${LITESTREAM_VERSION} for continuous SQLite WAL replication..."
+    curl -fsSL -o "\${TMPDIR}/litestream.deb" ${JSON.stringify(LITESTREAM_DEB_URL)}
+    dpkg -i "\${TMPDIR}/litestream.deb" || apt-get install -f -y
+  fi
+  install -o root -g root -m 0640 "\${TMPDIR}/litestream.yml" /etc/litestream.yml.new
+  mv -f /etc/litestream.yml.new /etc/litestream.yml
+  # Restore from GCS automatically only when db.sqlite does not yet exist (fresh VM rebuild)
+  if [ ! -f /var/lib/headscale/db.sqlite ]; then
+    litestream restore -if-db-not-exists -if-replica-exists -config /etc/litestream.yml /var/lib/headscale/db.sqlite || true
+    if [ -f /var/lib/headscale/db.sqlite ]; then
+      chown headscale:headscale /var/lib/headscale/db.sqlite
+      chmod 0600 /var/lib/headscale/db.sqlite
+    fi
+  fi
+  systemctl enable litestream.service >/dev/null 2>&1 || true
+  systemctl restart litestream.service || true
+fi
 
 systemctl daemon-reload
 systemctl enable headscale.service caddy.service >/dev/null 2>&1 || true

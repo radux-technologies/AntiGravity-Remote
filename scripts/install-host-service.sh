@@ -260,7 +260,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart="${NODE_BIN}" "${DEST_SCRIPT}" serve --data-dir "${DATA_DIR}"
+ExecStart="${NODE_BIN}" "${DEST_SCRIPT}" serve --service --data-dir "${DATA_DIR}"
 Restart=on-failure
 RestartSec=5
 
@@ -287,6 +287,7 @@ elif [[ "${SERVICE_MODE}" == "launchd" ]]; then
     <string>${XML_NODE_BIN}</string>
     <string>${XML_DEST_SCRIPT}</string>
     <string>serve</string>
+    <string>--service</string>
     <string>--data-dir</string>
     <string>${XML_DATA_DIR}</string>
   </array>

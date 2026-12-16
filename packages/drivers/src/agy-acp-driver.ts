@@ -1,4 +1,4 @@
-import { execFileSync, spawn, type ChildProcessByStdio } from 'node:child_process';
+import { execFile, spawn, type ChildProcessByStdio } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
@@ -36,13 +36,25 @@ const FORBIDDEN_FLAG = '--dangerously-skip-permissions';
 const MAX_STDERR_TAIL_BYTES = 8 * 1024;
 const MAX_ARGUMENTS_PREVIEW_CHARS = 4096;
 
+export type AgyAcpExecFileFn = (
+  binary: string,
+  args: readonly string[],
+  options: {
+    readonly windowsHide: boolean;
+    readonly encoding: 'utf8';
+    readonly timeout: number;
+  },
+) => Promise<{ readonly stdout: string; readonly stderr?: string | undefined }>;
+
 export interface AgyAcpDriverOptions {
   readonly agyBinary?: string | undefined;
   readonly acpSubcommandArgs?: readonly string[] | undefined;
   readonly extraArgs?: readonly string[] | undefined;
   readonly rpcTimeoutMs?: number | undefined;
+  readonly healthCheckTimeoutMs?: number | undefined;
   readonly reapGraceMs?: number | undefined;
   readonly driverVersion?: string | undefined;
+  readonly execFileImpl?: AgyAcpExecFileFn | undefined;
 }
 
 export interface BuildAgyAcpSpawnArgsInput {
@@ -362,7 +374,9 @@ export class AgyAcpDriver implements HostDriver {
   readonly #acpSubcommandArgs: readonly string[] | undefined;
   readonly #extraArgs: readonly string[] | undefined;
   readonly #rpcTimeoutMs: number;
+  readonly #healthCheckTimeoutMs: number;
   readonly #reapGraceMs: number;
+  readonly #execFileImpl: AgyAcpExecFileFn | undefined;
   #detectedVersion: string;
   #available = true;
   #started = false;
@@ -378,8 +392,10 @@ export class AgyAcpDriver implements HostDriver {
     this.#acpSubcommandArgs = opts.acpSubcommandArgs;
     this.#extraArgs = opts.extraArgs;
     this.#rpcTimeoutMs = opts.rpcTimeoutMs ?? 30_000;
+    this.#healthCheckTimeoutMs = opts.healthCheckTimeoutMs ?? 15_000;
     this.#reapGraceMs = opts.reapGraceMs ?? 2_000;
-    this.#detectedVersion = opts.driverVersion ?? '3.1.0';
+    this.#execFileImpl = opts.execFileImpl;
+    this.#detectedVersion = opts.driverVersion ?? '4.0.0-canary.1';
   }
 
   async start(): Promise<void> {
@@ -430,13 +446,51 @@ export class AgyAcpDriver implements HostDriver {
       };
     }
 
+    const runVersionProbe = (): Promise<string> => {
+      if (this.#execFileImpl) {
+        return this.#execFileImpl(this.#agyBinary, ['--version'], {
+          windowsHide: true,
+          encoding: 'utf8',
+          timeout: this.#healthCheckTimeoutMs,
+        }).then((res) => String(res.stdout ?? '').trim());
+      }
+      return new Promise((resolvePromise, rejectPromise) => {
+        execFile(
+          this.#agyBinary,
+          ['--version'],
+          {
+            windowsHide: true,
+            encoding: 'utf8',
+            timeout: this.#healthCheckTimeoutMs,
+          },
+          (err, stdout) => {
+            if (err) {
+              rejectPromise(err);
+              return;
+            }
+            resolvePromise(String(stdout ?? '').trim());
+          },
+        );
+      });
+    };
+
+    const isProbeTimeout = (err: unknown): boolean => {
+      if (!err || typeof err !== 'object') return false;
+      const rec = err as { killed?: unknown; code?: unknown; message?: unknown };
+      if (rec.killed === true) return true;
+      if (rec.code === 'ETIMEDOUT') return true;
+      return typeof rec.message === 'string' && /ETIMEDOUT|timed?\s*out/i.test(rec.message);
+    };
+
     try {
-      const out = execFileSync(this.#agyBinary, ['--version'], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-        encoding: 'utf8',
-        timeout: 5_000,
-      }).trim();
+      let out: string;
+      try {
+        out = await runVersionProbe();
+      } catch (firstErr) {
+        if (!isProbeTimeout(firstErr)) throw firstErr;
+        // Retry once on cold-start timeout before declaring agy-acp unavailable.
+        out = await runVersionProbe();
+      }
       const firstLine = out.split(/\r?\n/)[0]?.trim() || this.#detectedVersion;
       this.#detectedVersion = firstLine;
       this.#available = true;
@@ -993,7 +1047,7 @@ export class AgyAcpDriver implements HostDriver {
         'initialize',
         {
           protocolVersion: 1,
-          clientInfo: { name: 'antigravity-remote-host', version: '3.1.0' },
+          clientInfo: { name: 'antigravity-remote-host', version: '4.0.0-canary.1' },
           clientCapabilities: {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,

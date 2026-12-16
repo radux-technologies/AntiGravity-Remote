@@ -1,9 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import {
+  agentControlPolicyAllows,
   createLocalIpcServer,
   deriveIpcEndpointPath,
   isProcessAlive,
+  normalizeAgentControlPolicy,
   probeIpcEndpoint,
+  type AgentControlPolicy,
+  type ControlApprovalActor,
   type HubEndpointDescriptor,
   type HumanApprovalActor,
   type LocalHubIpcMessages,
@@ -13,10 +17,10 @@ import {
 import { LocalHubService } from './hub-service.js';
 
 /**
- * Explicit allowlist of Local Hub IPC methods callable by `mcp_agent` clients.
- * Every other IPC method (auth, setup, update, hub/host config, remote admin,
- * pairing, SAS promotion, revocation, session control, fleet upgrade, and live
- * event push subscriptions) fails closed with `Forbidden` for `mcp_agent`.
+ * Explicit baseline allowlist of Local Hub IPC methods callable by `mcp_agent` clients
+ * under the default `"standard"` `agentControlPolicy`.
+ * Higher tiers (`"updates"`, `"admin"`, `"unrestricted"`) progressively unlock additional
+ * control-plane methods when explicitly configured by the fleet owner in `hub-config.json`.
  */
 export const AGENT_ALLOWED_IPC_METHODS = new Set<string>([
   'hub/listHosts',
@@ -33,6 +37,56 @@ export const AGENT_ALLOWED_IPC_METHODS = new Set<string>([
   'hub/stageContext',
 ]);
 
+export const AGENT_UPDATES_IPC_METHODS = new Set<string>([
+  'hub/getUpdateStatus',
+  'hub/checkUpdates',
+  'hub/applyUpdate',
+  'hub/rollbackUpdate',
+  'hub/setUpdateConfig',
+  'hub/runFleetUpgrade',
+  'hub/getFleetUpgradeStatus',
+  'hub/getHostUpdateStatus',
+  'hub/setHostUpdateConfig',
+  'hub/applyHostUpdate',
+]);
+
+export const AGENT_ADMIN_IPC_METHODS = new Set<string>([
+  'hub/getOverview',
+  'hub/getHubConfig',
+  'hub/updateHubConfig',
+  'hub/getHostConfig',
+  'hub/updateHostPolicy',
+  'hub/updateHostDaemonConfig',
+  'hub/updateKnownHost',
+  'hub/reloadOrRestartHost',
+  'hub/getHostDiagnostics',
+  'hub/getHostDaemonLogs',
+  'hub/setTransportOrder',
+  'hub/updateAllowedIdentities',
+  'hub/updateSessionControl',
+  'hub/getSessionQueue',
+  'hub/cancelQueuedTurn',
+  'hub/getSessionHistory',
+  'hub/getSessionStream',
+  'hub/getSwarmWorkstreams',
+  'hub/watchSwarmBoard',
+  'hub/discoverSwarms',
+  'hub/discoverHosts',
+  'hub/getAuthStatus',
+  'hub/getHealthAlerts',
+  'hub/readAudit',
+  'hub/listHostDrivers',
+  'hub/pollEvents',
+  'hub/getTurboStepUpStatus',
+]);
+
+export function getRequiredAgentPolicyForIpcMethod(method: string): AgentControlPolicy {
+  if (AGENT_ALLOWED_IPC_METHODS.has(method)) return 'standard';
+  if (AGENT_UPDATES_IPC_METHODS.has(method)) return 'updates';
+  if (AGENT_ADMIN_IPC_METHODS.has(method)) return 'admin';
+  return 'unrestricted';
+}
+
 function verifiedHumanActor(clientKind: LocalIpcClientContext['clientKind']): HumanApprovalActor {
   if (clientKind === 'sidecar_ui') return 'human_sidecar';
   if (clientKind === 'mcp_app_ui') return 'human_mcp_app';
@@ -42,7 +96,7 @@ function verifiedHumanActor(clientKind: LocalIpcClientContext['clientKind']): Hu
 
 function verifiedSessionActor(
   clientKind: LocalIpcClientContext['clientKind'],
-): HumanApprovalActor | 'mcp_agent' {
+): ControlApprovalActor {
   if (clientKind === 'mcp_agent') return 'mcp_agent';
   return verifiedHumanActor(clientKind);
 }
@@ -117,10 +171,16 @@ export async function startHubIpcServer(
         eventSubscriptions.delete(socketId);
       },
       async onRequest(method: string, params: Record<string, unknown>, ctx: LocalIpcClientContext) {
-        if (ctx.clientKind === 'mcp_agent' && !AGENT_ALLOWED_IPC_METHODS.has(method)) {
-          throw new Error(
-            `Forbidden: IPC method "${method}" cannot be invoked by an LLM agent client.`,
+        if (ctx.clientKind === 'mcp_agent') {
+          const requiredPolicy = getRequiredAgentPolicyForIpcMethod(method);
+          const activePolicy = normalizeAgentControlPolicy(
+            service.store.loadHubConfig().agentControlPolicy,
           );
+          if (!agentControlPolicyAllows(activePolicy, requiredPolicy)) {
+            throw new Error(
+              `Forbidden: IPC method "${method}" cannot be invoked by an LLM agent client under agentControlPolicy="${activePolicy}" (requires "${requiredPolicy}").`,
+            );
+          }
         }
 
         switch (method) {
@@ -197,7 +257,7 @@ export async function startHubIpcServer(
           case 'hub/resolveApproval':
             return service.resolveApproval({
               ...(params as LocalHubIpcMessages['hub/resolveApproval']['params']),
-              actor: verifiedHumanActor(ctx.clientKind),
+              actor: verifiedSessionActor(ctx.clientKind),
             });
           case 'hub/pairHost':
             return service.pairHost(params as LocalHubIpcMessages['hub/pairHost']['params']);
@@ -232,7 +292,7 @@ export async function startHubIpcServer(
           case 'hub/promotePeer':
             return service.promotePeer({
               ...(params as LocalHubIpcMessages['hub/promotePeer']['params']),
-              actor: verifiedHumanActor(ctx.clientKind),
+              actor: verifiedSessionActor(ctx.clientKind),
             });
           case 'hub/revokePeer':
             return service.revokePeer(params as LocalHubIpcMessages['hub/revokePeer']['params']);
@@ -298,6 +358,20 @@ export async function startHubIpcServer(
             return service.setUpdateConfig(
               params as LocalHubIpcMessages['hub/setUpdateConfig']['params'],
             );
+          case 'hub/getHostUpdateStatus':
+            return service.getHostUpdateStatus(
+              params as LocalHubIpcMessages['hub/getHostUpdateStatus']['params'],
+            );
+          case 'hub/setHostUpdateConfig':
+            return service.setHostUpdateConfig({
+              ...(params as unknown as LocalHubIpcMessages['hub/setHostUpdateConfig']['params']),
+              actor: verifiedSessionActor(ctx.clientKind),
+            });
+          case 'hub/applyHostUpdate':
+            return service.applyHostUpdate({
+              ...(params as unknown as LocalHubIpcMessages['hub/applyHostUpdate']['params']),
+              actor: verifiedSessionActor(ctx.clientKind),
+            });
           case 'hub/subscribeEvents': {
             if (!eventSubscriptions.has(ctx.socketId) && eventSubscriptions.size >= MAX_IPC_EVENT_SUBSCRIPTIONS) {
               throw new Error('Too many active IPC event subscriptions.');
@@ -331,12 +405,12 @@ export async function startHubIpcServer(
           case 'hub/updateHubConfig':
             return service.updateHubConfig({
               ...(params as LocalHubIpcMessages['hub/updateHubConfig']['params']),
-              actor: verifiedHumanActor(ctx.clientKind),
+              actor: verifiedSessionActor(ctx.clientKind),
             });
           case 'hub/updateKnownHost':
             return service.updateKnownHost({
               ...(params as LocalHubIpcMessages['hub/updateKnownHost']['params']),
-              actor: verifiedHumanActor(ctx.clientKind),
+              actor: verifiedSessionActor(ctx.clientKind),
             });
           case 'hub/getHostConfig':
             return service.getHostConfig(
@@ -345,17 +419,17 @@ export async function startHubIpcServer(
           case 'hub/updateHostPolicy':
             return service.updateHostPolicy({
               ...(params as LocalHubIpcMessages['hub/updateHostPolicy']['params']),
-              actor: verifiedHumanActor(ctx.clientKind),
+              actor: verifiedSessionActor(ctx.clientKind),
             });
           case 'hub/updateHostDaemonConfig':
             return service.updateHostDaemonConfig({
               ...(params as LocalHubIpcMessages['hub/updateHostDaemonConfig']['params']),
-              actor: verifiedHumanActor(ctx.clientKind),
+              actor: verifiedSessionActor(ctx.clientKind),
             });
           case 'hub/reloadOrRestartHost':
             return service.reloadOrRestartHost({
               ...(params as LocalHubIpcMessages['hub/reloadOrRestartHost']['params']),
-              actor: verifiedHumanActor(ctx.clientKind),
+              actor: verifiedSessionActor(ctx.clientKind),
             });
           case 'hub/getHostDiagnostics':
             return service.getHostDiagnostics(
@@ -368,7 +442,7 @@ export async function startHubIpcServer(
           case 'hub/updateSessionControl':
             return service.updateSessionControl({
               ...(params as LocalHubIpcMessages['hub/updateSessionControl']['params']),
-              actor: verifiedHumanActor(ctx.clientKind),
+              actor: verifiedSessionActor(ctx.clientKind),
             });
           case 'hub/getSessionQueue':
             return service.getSessionQueue(
@@ -377,7 +451,7 @@ export async function startHubIpcServer(
           case 'hub/cancelQueuedTurn':
             return service.cancelQueuedTurn({
               ...(params as LocalHubIpcMessages['hub/cancelQueuedTurn']['params']),
-              actor: verifiedHumanActor(ctx.clientKind),
+              actor: verifiedSessionActor(ctx.clientKind),
             });
           case 'hub/getSessionHistory':
             return service.getSessionHistory(
@@ -386,11 +460,15 @@ export async function startHubIpcServer(
           case 'hub/runFleetUpgrade':
             return service.runFleetUpgrade({
               ...(params as LocalHubIpcMessages['hub/runFleetUpgrade']['params']),
-              actor: verifiedHumanActor(ctx.clientKind),
+              actor: verifiedSessionActor(ctx.clientKind),
             });
           case 'hub/getFleetUpgradeStatus':
             return service.getFleetUpgradeStatus(
               params as LocalHubIpcMessages['hub/getFleetUpgradeStatus']['params'],
+            );
+          case 'hub/discoverSwarms':
+            return service.discoverSwarms(
+              params as LocalHubIpcMessages['hub/discoverSwarms']['params'],
             );
           default:
             throw new Error(`Unknown Local Hub IPC method: ${method}`);

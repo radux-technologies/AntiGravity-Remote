@@ -1,0 +1,229 @@
+name: Canary Release & GCP Infra Deploy
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+  workflow_dispatch:
+    inputs:
+      deploy_infra:
+        description: 'Build Artifact Registry images & deploy Pulumi canary stack (Pure GCP Track A)'
+        required: false
+        default: true
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: canary-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  canary-release:
+    name: Auto-Canary SemVer, Verify & Package (Node 26)
+    if: "!contains(github.event.head_commit.message, '[skip ci]') && !startsWith(github.event.head_commit.message, 'chore(release):')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+      version: ${{ steps.bump.outputs.version }}
+      infra_changed: ${{ steps.infra_diff.outputs.changed }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 26
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
+          cache: 'npm'
+
+      - name: Install root dependencies
+        run: npm ci
+
+      - name: Compute & sync next SemVer 2.0 Canary version
+        id: bump
+        shell: bash
+        run: |
+          OUT="$(node scripts/bump-version.mjs --canary --json)"
+          echo "$OUT"
+          VERSION="$(node -e "const d = JSON.parse(process.argv[1]); console.log(d.version);" "$OUT")"
+          TAG="$(node -e "const d = JSON.parse(process.argv[1]); console.log(d.tagName);" "$OUT")"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Run full workspace verification suite
+        env:
+          ANTIGRAVITY_REMOTE_DISABLE_AUTO_UPDATE: '1'
+        run: npm run verify
+
+      - name: Verify GCP Broker & Relay Gateway
+        working-directory: deploy/gcp-broker
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+
+      - name: Verify Pure-GCP Pulumi IaC
+        working-directory: deploy/pulumi
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+
+      - name: Package Canary release assets & SHA256SUMS
+        run: node scripts/package-release.mjs --channel canary
+
+      - name: Detect infrastructure changes since previous canary/stable tag
+        id: infra_diff
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.deploy_infra }}" = "true" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          PREV_TAG="$(git tag -l 'v*' --sort=-v:refname | head -n 1 || true)"
+          if [ -z "$PREV_TAG" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only "$PREV_TAG" HEAD -- deploy/gcp-broker deploy/pulumi | grep -q .; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Tag Canary commit and publish GitHub Prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.bump.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.bump.outputs.version }}
+        shell: bash
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Canary release $RELEASE_TAG already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): ${RELEASE_TAG} [skip ci]"
+          fi
+          git tag -a "$RELEASE_TAG" -m "AntiGravity Remote Canary ${RELEASE_TAG}"
+          git push origin HEAD:main --follow-tags
+          gh release create "$RELEASE_TAG" release-dist/* \
+            --repo "$GH_REPO" \
+            --title "AntiGravity Remote ${RELEASE_TAG} (Canary)" \
+            --prerelease \
+            --generate-notes
+
+      - name: Upload Canary release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: canary-release-dist
+          path: release-dist/*
+          if-no-files-found: error
+
+  deploy-canary-infra:
+    name: Build Images & Deploy GCP Canary Stack (Pulumi canary)
+    needs: canary-release
+    if: needs.canary-release.outputs.infra_changed == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check Pulumi Cloud & GCP WIF credentials
+        id: check_creds
+        env:
+          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
+          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER || secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT || secrets.GCP_SERVICE_ACCOUNT }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+        shell: bash
+        run: |
+          if [ -z "$PULUMI_ACCESS_TOKEN" ] || [ -z "$GCP_WORKLOAD_IDENTITY_PROVIDER" ] || [ -z "$GCP_SERVICE_ACCOUNT" ] || [ -z "$GCP_PROJECT_ID" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Required GCP WIF / Pulumi secrets or vars (PULUMI_ACCESS_TOKEN, GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT, GCP_PROJECT_ID) are not configured; skipping automated Canary GCP deploy." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout tagged Canary commit
+        if: steps.check_creds.outputs.configured == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.canary-release.outputs.tag }}
+          persist-credentials: false
+
+      - name: Authenticate to GCP via Workload Identity Federation
+        if: steps.check_creds.outputs.configured == 'true'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER || secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT || secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK & Artifact Registry Docker auth
+        if: steps.check_creds.outputs.configured == 'true'
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build & push immutable AuthBroker and RelayGateway container images
+        id: images
+        if: steps.check_creds.outputs.configured == 'true'
+        env:
+          GCP_REGION: ${{ vars.GCP_REGION || 'europe-west2' }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          AR_REPO: ${{ vars.GCP_ARTIFACT_REPO || 'ag-remote-images' }}
+          RELEASE_TAG: ${{ needs.canary-release.outputs.tag }}
+        shell: bash
+        run: |
+          REGISTRY="${GCP_REGION}-docker.pkg.dev"
+          REPO_BASE="${REGISTRY}/${GCP_PROJECT_ID}/${AR_REPO}"
+          gcloud auth configure-docker "${REGISTRY}" --quiet
+
+          docker build -f deploy/gcp-broker/Dockerfile.broker -t "${REPO_BASE}/auth-broker:${RELEASE_TAG}" deploy/gcp-broker
+          docker push "${REPO_BASE}/auth-broker:${RELEASE_TAG}"
+          BROKER_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${REPO_BASE}/auth-broker:${RELEASE_TAG}")"
+
+          docker build -f deploy/gcp-broker/Dockerfile.relay -t "${REPO_BASE}/relay-gateway:${RELEASE_TAG}" deploy/gcp-broker
+          docker push "${REPO_BASE}/relay-gateway:${RELEASE_TAG}"
+          RELAY_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${REPO_BASE}/relay-gateway:${RELEASE_TAG}")"
+
+          echo "broker_digest=${BROKER_DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "relay_digest=${RELAY_DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "Built immutable Canary digests:" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`${BROKER_DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`${RELAY_DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Setup Node.js 26
+        if: steps.check_creds.outputs.configured == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
+
+      - name: Install Pulumi dependencies
+        if: steps.check_creds.outputs.configured == 'true'
+        run: npm --prefix deploy/pulumi ci
+
+      - name: Pin immutable image digests & deploy Pulumi stack canary
+        if: steps.check_creds.outputs.configured == 'true'
+        uses: pulumi/actions@v6
+        with:
+          command: up
+          stack-name: ${{ vars.PULUMI_CANARY_STACK || 'radux-technologies/antigravity-remote-infra/canary' }}
+          work-dir: deploy/pulumi
+          config-map: >-
+            {
+              "antigravity-remote-infra:brokerImageDigest": {"value": "${{ steps.images.outputs.broker_digest }}"},
+              "antigravity-remote-infra:relayImageDigest": {"value": "${{ steps.images.outputs.relay_digest }}"}
+            }
+        env:
+          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}

@@ -1,0 +1,28 @@
+{
+  "name": "@ag-remote/gcp-broker",
+  "version": "4.0.0-canary.1",
+  "private": true,
+  "type": "module",
+  "description": "GCP-native AuthBroker (Cloud Run v2 + Firestore Native + Cloud KMS Ed25519) and Split-Origin HostRelay / SwarmBoard Gateway (COS VM).",
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "start:broker": "node dist/src/broker/index.js",
+    "start:relay": "node dist/src/relay/index.js"
+  },
+  "dependencies": {
+    "@google-cloud/firestore": "^9.4.1",
+    "@google-cloud/kms": "^6.5.0",
+    "google-auth-library": "^11.4.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "@types/ws": "^8.5.14",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,6 +1,8 @@
+import type { AgentControlPolicy } from '@ag-remote/protocol';
+
 export const MCP_SERVER_INFO = {
   name: 'antigravity-remote-hub',
-  version: '3.1.0',
+  version: '4.0.0-canary.1',
 } as const;
 
 export const DEFAULT_MCP_PROTOCOL_VERSION = '2025-03-26';
@@ -26,6 +28,10 @@ export const AGENT_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
       type: 'object',
       properties: {
         includeOffline: { type: 'boolean', description: 'Include cached offline hosts.' },
+        includeLocal: {
+          type: 'boolean',
+          description: 'Include this workstation local HostDaemon card & sessions if running.',
+        },
         platform: { type: 'string', enum: ['win32', 'linux', 'darwin'] },
         minMemoryGiB: { type: 'number', minimum: 0 },
         minCpuCount: { type: 'integer', minimum: 1 },
@@ -33,6 +39,10 @@ export const AGENT_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
           type: 'boolean',
           description:
             'Include metadata-only active/recent remote session summaries across conversations (no untrusted snapshot text).',
+        },
+        includeHistory: {
+          type: 'boolean',
+          description: 'When includeSessions=true, also include persisted session history across restarts.',
         },
         swarmId: {
           type: 'string',
@@ -1290,13 +1300,122 @@ export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     },
     _meta: { ui: { visibility: ['app'] } },
   },
+  {
+    name: 'app_discover_swarms',
+    title: 'Discover Fleet Swarms (Human UI Only)',
+    description:
+      'App-only human action querying broker, local daemon, and same-owner peers for federated swarms, unwrapping X25519-sealed E2EE board keys for this host.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        refresh: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_handoff_to_chat',
+    title: 'Hand Off Session Summary to Antigravity Chat (Human UI Only)',
+    description:
+      'App-only human action creating an interactive Antigravity 2.0 conversation preloaded with a concise remote workstream summary (or returning a host-chat fallback payload).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', minLength: 1, maxLength: 200 },
+        summaryText: { type: 'string', minLength: 1, maxLength: 16384 },
+        tags: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 64 }, maxItems: 16 },
+        hostId: { type: 'string', minLength: 1 },
+        sessionId: { type: 'string', minLength: 1 },
+        swarmId: { type: 'string', minLength: 1, maxLength: 64 },
+      },
+      required: ['title', 'summaryText'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
 ];
+
+export const MANAGE_FLEET_TOOL_DEFINITION: McpToolDefinition = {
+  name: 'manage_fleet',
+  title: 'Manage Fleet Control Plane (Policy-Gated)',
+  description:
+    'Multiplexed fleet management tool dynamically exposed only when hub agentControlPolicy is "updates", "admin", or "unrestricted". Supports release updates/rollouts (updates+), hub/host config & diagnostics & session control (admin+), and approvals/pairing/leases/step-up/setup (unrestricted).',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      action: {
+        type: 'string',
+        enum: [
+          'update_status',
+          'check_updates',
+          'apply_update',
+          'rollback_update',
+          'update_config',
+          'run_fleet_upgrade',
+          'fleet_upgrade_status',
+          'host_update_status',
+          'host_update_config',
+          'host_apply_update',
+          'get_hub_config',
+          'update_hub_config',
+          'get_host_config',
+          'update_host_policy',
+          'update_host_daemon_config',
+          'update_known_host',
+          'reload_or_restart_host',
+          'get_host_diagnostics',
+          'get_host_logs',
+          'update_transport_order',
+          'update_session_control',
+          'get_session_queue',
+          'cancel_queued_turn',
+          'discover_swarms',
+          'discover_hosts',
+          'auth_status',
+          'read_audit',
+          'resolve_approval',
+          'pair_host',
+          'pair_discovered',
+          'remove_host',
+          'enroll_host',
+          'manage_lease',
+          'promote_peer_turbo',
+          'revoke_peer',
+          'get_setup_status',
+          'plan_setup',
+          'apply_setup',
+          'get_setup_job',
+        ],
+      },
+      hostId: {
+        type: 'string',
+        minLength: 1,
+        description: 'Optional target hostId for host-scoped actions.',
+      },
+      params: {
+        type: 'object',
+        description: 'Action-specific parameters object.',
+        additionalProperties: true,
+      },
+    },
+    required: ['action'],
+    additionalProperties: false,
+  },
+};
 
 const AGENT_TOOL_NAMES = new Set(AGENT_TOOL_DEFINITIONS.map((t) => t.name));
 const UI_TOOL_NAMES = new Set(UI_TOOL_DEFINITIONS.map((t) => t.name));
 
-export function isAgentTool(name: string): boolean {
-  return AGENT_TOOL_NAMES.has(name);
+export function isAgentTool(
+  name: string,
+  agentControlPolicy: AgentControlPolicy = 'standard',
+): boolean {
+  if (AGENT_TOOL_NAMES.has(name)) return true;
+  if (name === MANAGE_FLEET_TOOL_DEFINITION.name && agentControlPolicy !== 'standard') {
+    return true;
+  }
+  return false;
 }
 
 export function isUiOnlyTool(name: string): boolean {
@@ -1307,10 +1426,15 @@ export function isAppOnlyTool(name: string): boolean {
   return UI_TOOL_NAMES.has(name) && name !== 'open_remote_fleet';
 }
 
-export function getVisibleTools(supportsUiExtension: boolean): readonly McpToolDefinition[] {
-  return supportsUiExtension
-    ? [...AGENT_TOOL_DEFINITIONS, ...UI_TOOL_DEFINITIONS]
-    : [...AGENT_TOOL_DEFINITIONS];
+export function getVisibleTools(
+  supportsUiExtension: boolean,
+  agentControlPolicy: AgentControlPolicy = 'standard',
+): readonly McpToolDefinition[] {
+  const agentTools =
+    agentControlPolicy === 'standard'
+      ? AGENT_TOOL_DEFINITIONS
+      : [...AGENT_TOOL_DEFINITIONS, MANAGE_FLEET_TOOL_DEFINITION];
+  return supportsUiExtension ? [...agentTools, ...UI_TOOL_DEFINITIONS] : [...agentTools];
 }
 
 export function getVisibleResources(supportsUiExtension: boolean) {

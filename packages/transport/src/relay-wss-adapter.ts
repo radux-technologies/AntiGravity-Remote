@@ -11,6 +11,7 @@ import {
   processServerHelloAndCreateClientFinish,
   RelayFrameKind,
   requestRelayTicket,
+  resolveVerifiedSplitOriginWsUrl,
   verifyHostCard,
   WS_CLOSE_HOST_OFFLINE,
   WS_CLOSE_REVOKED,
@@ -22,6 +23,7 @@ import {
   type EventEnvelope,
   type GoogleOidcBrokerAttestation,
   type HostCard,
+  type TrustedBrokerKey,
   type TunnelInnerMessage,
 } from '@ag-remote/protocol';
 import {
@@ -56,7 +58,7 @@ interface PendingRpc {
 }
 
 function tryDeriveBrokerOrigin(config: HostConnectionConfig): string | null {
-  const raw = config.brokerUrl?.trim() || config.endpoint?.trim();
+  const raw = config.brokerUrl?.trim();
   if (!raw) return null;
   try {
     return normalizeBrokerOrigin(raw);
@@ -76,8 +78,8 @@ function toUint8Array(data: unknown): Uint8Array | null {
 
 /**
  * End-to-end encrypted WebSocket relay transport (`relay-wss-e2ee`) speaking the
- * Cloudflare Workers Free Hibernating `HostRelayDO` binary outer envelope and
- * 1-RTT forward-secret X25519 + Ed25519 + HKDF-SHA256 + AES-256-GCM tunnel.
+ * split-origin GCP `AuthBroker` (Cloud Run) + `HostRelay` (COS Relay VM) binary outer envelope
+ * and 1-RTT forward-secret X25519 + Ed25519 + HKDF-SHA256 + AES-256-GCM tunnel.
  */
 export class RelayWssTransportAdapter implements TransportAdapter {
   readonly kind = 'relay-wss-e2ee' as const;
@@ -93,6 +95,7 @@ export class RelayWssTransportAdapter implements TransportAdapter {
 
   readonly #subs = new Set<TransportEventSub>();
   readonly #pendingRpcs = new Map<string, PendingRpc>();
+  readonly #refreshedBrokerKeys: TrustedBrokerKey[] = [];
 
   #ws: RuntimeWebSocket | null = null;
   #cipher: E2eeCipherState | null = null;
@@ -233,7 +236,7 @@ export class RelayWssTransportAdapter implements TransportAdapter {
 
     const brokerOrigin = this.#brokerOrigin;
     if (!brokerOrigin) {
-      throw new Error(`RelayWssTransportAdapter requires brokerUrl or valid ws/wss endpoint for ${this.hostId}.`);
+      throw new Error(`RelayWssTransportAdapter requires explicit brokerUrl for split-origin relay (${this.hostId}).`);
     }
     const localIdentity = this.#config.localIdentity;
     if (!localIdentity) {
@@ -262,12 +265,34 @@ export class RelayWssTransportAdapter implements TransportAdapter {
         fetchImpl: this.#fetchImpl,
         timeoutMs: connectTimeoutMs,
       });
-      if (normalizeBrokerOrigin(ticketRes.wsUrl) !== brokerOrigin) {
-        throw new Error(
-          `Relay ticket wsUrl origin mismatch: expected ${brokerOrigin}, got ${ticketRes.wsUrl}`,
-        );
+      const trustedKeys: TrustedBrokerKey[] = [
+        ...(this.#config.trustedBrokers ?? []),
+        {
+          brokerUrl: normalizeBrokerOrigin(attestation.brokerUrl),
+          keyId: attestation.brokerKeyId,
+          publicKeyPem: attestation.brokerPublicKeyPem,
+        },
+        ...this.#refreshedBrokerKeys,
+      ];
+      const verifiedWs = await resolveVerifiedSplitOriginWsUrl({
+        brokerUrl: brokerOrigin,
+        ticketResponse: ticketRes,
+        kind: 'relay',
+        trustedBrokers: trustedKeys,
+        expectedTargetHostId: this.hostId,
+        expectedRole: 'caller',
+        expectedPeerHostId: localIdentity.hostId,
+        fetchImpl: this.#fetchImpl,
+        timeoutMs: connectTimeoutMs,
+      });
+      if (verifiedWs.refreshedTrustedBrokers) {
+        for (const k of verifiedWs.refreshedTrustedBrokers) {
+          if (!this.#refreshedBrokerKeys.some((e) => e.keyId === k.keyId)) {
+            this.#refreshedBrokerKeys.push(k);
+          }
+        }
       }
-      ticketWsUrl = ticketRes.wsUrl;
+      ticketWsUrl = verifiedWs.wsUrl.toString();
     } catch (err) {
       if (isBrokerQuotaExhaustedError(err)) {
         throw this.#markQuotaExhausted({
@@ -647,7 +672,7 @@ export class RelayWssTransportAdapter implements TransportAdapter {
         return;
       }
       try {
-        // Text "ping" is answered "pong" by HostRelayDO's edge auto-response with 0 DO wake-ups!
+        // Text "ping" is answered "pong" immediately by the Relay Gateway without waking the peer
         ws.send('ping');
       } catch {
         this.#handleActiveDrop(new Error('Failed to send relay keepalive ping'), 'Relay ping send error');

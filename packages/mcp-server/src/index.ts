@@ -5,8 +5,10 @@ import { fileURLToPath } from 'node:url';
 import { connectToLocalHub } from '@ag-remote/local-hub';
 import {
   NdjsonFramer,
+  normalizeAgentControlPolicy,
   resolveCanonicalConfigDir,
   timingSafeEqualStrings,
+  type AgentControlPolicy,
   type LocalIpcClientKind,
 } from '@ag-remote/protocol';
 import { handleAgentToolCall, type HubRpcClient } from './handlers-agent.js';
@@ -38,6 +40,18 @@ export interface McpSessionOptions {
   readonly pluginDataDir?: string | undefined;
   readonly uiHtmlPath?: string | undefined;
   readonly uiSessionNonce?: string | undefined;
+  readonly agentControlPolicy?: AgentControlPolicy | undefined;
+}
+
+function readAgentControlPolicyFromConfigDir(configDir: string): AgentControlPolicy {
+  const hubConfigPath = join(resolve(configDir), 'hub-config.json');
+  if (!existsSync(hubConfigPath)) return 'standard';
+  try {
+    const raw = JSON.parse(readFileSync(hubConfigPath, 'utf8')) as { agentControlPolicy?: unknown };
+    return normalizeAgentControlPolicy(raw?.agentControlPolicy);
+  } catch {
+    return 'standard';
+  }
 }
 
 export interface JsonRpcResponse {
@@ -66,6 +80,20 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
   const uiSessionNonce = opts.uiSessionNonce ?? randomBytes(32).toString('base64url');
   let lazyAgentHub: Promise<HubRpcClient> | null = null;
   let lazyAppHub: Promise<HubRpcClient> | null = null;
+
+  const resolveActiveAgentControlPolicy = (): AgentControlPolicy => {
+    if (opts.agentControlPolicy !== undefined) {
+      return normalizeAgentControlPolicy(opts.agentControlPolicy);
+    }
+    if (opts.configDir) {
+      return readAgentControlPolicyFromConfigDir(opts.configDir);
+    }
+    // Keep mock-client unit tests isolated from host workstation hub-config.json
+    if (opts.agentHubClient || opts.appHubClient) {
+      return 'standard';
+    }
+    return readAgentControlPolicyFromConfigDir(resolveCanonicalConfigDir().configDir);
+  };
 
   const getHub = (kind: LocalIpcClientKind): Promise<HubRpcClient> => {
     if (kind === 'mcp_app_ui') {
@@ -147,7 +175,9 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
           return ok({});
 
         case 'tools/list':
-          return ok({ tools: getVisibleTools(supportsUiExtension) });
+          return ok({
+            tools: getVisibleTools(supportsUiExtension, resolveActiveAgentControlPolicy()),
+          });
 
         case 'tools/call': {
           const toolName = typeof params?.['name'] === 'string' ? params['name'] : '';
@@ -199,9 +229,12 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
             return ok(res);
           }
 
-          if (isAgentTool(toolName)) {
+          const activeAgentPolicy = resolveActiveAgentControlPolicy();
+          if (isAgentTool(toolName, activeAgentPolicy)) {
             const hub = await getHub('mcp_agent');
-            const res = await handleAgentToolCall(toolName, params?.['arguments'], hub);
+            const res = await handleAgentToolCall(toolName, params?.['arguments'], hub, {
+              agentControlPolicy: activeAgentPolicy,
+            });
             return ok(res);
           }
 

@@ -1,5 +1,6 @@
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { createPrivateKey, sign as cryptoSign } from 'node:crypto';
 import https from 'node:https';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,6 +8,8 @@ import { join } from 'node:path';
 
 import {
   AgentToolInputSchemas,
+  canonicalJson,
+  createGoogleOidcBrokerAttestation,
   decryptSwarmBoardPost,
   deriveIpcEndpointPath,
   deriveSwarmWorkerIpcPath,
@@ -16,9 +19,11 @@ import {
   generateEd25519KeyPair,
   generateSelfSignedTlsCert,
   generateSwarmBoardKey,
+  GOOGLE_OIDC_ISSUER,
   isAllowedSwarmBoardEndpointUrl,
   shouldWakeSwarmWorker,
   SWARM_BOARD_MAX_CIPHERTEXT_BYTES,
+  SWARM_TICKET_PREFIX,
   SwarmBoardClient,
   SwarmBoardSessionBindingSchema,
   SwarmIdSchema,
@@ -395,5 +400,110 @@ describe('Stage 2: E2EE Distributed Swarm Board Crypto, AAD, Mentions & Store', 
     } finally {
       await new Promise((resolve) => mitmServer.close(resolve));
     }
+  });
+
+  it('routes SwarmBoardClient broker HTTP posts to the cryptographically verified split-origin Relay Gateway instead of brokerUrl', async () => {
+    const brokerKp = generateEd25519KeyPair();
+    const deviceKp = generateEd25519KeyPair();
+    const brokerUrl = 'https://ag-remote-broker-split.us-central1.run.app';
+    const relayOrigin = 'https://relay-34-120-9-9.sslip.io';
+    const brokerKeyId = `agbk-${brokerKp.hostId}`;
+    const swarmId = 'swarm-split-e2e';
+    const boardScope = 'b'.repeat(64);
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const attestation = createGoogleOidcBrokerAttestation({
+      attestationId: 'att-swarm-split-1',
+      brokerUrl,
+      brokerKeyId,
+      brokerPublicKeyPem: brokerKp.publicKeyPem,
+      brokerPrivateKeyPem: brokerKp.privateKeyPem,
+      devicePublicKeyPem: deviceKp.publicKeyPem,
+      devicePrivateKeyPem: deviceKp.privateKeyPem,
+      principal: {
+        iss: GOOGLE_OIDC_ISSUER,
+        sub: 'sub-split-swarm',
+        email: 'ops@radux.example',
+        emailVerified: true,
+      },
+      issuedAt: new Date(nowSec * 1000).toISOString(),
+      expiresAt: new Date((nowSec + 86_400) * 1000).toISOString(),
+    });
+
+    const ticketClaims = {
+      v: 1,
+      jti: 'jti-swarm-split-1',
+      kid: brokerKeyId,
+      swarmId,
+      boardScope,
+      ownerIss: GOOGLE_OIDC_ISSUER,
+      ownerSub: 'sub-split-swarm',
+      peerHostId: deviceKp.hostId,
+      relayOrigin,
+      iat: nowSec,
+      exp: nowSec + 60,
+    };
+    const payloadBytes = Buffer.from(canonicalJson(ticketClaims), 'utf8');
+    const sig = cryptoSign(null, payloadBytes, createPrivateKey(brokerKp.privateKeyPem)).toString('base64url');
+    const signedTicket = `${SWARM_TICKET_PREFIX}${payloadBytes.toString('base64url')}.${sig}`;
+
+    const seenUrls = [];
+    const fetchImpl = async (url, init) => {
+      const parsed = new URL(String(url));
+      seenUrls.push(`${init?.method ?? 'GET'} ${parsed.origin}${parsed.pathname}`);
+      if (parsed.origin === brokerUrl && parsed.pathname === '/v1/swarm/ticket') {
+        return new Response(
+          JSON.stringify({
+            ticket: signedTicket,
+            relayOrigin,
+            swarmId,
+            boardScope,
+            wsUrl: `wss://relay-34-120-9-9.sslip.io/v1/swarm/${swarmId}/ws?ticket=${encodeURIComponent(signedTicket)}`,
+            postsUrl: `${relayOrigin}/v1/swarm/${swarmId}/posts`,
+            peerHostId: deviceKp.hostId,
+            expiresAt: new Date((nowSec + 60) * 1000).toISOString(),
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (parsed.origin === relayOrigin && parsed.pathname === `/v1/swarm/${swarmId}/posts` && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        return new Response(
+          JSON.stringify({
+            duplicate: false,
+            entry: {
+              seq: 1,
+              ...body,
+              createdAt: new Date().toISOString(),
+            },
+          }),
+          { status: 201, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ error: 'unexpected_origin_or_route', url: String(url) }), {
+        status: 404,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const client = new SwarmBoardClient({
+      swarmId,
+      backend: 'broker',
+      endpointUrl: brokerUrl,
+      boardKeyB64u: generateSwarmBoardKey(),
+      identity: deviceKp,
+      workerName: 'worker-split',
+      attestation,
+      trustedBrokers: [{ brokerUrl, keyId: brokerKeyId, publicKeyPem: brokerKp.publicKeyPem }],
+      fetchImpl,
+    });
+    const posted = await client.post({ text: 'Hello split-origin @all!' });
+    assert.equal(posted.seq, 1);
+    assert.equal(posted.post.text, 'Hello split-origin @all!');
+    assert.deepEqual(seenUrls, [
+      `POST ${brokerUrl}/v1/swarm/ticket`,
+      `POST ${relayOrigin}/v1/swarm/${swarmId}/posts`,
+    ]);
+    client.close();
   });
 });

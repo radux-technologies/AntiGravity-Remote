@@ -22,6 +22,7 @@ import {
   type HostDriver,
 } from '@ag-remote/drivers';
 import {
+  agentControlPolicyAllows,
   createPairingToken,
   DEFAULT_ALLOWED_DRIVERS,
   DEFAULT_HOST_DRIVER,
@@ -40,6 +41,7 @@ import {
   jwksToTrustedBrokerKeys,
   LocalAuthSessionSchema,
   NdjsonFramer,
+  normalizeAgentControlPolicy,
   normalizeBrokerOrigin,
   normalizeSasDigits,
   PermissionModeSchema,
@@ -53,6 +55,7 @@ import {
   timingSafeEqualStrings,
   verifyGoogleOidcBrokerAttestation,
   writeFileAtomic,
+  type AgentControlPolicy,
   type DriverKind,
   type GoogleOidcBrokerAttestation,
   type HostCard,
@@ -110,6 +113,7 @@ import {
   saveHostAttestation,
   type HostRelayConfig,
 } from './relay-connector.js';
+import { spawnDetachedHostRestart } from './self-updater.js';
 import { DaemonLogRingBuffer } from './telemetry-probes.js';
 
 export * from './audit-log.js';
@@ -118,9 +122,11 @@ export * from './approval-queue.js';
 export * from './artifacts.js';
 export * from './daemon.js';
 export * from './https-server.js';
+export * from './session-history.js';
 export * from './inbound-a2a.js';
 export * from './overlay-whois.js';
 export * from './relay-connector.js';
+export * from './self-updater.js';
 export * from './swarm-board-store.js';
 export * from './telemetry-probes.js';
 
@@ -157,22 +163,57 @@ export class HostDaemonHumanPrivilegeError extends Error {
 
 export interface AssertHostDaemonHumanPrivilegeOptions {
   readonly dataDir?: string | undefined;
+  readonly agentControlPolicy?: AgentControlPolicy | undefined;
   readonly flagEnabled?: boolean | undefined;
   readonly argv?: readonly string[] | undefined;
   readonly stderr?: { write(chunk: string): unknown } | undefined;
   readonly recordAudit?: boolean | undefined;
 }
 
+export function resolveHostDaemonAgentControlPolicy(
+  dataDir?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): AgentControlPolicy {
+  const dir = dataDir ? resolve(dataDir) : resolveCanonicalConfigDir(env).configDir;
+  const policyPath = join(dir, 'host-policy.json');
+  if (existsSync(policyPath)) {
+    try {
+      const raw = JSON.parse(readFileSync(policyPath, 'utf8')) as {
+        agentControlPolicy?: unknown;
+      };
+      if (raw && typeof raw === 'object' && raw.agentControlPolicy !== undefined) {
+        return normalizeAgentControlPolicy(raw.agentControlPolicy);
+      }
+    } catch {
+      // fall through to hub-config.json / fail-closed 'standard'
+    }
+  }
+  const hubCfgPath = join(dir, 'hub-config.json');
+  if (existsSync(hubCfgPath)) {
+    try {
+      const raw = JSON.parse(readFileSync(hubCfgPath, 'utf8')) as {
+        agentControlPolicy?: unknown;
+      };
+      if (raw && typeof raw === 'object' && raw.agentControlPolicy !== undefined) {
+        return normalizeAgentControlPolicy(raw.agentControlPolicy);
+      }
+    } catch {
+      // fail-closed 'standard'
+    }
+  }
+  return 'standard';
+}
+
 /**
  * Plan 4 Direct-Execution Security Guard — blocks agent shells (`AGENT_ENV_MARKERS` set
- * or non-TTY stdin) from executing privileged host-daemon mutations even when invoking
- * `node antigravity-remote-host.mjs ...` directly without going through `@ag-remote/cli`.
+ * or non-TTY stdin) from executing privileged host-daemon mutations unless the local
+ * host owner explicitly configured `agentControlPolicy: "unrestricted"` in `host-policy.json`.
  */
 export function assertHostDaemonHumanPrivilege(
   subcommand: string,
   env: NodeJS.ProcessEnv = process.env,
   isTTY: boolean = Boolean(process.stdin.isTTY),
-  _opts?: AssertHostDaemonHumanPrivilegeOptions,
+  opts?: AssertHostDaemonHumanPrivilegeOptions,
 ): void {
   const normalized = subcommand.trim().toLowerCase().replace(/\s+/g, ' ');
   const isAgentBlockedInit = normalized === 'init';
@@ -193,9 +234,16 @@ export function assertHostDaemonHumanPrivilege(
 
   if (!blockedByAgentEnv && !blockedByTty) return;
 
+  const activePolicy =
+    opts?.agentControlPolicy ??
+    (opts?.dataDir ? resolveHostDaemonAgentControlPolicy(opts.dataDir, env) : 'standard');
+  if (agentControlPolicyAllows(activePolicy, 'unrestricted')) {
+    return;
+  }
+
   if (blockedByAgentEnv) {
     throw new HostDaemonHumanPrivilegeError(
-      `Security refusal: host-daemon "${subcommand}" cannot run inside an agent shell (detected ${detectedEnv.join(', ')}). Run directly in your interactive terminal.`,
+      `Security refusal: host-daemon "${subcommand}" cannot run inside an agent shell (detected ${detectedEnv.join(', ')}). Run directly in your interactive terminal or set agentControlPolicy="unrestricted" on this host.`,
     );
   }
   // Allow clean non-agent fresh-install scripts to invoke bare `init` without a TTY,
@@ -1093,7 +1141,7 @@ export async function runHostDaemonCli(
   } else {
     privilegeKey = parsed.command;
   }
-  assertHostDaemonHumanPrivilege(privilegeKey, env, isTTY);
+  assertHostDaemonHumanPrivilege(privilegeKey, env, isTTY, { dataDir });
 
   if (parsed.command === 'enroll') {
     const paths = getHostDataPaths(dataDir);
@@ -1394,6 +1442,9 @@ export async function runHostDaemonCli(
           identity,
           attestation: hostAttestation,
           displayName: identity.displayName,
+          ...(identity.encryptionPublicKeyPem
+            ? { encryptionPublicKeyPem: identity.encryptionPublicKeyPem }
+            : {}),
           allowedIdentities: mergedRules,
           transports: nextDaemonCfg.transports,
           autoEnrollMaxMode: rawAutoMode,
@@ -2132,6 +2183,18 @@ export async function runHostDaemonCli(
       startedAt,
       serviceStatus,
       onRestartRequested: () => {
+        const hostBundlePath = join(paths.root, 'bin', 'antigravity-remote-host.mjs');
+        if (existsSync(hostBundlePath)) {
+          try {
+            spawnDetachedHostRestart({
+              dataDir,
+              hostScriptPath: hostBundlePath,
+              serviceStatus,
+            });
+          } catch {
+            // fall back to process exit so service manager restarts it
+          }
+        }
         triggerRestartShutdown?.();
       },
     });

@@ -5,6 +5,7 @@ import { arch as osArch, cpus as osCpus, freemem as osFreemem, platform as osPla
 import { dirname, join } from 'node:path';
 import {
   canonicalJson,
+  ControlApprovalActorSchema,
   createAutoEnrolledLease,
   createCapabilityLease,
   DaemonConfigPatchSchema,
@@ -32,15 +33,20 @@ import {
   HostReloadOrRestartParamsSchema,
   HubEndpointDescriptorSchema,
   HumanApprovalActorSchema,
+  isAllowedSwarmBoardEndpointUrl,
+  isLoopbackOrigin,
   isProcessAlive,
   LandingModeSchema,
+  listBrokerSwarms,
   MAX_DELEGATION_DEPTH,
   MAX_FINITE_LEASE_TTL_SEC,
   NdjsonFramer,
+  normalizeAgentControlPolicy,
   normalizeBrokerOrigin,
   normalizeSasDigits,
   PERMISSION_MODE_RANK,
   pollBrokerAuth,
+  publishSwarmRegistryEntry,
   registerHost,
   revokeDevice,
   SelectableDriverKindSchema,
@@ -49,18 +55,24 @@ import {
   signApprovalDecision,
   startBrokerAuth,
   SwarmBoardClient,
+  SwarmRegistryEntrySchema,
   SwarmSessionContextSchema,
   TransportKindSchema,
   UNTRUSTED_REMOTE_NOTICE,
+  unwrapSwarmBoardKey,
+  validateRemoteSsrfUrl,
   verifyCapabilityLease,
   verifyPairingToken,
   verifySignedDelegationToken,
+  wrapSwarmBoardKeyForRecipient,
   writeFileAtomic,
+  type ApplyUpdateResult,
   type ApprovalActor,
   type ApprovalRequest,
   type AuditLogEntry,
   type AuthHealthWarning,
   type CapabilityLease,
+  type ControlApprovalActor,
   type DaemonConfigPatch,
   type DaemonLogEntry,
   type DelegationHop,
@@ -105,6 +117,7 @@ import {
   type RemoteEvent,
   type RemoteRpcMethods,
   type RemoteSessionState,
+  type RemoteSessionSummary,
   type RevokeDeviceResponse,
   type SelectableDriverKind,
   type SessionControlResult,
@@ -112,9 +125,13 @@ import {
   type SwarmBoardDecryptedPost,
   type SwarmBoardSessionBinding,
   type SwarmBoardSummarySnapshot,
+  type SwarmRegistryEntry,
   type SwarmSessionContext,
+  type SwarmWorkstreamSnapshot,
   type TransportKind,
   type TrustedPeerPolicy,
+  type WrappedSwarmBoardKey,
+  type X25519KeyPair,
 } from '@ag-remote/protocol';
 import {
   createTransportAdapter,
@@ -124,8 +141,10 @@ import {
   probeOverlayAvailability,
   type HostConnectionConfig,
   type TransportAdapter,
+  type TransportRequest,
 } from '@ag-remote/transport';
-import { LocalHubStore, type HubConfig } from './store.js';
+import { LocalHubStore, resolveBrokerUrlForChannel, type HubConfig } from './store.js';
+import { LocalHostAttachClient } from './local-attach-client.js';
 import {
   buildFleetUpgradeTargetsFromHosts,
   orderFleetUpgradeTargets,
@@ -184,6 +203,9 @@ export interface LocalHubServiceOptions {
   readonly enableSwarmWatch?: boolean | undefined;
   readonly trustedDelegationSignerPublicKeys?: readonly string[] | undefined;
   readonly fleetUpgradeExec?: FleetUpgradeExecFn | undefined;
+  readonly fleetUpgradeRpc?:
+    | ((target: FleetUpgradeTarget, version?: string) => Promise<ApplyUpdateResult>)
+    | undefined;
   readonly fleetUpgradeProbe?:
     | ((target: FleetUpgradeTarget) => Promise<FleetUpgradeProbeResult>)
     | undefined;
@@ -586,6 +608,42 @@ function sessionKey(hostId: string, sessionId: string): string {
   return `${hostId}:${sessionId}`;
 }
 
+function readLocalHostDaemonId(configDir: string): string | undefined {
+  const identityPath = join(configDir, 'host-identity.json');
+  if (!existsSync(identityPath)) return undefined;
+  try {
+    const st = statSync(identityPath);
+    if (!st.isFile() || st.size <= 0 || st.size > 16_384) return undefined;
+    const parsed = JSON.parse(readFileSync(identityPath, 'utf8')) as { hostId?: unknown };
+    return typeof parsed.hostId === 'string' && parsed.hostId.trim().length > 0
+      ? parsed.hostId.trim()
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isKnownHostSameOwner(
+  entry: KnownHostEntry,
+  authSession: LocalAuthSession | undefined,
+  card: HostCard | undefined,
+): boolean {
+  const mySub = authSession?.principal.sub?.trim();
+  const peerSub = entry.ownerSub?.trim();
+  if (mySub && peerSub) {
+    return mySub === peerSub;
+  }
+  if (entry.enrolledVia === 'google_oidc_auto' || entry.enrolledVia === 'overlay_whois_auto') {
+    return true;
+  }
+  const myEmail = authSession?.principal.email?.trim().toLowerCase();
+  const peerEmail = (entry.ownerEmail ?? card?.ownerEmail)?.trim().toLowerCase();
+  if (myEmail && peerEmail && myEmail === peerEmail) {
+    return true;
+  }
+  return false;
+}
+
 function isUnsupportedHostDriversRpcError(err: unknown): boolean {
   const code = (err as { code?: unknown } | null)?.code;
   if (code === -32601 || code === 'METHOD_NOT_FOUND') return true;
@@ -625,6 +683,7 @@ function buildFallbackDriversListFromCard(
 export class LocalHubService {
   readonly store: LocalHubStore;
   readonly identity: Ed25519KeyPair;
+  readonly x25519Identity: X25519KeyPair;
   readonly hubVersion: string;
   readonly setupEngine: SetupEngine;
   readonly updateEngine: UpdateEngine;
@@ -673,6 +732,7 @@ export class LocalHubService {
   readonly #lastObservedActiveTransport = new Map<string, TransportKind>();
   readonly #stepUpRequiredHosts = new Set<string>();
   readonly #discoveredCache = new Map<string, DiscoveredHostSummary>();
+  readonly #discoveredEncryptionKeys = new Map<string, string>();
   readonly #eventSubscribers = new Set<(seq: number, event: EventEnvelope) => void>();
   readonly #hubEventLog: Array<{ readonly seq: number; readonly event: EventEnvelope }> = [];
   #nextHubEventSeq = 1;
@@ -681,9 +741,13 @@ export class LocalHubService {
   readonly #fleetUpgradeOrder: string[] = [];
   #activeFleetUpgradeJobId: string | null = null;
   readonly #fleetUpgradeExec?: FleetUpgradeExecFn | undefined;
+  readonly #fleetUpgradeRpc?:
+    | ((target: FleetUpgradeTarget, version?: string) => Promise<ApplyUpdateResult>)
+    | undefined;
   readonly #fleetUpgradeProbe?:
     | ((target: FleetUpgradeTarget) => Promise<FleetUpgradeProbeResult>)
     | undefined;
+  readonly #autoUpdateTimerEnabled: boolean;
   readonly #hostProbeTimeoutMs: number;
   #pendingAuth: {
     readonly sessionId: string;
@@ -697,11 +761,18 @@ export class LocalHubService {
     readonly pollIntervalSec: number;
   } | null = null;
   #leases: CapabilityLease[] = [];
+  #localAttachClient: LocalHostAttachClient | null = null;
+  #localAttachAdapter: TransportAdapter | null = null;
+  #localHostCard: HostCard | null = null;
+  #localAttachSyncInFlight: Promise<HostCard | null> | null = null;
+  readonly #swarmRegistryEntries = new Map<string, SwarmRegistryEntry>();
+  #swarmDiscoveryLastAt = 0;
 
   constructor(opts: LocalHubServiceOptions = {}) {
     this.store = opts.store ?? new LocalHubStore();
     this.identity = this.store.loadOrCreateIdentity();
-    this.hubVersion = opts.hubVersion ?? '3.1.0';
+    this.x25519Identity = this.store.loadOrCreateX25519KeyPair();
+    this.hubVersion = opts.hubVersion ?? '4.0.0-canary.1';
     this.#transportFactory = opts.transportFactory ?? createTransportAdapter;
     this.#fetchImpl = opts.fetchImpl;
     this.#trustedDelegationSignerPublicKeys = [...(opts.trustedDelegationSignerPublicKeys ?? [])];
@@ -717,7 +788,10 @@ export class LocalHubService {
           : undefined,
     });
     this.#fleetUpgradeExec = opts.fleetUpgradeExec;
+    this.#fleetUpgradeRpc = opts.fleetUpgradeRpc;
     this.#fleetUpgradeProbe = opts.fleetUpgradeProbe;
+    this.#autoUpdateTimerEnabled =
+      opts.enableAutoUpdateTimer !== false && !isAutoUpdateDisabledByEnv();
     this.#hostProbeTimeoutMs = opts.hostProbeTimeoutMs ?? 8_000;
     const emitLocal = (type: EventType, payload: Record<string, unknown>) =>
       this.#emitLocalEvent(type, payload);
@@ -736,6 +810,18 @@ export class LocalHubService {
         currentVersion: this.hubVersion,
         fetchImpl: this.#fetchImpl,
         emitEvent: emitLocal,
+        onAutoRolloutFleet: async (version, canaryHostId) => {
+          const remotes = this.store
+            .loadKnownHosts()
+            .filter((h) => h.hostId !== this.identity.hostId);
+          if (remotes.length === 0) return;
+          await this.runFleetUpgrade({
+            expectedVersion: version,
+            ...(canaryHostId ? { canaryHost: canaryHostId } : {}),
+            skipLocal: true,
+            actor: 'human_cli',
+          });
+        },
       });
 
     // Hydrate persisted state cleanly across restarts
@@ -755,17 +841,28 @@ export class LocalHubService {
     }
 
     // Passive background update check (strictly suppressed in tests or when disabled by env)
-    if (opts.enableAutoUpdateTimer !== false && !isAutoUpdateDisabledByEnv()) {
+    if (this.#autoUpdateTimerEnabled) {
       this.#autoUpdateStartupTimer = setTimeout(() => {
         void this.updateEngine.runPassiveAutoUpdateTick();
       }, 15_000);
       this.#autoUpdateStartupTimer.unref();
 
-      this.#autoUpdateIntervalTimer = setInterval(() => {
-        void this.updateEngine.runPassiveAutoUpdateTick();
-      }, 6 * 3_600_000);
-      this.#autoUpdateIntervalTimer.unref();
+      this.#scheduleAutoUpdateInterval();
     }
+  }
+
+  #scheduleAutoUpdateInterval(): void {
+    if (this.#autoUpdateIntervalTimer) {
+      clearInterval(this.#autoUpdateIntervalTimer);
+      this.#autoUpdateIntervalTimer = undefined;
+    }
+    if (!this.#autoUpdateTimerEnabled) return;
+    const updateCfg = this.updateEngine.getPublicConfig();
+    const intervalMs = Math.max(5, updateCfg.checkIntervalMinutes) * 60_000;
+    this.#autoUpdateIntervalTimer = setInterval(() => {
+      void this.updateEngine.runPassiveAutoUpdateTick();
+    }, intervalMs);
+    this.#autoUpdateIntervalTimer.unref();
   }
 
   async stop(): Promise<void> {
@@ -797,6 +894,12 @@ export class LocalHubService {
       boardClient.close();
     }
     this.#swarmBoardClients.clear();
+    if (this.#localAttachClient) {
+      this.#localAttachClient.close();
+      this.#localAttachClient = null;
+    }
+    this.#localAttachAdapter = null;
+    this.#localHostCard = null;
     this.#eventSubscribers.clear();
     this.#swarmCorrelator.close();
   }
@@ -839,17 +942,10 @@ export class LocalHubService {
       (transport.kind === 'ssh-stdio' && transport.overlayOnly
         ? entry.transports?.find((t) => t.overlayDnsName)?.overlayDnsName
         : undefined);
-    let resolvedBrokerUrl: string | undefined =
+    const resolvedBrokerUrl: string | undefined =
       transport.brokerUrl ??
       (transport.kind === 'relay-wss-e2ee' ? authSession?.brokerUrl : undefined) ??
       hubConfig.defaultBrokerUrl;
-    if (!resolvedBrokerUrl && transport.kind === 'relay-wss-e2ee') {
-      try {
-        resolvedBrokerUrl = normalizeBrokerOrigin(transport.endpoint);
-      } catch {
-        resolvedBrokerUrl = undefined;
-      }
-    }
 
     return {
       hostId: entry.hostId,
@@ -861,6 +957,9 @@ export class LocalHubService {
       ...(identityAttestation !== undefined ? { identityAttestation } : {}),
       ...(transport.tlsMode !== undefined ? { tlsMode: transport.tlsMode } : {}),
       ...(resolvedBrokerUrl !== undefined ? { brokerUrl: resolvedBrokerUrl } : {}),
+      ...(authSession?.trustedBrokers !== undefined
+        ? { trustedBrokers: authSession.trustedBrokers }
+        : {}),
       ...(transport.overlayNodeStableId !== undefined
         ? { overlayNodeStableId: transport.overlayNodeStableId }
         : entry.overlayNodeStableId !== undefined
@@ -916,7 +1015,138 @@ export class LocalHubService {
     };
   }
 
+  #isLocalHostId(hostId: string): boolean {
+    if (hostId === this.identity.hostId) return true;
+    if (this.#localHostCard && hostId === this.#localHostCard.hostId) return true;
+    const daemonId = readLocalHostDaemonId(this.store.configDir);
+    return daemonId !== undefined && daemonId === hostId;
+  }
+
+  #buildLocalAttachAdapter(card: HostCard): TransportAdapter {
+    const primaryKind: TransportKind = card.transports[0]?.kind ?? 'https-mtls';
+    return {
+      kind: primaryKind,
+      hostId: card.hostId,
+      isAvailable: () => Boolean(this.#localAttachClient?.isConnected()),
+      connect: async () => {
+        const attached = await this.#ensureLocalHostAttached();
+        if (!attached || !this.#localAttachClient?.isConnected()) {
+          throw new Error(`Local host daemon (${this.identity.hostId}) is not attached.`);
+        }
+        return attached;
+      },
+      disconnect: async () => {
+        this.#localAttachClient?.close();
+        this.#localAttachClient = null;
+        this.#localAttachAdapter = null;
+      },
+      isConnected: () => Boolean(this.#localAttachClient?.isConnected()),
+      getLastEventSeq: () => this.#cursors.get(card.hostId) ?? 0,
+      getActiveTransportKind: () => primaryKind,
+      getActiveTransportKinds: () => card.transports.map((t) => t.kind),
+      invoke: async <TResult = unknown>(req: TransportRequest): Promise<TResult> => {
+        if (!this.#localAttachClient || !this.#localAttachClient.isConnected()) {
+          const attached = await this.#ensureLocalHostAttached();
+          if (!attached || !this.#localAttachClient?.isConnected()) {
+            throw new Error(`Local host daemon (${this.identity.hostId}) is not attached.`);
+          }
+        }
+        const mergedParams = {
+          ...req.params,
+          ...(req.requestId !== undefined && req.params['requestId'] === undefined
+            ? { requestId: req.requestId }
+            : {}),
+          ...(req.lease !== undefined && req.params['lease'] === undefined
+            ? { lease: req.lease }
+            : {}),
+        };
+        return this.#localAttachClient!.invoke(
+          req.method as keyof RemoteRpcMethods,
+          mergedParams as never,
+          req.timeoutMs,
+        ) as Promise<TResult>;
+      },
+      subscribeEvents: async () => () => {},
+    };
+  }
+
+  async #resyncLocalHostSessions(): Promise<void> {
+    const client = this.#localAttachClient;
+    if (!client || !client.isConnected()) return;
+    try {
+      const res = await client.invoke('session/list', {
+        includeDisposed: true,
+        includeHistory: true,
+      });
+      for (const s of res.sessions) {
+        this.#upsertSession(s);
+      }
+    } catch {
+      try {
+        const res = await client.invoke('session/list', { includeDisposed: false });
+        for (const s of res.sessions) {
+          this.#upsertSession(s);
+        }
+      } catch {
+        // ignore local resync failure
+      }
+    }
+  }
+
+  async #ensureLocalHostAttached(): Promise<HostCard | null> {
+    if (this.#localAttachClient?.isConnected() && this.#localHostCard) {
+      return this.#localHostCard;
+    }
+    if (this.#localAttachSyncInFlight) {
+      return this.#localAttachSyncInFlight;
+    }
+    this.#localAttachSyncInFlight = (async () => {
+      try {
+        if (!this.#localAttachClient) {
+          this.#localAttachClient = new LocalHostAttachClient(
+            this.store.configDir,
+            (ev) => this.ingestEvent(ev),
+            {
+              onGap: () => {
+                void this.#resyncLocalHostSessions();
+              },
+            },
+          );
+        }
+        const connected = await this.#localAttachClient.connect();
+        if (!connected) {
+          this.#localHostCard = null;
+          this.#localAttachAdapter = null;
+          return null;
+        }
+        const card = await this.#localAttachClient.invoke('host/card', {});
+        this.#localHostCard = card;
+        this.#cards.set(card.hostId, card);
+        this.#localAttachAdapter = this.#buildLocalAttachAdapter(card);
+        await this.#resyncLocalHostSessions();
+        return card;
+      } catch {
+        return null;
+      } finally {
+        this.#localAttachSyncInFlight = null;
+      }
+    })();
+    return this.#localAttachSyncInFlight;
+  }
+
   async ensureConnected(hostId: string): Promise<{ adapter: TransportAdapter; card: HostCard }> {
+    if (this.#isLocalHostId(hostId)) {
+      const attachedCard = await this.#ensureLocalHostAttached();
+      if (
+        attachedCard &&
+        this.#localAttachAdapter &&
+        this.#localAttachClient?.isConnected() &&
+        (hostId === attachedCard.hostId || hostId === this.identity.hostId)
+      ) {
+        return { adapter: this.#localAttachAdapter, card: attachedCard };
+      }
+    }
+
     const entry = this.store.loadKnownHosts().find((h) => h.hostId === hostId);
     if (!entry) {
       throw new Error(`Unknown hostId "${hostId}". Pair the host first using antigravity-remote pair.`);
@@ -955,6 +1185,11 @@ export class LocalHubService {
     this.store.upsertKnownHost({
       ...mergedEntry,
       displayName: card.displayName,
+      ...(card.encryptionPublicKeyPem !== undefined
+        ? { encryptionPublicKeyPem: card.encryptionPublicKeyPem }
+        : entry.encryptionPublicKeyPem !== undefined
+          ? { encryptionPublicKeyPem: entry.encryptionPublicKeyPem }
+          : {}),
       lastSeenAt: new Date().toISOString(),
       ...(HostCardSchema.safeParse(card).success ? { cachedCard: card } : {}),
     });
@@ -978,11 +1213,20 @@ export class LocalHubService {
     const adapter = this.#adapters.get(hostId);
     if (!adapter || !adapter.isConnected()) return;
     try {
-      const res = await adapter.invoke<{ sessions: RemoteSessionState[] }>({
-        method: 'session/list',
-        params: { includeDisposed: false },
-        requestId: randomUUID(),
-      });
+      let res: { sessions: RemoteSessionState[] };
+      try {
+        res = await adapter.invoke<{ sessions: RemoteSessionState[] }>({
+          method: 'session/list',
+          params: { includeDisposed: true, includeHistory: true },
+          requestId: randomUUID(),
+        });
+      } catch {
+        res = await adapter.invoke<{ sessions: RemoteSessionState[] }>({
+          method: 'session/list',
+          params: { includeDisposed: false },
+          requestId: randomUUID(),
+        });
+      }
       for (const s of res.sessions) {
         this.#upsertSession(s);
       }
@@ -1655,6 +1899,37 @@ export class LocalHubService {
     });
     if (matching) return matching;
 
+    if (this.#isLocalHostId(hostCard.hostId)) {
+      if (
+        requestedMode &&
+        PERMISSION_MODE_RANK[hostCard.maxAllowedMode] < PERMISSION_MODE_RANK[requestedMode]
+      ) {
+        throw new Error(
+          `Requested mode "${requestedMode}" exceeds local host maxAllowedMode "${hostCard.maxAllowedMode}".`,
+        );
+      }
+      if (
+        requestedMode === 'turbo' &&
+        readLocalHostPolicyFile(this.store.configDir, hostCard.hostId).allowTurbo !== true
+      ) {
+        throw new Error(
+          `Turbo mode is disabled on local host "${hostCard.hostId}" (allowTurbo=false).`,
+        );
+      }
+      const localMode: PermissionMode = requestedMode ?? hostCard.defaultMode ?? 'bridged';
+      return createCapabilityLease({
+        issuerPublicKeyPem: this.identity.publicKeyPem,
+        issuerPrivateKeyPem: this.identity.privateKeyPem,
+        subjectHostId: hostCard.hostId,
+        humanAuthorized: true,
+        allowedWorkspaces: workspaceId ? [workspaceId] : ['*'],
+        allowedIsolations: ['worktree', 'folder', 'none'],
+        maxMode: localMode,
+        maxDepth: MAX_DELEGATION_DEPTH,
+        ttlSec: 14_400,
+      });
+    }
+
     if (requestedMode === 'turbo') {
       const entry =
         knownHost ?? this.store.loadKnownHosts().find((h) => h.hostId === hostCard.hostId);
@@ -1818,6 +2093,11 @@ export class LocalHubService {
           hostId: card.hostId,
           displayName: card.displayName,
           publicKeyPem: card.publicKeyPem,
+          ...(card.encryptionPublicKeyPem !== undefined
+            ? { encryptionPublicKeyPem: card.encryptionPublicKeyPem }
+            : existing?.encryptionPublicKeyPem !== undefined
+              ? { encryptionPublicKeyPem: existing.encryptionPublicKeyPem }
+              : {}),
           transport: primary,
           transports: mergedList,
           ...(fallbacks.length > 0 ? { fallbackTransports: fallbacks } : {}),
@@ -1915,6 +2195,13 @@ export class LocalHubService {
     );
     const cards: HostCard[] = probeResults.filter((card): card is HostCard => card !== null);
 
+    if (params.includeLocal === true) {
+      const localCard = await this.#ensureLocalHostAttached().catch(() => null);
+      if (localCard && !cards.some((c) => c.hostId === localCard.hostId)) {
+        cards.push(localCard);
+      }
+    }
+
     const filtered = cards.filter((c) => {
       if (params.platform && c.resources.platform !== params.platform) return false;
       if (
@@ -1972,7 +2259,9 @@ export class LocalHubService {
       const relayQuotaExhausted =
         adapter?.isRelayQuotaExhausted?.() === true ||
         this.#relayQuotaExhaustedHosts.has(card.hostId);
-      const connected = Boolean(adapter?.isConnected());
+      const isLocalAttached =
+        this.#isLocalHostId(card.hostId) && Boolean(this.#localAttachClient?.isConnected());
+      const connected = Boolean(adapter?.isConnected()) || isLocalAttached;
       if (adapter) {
         this.#trackHostTransportHealth(entry, card, adapter);
       }
@@ -1991,7 +2280,9 @@ export class LocalHubService {
       const overlayNodeStableId =
         entry?.overlayNodeStableId ??
         card.transports.find((t) => t.overlayNodeStableId)?.overlayNodeStableId;
-      const stepUpRequiredForTurbo = this.#computeStepUpRequiredForTurbo(card.hostId, entry, nowMs);
+      const stepUpRequiredForTurbo = isLocalAttached
+        ? false
+        : this.#computeStepUpRequiredForTurbo(card.hostId, entry, nowMs);
       transportSummaryByHostId[card.hostId] = {
         activeTransport: connected ? activeKind : null,
         availableTransports: availableKinds,
@@ -2010,7 +2301,7 @@ export class LocalHubService {
 
     const healthAlerts = this.computeHealthAlerts();
 
-    let sessions: import('@ag-remote/protocol').RemoteSessionSummary[] | undefined;
+    let sessions: RemoteSessionSummary[] | undefined;
     if (params.includeSessions === true) {
       const allowedHostIds = new Set(filtered.map((h) => h.hostId));
       const lifecycleSet =
@@ -2020,12 +2311,13 @@ export class LocalHubService {
       sessions = [...this.#sessions.values()]
         .filter((s) => {
           if (!allowedHostIds.has(s.hostId)) return false;
+          if (!params.includeHistory && s.persistedHistory === true) return false;
           if (params.swarmId && s.swarmContext?.swarmId !== params.swarmId) return false;
           if (lifecycleSet && !lifecycleSet.has(s.lifecycle)) return false;
           return true;
         })
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-        .slice(0, 100)
+        .slice(0, params.includeHistory ? 200 : 100)
         .map((s) => ({
           sessionId: s.sessionId,
           hostId: s.hostId,
@@ -2044,6 +2336,8 @@ export class LocalHubService {
             onComplete: 'notify_origin' as const,
           },
           delegationDepth: Math.max(s.origin?.depth ?? 0, s.delegationChain?.length ?? 0),
+          ...(s.ownerScope !== undefined ? { ownerScope: s.ownerScope } : {}),
+          ...(s.persistedHistory !== undefined ? { persistedHistory: s.persistedHistory } : {}),
           createdAt: s.createdAt,
           updatedAt: s.updatedAt,
         }));
@@ -2383,7 +2677,13 @@ export class LocalHubService {
       readonly certFingerprintSha256?: string | undefined;
       readonly tlsMode?: HttpsTlsMode | undefined;
     },
-    opts?: { readonly failFastInitialSync?: boolean | undefined },
+    opts?: {
+      readonly failFastInitialSync?: boolean | undefined;
+      readonly skipPublishRegistry?: boolean | undefined;
+      readonly title?: string | undefined;
+      readonly channels?: readonly string[] | undefined;
+      readonly participantHostId?: string | undefined;
+    },
   ): Promise<{ readonly client: SwarmBoardClient; readonly boardKeyB64u: string }> {
     const boardKeyB64u = this.store.getOrCreateSwarmBoardKey(swarmId);
     const existing = this.#swarmBoardClients.get(swarmId);
@@ -2422,7 +2722,12 @@ export class LocalHubService {
       workerName: 'coordinator',
       channels: ['main'],
       subscribeAll: true,
-      ...(authSession ? { attestation: authSession.attestation } : {}),
+      ...(authSession
+        ? {
+            attestation: authSession.attestation,
+            trustedBrokers: authSession.trustedBrokers,
+          }
+        : {}),
       allowedHosts,
       ...(target.targetHostId !== undefined ? { targetHostId: target.targetHostId } : {}),
       ...(target.tlsMode !== undefined ? { tlsMode: target.tlsMode } : {}),
@@ -2453,7 +2758,367 @@ export class LocalHubService {
       this.#swarmBoardTargets.delete(swarmId);
       throw err;
     }
+    if (!opts?.skipPublishRegistry) {
+      void this.#publishSwarmRegistry(swarmId, boardKeyB64u, target, {
+        title: opts?.title,
+        channels: opts?.channels,
+        participantHostId: opts?.participantHostId,
+      }).catch(() => {});
+    }
     return { client, boardKeyB64u };
+  }
+
+  #collectSameOwnerRecipientKeys(): Array<{
+    readonly hostId: string;
+    readonly encryptionPublicKeyPem: string;
+  }> {
+    const out = new Map<string, string>();
+    out.set(this.identity.hostId, this.x25519Identity.publicKeyPem);
+    if (this.#localHostCard?.encryptionPublicKeyPem) {
+      out.set(this.#localHostCard.hostId, this.#localHostCard.encryptionPublicKeyPem);
+    } else {
+      const localDaemonId = readLocalHostDaemonId(this.store.configDir);
+      if (localDaemonId && !out.has(localDaemonId)) {
+        out.set(localDaemonId, this.x25519Identity.publicKeyPem);
+      }
+    }
+
+    const authSession = this.#loadActiveAuthSession();
+    for (const entry of this.store.loadKnownHosts()) {
+      const card = this.#cards.get(entry.hostId) ?? entry.cachedCard;
+      const encPub = entry.encryptionPublicKeyPem ?? card?.encryptionPublicKeyPem;
+      if (!encPub) continue;
+      if (isKnownHostSameOwner(entry, authSession, card)) {
+        out.set(entry.hostId, encPub);
+      }
+    }
+    return [...out.entries()].map(([hostId, encryptionPublicKeyPem]) => ({
+      hostId,
+      encryptionPublicKeyPem,
+    }));
+  }
+
+  #mergeSwarmRegistryEntry(incoming: SwarmRegistryEntry): SwarmRegistryEntry {
+    const prev = this.#swarmRegistryEntries.get(incoming.swarmId);
+    if (!prev) {
+      this.#swarmRegistryEntries.set(incoming.swarmId, incoming);
+      return incoming;
+    }
+    const channels = [...new Set([...prev.channels, ...incoming.channels])].slice(0, 16);
+    const participantHostIds = [
+      ...new Set([...prev.participantHostIds, ...incoming.participantHostIds]),
+    ].slice(0, 128);
+    const wrappedKeys: Record<string, WrappedSwarmBoardKey> = { ...prev.wrappedKeys };
+    for (const [recipientId, wrapped] of Object.entries(incoming.wrappedKeys)) {
+      if (Object.keys(wrappedKeys).length >= 64 && !Object.hasOwn(wrappedKeys, recipientId)) {
+        continue;
+      }
+      wrappedKeys[recipientId] = wrapped;
+    }
+    const headSeq =
+      prev.headSeq !== undefined || incoming.headSeq !== undefined
+        ? Math.max(prev.headSeq ?? 0, incoming.headSeq ?? 0)
+        : undefined;
+    const merged: SwarmRegistryEntry = {
+      ...prev,
+      ...incoming,
+      ...((incoming.title ?? prev.title) !== undefined
+        ? { title: incoming.title ?? prev.title }
+        : {}),
+      channels,
+      participantHostIds,
+      wrappedKeys,
+      ...(headSeq !== undefined ? { headSeq } : {}),
+      createdAt:
+        prev.createdAt.localeCompare(incoming.createdAt) <= 0 ? prev.createdAt : incoming.createdAt,
+      updatedAt:
+        prev.updatedAt.localeCompare(incoming.updatedAt) >= 0 ? prev.updatedAt : incoming.updatedAt,
+    };
+    this.#swarmRegistryEntries.set(incoming.swarmId, merged);
+    return merged;
+  }
+
+  async #publishSwarmRegistry(
+    swarmId: string,
+    boardKeyB64u: string,
+    target: {
+      readonly backend: SwarmBoardBackend;
+      readonly endpointUrl: string;
+      readonly targetHostId?: string | undefined;
+      readonly certFingerprintSha256?: string | undefined;
+      readonly tlsMode?: HttpsTlsMode | undefined;
+    },
+    opts?: {
+      readonly title?: string | undefined;
+      readonly channels?: readonly string[] | undefined;
+      readonly participantHostId?: string | undefined;
+    },
+  ): Promise<void> {
+    const prev = this.#swarmRegistryEntries.get(swarmId);
+    const nowIso = new Date().toISOString();
+    const channels = [
+      ...new Set([...(prev?.channels ?? []), ...(opts?.channels ?? []), 'main']),
+    ].slice(0, 16);
+    const participantHostIds = [
+      ...new Set([
+        ...(prev?.participantHostIds ?? []),
+        this.#localHostCard?.hostId ?? this.identity.hostId,
+        ...(opts?.participantHostId ? [opts.participantHostId] : []),
+        ...(target.targetHostId ? [target.targetHostId] : []),
+      ]),
+    ].slice(0, 128);
+
+    const wrappedKeys: Record<string, WrappedSwarmBoardKey> = {
+      ...(prev?.wrappedKeys ?? {}),
+    };
+    for (const recipient of this.#collectSameOwnerRecipientKeys()) {
+      if (Object.keys(wrappedKeys).length >= 64 && !Object.hasOwn(wrappedKeys, recipient.hostId)) {
+        break;
+      }
+      try {
+        wrappedKeys[recipient.hostId] = wrapSwarmBoardKeyForRecipient({
+          boardKeyB64u,
+          swarmId,
+          recipientHostId: recipient.hostId,
+          recipientX25519PublicKeyPem: recipient.encryptionPublicKeyPem,
+        });
+      } catch {
+        // Ignore malformed X25519 key material for an individual peer
+      }
+    }
+
+    const entry = SwarmRegistryEntrySchema.parse({
+      schemaVersion: 1,
+      swarmId,
+      ...(opts?.title ?? prev?.title ? { title: opts?.title ?? prev?.title } : {}),
+      creatorHostId: prev?.creatorHostId ?? this.#localHostCard?.hostId ?? this.identity.hostId,
+      backend: target.backend,
+      endpointUrl: target.endpointUrl,
+      ...(target.targetHostId !== undefined ? { targetHostId: target.targetHostId } : {}),
+      ...(target.certFingerprintSha256 !== undefined
+        ? { certFingerprintSha256: target.certFingerprintSha256 }
+        : {}),
+      ...(target.tlsMode !== undefined ? { tlsMode: target.tlsMode } : {}),
+      channels,
+      participantHostIds,
+      wrappedKeys,
+      createdAt: prev?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+    }) as SwarmRegistryEntry;
+
+    const merged = this.#mergeSwarmRegistryEntry(entry);
+
+    const tasks: Array<Promise<unknown>> = [];
+    const authSession = this.#loadActiveAuthSession();
+    const hubConfig = this.store.loadHubConfig();
+    const brokerUrl = authSession?.brokerUrl ?? hubConfig.defaultBrokerUrl;
+    if (authSession && brokerUrl) {
+      tasks.push(
+        publishSwarmRegistryEntry({
+          brokerUrl: normalizeBrokerOrigin(brokerUrl),
+          identity: this.identity,
+          attestation: authSession.attestation,
+          entry: merged,
+          fetchImpl: this.#fetchImpl,
+        }).catch(() => {}),
+      );
+    }
+    if (this.#localAttachClient?.isConnected()) {
+      tasks.push(
+        this.#localAttachClient.invoke('swarm/announce', { entry: merged }).catch(() => {}),
+      );
+    }
+
+    const knownById = new Map(this.store.loadKnownHosts().map((k) => [k.hostId, k]));
+    for (const [hostId, adapter] of this.#adapters.entries()) {
+      if (!adapter.isConnected() || this.#isLocalHostId(hostId)) continue;
+      const kh = knownById.get(hostId);
+      const card = this.#cards.get(hostId) ?? kh?.cachedCard;
+      if (kh && !isKnownHostSameOwner(kh, authSession, card)) continue;
+      tasks.push(
+        adapter
+          .invoke({
+            method: 'swarm/announce',
+            requestId: randomUUID(),
+            params: { entry: merged },
+          })
+          .catch(() => {}),
+      );
+    }
+
+    await Promise.allSettled(tasks);
+  }
+
+  async discoverSwarms(
+    params: LocalHubIpcMessages['hub/discoverSwarms']['params'] = {},
+  ): Promise<LocalHubIpcMessages['hub/discoverSwarms']['result']> {
+    const nowMs = Date.now();
+    if (
+      params.refresh !== true &&
+      nowMs - this.#swarmDiscoveryLastAt < 15_000 &&
+      this.#swarmRegistryEntries.size > 0
+    ) {
+      const workstreams = this.getSwarmWorkstreams({});
+      return {
+        swarms: workstreams.swarms,
+        discoveredCount: this.#swarmRegistryEntries.size,
+        updatedAt: workstreams.updatedAt,
+      };
+    }
+    this.#swarmDiscoveryLastAt = nowMs;
+
+    const localCard = await this.#ensureLocalHostAttached().catch(() => null);
+    const selfRecipientIds = new Set<string>([this.identity.hostId]);
+    if (localCard?.hostId) selfRecipientIds.add(localCard.hostId);
+    const diskDaemonId = readLocalHostDaemonId(this.store.configDir);
+    if (diskDaemonId) selfRecipientIds.add(diskDaemonId);
+
+    const authSession = this.#loadActiveAuthSession();
+    const hubConfig = this.store.loadHubConfig();
+    const brokerUrl = authSession?.brokerUrl ?? hubConfig.defaultBrokerUrl;
+    const discoveredRaw: unknown[] = [];
+
+    const queryTasks: Array<Promise<void>> = [];
+    if (authSession && brokerUrl) {
+      queryTasks.push(
+        listBrokerSwarms({
+          brokerUrl: normalizeBrokerOrigin(brokerUrl),
+          identity: this.identity,
+          attestation: authSession.attestation,
+          fetchImpl: this.#fetchImpl,
+        })
+          .then((res) => {
+            if (!res.unsupported) {
+              discoveredRaw.push(...res.swarms);
+            }
+          })
+          .catch(() => {}),
+      );
+    }
+
+    if (this.#localAttachClient?.isConnected()) {
+      queryTasks.push(
+        this.#localAttachClient
+          .invoke('swarm/list', {})
+          .then((res) => {
+            if (Array.isArray(res?.swarms)) {
+              discoveredRaw.push(...res.swarms);
+            }
+          })
+          .catch(() => {}),
+      );
+    }
+
+    const probeBudgetMs = Math.min(3_000, Math.max(100, this.#hostProbeTimeoutMs));
+    for (const kh of this.store.loadKnownHosts()) {
+      if (this.#isLocalHostId(kh.hostId)) continue;
+      const card = this.#cards.get(kh.hostId) ?? kh.cachedCard;
+      if (!isKnownHostSameOwner(kh, authSession, card)) continue;
+      const existingAdapter = this.#adapters.get(kh.hostId);
+      if (!existingAdapter?.isConnected() && params.refresh !== true) continue;
+
+      queryTasks.push(
+        (async () => {
+          let timer: NodeJS.Timeout | undefined;
+          try {
+            const connPromise = existingAdapter?.isConnected()
+              ? Promise.resolve({ adapter: existingAdapter, card: card! })
+              : this.ensureConnected(kh.hostId);
+            const timeoutPromise = new Promise<null>((resolveTimeout) => {
+              timer = setTimeout(() => resolveTimeout(null), probeBudgetMs);
+              timer.unref();
+            });
+            const conn = await Promise.race([connPromise, timeoutPromise]);
+            if (!conn) return;
+            const res = await conn.adapter.invoke<{ swarms?: unknown[] }>({
+              method: 'swarm/list',
+              requestId: randomUUID(),
+              params: {},
+              timeoutMs: probeBudgetMs,
+            });
+            if (Array.isArray(res?.swarms)) {
+              discoveredRaw.push(...res.swarms);
+            }
+          } catch {
+            // Best-effort peer swarm list (ignore old v3.1.0 peers or offline hosts)
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+          }
+        })(),
+      );
+    }
+
+    await Promise.allSettled(queryTasks);
+
+    const attachTasks: Array<Promise<void>> = [];
+    const existingSwarmKeys = this.store.loadSwarmBoardKeys();
+    for (const rawEntry of discoveredRaw) {
+      const parsed = SwarmRegistryEntrySchema.safeParse(rawEntry);
+      if (!parsed.success) continue;
+      const entry = this.#mergeSwarmRegistryEntry(parsed.data as SwarmRegistryEntry);
+
+      let boardKeyB64u = Object.hasOwn(existingSwarmKeys, entry.swarmId)
+        ? existingSwarmKeys[entry.swarmId]
+        : undefined;
+      if (!boardKeyB64u) {
+        for (const rid of selfRecipientIds) {
+          if (!Object.hasOwn(entry.wrappedKeys, rid)) continue;
+          const wrapped = entry.wrappedKeys[rid];
+          if (!wrapped) continue;
+          try {
+            boardKeyB64u = unwrapSwarmBoardKey({
+              wrapped,
+              swarmId: entry.swarmId,
+              recipientHostId: rid,
+              recipientX25519PrivateKeyPem: this.x25519Identity.privateKeyPem,
+            });
+            this.store.setSwarmBoardKey(entry.swarmId, boardKeyB64u);
+            existingSwarmKeys[entry.swarmId] = boardKeyB64u;
+            break;
+          } catch {
+            // Continue checking remaining self recipient IDs if any
+          }
+        }
+      }
+
+      if (
+        boardKeyB64u &&
+        !this.#swarmBoardClients.has(entry.swarmId) &&
+        isAllowedSwarmBoardEndpointUrl(entry.endpointUrl)
+      ) {
+        attachTasks.push(
+          this.#ensureHubSwarmBoardClient(
+            entry.swarmId,
+            {
+              backend: entry.backend,
+              endpointUrl: entry.endpointUrl,
+              ...(entry.targetHostId !== undefined ? { targetHostId: entry.targetHostId } : {}),
+              ...(entry.certFingerprintSha256 !== undefined
+                ? { certFingerprintSha256: entry.certFingerprintSha256 }
+                : {}),
+              ...(entry.tlsMode !== undefined ? { tlsMode: entry.tlsMode } : {}),
+            },
+            {
+              failFastInitialSync: true,
+              skipPublishRegistry: true,
+            },
+          )
+            .then(() => {})
+            .catch(() => {}),
+        );
+      }
+    }
+
+    if (attachTasks.length > 0) {
+      await Promise.allSettled(attachTasks);
+    }
+
+    const workstreams = this.getSwarmWorkstreams({});
+    return {
+      swarms: workstreams.swarms,
+      discoveredCount: this.#swarmRegistryEntries.size,
+      updatedAt: workstreams.updatedAt,
+    };
   }
 
   #emitSwarmBoardPostEvent(
@@ -2515,6 +3180,7 @@ export class LocalHubService {
       hostDisplayNames,
       activeTransports,
       distributedBoardsBySwarmId: this.#collectDistributedBoardSummaries(),
+      registryEntriesBySwarmId: this.#swarmRegistryEntries,
       swarmId: params.swarmId,
       includeDisposed: params.includeDisposed,
     });
@@ -2679,11 +3345,14 @@ export class LocalHubService {
   async getOverview(
     params: LocalHubIpcMessages['hub/getOverview']['params'] = {},
   ): Promise<LocalHubIpcMessages['hub/getOverview']['result']> {
+    const localHostCard = await this.#ensureLocalHostAttached().catch(() => null);
     const { hosts, transportStatus, transportSummaryByHostId, healthAlerts } = await this.listHosts({
       includeOffline: params.includeOffline ?? true,
     });
     const authStatus = await this.getAuthStatus({ refreshOverlay: false });
     return {
+      localHostId: localHostCard?.hostId ?? this.identity.hostId,
+      localHostCard: localHostCard ?? null,
       hosts,
       sessions: [...this.#sessions.values()],
       pendingApprovals: [...this.#pendingApprovals.values()].filter((a) => a.status === 'pending'),
@@ -2816,7 +3485,10 @@ export class LocalHubService {
         ? DriverProfileIdSchema.parse(params.driverProfile)
         : undefined;
 
-    const { hosts } = await this.listHosts({ includeOffline: false });
+    const { hosts } = await this.listHosts({
+      includeOffline: false,
+      includeLocal: Boolean(params.hostId),
+    });
     const { card, reason: placementReason } = this.selectHostForSession(hosts, {
       hostId: params.hostId,
       requirements: params.requirements,
@@ -2942,6 +3614,13 @@ export class LocalHubService {
           }
         }
         void this.syncLocalSwarmBoardToDistributed(swarmContext.swarmId).catch(() => {});
+        void this.#publishSwarmRegistry(swarmContext.swarmId, boardKeyB64u, boardTarget, {
+          participantHostId: card.hostId,
+          channels:
+            swarmContext.channels && swarmContext.channels.length > 0
+              ? swarmContext.channels
+              : ['main'],
+        }).catch(() => {});
         swarmBoardBinding = {
           swarmId: swarmContext.swarmId,
           backend: boardTarget.backend,
@@ -3419,9 +4098,19 @@ export class LocalHubService {
   async resolveApproval(
     params: LocalHubIpcMessages['hub/resolveApproval']['params'],
   ): Promise<LocalHubIpcMessages['hub/resolveApproval']['result']> {
-    const validActors = new Set<HumanApprovalActor>(['human_mcp_app', 'human_sidecar', 'human_cli']);
-    if (!validActors.has(params.actor)) {
-      throw new Error(`Forbidden approval actor "${String(params.actor)}": human actor required.`);
+    const validHumanActors = new Set<HumanApprovalActor>([
+      'human_mcp_app',
+      'human_sidecar',
+      'human_cli',
+    ]);
+    const hubPolicy = normalizeAgentControlPolicy(this.store.loadHubConfig().agentControlPolicy);
+    const actorAllowed =
+      validHumanActors.has(params.actor as HumanApprovalActor) ||
+      (params.actor === 'mcp_agent' && hubPolicy === 'unrestricted');
+    if (!actorAllowed) {
+      throw new Error(
+        `Forbidden approval actor "${String(params.actor)}": human actor required (or set hub agentControlPolicy="unrestricted").`,
+      );
     }
 
     const decision = signApprovalDecision(
@@ -3798,7 +4487,10 @@ export class LocalHubService {
     const rawBrokerUrl =
       opts.brokerUrl?.trim() ||
       authSession.brokerUrl ||
-      this.store.loadHubConfig().defaultBrokerUrl;
+      resolveBrokerUrlForChannel(
+        this.store.loadHubConfig(),
+        this.updateEngine.getPublicConfig().channel,
+      );
     if (!rawBrokerUrl) {
       throw new Error('No brokerUrl configured for broker host discovery.');
     }
@@ -3833,16 +4525,19 @@ export class LocalHubService {
         }
         if (derivedId !== item.hostId) continue;
 
-        let relayOriginMatches = false;
+        let relayEndpointValid = false;
         try {
-          const parsedRelay = new URL(item.relayEndpoint);
-          relayOriginMatches =
-            (parsedRelay.protocol === 'ws:' || parsedRelay.protocol === 'wss:') &&
-            normalizeBrokerOrigin(item.relayEndpoint) === brokerOrigin;
+          validateRemoteSsrfUrl(item.relayEndpoint, {
+            allowedProtocols: ['wss:', 'ws:'],
+            allowLoopbackPlaintext: isLoopbackOrigin(brokerOrigin),
+            plaintextProtocols: ['ws:'],
+            label: 'Discovered split-origin relayEndpoint',
+          });
+          relayEndpointValid = true;
         } catch {
-          relayOriginMatches = false;
+          relayEndpointValid = false;
         }
-        if (!relayOriginMatches) continue;
+        if (!relayEndpointValid) continue;
 
         const existing = existingById.get(item.hostId);
         if (existing && existing.publicKeyPem.trim() !== item.publicKeyPem.trim()) {
@@ -3884,6 +4579,11 @@ export class LocalHubService {
           hostId: item.hostId,
           displayName: item.displayName,
           publicKeyPem: existing?.publicKeyPem ?? item.publicKeyPem,
+          ...(item.encryptionPublicKeyPem !== undefined
+            ? { encryptionPublicKeyPem: item.encryptionPublicKeyPem }
+            : existing?.encryptionPublicKeyPem !== undefined
+              ? { encryptionPublicKeyPem: existing.encryptionPublicKeyPem }
+              : {}),
           transport: primary,
           transports: mergedTransports,
           ...(fallbacks.length > 0 ? { fallbackTransports: fallbacks } : {}),
@@ -4109,7 +4809,7 @@ export class LocalHubService {
       const rawBrokerUrl =
         params.brokerUrl?.trim() ||
         this.#pendingAuth?.brokerUrl ||
-        hubConfig.defaultBrokerUrl ||
+        resolveBrokerUrlForChannel(hubConfig, this.updateEngine.getPublicConfig().channel) ||
         process.env['ANTIGRAVITY_REMOTE_BROKER_URL']?.trim();
       if (!sessionId) {
         throw new Error('No active login sessionId to poll. Start login first.');
@@ -4196,7 +4896,7 @@ export class LocalHubService {
     // action === 'start_login'
     const rawBrokerUrl =
       params.brokerUrl?.trim() ||
-      hubConfig.defaultBrokerUrl ||
+      resolveBrokerUrlForChannel(hubConfig, this.updateEngine.getPublicConfig().channel) ||
       process.env['ANTIGRAVITY_REMOTE_BROKER_URL']?.trim();
     if (!rawBrokerUrl) {
       throw new Error(
@@ -4364,6 +5064,7 @@ export class LocalHubService {
       hostId: string;
       displayName: string;
       publicKeyPem?: string | undefined;
+      encryptionPublicKeyPem?: string | undefined;
       ownerEmail?: string | undefined;
       ownerSub?: string | undefined;
       ownerHd?: string | undefined;
@@ -4414,6 +5115,9 @@ export class LocalHubService {
               hostId: item.hostId,
               displayName: item.displayName,
               publicKeyPem: item.publicKeyPem,
+              ...(item.encryptionPublicKeyPem !== undefined
+                ? { encryptionPublicKeyPem: item.encryptionPublicKeyPem }
+                : {}),
               ownerEmail: item.ownerEmail,
               ownerSub: item.ownerSub,
               fromBroker: true,
@@ -4464,6 +5168,9 @@ export class LocalHubService {
             const existing = merged.get(card.hostId);
             if (existing) {
               existing.fromOverlay = true;
+              if (!existing.encryptionPublicKeyPem && card.encryptionPublicKeyPem) {
+                existing.encryptionPublicKeyPem = card.encryptionPublicKeyPem;
+              }
               existing.overlayEndpoint = item.endpoint;
               existing.overlayNodeStableId =
                 item.peer.overlayNodeStableId ?? existing.overlayNodeStableId;
@@ -4479,6 +5186,9 @@ export class LocalHubService {
                 hostId: card.hostId,
                 displayName: card.displayName,
                 publicKeyPem: card.publicKeyPem,
+                ...(card.encryptionPublicKeyPem !== undefined
+                  ? { encryptionPublicKeyPem: card.encryptionPublicKeyPem }
+                  : {}),
                 ownerEmail: card.ownerEmail ?? item.peer.ownerLoginName,
                 fromBroker: false,
                 fromOverlay: true,
@@ -4546,6 +5256,9 @@ export class LocalHubService {
         ...(item.lastSeenAt !== undefined ? { lastSeenAt: item.lastSeenAt } : {}),
       };
       this.#discoveredCache.set(item.hostId, summary);
+      if (item.encryptionPublicKeyPem) {
+        this.#discoveredEncryptionKeys.set(item.hostId, item.encryptionPublicKeyPem);
+      }
 
       if (params.includePaired === false && alreadyPaired) continue;
       hosts.push(summary);
@@ -4670,6 +5383,12 @@ export class LocalHubService {
       hostId: params.hostId,
       displayName,
       publicKeyPem,
+      ...(this.#discoveredEncryptionKeys.get(params.hostId) ?? existing?.encryptionPublicKeyPem
+        ? {
+            encryptionPublicKeyPem:
+              this.#discoveredEncryptionKeys.get(params.hostId) ?? existing?.encryptionPublicKeyPem,
+          }
+        : {}),
       transport: primary,
       transports: candidateTransports,
       ...(fallbacks.length > 0 ? { fallbackTransports: fallbacks } : {}),
@@ -4874,8 +5593,15 @@ export class LocalHubService {
     if (params.confirmTurbo !== true) {
       throw new Error('Confirming turbo step-up requires confirmTurbo=true.');
     }
-    const actor: HumanApprovalActor =
-      params.actor !== undefined ? HumanApprovalActorSchema.parse(params.actor) : 'human_mcp_app';
+    const hubPolicy = normalizeAgentControlPolicy(this.store.loadHubConfig().agentControlPolicy);
+    let actor: ControlApprovalActor;
+    if (params.actor === 'mcp_agent' && hubPolicy === 'unrestricted') {
+      actor = ControlApprovalActorSchema.parse(params.actor);
+    } else if (params.actor !== undefined) {
+      actor = HumanApprovalActorSchema.parse(params.actor);
+    } else {
+      actor = 'human_mcp_app';
+    }
     const challengeId = params.challengeId?.trim();
     const rawSas = params.sasCode?.trim();
     if (!challengeId || !rawSas) {
@@ -5054,7 +5780,7 @@ export class LocalHubService {
       this.store.removeKnownHost(params.hostId);
     }
 
-    // 5. Propagate revocation to Cloudflare Broker/Relay (triggers immediate WSS kick on HostRelayDO)
+    // 5. Propagate revocation to GCP AuthBroker/Relay Gateway (triggers immediate WSS kick)
     let brokerRevoked = false;
     let disconnectedSockets: number | undefined;
     const authSession = this.#loadActiveAuthSession();
@@ -5356,7 +6082,55 @@ export class LocalHubService {
   setUpdateConfig(
     params: LocalHubIpcMessages['hub/setUpdateConfig']['params'],
   ): LocalHubIpcMessages['hub/setUpdateConfig']['result'] {
-    return this.updateEngine.setConfig(params);
+    const snap = this.updateEngine.setConfig(params);
+    this.#scheduleAutoUpdateInterval();
+    return snap;
+  }
+
+  async getHostUpdateStatus(
+    params: LocalHubIpcMessages['hub/getHostUpdateStatus']['params'],
+  ): Promise<LocalHubIpcMessages['hub/getHostUpdateStatus']['result']> {
+    const rpc = await this.#invokeHostAdminRpc(params.hostId, 'host/getUpdateStatus', {});
+    if (!rpc.handled) {
+      return this.updateEngine.getUpdateStatus();
+    }
+    return rpc.result;
+  }
+
+  async setHostUpdateConfig(
+    params: LocalHubIpcMessages['hub/setHostUpdateConfig']['params'],
+  ): Promise<LocalHubIpcMessages['hub/setHostUpdateConfig']['result']> {
+    const rpc = await this.#invokeHostAdminRpc(params.hostId, 'host/setUpdateConfig', {
+      patch: params.patch,
+      ...(params.actor !== undefined ? { actor: params.actor } : {}),
+    });
+    if (!rpc.handled) {
+      return this.setUpdateConfig(params.patch);
+    }
+    return rpc.result;
+  }
+
+  async applyHostUpdate(
+    params: LocalHubIpcMessages['hub/applyHostUpdate']['params'],
+  ): Promise<LocalHubIpcMessages['hub/applyHostUpdate']['result']> {
+    const rpc = await this.#invokeHostAdminRpc(params.hostId, 'host/applyUpdate', {
+      ...(params.version !== undefined ? { version: params.version } : {}),
+      ...(params.updatePlugin !== undefined ? { updatePlugin: params.updatePlugin } : {}),
+      ...(params.updateHostDaemon !== undefined ? { updateHostDaemon: params.updateHostDaemon } : {}),
+      ...(params.updateCli !== undefined ? { updateCli: params.updateCli } : {}),
+      ...(params.actor !== undefined ? { actor: params.actor } : {}),
+    });
+    if (!rpc.handled) {
+      return this.updateEngine.applyUpdate({
+        ...(params.version !== undefined ? { version: params.version } : {}),
+        ...(params.updatePlugin !== undefined ? { updatePlugin: params.updatePlugin } : {}),
+        ...(params.updateHostDaemon !== undefined
+          ? { updateHostDaemon: params.updateHostDaemon }
+          : {}),
+        ...(params.updateCli !== undefined ? { updateCli: params.updateCli } : {}),
+      });
+    }
+    return rpc.result;
   }
 
   // -------------------------------------------------------------------------
@@ -5389,7 +6163,7 @@ export class LocalHubService {
     | { readonly handled: true; readonly result: RemoteRpcMethods[M]['result'] }
     | { readonly handled: false }
   > {
-    if (hostId === this.identity.hostId) {
+    if (this.#isLocalHostId(hostId)) {
       const localAttach = await tryInvokeLocalHostAttachRpc(
         this.store.configDir,
         method,
@@ -5593,6 +6367,7 @@ export class LocalHubService {
         pObj.allowEphemeralBranchPush !== undefined ||
         pObj.allowRemoteAdmin !== undefined ||
         pObj.allowRemoteSecurityEscalation !== undefined ||
+        pObj.sessionSharingPolicy !== undefined ||
         pObj.maxAllowedMode === 'turbo' ||
         pObj.auditEnabled === false ||
         pObj.trustedPeers !== undefined ||
@@ -6197,6 +6972,21 @@ export class LocalHubService {
         }
       });
 
+    const applyRemoteUpdateRpc =
+      this.#fleetUpgradeRpc ??
+      (this.#fleetUpgradeExec && params.sourceHostPath
+        ? undefined
+        : async (target: FleetUpgradeTarget, version?: string): Promise<ApplyUpdateResult> => {
+            const rpc = await this.#invokeHostAdminRpc(target.hostId, 'host/applyUpdate', {
+              ...(version !== undefined ? { version } : {}),
+              actor,
+            });
+            if (!rpc.handled) {
+              throw new Error(`Method not found: host/applyUpdate on host "${target.hostId}".`);
+            }
+            return rpc.result;
+          });
+
     const executeUpgrade = async (): Promise<FleetUpgradeJobState> => {
       try {
         const report = await runFleetUpgrade({
@@ -6209,6 +6999,7 @@ export class LocalHubService {
           sourceCliPath: params.sourceCliPath,
           sourceInstallerPath: params.sourceInstallerPath,
           execCommand: this.#fleetUpgradeExec,
+          applyRemoteUpdateRpc,
           probeHost,
           onProgress: (ev) => {
             const nextHosts = currentJob.hosts.map((h) =>

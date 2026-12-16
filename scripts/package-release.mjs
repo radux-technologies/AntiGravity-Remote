@@ -122,6 +122,17 @@ function main() {
   }
   const version = String(pkg.version);
   const tagName = `v${version}`;
+  const explicitChannelIdx = args.indexOf('--channel');
+  const explicitChannel =
+    explicitChannelIdx >= 0 && args[explicitChannelIdx + 1]
+      ? args[explicitChannelIdx + 1].trim().toLowerCase()
+      : undefined;
+  const channel =
+    explicitChannel === 'canary' || explicitChannel === 'stable'
+      ? explicitChannel
+      : version.includes('-')
+        ? 'canary'
+        : 'stable';
 
   assertCleanPluginTree(pluginDir);
 
@@ -183,6 +194,7 @@ function main() {
     name: 'antigravity-remote',
     version,
     tagName,
+    channel,
     builtAt: new Date().toISOString(),
     minNodeVersion: '26.0.0',
     assets: assetRecords,

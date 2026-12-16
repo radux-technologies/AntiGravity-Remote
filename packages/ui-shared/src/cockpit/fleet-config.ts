@@ -1,10 +1,13 @@
 import type {
+  AgentControlPolicy,
+  DesktopBookmarkMirrorMode,
   DriverKind,
   FleetUpgradeJobState,
   HostConfigSnapshot,
   HostPolicyPatch,
   IsolationMode,
   PermissionMode,
+  SessionSharingPolicy,
   TransportKind,
   WorkspaceExport,
 } from '@ag-remote/protocol';
@@ -23,6 +26,18 @@ import { renderRemoteAdminBadge, renderTelemetryInspectorCard } from './telemetr
 
 const ALL_MODES: readonly PermissionMode[] = ['bridged', 'sandbox_auto', 'turbo'];
 const ALL_DRIVERS: readonly DriverKind[] = ['agy-acp', 'agy-sdk', 'ahp-v1.1', 'a2a-v1.0'];
+const ALL_SHARING_POLICIES: readonly SessionSharingPolicy[] = [
+  'owner_full',
+  'owner_observe',
+  'peer_isolated',
+];
+const ALL_MIRROR_MODES: readonly DesktopBookmarkMirrorMode[] = ['off', 'swarms', 'all'];
+const ALL_AGENT_CONTROL_POLICIES: readonly AgentControlPolicy[] = [
+  'standard',
+  'updates',
+  'admin',
+  'unrestricted',
+];
 
 function openEnrollHostDialog(
   doc: Document,
@@ -314,7 +329,12 @@ function renderHostAdminPanel(opts: {
   readonly ctx: FleetBoardRenderContext;
 }): HTMLElement {
   const { doc, state, api, store, ctx } = opts;
-  const hostId = store.selectedAdminHostId ?? state.selectedHostId ?? state.hosts[0]?.hostId ?? '';
+  const hostId =
+    store.selectedAdminHostId ??
+    state.selectedHostId ??
+    state.hosts[0]?.hostId ??
+    state.localHostCard?.hostId ??
+    '';
   const snap = hostId ? store.hostConfigsById[hostId] : undefined;
 
   const card = domEl(doc, 'section', 'agr-cockpit-card');
@@ -504,6 +524,32 @@ function renderHostAdminPanel(opts: {
   cWrap.appendChild(concInput);
   policyGrid.appendChild(cWrap);
 
+  const sharingSel = domEl(doc, 'select', 'agr-select');
+  const currentSharing: SessionSharingPolicy = snap.hostPolicy.sessionSharingPolicy ?? 'owner_full';
+  for (const sp of ALL_SHARING_POLICIES) {
+    const opt = domEl(doc, 'option', undefined, sp);
+    opt.value = sp;
+    opt.selected = currentSharing === sp;
+    sharingSel.appendChild(opt);
+  }
+  const sWrap = domEl(doc, 'div');
+  sWrap.appendChild(domEl(doc, 'label', 'agr-field-label', 'Same-Owner Session Sharing'));
+  sWrap.appendChild(sharingSel);
+  policyGrid.appendChild(sWrap);
+
+  const agentCtrlSel = domEl(doc, 'select', 'agr-select');
+  const currentAgentCtrl: AgentControlPolicy = snap.hostPolicy.agentControlPolicy ?? 'standard';
+  for (const acp of ALL_AGENT_CONTROL_POLICIES) {
+    const opt = domEl(doc, 'option', undefined, acp);
+    opt.value = acp;
+    opt.selected = currentAgentCtrl === acp;
+    agentCtrlSel.appendChild(opt);
+  }
+  const acpWrap = domEl(doc, 'div');
+  acpWrap.appendChild(domEl(doc, 'label', 'agr-field-label', 'Agent Control Policy'));
+  acpWrap.appendChild(agentCtrlSel);
+  policyGrid.appendChild(acpWrap);
+
   const ephemLbl = domEl(doc, 'label', 'agr-checkbox-row');
   const ephemCb = domEl(doc, 'input');
   ephemCb.type = 'checkbox';
@@ -536,6 +582,14 @@ function renderHostAdminPanel(opts: {
     if (ephemCb.checked !== Boolean(snap.hostPolicy.allowEphemeralBranchPush)) {
       (patch as Record<string, unknown>)['allowEphemeralBranchPush'] = ephemCb.checked;
       diffs.push(['allowEphemeralBranchPush', Boolean(snap.hostPolicy.allowEphemeralBranchPush), ephemCb.checked]);
+    }
+    if (sharingSel.value !== currentSharing) {
+      (patch as Record<string, unknown>)['sessionSharingPolicy'] = sharingSel.value;
+      diffs.push(['sessionSharingPolicy', currentSharing, sharingSel.value]);
+    }
+    if (agentCtrlSel.value !== currentAgentCtrl) {
+      (patch as Record<string, unknown>)['agentControlPolicy'] = agentCtrlSel.value;
+      diffs.push(['agentControlPolicy', currentAgentCtrl, agentCtrlSel.value]);
     }
 
     if (diffs.length === 0) {
@@ -736,6 +790,87 @@ export function renderFleetCockpitExtension(opts: {
   const root = domEl(doc, 'div', 'agr-cockpit-root');
   root.setAttribute('data-cockpit-fleet', 'true');
 
+  if (state.localHostCard) {
+    const localCard = state.localHostCard;
+    const localSessions = state.sessions.filter(
+      (s) => s.hostId === localCard.hostId || s.ownerScope === 'local_inbound',
+    );
+    const hostedCount = state.sessions.filter((s) => s.ownerScope === 'local_inbound').length;
+    const thisHostCard = domEl(doc, 'section', 'agr-cockpit-card');
+    thisHostCard.setAttribute('data-this-host-card', 'true');
+
+    const thHead = domEl(doc, 'div', 'agr-cockpit-between');
+    const thLeft = domEl(doc, 'div', 'agr-cockpit-flex');
+    thLeft.appendChild(domEl(doc, 'strong', 'agr-section-title', `This Host — ${localCard.displayName}`));
+    thLeft.appendChild(createStatusPill(doc, 'ok', 'Local Daemon Attached'));
+    thLeft.appendChild(createStatusPill(doc, 'neutral', localCard.maxAllowedMode));
+    if (localCard.updateChannel) {
+      thLeft.appendChild(
+        createStatusPill(
+          doc,
+          localCard.updateChannel === 'canary' ? 'warn' : 'ok',
+          localCard.updateChannel.toUpperCase(),
+        ),
+      );
+    }
+    if (hostedCount > 0) {
+      thLeft.appendChild(createStatusPill(doc, 'ok', `${hostedCount} Hosted Here`));
+    }
+    thHead.appendChild(thLeft);
+
+    const thBtns = domEl(doc, 'div', 'agr-cockpit-flex');
+    const inspectLocalBtn = domEl(doc, 'button', 'agr-btn agr-btn-sm agr-btn-primary', 'Inspect Local Sessions');
+    inspectLocalBtn.type = 'button';
+    inspectLocalBtn.setAttribute('data-action', 'cockpit-inspect-local-sessions');
+    inspectLocalBtn.addEventListener('click', () => {
+      state.sessionScopeFilter = hostedCount > 0 ? 'local_inbound' : 'all';
+      ctx.controller.selectTab('sessions', { hostId: localCard.hostId });
+    });
+    thBtns.appendChild(inspectLocalBtn);
+
+    const cfgLocalBtn = domEl(doc, 'button', 'agr-btn agr-btn-sm', 'Configure Local Policy');
+    cfgLocalBtn.type = 'button';
+    cfgLocalBtn.setAttribute('data-action', 'cockpit-configure-local-host');
+    cfgLocalBtn.addEventListener('click', () => {
+      store.selectedAdminHostId = localCard.hostId;
+      store.busy[`cfg:${localCard.hostId}`] = true;
+      ctx.controller.render();
+      void api
+        .getHostConfig(localCard.hostId)
+        .then((res) => {
+          store.hostConfigsById[localCard.hostId] = res;
+          delete store.adminEscalationCliHintByHostId[localCard.hostId];
+        })
+        .catch((err) => {
+          ctx.controller.showToast(
+            `Local host config load failed: ${err instanceof Error ? err.message : String(err)}`,
+            'err',
+          );
+        })
+        .finally(() => {
+          store.busy[`cfg:${localCard.hostId}`] = false;
+          ctx.controller.render();
+        });
+    });
+    thBtns.appendChild(cfgLocalBtn);
+    thHead.appendChild(thBtns);
+    thisHostCard.appendChild(thHead);
+
+    const wsSummary =
+      localCard.workspaces.length > 0
+        ? localCard.workspaces.map((w) => w.id).join(', ')
+        : '(none)';
+    thisHostCard.appendChild(
+      domEl(
+        doc,
+        'div',
+        'agr-meta-line mono',
+        `hostId ${localCard.hostId} · v${localCard.daemonVersion} · workspaces: ${wsSummary} · local/inbound sessions: ${localSessions.length}`,
+      ),
+    );
+    root.appendChild(thisHostCard);
+  }
+
   // 1. Hub Lifecycle & Host Actions Bar (Enroll Host, Known Host Edit, Refresh Drivers, Remove Host, Hub Config)
   const lifecycleCard = domEl(doc, 'section', 'agr-cockpit-card');
   const lifeHead = domEl(doc, 'div', 'agr-cockpit-between');
@@ -774,7 +909,7 @@ export function renderFleetCockpitExtension(opts: {
             const brokerIn = domEl(doc, 'input', 'agr-input mono');
             brokerIn.type = 'text';
             brokerIn.value = res.config.defaultBrokerUrl ?? '';
-            brokerIn.placeholder = 'https://broker.example.workers.dev';
+            brokerIn.placeholder = 'https://ag-remote-broker-xxx.a.run.app';
             body.appendChild(domEl(doc, 'label', 'agr-field-label', 'Default Broker URL'));
             body.appendChild(brokerIn);
 
@@ -789,6 +924,43 @@ export function renderFleetCockpitExtension(opts: {
             orderIn.value = (res.config.defaultTransportOrder ?? GLOBAL_FIRST_TRANSPORT_ORDER).join(', ');
             body.appendChild(domEl(doc, 'label', 'agr-field-label', 'Default Transport Order (comma-separated)'));
             body.appendChild(orderIn);
+
+            const mirrorSel = domEl(doc, 'select', 'agr-select');
+            const currentMirror: DesktopBookmarkMirrorMode =
+              res.config.mirrorToDesktopConversations ?? 'off';
+            for (const mm of ALL_MIRROR_MODES) {
+              const opt = domEl(doc, 'option', undefined, mm);
+              opt.value = mm;
+              opt.selected = currentMirror === mm;
+              mirrorSel.appendChild(opt);
+            }
+            body.appendChild(domEl(doc, 'label', 'agr-field-label', 'Mirror to Desktop Conversations'));
+            body.appendChild(mirrorSel);
+
+            const hubAcpSel = domEl(doc, 'select', 'agr-select');
+            const currentHubAcp: AgentControlPolicy = res.config.agentControlPolicy ?? 'standard';
+            for (const acp of ALL_AGENT_CONTROL_POLICIES) {
+              const opt = domEl(doc, 'option', undefined, acp);
+              opt.value = acp;
+              opt.selected = currentHubAcp === acp;
+              hubAcpSel.appendChild(opt);
+            }
+            body.appendChild(domEl(doc, 'label', 'agr-field-label', 'Agent Control Policy'));
+            body.appendChild(hubAcpSel);
+
+            const canaryBrokerIn = domEl(doc, 'input', 'agr-input mono');
+            canaryBrokerIn.type = 'text';
+            canaryBrokerIn.value = res.config.brokerUrlsByChannel?.canary ?? '';
+            canaryBrokerIn.placeholder = 'https://ag-remote-broker-canary-xxx.a.run.app';
+            body.appendChild(domEl(doc, 'label', 'agr-field-label', 'Canary Broker URL (optional)'));
+            body.appendChild(canaryBrokerIn);
+
+            const stableBrokerIn = domEl(doc, 'input', 'agr-input mono');
+            stableBrokerIn.type = 'text';
+            stableBrokerIn.value = res.config.brokerUrlsByChannel?.stable ?? '';
+            stableBrokerIn.placeholder = 'https://ag-remote-broker-xxx.a.run.app';
+            body.appendChild(domEl(doc, 'label', 'agr-field-label', 'Stable Broker URL (optional)'));
+            body.appendChild(stableBrokerIn);
 
             const footer = domEl(doc, 'div', 'agr-dialog-footer');
             const cancel = domEl(doc, 'button', 'agr-btn agr-btn-sm', 'Cancel');
@@ -806,12 +978,20 @@ export function renderFleetCockpitExtension(opts: {
                   GLOBAL_FIRST_TRANSPORT_ORDER.includes(s as TransportKind),
                 );
               const interval = Number.parseInt(failbackIn.value, 10);
+              const nextBrokerByChan: { canary?: string; stable?: string } = {};
+              if (canaryBrokerIn.value.trim()) nextBrokerByChan.canary = canaryBrokerIn.value.trim();
+              if (stableBrokerIn.value.trim()) nextBrokerByChan.stable = stableBrokerIn.value.trim();
               void api
                 .updateHubConfig({
                   defaultMode: defModeSel.value as PermissionMode,
                   ...(brokerIn.value.trim() ? { defaultBrokerUrl: brokerIn.value.trim() } : {}),
+                  ...(Object.keys(nextBrokerByChan).length > 0
+                    ? { brokerUrlsByChannel: nextBrokerByChan }
+                    : {}),
+                  agentControlPolicy: hubAcpSel.value as AgentControlPolicy,
                   ...(Number.isInteger(interval) && interval >= 0 ? { failbackProbeIntervalMs: interval } : {}),
                   ...(order.length > 0 ? { defaultTransportOrder: order } : {}),
+                  mirrorToDesktopConversations: mirrorSel.value as DesktopBookmarkMirrorMode,
                 })
                 .then((upd) => {
                   store.hubConfig = upd.config;

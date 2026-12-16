@@ -12,12 +12,16 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
+  AgentControlPolicySchema,
   canonicalJson,
+  ChannelBrokerUrlsSchema,
   decodeSwarmBoardKey,
   DEFAULT_TRANSPORT_ORDER,
   deriveHostId,
+  DesktopBookmarkMirrorModeSchema,
   ensureOwnerOnlyDir,
   generateEd25519KeyPair,
+  generateStaticX25519KeyPair,
   generateSwarmBoardKey,
   HubConfigPatchSchema,
   HubConfigSchema,
@@ -32,10 +36,16 @@ import {
   sha256Hex,
   SwarmIdSchema,
   TransportKindSchema,
+  validateX25519PrivateKeyPem,
+  validateX25519PublicKeyPem,
   writeFileAtomic,
+  type AgentControlPolicy,
   type AuditLogEntry,
   type CapabilityLease,
+  type ChannelBrokerUrls,
+  type DesktopBookmarkMirrorMode,
   type Ed25519KeyPair,
+  type HubConfig,
   type HubConfigPatch,
   type HubEndpointDescriptor,
   type KnownHostEntry,
@@ -47,18 +57,27 @@ import {
   type RemoteSessionState,
   type RevocationListFile,
   type TransportKind,
+  type UpdateChannel,
+  type X25519KeyPair,
 } from '@ag-remote/protocol';
 
-export interface HubConfig {
-  readonly defaultCallerMode?: PermissionMode | undefined;
-  readonly defaultMode?: PermissionMode | undefined;
-  readonly tlsCertPath?: string | undefined;
-  readonly tlsKeyPath?: string | undefined;
-  readonly tlsCaPath?: string | undefined;
-  readonly defaultTransportOrder?: readonly TransportKind[] | undefined;
-  readonly defaultBrokerUrl?: string | undefined;
-  readonly failbackProbeIntervalMs?: number | undefined;
-  readonly allowedIdentitiesByHost?: Readonly<Record<string, readonly string[]>> | undefined;
+export type { HubConfig };
+
+export function resolveBrokerUrlForChannel(
+  hubConfig: HubConfig,
+  channel: UpdateChannel,
+): string | undefined {
+  const perChannel = hubConfig.brokerUrlsByChannel?.[channel]?.trim();
+  if (perChannel) return perChannel;
+  return hubConfig.defaultBrokerUrl?.trim() || undefined;
+}
+
+export interface DesktopBookmarkRecord {
+  readonly key: string;
+  readonly conversationId: string;
+  readonly title: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
 }
 
 export function getDefaultConfigDir(): string {
@@ -123,8 +142,11 @@ export class LocalHubStore {
   readonly certsDir: string;
   readonly auditDir: string;
   readonly identityPath: string;
+  readonly encryptionPrivateKeyPath: string;
+  readonly encryptionPublicKeyPath: string;
   readonly authSessionPath: string;
   readonly swarmKeysPath: string;
+  readonly desktopBookmarksPath: string;
   readonly revocationsPath: string;
   readonly hubConfigPath: string;
   readonly knownHostsPath: string;
@@ -144,8 +166,11 @@ export class LocalHubStore {
     this.certsDir = join(this.configDir, 'certs');
     this.auditDir = join(this.configDir, 'audit');
     this.identityPath = join(this.keysDir, 'local-identity.json');
+    this.encryptionPrivateKeyPath = join(this.keysDir, 'host-x25519.key');
+    this.encryptionPublicKeyPath = join(this.keysDir, 'host-x25519.pub');
     this.authSessionPath = join(this.keysDir, 'auth-session.json');
     this.swarmKeysPath = join(this.keysDir, 'swarm-keys.json');
+    this.desktopBookmarksPath = join(this.configDir, 'desktop-bookmarks.json');
     this.revocationsPath = join(this.configDir, 'revocations.json');
     this.hubConfigPath = join(this.configDir, 'hub-config.json');
     this.knownHostsPath = join(this.configDir, 'known-hosts.json');
@@ -230,6 +255,25 @@ export class LocalHubStore {
     return fresh;
   }
 
+  loadOrCreateX25519KeyPair(): X25519KeyPair {
+    this.ensureDirs();
+    if (existsSync(this.encryptionPrivateKeyPath) && existsSync(this.encryptionPublicKeyPath)) {
+      try {
+        const privateKeyPem = readFileSync(this.encryptionPrivateKeyPath, 'utf8');
+        const publicKeyPem = readFileSync(this.encryptionPublicKeyPath, 'utf8');
+        if (validateX25519PrivateKeyPem(privateKeyPem) && validateX25519PublicKeyPem(publicKeyPem)) {
+          return { publicKeyPem, privateKeyPem };
+        }
+      } catch {
+        // Regenerate if unreadable/corrupt
+      }
+    }
+    const fresh = generateStaticX25519KeyPair();
+    writeFileAtomic(this.encryptionPrivateKeyPath, fresh.privateKeyPem, { ownerOnly: true });
+    writeFileAtomic(this.encryptionPublicKeyPath, fresh.publicKeyPem, { ownerOnly: false });
+    return fresh;
+  }
+
   loadHubConfig(): HubConfig {
     if (!existsSync(this.hubConfigPath)) return {};
     try {
@@ -259,7 +303,21 @@ export class LocalHubStore {
 
       const transportOrder = parseTransportOrder(raw['defaultTransportOrder']);
       const brokerUrl = parsePath(raw['defaultBrokerUrl']);
+      const brokerUrlsParsed = ChannelBrokerUrlsSchema.safeParse(raw['brokerUrlsByChannel']);
+      const brokerUrlsByChannel: ChannelBrokerUrls | undefined = brokerUrlsParsed.success
+        ? brokerUrlsParsed.data
+        : undefined;
+      const agentControlParsed = AgentControlPolicySchema.safeParse(raw['agentControlPolicy']);
+      const agentControlPolicy: AgentControlPolicy | undefined = agentControlParsed.success
+        ? agentControlParsed.data
+        : undefined;
       const failbackMs = parseFailbackMs(raw['failbackProbeIntervalMs']);
+      const mirrorParsed = DesktopBookmarkMirrorModeSchema.safeParse(
+        raw['mirrorToDesktopConversations'],
+      );
+      const mirrorToDesktopConversations: DesktopBookmarkMirrorMode | undefined = mirrorParsed.success
+        ? mirrorParsed.data
+        : undefined;
       let allowedIdentitiesByHost: Record<string, string[]> | undefined;
       if (
         raw['allowedIdentitiesByHost'] &&
@@ -301,8 +359,11 @@ export class LocalHubStore {
           : {}),
         ...(transportOrder !== undefined ? { defaultTransportOrder: transportOrder } : {}),
         ...(brokerUrl !== undefined ? { defaultBrokerUrl: brokerUrl } : {}),
+        ...(brokerUrlsByChannel !== undefined ? { brokerUrlsByChannel } : {}),
+        ...(agentControlPolicy !== undefined ? { agentControlPolicy } : {}),
         ...(failbackMs !== undefined ? { failbackProbeIntervalMs: failbackMs } : {}),
         ...(allowedIdentitiesByHost !== undefined ? { allowedIdentitiesByHost } : {}),
+        ...(mirrorToDesktopConversations !== undefined ? { mirrorToDesktopConversations } : {}),
       };
     } catch {
       return {};
@@ -620,6 +681,12 @@ export class LocalHubStore {
     ) {
       updatedFields.push('defaultMode');
     }
+    if (
+      validated.encryptionPublicKeyPem !== undefined &&
+      validated.encryptionPublicKeyPem !== existing.encryptionPublicKeyPem
+    ) {
+      updatedFields.push('encryptionPublicKeyPem');
+    }
 
     let nextTransportOrder = existing.transportOrder
       ? [...existing.transportOrder]
@@ -724,6 +791,9 @@ export class LocalHubStore {
         : existing.defaultMode !== undefined
           ? { defaultMode: existing.defaultMode }
           : {}),
+      ...(validated.encryptionPublicKeyPem !== undefined
+        ? { encryptionPublicKeyPem: validated.encryptionPublicKeyPem }
+        : {}),
       ...(nextTransportOrder !== undefined ? { transportOrder: nextTransportOrder } : {}),
       transport: nextPrimary,
       transports: [nextPrimary, ...nextFallbacks],
@@ -807,6 +877,54 @@ export class LocalHubStore {
         // ignore
       }
     }
+  }
+
+  loadDesktopBookmarks(): Record<string, DesktopBookmarkRecord> {
+    const out = Object.create(null) as Record<string, DesktopBookmarkRecord>;
+    if (!existsSync(this.desktopBookmarksPath)) return out;
+    try {
+      const parsed = JSON.parse(readFileSync(this.desktopBookmarksPath, 'utf8')) as {
+        bookmarks?: Record<string, unknown>;
+      };
+      if (parsed && typeof parsed === 'object' && parsed.bookmarks && typeof parsed.bookmarks === 'object') {
+        for (const [key, val] of Object.entries(parsed.bookmarks)) {
+          if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+          if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+          const rec = val as Record<string, unknown>;
+          if (
+            typeof rec['conversationId'] === 'string' &&
+            typeof rec['title'] === 'string' &&
+            typeof rec['createdAt'] === 'string' &&
+            typeof rec['updatedAt'] === 'string'
+          ) {
+            out[key] = {
+              key,
+              conversationId: rec['conversationId'],
+              title: rec['title'],
+              createdAt: rec['createdAt'],
+              updatedAt: rec['updatedAt'],
+            };
+          }
+        }
+      }
+      return out;
+    } catch {
+      return out;
+    }
+  }
+
+  saveDesktopBookmark(key: string, record: DesktopBookmarkRecord): void {
+    if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      throw new Error('Invalid bookmark key.');
+    }
+    const existing = this.loadDesktopBookmarks();
+    existing[key] = { ...record, key };
+    this.ensureDirs();
+    writeFileAtomic(
+      this.desktopBookmarksPath,
+      JSON.stringify({ schemaVersion: 1, bookmarks: existing }, null, 2) + '\n',
+      { ownerOnly: true },
+    );
   }
 
   #syncAuditChainState(): void {

@@ -1,12 +1,19 @@
 import {
   createCipheriv,
   createDecipheriv,
+  createPrivateKey,
+  createPublicKey,
+  diffieHellman,
+  generateKeyPairSync,
   hkdfSync,
   randomBytes,
 } from 'node:crypto';
 import { z } from 'zod';
 import { validateRemoteSsrfUrl } from './ahp.js';
 import { canonicalJson } from './crypto.js';
+
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
+export const SWARM_KEY_WRAP_HKDF_INFO = 'ag-remote-swarm-key-wrap-v1';
 
 export const SWARM_BOARD_VERSION = 1 as const;
 export const SWARM_BOARD_KEY_BYTES = 32;
@@ -253,6 +260,44 @@ export const SwarmBoardSummarySnapshotSchema = z
   })
   .strict();
 
+export const WrappedSwarmBoardKeySchema = z
+  .object({
+    version: z.literal(1),
+    recipientHostId: z.string().min(1).max(128),
+    ephemeralPubKeyB64u: z.string().min(40).max(64),
+    ivB64u: z.string().min(12).max(32),
+    ciphertextB64u: z.string().min(40).max(128),
+  })
+  .strict();
+
+export type WrappedSwarmBoardKey = z.infer<typeof WrappedSwarmBoardKeySchema>;
+
+export const SwarmRegistryEntrySchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    swarmId: SafeSwarmIdSegmentSchema,
+    title: z.string().max(200).optional(),
+    creatorHostId: z.string().min(1).max(128),
+    backend: SwarmBoardBackendSchema,
+    endpointUrl: z.string().min(1).max(512),
+    targetHostId: z.string().min(1).max(128).optional(),
+    certFingerprintSha256: z.string().regex(SHA256_FINGERPRINT_RE).optional(),
+    tlsMode: z.enum(['mtls', 'system-ca-pop', 'pinned-pop']).optional(),
+    channels: z.array(SwarmBoardChannelSchema).max(16),
+    participantHostIds: z.array(z.string().min(1).max(128)).max(128),
+    wrappedKeys: z
+      .record(z.string().min(1).max(128), WrappedSwarmBoardKeySchema)
+      .refine((val) => Object.keys(val).length <= 64, {
+        message: 'Swarm registry wrappedKeys cannot exceed 64 recipients.',
+      }),
+    headSeq: z.number().int().nonnegative().optional(),
+    createdAt: z.string().min(10).max(64),
+    updatedAt: z.string().min(10).max(64),
+  })
+  .strict();
+
+export type SwarmRegistryEntry = z.infer<typeof SwarmRegistryEntrySchema>;
+
 export interface SwarmBoardPostAadInput {
   readonly swarmId: string;
   readonly clientPostId: string;
@@ -479,4 +524,147 @@ export function isWellFormedSwarmPipePath(raw: unknown): raw is string {
 export function isWellFormedSwarmToken(raw: unknown): raw is string {
   if (typeof raw !== 'string') return false;
   return /^[a-f0-9]{32,128}$/i.test(raw.trim());
+}
+
+export interface WrapSwarmBoardKeyInput {
+  readonly boardKeyB64u: string;
+  readonly swarmId: string;
+  readonly recipientHostId: string;
+  readonly recipientX25519PublicKeyPem: string;
+}
+
+export function wrapSwarmBoardKeyForRecipient(input: WrapSwarmBoardKeyInput): WrappedSwarmBoardKey {
+  const swarmId = SafeSwarmIdSegmentSchema.parse(input.swarmId);
+  const recipientHostId = z.string().min(1).max(128).parse(input.recipientHostId);
+  const boardKeyRaw = decodeSwarmBoardKey(input.boardKeyB64u);
+
+  const recipientPub = createPublicKey(input.recipientX25519PublicKeyPem);
+  if (recipientPub.asymmetricKeyType !== 'x25519') {
+    throw new Error('Recipient encryption public key must be an X25519 key.');
+  }
+
+  const eph = generateKeyPairSync('x25519');
+  const ephSpkiDer = Buffer.from(eph.publicKey.export({ type: 'spki', format: 'der' }));
+  if (
+    ephSpkiDer.byteLength !== X25519_SPKI_PREFIX.byteLength + 32 ||
+    !ephSpkiDer.subarray(0, X25519_SPKI_PREFIX.byteLength).equals(X25519_SPKI_PREFIX)
+  ) {
+    throw new Error('Unexpected ephemeral X25519 SPKI encoding.');
+  }
+  const ephemeralPubKeyB64u = ephSpkiDer
+    .subarray(X25519_SPKI_PREFIX.byteLength)
+    .toString('base64url');
+
+  const sharedSecret = diffieHellman({ privateKey: eph.privateKey, publicKey: recipientPub });
+  if (sharedSecret.byteLength !== 32 || sharedSecret.every((b) => b === 0)) {
+    throw new Error('X25519 Diffie-Hellman produced an invalid shared secret.');
+  }
+
+  const kek = Buffer.from(
+    hkdfSync(
+      'sha256',
+      sharedSecret,
+      Buffer.from(swarmId, 'utf8'),
+      Buffer.from(SWARM_KEY_WRAP_HKDF_INFO, 'utf8'),
+      SWARM_BOARD_KEY_BYTES,
+    ),
+  );
+  const iv = randomBytes(SWARM_BOARD_IV_BYTES);
+  const aad = Buffer.from(
+    canonicalJson({
+      v: 1,
+      swarmId,
+      recipientHostId,
+      ephemeralPubKeyB64u,
+    }),
+    'utf8',
+  );
+
+  const cipher = createCipheriv('aes-256-gcm', kek, iv);
+  cipher.setAAD(aad);
+  const encrypted = Buffer.concat([cipher.update(boardKeyRaw), cipher.final()]);
+  const tag = cipher.getAuthTag();
+
+  return {
+    version: 1,
+    recipientHostId,
+    ephemeralPubKeyB64u,
+    ivB64u: iv.toString('base64url'),
+    ciphertextB64u: Buffer.concat([encrypted, tag]).toString('base64url'),
+  };
+}
+
+export interface UnwrapSwarmBoardKeyInput {
+  readonly wrapped: WrappedSwarmBoardKey;
+  readonly swarmId: string;
+  readonly recipientHostId: string;
+  readonly recipientX25519PrivateKeyPem: string;
+}
+
+export function unwrapSwarmBoardKey(input: UnwrapSwarmBoardKeyInput): string {
+  const swarmId = SafeSwarmIdSegmentSchema.parse(input.swarmId);
+  const wrapped = WrappedSwarmBoardKeySchema.parse(input.wrapped);
+  if (wrapped.recipientHostId !== input.recipientHostId) {
+    throw new Error(
+      `Wrapped swarm key recipientHostId "${wrapped.recipientHostId}" does not match "${input.recipientHostId}".`,
+    );
+  }
+
+  const ephRaw = Buffer.from(wrapped.ephemeralPubKeyB64u, 'base64url');
+  if (ephRaw.byteLength !== 32) {
+    throw new Error(`Invalid wrapped ephemeral X25519 key length: ${ephRaw.byteLength}.`);
+  }
+  const ephPub = createPublicKey({
+    key: Buffer.concat([X25519_SPKI_PREFIX, ephRaw]),
+    format: 'der',
+    type: 'spki',
+  });
+
+  const recipientPriv = createPrivateKey(input.recipientX25519PrivateKeyPem);
+  if (recipientPriv.asymmetricKeyType !== 'x25519') {
+    throw new Error('Recipient decryption private key must be an X25519 key.');
+  }
+
+  const sharedSecret = diffieHellman({ privateKey: recipientPriv, publicKey: ephPub });
+  if (sharedSecret.byteLength !== 32 || sharedSecret.every((b) => b === 0)) {
+    throw new Error('X25519 Diffie-Hellman produced an invalid shared secret.');
+  }
+
+  const kek = Buffer.from(
+    hkdfSync(
+      'sha256',
+      sharedSecret,
+      Buffer.from(swarmId, 'utf8'),
+      Buffer.from(SWARM_KEY_WRAP_HKDF_INFO, 'utf8'),
+      SWARM_BOARD_KEY_BYTES,
+    ),
+  );
+  const iv = Buffer.from(wrapped.ivB64u, 'base64url');
+  if (iv.byteLength !== SWARM_BOARD_IV_BYTES) {
+    throw new Error(`Invalid wrapped swarm key IV length: ${iv.byteLength}.`);
+  }
+  const combined = Buffer.from(wrapped.ciphertextB64u, 'base64url');
+  if (combined.byteLength !== SWARM_BOARD_KEY_BYTES + SWARM_BOARD_TAG_BYTES) {
+    throw new Error(`Invalid wrapped swarm key ciphertext length: ${combined.byteLength}.`);
+  }
+
+  const ciphertext = combined.subarray(0, SWARM_BOARD_KEY_BYTES);
+  const tag = combined.subarray(SWARM_BOARD_KEY_BYTES);
+  const aad = Buffer.from(
+    canonicalJson({
+      v: 1,
+      swarmId,
+      recipientHostId: wrapped.recipientHostId,
+      ephemeralPubKeyB64u: wrapped.ephemeralPubKeyB64u,
+    }),
+    'utf8',
+  );
+
+  const decipher = createDecipheriv('aes-256-gcm', kek, iv);
+  decipher.setAAD(aad);
+  decipher.setAuthTag(tag);
+  const boardKeyRaw = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  const boardKeyB64u = boardKeyRaw.toString('base64url');
+  decodeSwarmBoardKey(boardKeyB64u);
+  return boardKeyB64u;
 }

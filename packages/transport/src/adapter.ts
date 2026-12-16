@@ -5,6 +5,7 @@ import type {
   HttpsTlsMode,
   IdentityAttestation,
   TransportKind,
+  TrustedBrokerKey,
 } from '@ag-remote/protocol';
 
 export interface TransportRequest {
@@ -69,7 +70,7 @@ export class QuotaExhaustedTransportError extends Error implements FastSkipTrans
   }
 }
 
-/** Alias consumed by Plan 2's Cloudflare Workers Broker & Relay client. */
+/** Alias consumed by the GCP AuthBroker & Relay Gateway client. */
 export const BrokerQuotaExhaustedError = QuotaExhaustedTransportError;
 export type BrokerQuotaExhaustedError = QuotaExhaustedTransportError;
 
@@ -99,6 +100,7 @@ export interface HostConnectionConfig {
   readonly localIdentity?: LocalTransportIdentity | undefined;
   readonly tlsMode?: HttpsTlsMode | undefined;
   readonly brokerUrl?: string | undefined;
+  readonly trustedBrokers?: readonly TrustedBrokerKey[] | undefined;
   readonly overlayNodeStableId?: string | undefined;
   readonly overlayDnsName?: string | undefined;
   readonly overlayOnly?: boolean | undefined;

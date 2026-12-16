@@ -553,7 +553,7 @@ if ($HttpsPort -gt 0) {
 }
 
 if ($RegisterTask) {
-    $serveArgs = "`"$destScript`" serve --data-dir `"$resolvedDataDir`""
+    $serveArgs = "`"$destScript`" serve --service --data-dir `"$resolvedDataDir`""
     if ($HttpsPort -gt 0) {
         $serveArgs += " --https-port $HttpsPort"
     }

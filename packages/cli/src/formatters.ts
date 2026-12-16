@@ -9,9 +9,11 @@ import type {
   HostTransportStatus,
   RedactedAuthStatus,
   RemoteSessionState,
+  RemoteSessionSummary,
   SetupJob,
   SetupPlan,
   SetupStatusSnapshot,
+  SwarmWorkstreamSnapshot,
   TransportKind,
   UpdateStatusSnapshot,
 } from '@ag-remote/protocol';
@@ -219,20 +221,49 @@ export function formatWhoami(
   return alertsBlock ? `${lines.join('\n')}\n\n${alertsBlock}` : lines.join('\n');
 }
 
-export function formatSessionsTable(sessions: readonly RemoteSessionState[]): string {
+export function formatSessionsTable(
+  sessions: readonly (RemoteSessionState | RemoteSessionSummary)[],
+): string {
   if (sessions.length === 0) return 'No remote sessions.';
   const lines = [
-    'SESSION ID        HOST ID           LIFECYCLE    MODE          APPROVALS  WORKSPACE',
-    '----------------  ----------------  -----------  ------------  ---------  ----------------',
+    'SESSION ID        HOST ID           LIFECYCLE    MODE          APPROVALS  SCOPE                   WORKSPACE',
+    '----------------  ----------------  -----------  ------------  ---------  ----------------------  ----------------',
   ];
   for (const s of sessions) {
     const sid = s.sessionId.slice(0, 16).padEnd(16);
     const hid = s.hostId.slice(0, 16).padEnd(16);
     const lc = s.lifecycle.padEnd(11);
     const mode = s.effectiveMode.padEnd(12);
-    const apr = String(s.inputNeeded.filter((a) => a.status === 'pending').length).padEnd(9);
+    const pendingCount =
+      'inputNeeded' in s
+        ? s.inputNeeded.filter((a) => a.status === 'pending').length
+        : s.pendingApprovals;
+    const apr = String(pendingCount).padEnd(9);
+    const scopeBase = s.ownerScope ?? '-';
+    const scope = `${scopeBase}${s.persistedHistory ? ' [history]' : ''}`.slice(0, 22).padEnd(22);
     const ws = s.workspaceId ?? '-';
-    lines.push(`${sid}  ${hid}  ${lc}  ${mode}  ${apr}  ${ws}`);
+    lines.push(`${sid}  ${hid}  ${lc}  ${mode}  ${apr}  ${scope}  ${ws}`);
+  }
+  return lines.join('\n');
+}
+
+export function formatSwarmsTable(swarms: readonly SwarmWorkstreamSnapshot[]): string {
+  if (swarms.length === 0) return 'No federated or local swarms discovered.';
+  const lines = [
+    'SWARM ID                  TITLE                       SOURCE       HOSTS  WORKERS  UPDATED AT',
+    '------------------------  --------------------------  -----------  -----  -------  ------------------------',
+  ];
+  for (const sw of swarms) {
+    const id = sw.swarmId.slice(0, 24).padEnd(24);
+    const title = (sw.title || '-').slice(0, 26).padEnd(26);
+    const source = sw.source.slice(0, 11).padEnd(11);
+    const hosts = String(sw.hostCount).padEnd(5);
+    const activeCount = sw.workers.filter(
+      (w) => w.status === 'working' || w.status === 'needs_input',
+    ).length;
+    const workers = `${activeCount}/${sw.workers.length}`.padEnd(7);
+    const updated = sw.updatedAt.slice(0, 24);
+    lines.push(`${id}  ${title}  ${source}  ${hosts}  ${workers}  ${updated}`);
   }
   return lines.join('\n');
 }
@@ -430,14 +461,21 @@ export function formatSetupJobReport(job: SetupJob): string {
 }
 
 export function formatUpdateStatusReport(status: UpdateStatusSnapshot): string {
+  const intervalLabel =
+    status.config.checkIntervalMinutes < 60
+      ? `${status.config.checkIntervalMinutes}m`
+      : status.config.checkIntervalMinutes % 60 === 0
+        ? `${status.config.checkIntervalMinutes / 60}h`
+        : `${status.config.checkIntervalMinutes}m`;
   const lines: string[] = [
     `AntiGravity Remote Updates (${status.repo})`,
     `Current Version:  v${status.currentVersion}`,
     `Latest Version:   ${status.latestVersion ? `v${status.latestVersion}` : 'unknown'}`,
     `Status:           ${status.state}${status.updateAvailable ? ' (update available!)' : ''}`,
     `Channel:          ${status.config.channel}`,
-    `Auto-Check:       ${status.config.autoCheck ? `enabled (every ${status.config.checkIntervalHours}h)` : 'disabled'}`,
+    `Auto-Check:       ${status.config.autoCheck ? `enabled (every ${intervalLabel})` : 'disabled'}`,
     `Auto-Apply:       ${status.config.autoApply ? 'enabled' : 'disabled'}`,
+    `Fleet Rollout:    ${status.config.autoRolloutFleet ? `enabled${status.config.canaryHostId ? ` (canary=${status.config.canaryHostId})` : ''}` : 'disabled'}`,
     `GitHub Auth:      ${status.authSource}${status.config.hasCustomToken ? ' (custom PAT configured)' : ''}`,
     `Components:       plugin=${status.config.updatePlugin}, host=${status.config.updateHostDaemon}, cli=${status.config.updateCli}`,
     `Rollback:         ${status.rollbackAvailable ? `available (v${status.rollbackVersion})` : 'none'}`,

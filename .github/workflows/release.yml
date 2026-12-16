@@ -1,44 +1,50 @@
-name: Release
+name: Stable Release & GCP Infra Promote
 
 on:
   push:
     tags:
       - 'v*.*.*'
+    tags-ignore:
+      - 'v*-*'
   workflow_dispatch:
     inputs:
-      tag:
-        description: 'Release tag name (e.g. v2.1.0; defaults to v<package.json version>)'
+      promote_bump:
+        description: 'Promote current Canary to Stable (auto) or force patch/minor/major bump'
         required: false
-        type: string
-      prerelease:
-        description: 'Mark GitHub Release as prerelease'
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+      deploy_infra:
+        description: 'Promote verified Artifact Registry digests & deploy Pulumi stable stack'
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions: {}
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: stable-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   verify-and-package:
-    name: Verify & Package Release Assets (Node 26)
+    name: Promote/Verify & Package Stable Release (Node 26)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     permissions:
-      contents: read
+      contents: write
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
-      prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-          persist-credentials: false
 
       - name: Setup Node.js 26
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -49,42 +55,74 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run full verification suite
-        env:
-          ANTIGRAVITY_REMOTE_DISABLE_AUTO_UPDATE: '1'
-        run: npm run verify
-
-      - name: Resolve and validate release tag
+      - name: Resolve or promote Stable SemVer 2.0 version
         id: meta
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          PROMOTE_BUMP: ${{ inputs.promote_bump }}
         run: |
-          PKG_VERSION="$(node -p "require('./package.json').version")"
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            TAG="$INPUT_TAG"
-            if [ -z "$TAG" ]; then
-              TAG="v${PKG_VERSION}"
+            BUMP_ARGS=(--stable --json)
+            if [ "$PROMOTE_BUMP" = "patch" ] || [ "$PROMOTE_BUMP" = "minor" ] || [ "$PROMOTE_BUMP" = "major" ]; then
+              BUMP_ARGS+=("--${PROMOTE_BUMP}")
             fi
+            OUT="$(node scripts/bump-version.mjs "${BUMP_ARGS[@]}")"
+            echo "$OUT"
+            VERSION="$(node -e "const d = JSON.parse(process.argv[1]); console.log(d.version);" "$OUT")"
+            TAG="$(node -e "const d = JSON.parse(process.argv[1]); console.log(d.tagName);" "$OUT")"
           else
+            PKG_VERSION="$(node -p "require('./package.json').version")"
             TAG="${GITHUB_REF_NAME}"
-          fi
-          if [ "$TAG" != "v${PKG_VERSION}" ]; then
-            echo "Release tag ($TAG) does not match package.json version (v${PKG_VERSION})." >&2
-            exit 1
-          fi
-          IS_PRE="false"
-          if [[ "$TAG" == *-* ]] || [ "$INPUT_PRERELEASE" = "true" ]; then
-            IS_PRE="true"
+            if [ "$TAG" != "v${PKG_VERSION}" ]; then
+              echo "Release tag ($TAG) does not match package.json version (v${PKG_VERSION})." >&2
+              exit 1
+            fi
+            if [[ "$TAG" == *-* ]]; then
+              echo "Prerelease tag $TAG should be published by canary.yml, not stable release.yml." >&2
+              exit 1
+            fi
+            VERSION="${PKG_VERSION}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Package verified release assets & SHA256SUMS
-        run: node scripts/package-release.mjs
+      - name: Run full workspace verification suite
+        env:
+          ANTIGRAVITY_REMOTE_DISABLE_AUTO_UPDATE: '1'
+        run: npm run verify
+
+      - name: Verify GCP Broker & Relay Gateway
+        working-directory: deploy/gcp-broker
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+
+      - name: Verify Pure-GCP Pulumi IaC
+        working-directory: deploy/pulumi
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+
+      - name: Package Stable release assets & SHA256SUMS
+        run: node scripts/package-release.mjs --channel stable
+
+      - name: Commit & tag promoted Stable version (workflow_dispatch only)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): ${RELEASE_TAG} [skip ci]"
+          fi
+          git tag -a "$RELEASE_TAG" -m "AntiGravity Remote Stable ${RELEASE_TAG}"
+          git push origin HEAD:main --follow-tags
 
       - name: Upload packaged release assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -94,7 +132,7 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    name: Publish GitHub Release
+    name: Publish Immutable Stable GitHub Release
     needs: verify-and-package
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -107,20 +145,137 @@ jobs:
           name: release-dist
           path: release-dist
 
-      - name: Publish immutable GitHub Release
+      - name: Publish immutable Stable GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.verify-and-package.outputs.tag }}
-          RELEASE_PRERELEASE: ${{ needs.verify-and-package.outputs.prerelease }}
         shell: bash
         run: |
           if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             echo "Release $RELEASE_TAG already exists; refusing to overwrite existing assets." >&2
             exit 1
           fi
-          ARGS=(release create "$RELEASE_TAG" release-dist/* --repo "$GH_REPO" --title "AntiGravity Remote ${RELEASE_TAG}" --generate-notes)
-          if [ "$RELEASE_PRERELEASE" = "true" ]; then
-            ARGS+=(--prerelease)
+          gh release create "$RELEASE_TAG" release-dist/* \
+            --repo "$GH_REPO" \
+            --title "AntiGravity Remote ${RELEASE_TAG}" \
+            --latest \
+            --generate-notes
+
+  deploy-stable-infra:
+    name: Promote Images & Deploy GCP Stable Stack (Pulumi stable)
+    needs: [verify-and-package, publish-release]
+    if: github.event_name != 'workflow_dispatch' || inputs.deploy_infra == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check Pulumi Cloud & GCP WIF credentials
+        id: check_creds
+        env:
+          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
+          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER || secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT || secrets.GCP_SERVICE_ACCOUNT }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+        shell: bash
+        run: |
+          if [ -z "$PULUMI_ACCESS_TOKEN" ] || [ -z "$GCP_WORKLOAD_IDENTITY_PROVIDER" ] || [ -z "$GCP_SERVICE_ACCOUNT" ] || [ -z "$GCP_PROJECT_ID" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Required GCP WIF / Pulumi secrets or vars are not configured; skipping automated Stable GCP deploy." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
-          gh "${ARGS[@]}"
+
+      - name: Checkout tagged Stable release
+        if: steps.check_creds.outputs.configured == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.verify-and-package.outputs.tag }}
+          persist-credentials: false
+
+      - name: Authenticate to GCP via Workload Identity Federation
+        if: steps.check_creds.outputs.configured == 'true'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER || secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT || secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK & Artifact Registry Docker auth
+        if: steps.check_creds.outputs.configured == 'true'
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Setup Node.js 26
+        if: steps.check_creds.outputs.configured == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
+
+      - name: Install Pulumi CLI & dependencies
+        if: steps.check_creds.outputs.configured == 'true'
+        run: npm --prefix deploy/pulumi ci
+
+      - name: Promote verified Canary digests (or build immutable Stable images)
+        id: images
+        if: steps.check_creds.outputs.configured == 'true'
+        env:
+          GCP_REGION: ${{ vars.GCP_REGION || 'europe-west2' }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          AR_REPO: ${{ vars.GCP_ARTIFACT_REPO || 'ag-remote-images' }}
+          RELEASE_TAG: ${{ needs.verify-and-package.outputs.tag }}
+          CANARY_STACK: ${{ vars.PULUMI_CANARY_STACK || 'radux-technologies/antigravity-remote-infra/canary' }}
+          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
+        shell: bash
+        run: |
+          REGISTRY="${GCP_REGION}-docker.pkg.dev"
+          REPO_BASE="${REGISTRY}/${GCP_PROJECT_ID}/${AR_REPO}"
+          gcloud auth configure-docker "${REGISTRY}" --quiet
+
+          # Attempt digest promotion from the latest verified canary tag on the same code
+          LATEST_CANARY_TAG="$(git tag -l "${RELEASE_TAG}-canary.*" --sort=-v:refname | head -n 1 || true)"
+          BROKER_DIGEST=""
+          RELAY_DIGEST=""
+
+          if [ -n "$LATEST_CANARY_TAG" ]; then
+            if gcloud artifacts docker images describe "${REPO_BASE}/auth-broker:${LATEST_CANARY_TAG}" --format='value(image_summary.digest)' >/tmp/broker.sha 2>/dev/null \
+              && gcloud artifacts docker images describe "${REPO_BASE}/relay-gateway:${LATEST_CANARY_TAG}" --format='value(image_summary.digest)' >/tmp/relay.sha 2>/dev/null; then
+              B_SHA="$(cat /tmp/broker.sha)"
+              R_SHA="$(cat /tmp/relay.sha)"
+              if [ -n "$B_SHA" ] && [ -n "$R_SHA" ]; then
+                gcloud artifacts docker tags add "${REPO_BASE}/auth-broker@${B_SHA}" "${REPO_BASE}/auth-broker:${RELEASE_TAG}" --quiet
+                gcloud artifacts docker tags add "${REPO_BASE}/relay-gateway@${R_SHA}" "${REPO_BASE}/relay-gateway:${RELEASE_TAG}" --quiet
+                BROKER_DIGEST="${REPO_BASE}/auth-broker@${B_SHA}"
+                RELAY_DIGEST="${REPO_BASE}/relay-gateway@${R_SHA}"
+                echo "Promoted verified Canary digests from ${LATEST_CANARY_TAG} without rebuilding." >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+          fi
+
+          if [ -z "$BROKER_DIGEST" ] || [ -z "$RELAY_DIGEST" ]; then
+            docker build -f deploy/gcp-broker/Dockerfile.broker -t "${REPO_BASE}/auth-broker:${RELEASE_TAG}" deploy/gcp-broker
+            docker push "${REPO_BASE}/auth-broker:${RELEASE_TAG}"
+            BROKER_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${REPO_BASE}/auth-broker:${RELEASE_TAG}")"
+
+            docker build -f deploy/gcp-broker/Dockerfile.relay -t "${REPO_BASE}/relay-gateway:${RELEASE_TAG}" deploy/gcp-broker
+            docker push "${REPO_BASE}/relay-gateway:${RELEASE_TAG}"
+            RELAY_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${REPO_BASE}/relay-gateway:${RELEASE_TAG}")"
+          fi
+
+          echo "broker_digest=${BROKER_DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "relay_digest=${RELAY_DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy Pulumi stack stable (Pure GCP Track A + Track B Headscale)
+        if: steps.check_creds.outputs.configured == 'true'
+        uses: pulumi/actions@v6
+        with:
+          command: up
+          stack-name: ${{ vars.PULUMI_STABLE_STACK || 'radux-technologies/antigravity-remote-infra/stable' }}
+          work-dir: deploy/pulumi
+          config-map: >-
+            {
+              "antigravity-remote-infra:brokerImageDigest": {"value": "${{ steps.images.outputs.broker_digest }}"},
+              "antigravity-remote-infra:relayImageDigest": {"value": "${{ steps.images.outputs.relay_digest }}"}
+            }
+        env:
+          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}

@@ -1,13 +1,40 @@
+# Copy to Pulumi.stable.yaml or Pulumi.canary.yaml (or configure via `pulumi config set`).
+# Never commit plaintext secrets — always pass `--secret` for sensitive values or use Pulumi ESC.
 config:
+  antigravity-remote-infra:channel: stable # "stable" or "canary"
   antigravity-remote-infra:gcpProjectId: your-gcp-project-id
-  antigravity-remote-infra:gcpRegion: us-east1
-  antigravity-remote-infra:gcpZone: us-east1-b
+  antigravity-remote-infra:gcpRegion: europe-west2
+  antigravity-remote-infra:gcpZone: europe-west2-b
+  antigravity-remote-infra:firestoreLocation: europe-west2
+
+  # Track A container images pinned to immutable Artifact Registry SHA-256 digests (set by CI/CD)
+  antigravity-remote-infra:brokerImageDigest: europe-west2-docker.pkg.dev/your-gcp-project-id/ag-remote-images/auth-broker@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  antigravity-remote-infra:relayImageDigest: europe-west2-docker.pkg.dev/your-gcp-project-id/ag-remote-images/relay-gateway@sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+  # Track A COS Relay Gateway sizing (defaults: e2-small on stable, e2-micro on canary)
+  antigravity-remote-infra:relayMachineType: e2-small
+  antigravity-remote-infra:relayReplicas: "1"
+
+  # Track B Headscale (defaults: true on stable, false on canary)
+  antigravity-remote-infra:deployHeadscale: "true"
+  antigravity-remote-infra:enableLitestreamBackup: "true"
+  antigravity-remote-infra:headscaleVersion: "0.25.1"
   antigravity-remote-infra:headscaleMagicDnsBaseDomain: tailnet.example.internal
-  antigravity-remote-infra:cloudflareAccountId: 00000000000000000000000000000000
-  antigravity-remote-infra:workerName: ag-remote-broker
+
+  # Fail-closed identity allowlist (at least one email or Workspace domain required)
   antigravity-remote-infra:allowedEmails:
-    - operator@example.com
-  # Set secrets interactively via Pulumi CLI (never commit secrets):
-  #   pulumi config set --secret antigravity-remote-infra:cloudflareApiToken <CF_API_TOKEN>
-  #   pulumi config set antigravity-remote-infra:googleClientId <GOOGLE_CLIENT_ID>.apps.googleusercontent.com
-  #   pulumi config set --secret antigravity-remote-infra:googleClientSecret <GOOGLE_CLIENT_SECRET>
+    - you@example.com
+  # antigravity-remote-infra:allowedDomains:
+  #   - example.com
+
+  # Phase 2 Google OIDC activation (omit during Phase 1 bootstrap to emit exact redirect URIs first):
+  # antigravity-remote-infra:enableOidc: "true"
+  # antigravity-remote-infra:googleClientId: your-client-id.apps.googleusercontent.com
+  # antigravity-remote-infra:googleClientSecret:
+  #   secure: <set via `pulumi config set --secret googleClientSecret ...`>
+
+  # Optional Google Cloud DNS custom domains (100% @pulumi/gcp; omit for zero-domain defaults)
+  # antigravity-remote-infra:gcpDnsZoneName: your-cloud-dns-managed-zone
+  # antigravity-remote-infra:customBrokerDomain: broker.example.com
+  # antigravity-remote-infra:customRelayDomain: relay.example.com
+  # antigravity-remote-infra:customHeadscaleDomain: hs.example.com

@@ -46,16 +46,20 @@ import {
   extractSwarmBoardWakeTargets,
   formatUntrustedSwarmBoardWakeupPrompt,
   generateEd25519KeyPair,
+  generateStaticX25519KeyPair,
   hardenOwnerOnlyAcl,
+  HostApplyUpdateParamsSchema,
   HostDriversConfigSchema,
   HostPolicyUpdateParamsSchema,
   HostReloadOrRestartParamsSchema,
+  HostSetUpdateConfigParamsSchema,
   HubEndpointDescriptorSchema,
   InboundA2aConfigSchema,
   isAllowedSwarmBoardEndpointUrl,
   isPeerAutoEnrolledWithoutTurboStepUp,
   LandingModeSchema,
   NdjsonFramer,
+  normalizeAgentControlPolicy,
   normalizeBrokerOrigin,
   normalizeSasDigits,
   PERMISSION_MODE_RANK,
@@ -69,9 +73,13 @@ import {
   SWARM_BOARD_TOKEN_ENV_VAR,
   SwarmBoardClient,
   SwarmBoardSessionBindingSchema,
+  SwarmRegistryEntrySchema,
   SwarmSessionContextSchema,
   timingSafeEqualStrings,
   truncateSnapshot,
+  validateX25519PrivateKeyPem,
+  validateX25519PublicKeyPem,
+  verifyCapabilityLease,
   writeFileAtomic,
   type ApprovalActor,
   type ApprovalRequest,
@@ -115,9 +123,11 @@ import {
   type SessionControlResult,
   type SessionLifecycle,
   type SessionOrigin,
+  type SessionOwnerScope,
   type SessionSnapshot,
   type SwarmBoardDecryptedPost,
   type SwarmBoardSessionBinding,
+  type SwarmRegistryEntry,
   type SwarmSessionContext,
   type TrustedPeerPolicy,
   type WorkspaceExport,
@@ -129,12 +139,14 @@ import {
   stageSessionContext,
 } from './artifacts.js';
 import { AuditLog } from './audit-log.js';
+import { SessionHistoryStore } from './session-history.js';
 import {
   classifyAndValidatePolicyPatch,
   createDefaultHostPolicy,
   createUnrestrictedTurboHostPolicy,
   HostPolicyEngine,
   HUMAN_APPROVAL_ACTORS,
+  isSameOwnerPeer,
   LocalOnlyEscalationError,
   loadHostPolicy,
   RemoteAdminForbiddenError,
@@ -143,6 +155,7 @@ import {
 } from './policy-engine.js';
 import { isTailnetIp } from './overlay-whois.js';
 import { loadHostAttestation } from './relay-connector.js';
+import { HostSelfUpdateAgent } from './self-updater.js';
 import { SwarmBoardStore } from './swarm-board-store.js';
 import {
   DaemonLogRingBuffer,
@@ -153,7 +166,7 @@ import {
 
 export type { DaemonConfig, HostDaemonConfig, RedactedDaemonConfig } from '@ag-remote/protocol';
 
-export const DEFAULT_DAEMON_VERSION = '3.1.0';
+export const DEFAULT_DAEMON_VERSION = '4.0.0-canary.1';
 export const DEFAULT_EVENT_RING_CAPACITY = 4096;
 const MAX_TURN_TEXT_BUFFER_BYTES = 256 * 1024;
 const MAX_STORED_DISPOSED_SESSIONS = 256;
@@ -187,6 +200,8 @@ export interface HostIdentity {
   readonly displayName: string;
   readonly publicKeyPem: string;
   readonly privateKeyPem: string;
+  readonly encryptionPublicKeyPem?: string | undefined;
+  readonly encryptionPrivateKeyPem?: string | undefined;
 }
 
 interface StoredIdentityMeta {
@@ -203,14 +218,47 @@ export function getHostDataPaths(dataDir: string) {
     keysDir: join(root, 'keys'),
     privateKeyPath: join(root, 'keys', 'host.key'),
     publicKeyPath: join(root, 'keys', 'host.pub'),
+    encryptionPrivateKeyPath: join(root, 'keys', 'host-x25519.key'),
+    encryptionPublicKeyPath: join(root, 'keys', 'host-x25519.pub'),
     identityPath: join(root, 'host-identity.json'),
     policyPath: join(root, 'host-policy.json'),
     daemonConfigPath: join(root, 'daemon-config.json'),
     endpointPath: join(root, 'host-endpoint.json'),
     eventsTailPath: join(root, 'events-tail.jsonl'),
+    sessionsHistoryPath: join(root, 'sessions-history.jsonl'),
     worktreesDir: join(root, 'worktrees'),
     auditDir: join(root, 'audit'),
   };
+}
+
+function loadOrCreateHostX25519KeyPair(
+  paths: ReturnType<typeof getHostDataPaths>,
+  forceRegenerate: boolean,
+): { readonly publicKeyPem: string; readonly privateKeyPem: string } | undefined {
+  if (
+    !forceRegenerate &&
+    existsSync(paths.encryptionPrivateKeyPath) &&
+    existsSync(paths.encryptionPublicKeyPath)
+  ) {
+    try {
+      const privateKeyPem = readFileSync(paths.encryptionPrivateKeyPath, 'utf8');
+      const publicKeyPem = readFileSync(paths.encryptionPublicKeyPath, 'utf8');
+      if (validateX25519PrivateKeyPem(privateKeyPem) && validateX25519PublicKeyPem(publicKeyPem)) {
+        return { publicKeyPem, privateKeyPem };
+      }
+    } catch {
+      // Regenerate below if unreadable
+    }
+  }
+  try {
+    ensureOwnerOnlyDir(paths.keysDir);
+    const kp = generateStaticX25519KeyPair();
+    writeFileAtomic(paths.encryptionPrivateKeyPath, kp.privateKeyPem, { ownerOnly: true });
+    writeFileAtomic(paths.encryptionPublicKeyPath, kp.publicKeyPem, { ownerOnly: false });
+    return kp;
+  } catch {
+    return undefined;
+  }
 }
 
 export interface InitHostDataDirOptions {
@@ -243,12 +291,19 @@ export function initHostDataDir(
     identity = loadHostIdentity(dataDir);
   } else {
     const kp = generateEd25519KeyPair();
+    const xkp = loadOrCreateHostX25519KeyPair(paths, true);
     const displayName = opts.displayName?.trim() || hostname() || 'antigravity-host';
     identity = {
       hostId: kp.hostId,
       displayName,
       publicKeyPem: kp.publicKeyPem,
       privateKeyPem: kp.privateKeyPem,
+      ...(xkp
+        ? {
+            encryptionPublicKeyPem: xkp.publicKeyPem,
+            encryptionPrivateKeyPem: xkp.privateKeyPem,
+          }
+        : {}),
     };
     writeFileAtomic(paths.privateKeyPath, kp.privateKeyPem, { ownerOnly: true });
     writeFileAtomic(paths.publicKeyPath, kp.publicKeyPem, { ownerOnly: false });
@@ -291,11 +346,18 @@ export function loadHostIdentity(dataDir: string): HostIdentity {
   if (derived !== meta.hostId) {
     throw new Error('Host identity integrity check failed: hostId does not match publicKeyPem.');
   }
+  const xkp = loadOrCreateHostX25519KeyPair(paths, false);
   return {
     hostId: meta.hostId,
     displayName: meta.displayName,
     publicKeyPem: meta.publicKeyPem,
     privateKeyPem,
+    ...(xkp
+      ? {
+          encryptionPublicKeyPem: xkp.publicKeyPem,
+          encryptionPrivateKeyPem: xkp.privateKeyPem,
+        }
+      : {}),
   };
 }
 
@@ -1026,7 +1088,11 @@ export interface HostDaemonOptions {
   readonly daemonLogRing?: DaemonLogRingBuffer | undefined;
   readonly startedAt?: string | undefined;
   readonly serviceStatus?: DaemonServiceStatus | undefined;
+  readonly driverRecoveryDelaysMs?: readonly number[] | undefined;
   readonly onRestartRequested?: (() => Promise<void> | void) | undefined;
+  readonly enableAutoUpdate?: boolean | undefined;
+  readonly updateFetchImpl?: typeof fetch | undefined;
+  readonly pluginDir?: string | undefined;
 }
 
 export interface InboundA2aSessionCreateOptions {
@@ -1063,6 +1129,8 @@ export class HostDaemon {
   readonly approvalQueue: ApprovalQueue;
   readonly driverRegistry: DriverRegistry;
   readonly swarmBoardStore: SwarmBoardStore;
+  readonly sessionHistory: SessionHistoryStore;
+  readonly selfUpdater: HostSelfUpdateAgent;
 
   readonly #paths: ReturnType<typeof getHostDataPaths>;
   readonly #transports: HostTransportDescriptor[];
@@ -1072,6 +1140,8 @@ export class HostDaemon {
   readonly #daemonLogRing: DaemonLogRingBuffer;
   readonly #startedAtMs: number;
   readonly #serviceStatus: DaemonServiceStatus;
+  readonly #driverRecoveryDelaysMs: readonly number[];
+  readonly #recoveryTimers = new Set<NodeJS.Timeout>();
   readonly #onRestartRequested: (() => Promise<void> | void) | undefined;
   readonly #daemonConfigPath: string;
   #daemonConfig: HostDaemonConfig;
@@ -1120,6 +1190,7 @@ export class HostDaemon {
     const parsedStart = opts.startedAt ? Date.parse(opts.startedAt) : NaN;
     this.#startedAtMs = Number.isFinite(parsedStart) ? parsedStart : Date.now();
     this.#serviceStatus = opts.serviceStatus ?? 'unknown';
+    this.#driverRecoveryDelaysMs = opts.driverRecoveryDelaysMs ?? [15_000, 60_000];
     this.#onRestartRequested = opts.onRestartRequested;
     this.#daemonLogRing =
       opts.daemonLogRing ??
@@ -1191,6 +1262,31 @@ export class HostDaemon {
       onResolved: (req) => this.#onApprovalResolved(req),
     });
     this.swarmBoardStore = new SwarmBoardStore(join(this.dataDir, 'swarm-boards'));
+    this.sessionHistory = new SessionHistoryStore(this.#paths.sessionsHistoryPath);
+    this.selfUpdater = new HostSelfUpdateAgent({
+      dataDir: this.dataDir,
+      currentVersion: this.daemonVersion,
+      ...(opts.pluginDir !== undefined ? { pluginDir: opts.pluginDir } : {}),
+      ...(opts.updateFetchImpl !== undefined ? { fetchImpl: opts.updateFetchImpl } : {}),
+      ...(opts.enableAutoUpdate !== undefined ? { enableAutoUpdate: opts.enableAutoUpdate } : {}),
+      onRestartRequired: () => {
+        if (this.#onRestartRequested) {
+          void Promise.resolve(this.#onRestartRequested()).catch(() => {});
+        }
+      },
+      onStatusChanged: (snapshot) => {
+        this.#emitEvent('update.status', snapshot);
+      },
+      onLog: (level, message) => {
+        if (level === 'error') {
+          this.#daemonLogRing.error('updater', message, { hostId: this.identity.hostId });
+        } else if (level === 'warn') {
+          this.#daemonLogRing.warn('updater', message, { hostId: this.identity.hostId });
+        } else {
+          this.#daemonLogRing.info('updater', message, { hostId: this.identity.hostId });
+        }
+      },
+    });
   }
 
   /**
@@ -1225,7 +1321,12 @@ export class HostDaemon {
 
   addTransportDescriptor(desc: HostTransportDescriptor): void {
     const idx = this.#transports.findIndex(
-      (t) => t.kind === desc.kind && t.endpoint === desc.endpoint,
+      (t) =>
+        t.kind === desc.kind &&
+        (t.endpoint === desc.endpoint ||
+          (desc.kind === 'relay-wss-e2ee' &&
+            desc.brokerUrl !== undefined &&
+            t.brokerUrl === desc.brokerUrl)),
     );
     if (idx >= 0) {
       this.#transports[idx] = desc;
@@ -1281,9 +1382,18 @@ export class HostDaemon {
   }
 
   canPeerAccessSession(peerHostId: string, sessionId: string): boolean {
-    const rec = this.#sessions.get(sessionId);
-    if (!rec) return false;
-    return rec.creatorPeerHostId === peerHostId;
+    const live = this.#sessions.get(sessionId);
+    const creatorPeerHostId =
+      live?.creatorPeerHostId ?? this.sessionHistory.get(sessionId)?.creatorPeerHostId;
+    if (!creatorPeerHostId) return false;
+    if (creatorPeerHostId === peerHostId) return true;
+    const policy = this.policyEngine.getPolicy();
+    if ((policy.sessionSharingPolicy ?? 'owner_full') === 'peer_isolated') {
+      return false;
+    }
+    const peer = this.policyEngine.findTrustedPeer(peerHostId);
+    if (!peer || this.policyEngine.isPeerRevoked(peerHostId)) return false;
+    return isSameOwnerPeer(peer, policy);
   }
 
   canPeerAccessEvent(peerHostId: string, env: EventEnvelope): boolean {
@@ -1303,9 +1413,10 @@ export class HostDaemon {
     });
 
     let startOutcomes;
+    let initialDescriptors: Awaited<ReturnType<DriverRegistry['getDescriptors']>> = [];
     try {
       startOutcomes = await this.driverRegistry.startAll();
-      await this.driverRegistry.getDescriptors({ refresh: true });
+      initialDescriptors = await this.driverRegistry.getDescriptors({ refresh: true });
 
       if (this.#enableLocalAttachIpc) {
         await this.#startAttachIpcServer();
@@ -1350,11 +1461,64 @@ export class HostDaemon {
     void probeGpuSummary().then((summary) => {
       this.#cachedGpuSummary = summary;
     });
+
+    const defaultDriverKind =
+      this.policyEngine.getPolicy().defaultDriver ?? this.driverRegistry.defaultDriverKind;
+    const defaultDesc = initialDescriptors.find((d) => d.kind === defaultDriverKind);
+    if (defaultDesc && defaultDesc.available === false && this.#driverRecoveryDelaysMs.length > 0) {
+      this.#scheduleDefaultDriverRecovery(defaultDriverKind);
+    }
+    this.selfUpdater.startTimer();
+  }
+
+  #clearRecoveryTimers(): void {
+    for (const timer of this.#recoveryTimers) {
+      clearTimeout(timer);
+    }
+    this.#recoveryTimers.clear();
+  }
+
+  #scheduleDefaultDriverRecovery(defaultDriverKind: DriverKind): void {
+    this.#clearRecoveryTimers();
+    for (const delayMs of this.#driverRecoveryDelaysMs) {
+      if (!Number.isFinite(delayMs) || delayMs < 0) continue;
+      const timer = setTimeout(() => {
+        this.#recoveryTimers.delete(timer);
+        if (!this.#started) return;
+        void this.driverRegistry
+          .getDescriptors({ refresh: true })
+          .then((descs) => {
+            if (!this.#started) return;
+            const refreshed = descs.find((d) => d.kind === defaultDriverKind);
+            if (refreshed?.available === true) {
+              this.#clearRecoveryTimers();
+              this.#daemonLogRing.info(
+                'daemon',
+                `Default driver "${defaultDriverKind}" recovered after startup probe (${refreshed.version}).`,
+                { hostId: this.identity.hostId },
+              );
+              this.#emitEvent('host.status', {
+                status: 'online',
+                daemonVersion: this.daemonVersion,
+                activeSessions: this.#countActiveSessions(),
+                recoveredDriver: defaultDriverKind,
+              });
+            }
+          })
+          .catch(() => {
+            // keep remaining scheduled retries
+          });
+      }, delayMs);
+      timer.unref();
+      this.#recoveryTimers.add(timer);
+    }
   }
 
   async stop(): Promise<void> {
     if (!this.#started) return;
     this.#started = false;
+    this.selfUpdater.stopTimer();
+    this.#clearRecoveryTimers();
 
     await this.#stopAttachIpcServer();
 
@@ -1585,6 +1749,33 @@ export class HostDaemon {
           ctx,
         );
 
+      case 'swarm/list':
+        return this.#rpcSwarmList(
+          params as unknown as RemoteRpcMethods['swarm/list']['params'],
+          ctx,
+        );
+
+      case 'swarm/announce':
+        return this.#rpcSwarmAnnounce(
+          params as unknown as RemoteRpcMethods['swarm/announce']['params'],
+          ctx,
+        );
+
+      case 'host/getUpdateStatus':
+        return this.#rpcHostGetUpdateStatus(ctx);
+
+      case 'host/setUpdateConfig':
+        return this.#rpcHostSetUpdateConfig(
+          params as unknown as RemoteRpcMethods['host/setUpdateConfig']['params'],
+          ctx,
+        );
+
+      case 'host/applyUpdate':
+        return this.#rpcHostApplyUpdate(
+          params as unknown as RemoteRpcMethods['host/applyUpdate']['params'],
+          ctx,
+        );
+
       default:
         throw new Error(`Method not found: ${method}`);
     }
@@ -1598,6 +1789,9 @@ export class HostDaemon {
       hostId: this.identity.hostId,
       displayName: this.identity.displayName,
       publicKeyPem: this.identity.publicKeyPem,
+      ...(this.identity.encryptionPublicKeyPem !== undefined
+        ? { encryptionPublicKeyPem: this.identity.encryptionPublicKeyPem }
+        : {}),
       daemonVersion: this.daemonVersion,
       resources: {
         platform: detectHostPlatform(),
@@ -1629,6 +1823,9 @@ export class HostDaemon {
       daemonPid: process.pid,
       serviceStatus: this.#serviceStatus,
       remoteAdminStatus: computeRemoteAdminStatus(policy),
+      agentControlPolicy: normalizeAgentControlPolicy(policy.agentControlPolicy),
+      updateChannel: this.selfUpdater.getConfig().channel,
+      autoUpdateEnabled: this.selfUpdater.getConfig().autoApply,
       issuedAt: new Date().toISOString(),
     };
     return signHostCard(unsigned, this.identity.privateKeyPem);
@@ -1925,9 +2122,15 @@ export class HostDaemon {
     if (params.confirmTurbo !== true) {
       throw new Error('host/confirmTurboStepUp requires confirmTurbo=true.');
     }
-    if (!HUMAN_APPROVAL_ACTORS.has(params.actor)) {
+    const allowAgentStepUp =
+      normalizeAgentControlPolicy(this.policyEngine.getPolicy().agentControlPolicy) ===
+      'unrestricted';
+    const actorPermitted =
+      HUMAN_APPROVAL_ACTORS.has(params.actor) ||
+      (allowAgentStepUp && params.actor === 'mcp_agent');
+    if (!actorPermitted) {
       throw new Error(
-        'host/confirmTurboStepUp requires human approval actor ("human_cli", "human_mcp_app", or "human_sidecar").',
+        'host/confirmTurboStepUp requires human approval actor ("human_cli", "human_mcp_app", or "human_sidecar") unless host agentControlPolicy is "unrestricted".',
       );
     }
     const challengeId = typeof params.challengeId === 'string' ? params.challengeId.trim() : '';
@@ -2100,6 +2303,7 @@ export class HostDaemon {
       landingMode,
     };
 
+    const localSelfPeer = this.#resolveLocalSelfAttachPeer(params.lease.issuerHostId, policy, ctx);
     const callerPeer = this.#assertRemoteAuthenticatedPeer(ctx);
     if (ctx?.authenticatedPeerHostId && params.lease.issuerHostId !== ctx.authenticatedPeerHostId) {
       throw new RemoteAdminForbiddenError(
@@ -2108,7 +2312,7 @@ export class HostDaemon {
         403,
       );
     }
-    const peer = this.policyEngine.verifyPeerAndLease(params.lease);
+    const peer = this.policyEngine.verifyPeerAndLease(params.lease, { localSelfPeer });
     if (callerPeer && peer.peerHostId !== callerPeer.peerHostId) {
       throw new RemoteAdminForbiddenError(
         `FORBIDDEN: lease issuerHostId "${peer.peerHostId}" does not match authenticated peer "${callerPeer.peerHostId}".`,
@@ -2146,6 +2350,7 @@ export class HostDaemon {
         originDepth: params.origin?.depth ?? 0,
         delegationChain: validatedIncomingChain,
         activeSessionCount: this.#countActiveSessions() + this.#pendingCreations - 1,
+        localSelfPeer,
       });
 
       const driverAuth = this.policyEngine.authorizeDriverSelection(
@@ -2411,6 +2616,7 @@ export class HostDaemon {
       const compositeDriverKey = driverSessionKey(selectedDriverKind, created.driverSessionId);
       this.#sessions.set(sessionId, record);
       this.#driverToSessionId.set(compositeDriverKey, sessionId);
+      this.#recordSessionHistory(record);
       if (preparedSwarmBoard) {
         this.#sessionSwarmBoards.set(sessionId, {
           binding: preparedSwarmBoard.binding,
@@ -2528,15 +2734,27 @@ export class HostDaemon {
       );
     }
 
+    const localSelfPeer = this.#resolveLocalSelfAttachPeer(params.lease.issuerHostId, policy, ctx);
     const peer = this.policyEngine.verifyPeerAndLease(params.lease, {
       workspaceId: record.workspace.id,
+      localSelfPeer,
     });
-    if (peer.peerHostId !== record.creatorPeerHostId) {
-      throw new RemoteAdminForbiddenError(
-        `FORBIDDEN: peer "${peer.peerHostId}" does not own session "${record.sessionId}".`,
-        'SESSION_OWNERSHIP_FORBIDDEN',
-        403,
-      );
+    if (!localSelfPeer) {
+      const sharing = policy.sessionSharingPolicy ?? 'owner_full';
+      const callerIsCreator = peer.peerHostId === record.creatorPeerHostId;
+      const callerIsAuthorizedSameOwner =
+        !callerIsCreator &&
+        sharing === 'owner_full' &&
+        isSameOwnerPeer(peer, policy) &&
+        PERMISSION_MODE_RANK[peer.maxAllowedMode] >= PERMISSION_MODE_RANK[record.effectiveMode] &&
+        PERMISSION_MODE_RANK[params.lease.maxMode] >= PERMISSION_MODE_RANK[record.effectiveMode];
+      if (!callerIsCreator && !callerIsAuthorizedSameOwner) {
+        throw new RemoteAdminForbiddenError(
+          `FORBIDDEN: peer "${peer.peerHostId}" does not own session "${record.sessionId}".`,
+          'SESSION_OWNERSHIP_FORBIDDEN',
+          403,
+        );
+      }
     }
 
     const idempPayload = {
@@ -2628,9 +2846,31 @@ export class HostDaemon {
     params: RemoteRpcMethods['session/get']['params'],
     ctx?: HandleRpcContext,
   ): RemoteSessionState {
-    const record = this.#requireSession(params.sessionId);
-    this.#assertSessionOwnership(record, ctx);
-    return this.#toPublicSessionState(record, params.includePendingApprovals !== false);
+    const live = this.#sessions.get(params.sessionId);
+    if (live) {
+      this.#assertSessionOwnership(live, ctx, 'read');
+      return this.#toPublicSessionState(
+        live,
+        params.includePendingApprovals !== false,
+        this.#computeSessionOwnerScope(live.creatorPeerHostId, ctx),
+      );
+    }
+    const hist = this.sessionHistory.get(params.sessionId);
+    if (!hist) {
+      throw new Error(`Unknown sessionId "${params.sessionId}".`);
+    }
+    this.#assertCreatorPeerOwnership(
+      hist.creatorPeerHostId,
+      hist.session.effectiveMode,
+      params.sessionId,
+      ctx,
+      'read',
+    );
+    return {
+      ...hist.session,
+      persistedHistory: true,
+      ownerScope: this.#computeSessionOwnerScope(hist.creatorPeerHostId, ctx),
+    };
   }
 
   #rpcSessionList(
@@ -2640,13 +2880,46 @@ export class HostDaemon {
     sessions: RemoteSessionState[];
   } {
     const callerPeer = this.#assertRemoteAuthenticatedPeer(ctx);
-    const includeDisposed = params.includeDisposed === true;
+    const includeDisposed = params?.includeDisposed === true;
+    const includeHistory = params?.includeHistory === true;
+    const policy = this.policyEngine.getPolicy();
+    const sharing = policy.sessionSharingPolicy ?? 'owner_full';
+    const allowSameOwnerRead =
+      callerPeer !== null && sharing !== 'peer_isolated' && isSameOwnerPeer(callerPeer, policy);
+
     const sessions: RemoteSessionState[] = [];
+    const seenIds = new Set<string>();
+
     for (const rec of this.#sessions.values()) {
       if (!includeDisposed && rec.lifecycle === 'disposed') continue;
-      if (callerPeer && rec.creatorPeerHostId !== callerPeer.peerHostId) continue;
-      sessions.push(this.#toPublicSessionState(rec, true));
+      if (callerPeer && rec.creatorPeerHostId !== callerPeer.peerHostId && !allowSameOwnerRead) {
+        continue;
+      }
+      seenIds.add(rec.sessionId);
+      sessions.push(
+        this.#toPublicSessionState(
+          rec,
+          true,
+          this.#computeSessionOwnerScope(rec.creatorPeerHostId, ctx),
+        ),
+      );
     }
+
+    if (includeHistory) {
+      for (const hist of this.sessionHistory.list()) {
+        if (seenIds.has(hist.session.sessionId)) continue;
+        if (callerPeer && hist.creatorPeerHostId !== callerPeer.peerHostId && !allowSameOwnerRead) {
+          continue;
+        }
+        seenIds.add(hist.session.sessionId);
+        sessions.push({
+          ...hist.session,
+          persistedHistory: true,
+          ownerScope: this.#computeSessionOwnerScope(hist.creatorPeerHostId, ctx),
+        });
+      }
+    }
+
     return { sessions };
   }
 
@@ -2823,7 +3096,7 @@ export class HostDaemon {
     ctx?: HandleRpcContext,
   ) {
     const record = this.#requireSession(params.sessionId);
-    this.#assertSessionOwnership(record, ctx);
+    this.#assertSessionOwnership(record, ctx, 'read');
     const policy = this.policyEngine.getPolicy();
     return exportSessionPatch(
       {
@@ -2844,7 +3117,7 @@ export class HostDaemon {
     ctx?: HandleRpcContext,
   ) {
     const record = this.#requireSession(params.sessionId);
-    this.#assertSessionOwnership(record, ctx);
+    this.#assertSessionOwnership(record, ctx, 'read');
     const policy = this.policyEngine.getPolicy();
     return fetchSessionArtifact(
       {
@@ -3041,6 +3314,7 @@ export class HostDaemon {
           },
         );
         record.lastEventSeq = env.eventSeq;
+        this.#recordSessionHistory(record);
         this.auditLog.append({
           sessionId: record.sessionId,
           event: 'turn.completed',
@@ -3085,6 +3359,7 @@ export class HostDaemon {
           },
         );
         record.lastEventSeq = env.eventSeq;
+        this.#recordSessionHistory(record);
         this.auditLog.append({
           sessionId: record.sessionId,
           event: 'turn.failed',
@@ -3125,6 +3400,7 @@ export class HostDaemon {
           },
         );
         record.lastEventSeq = env.eventSeq;
+        this.#recordSessionHistory(record);
         break;
       }
 
@@ -3152,6 +3428,7 @@ export class HostDaemon {
           },
         );
         record.lastEventSeq = env.eventSeq;
+        this.#recordSessionHistory(record);
         break;
       }
     }
@@ -3320,6 +3597,7 @@ export class HostDaemon {
       },
     );
     record.lastEventSeq = env.eventSeq;
+    this.#recordSessionHistory(record);
 
     this.auditLog.append({
       sessionId: record.sessionId,
@@ -3520,6 +3798,7 @@ export class HostDaemon {
         }
       };
 
+      const policyEnrollment = this.policyEngine.getPolicy().enrollment;
       client = new SwarmBoardClient({
         swarmId: binding.swarmId,
         backend: binding.backend,
@@ -3530,6 +3809,9 @@ export class HostDaemon {
         channels: binding.channels,
         subscribeAll: false,
         ...(attestation !== undefined ? { attestation } : {}),
+        ...(policyEnrollment?.trustedBrokers !== undefined
+          ? { trustedBrokers: policyEnrollment.trustedBrokers }
+          : {}),
         ...(binding.targetHostId !== undefined ? { targetHostId: binding.targetHostId } : {}),
         ...(binding.tlsMode !== undefined ? { tlsMode: binding.tlsMode } : {}),
         ...(binding.certFingerprintSha256 !== undefined
@@ -3974,6 +4256,7 @@ export class HostDaemon {
   #toPublicSessionState(
     rec: SessionRecord,
     includePendingApprovals: boolean,
+    ownerScope?: SessionOwnerScope,
   ): RemoteSessionState {
     const driver = this.driverRegistry.get(rec.driverKind);
     const queue = rec.lifecycle === 'disposed' ? undefined : driver?.getTurnQueue?.(rec.driverSessionId);
@@ -4014,8 +4297,141 @@ export class HostDaemon {
       supportedModes: [...rec.supportedModes],
       queuedTurnCount: liveQueueCount,
       ...(rec.initiatedByActor !== undefined ? { initiatedByActor: rec.initiatedByActor } : {}),
+      ...(ownerScope !== undefined ? { ownerScope } : {}),
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt,
+    };
+  }
+
+  #recordSessionHistory(rec: SessionRecord): void {
+    try {
+      this.sessionHistory.record(rec.creatorPeerHostId, this.#toPublicSessionState(rec, false));
+    } catch {
+      // Best-effort durable history persistence should not interrupt active execution
+    }
+  }
+
+  #computeSessionOwnerScope(
+    creatorPeerHostId: string,
+    ctx?: HandleRpcContext,
+  ): SessionOwnerScope {
+    if (ctx?.isRemote !== true) return 'local_inbound';
+    const callerId = ctx.authenticatedPeerHostId?.trim();
+    if (callerId && callerId === creatorPeerHostId) return 'originator';
+    return 'same_owner_peer';
+  }
+
+  #resolveLocalSelfAttachPeer(
+    issuerHostId: string,
+    policy: HostPolicy,
+    ctx?: HandleRpcContext,
+  ): TrustedPeerPolicy | undefined {
+    if (ctx?.isRemote === true) return undefined;
+    if (issuerHostId === this.identity.hostId) {
+      return {
+        peerHostId: this.identity.hostId,
+        label: this.identity.displayName,
+        publicKeyPem: this.identity.publicKeyPem,
+        maxAllowedMode: policy.maxAllowedMode,
+        allowedWorkspaces: ['*'],
+        sameOwner: true,
+      };
+    }
+    const localHubIdentityPath = join(this.dataDir, 'keys', 'local-identity.json');
+    if (existsSync(localHubIdentityPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(localHubIdentityPath, 'utf8')) as {
+          hostId?: unknown;
+          publicKeyPem?: unknown;
+        };
+        if (
+          parsed.hostId === issuerHostId &&
+          typeof parsed.publicKeyPem === 'string' &&
+          deriveHostId(parsed.publicKeyPem) === issuerHostId
+        ) {
+          return {
+            peerHostId: issuerHostId,
+            label: `${this.identity.displayName} (Local Hub)`,
+            publicKeyPem: parsed.publicKeyPem,
+            maxAllowedMode: policy.maxAllowedMode,
+            allowedWorkspaces: ['*'],
+            sameOwner: true,
+          };
+        }
+      } catch {
+        // ignore unreadable local hub identity
+      }
+    }
+    return undefined;
+  }
+
+  #assertCreatorPeerOwnership(
+    creatorPeerHostId: string,
+    sessionEffectiveMode: PermissionMode,
+    sessionId: string,
+    ctx: HandleRpcContext | undefined,
+    access: 'read' | 'mutate' = 'mutate',
+  ): void {
+    if (ctx?.isRemote !== true) return;
+    const callerPeer = this.#assertRemoteAuthenticatedPeer(ctx);
+    if (!callerPeer || creatorPeerHostId === callerPeer.peerHostId) return;
+
+    const policy = this.policyEngine.getPolicy();
+    const sharing = policy.sessionSharingPolicy ?? 'owner_full';
+    if (sharing === 'peer_isolated' || !isSameOwnerPeer(callerPeer, policy)) {
+      throw new RemoteAdminForbiddenError(
+        `FORBIDDEN: peer "${callerPeer.peerHostId}" does not own session "${sessionId}".`,
+        'SESSION_OWNERSHIP_FORBIDDEN',
+        403,
+      );
+    }
+
+    if (access === 'read') return;
+
+    if (
+      sharing !== 'owner_full' ||
+      PERMISSION_MODE_RANK[callerPeer.maxAllowedMode] < PERMISSION_MODE_RANK[sessionEffectiveMode]
+    ) {
+      throw new RemoteAdminForbiddenError(
+        `FORBIDDEN: peer "${callerPeer.peerHostId}" does not have mutation permission for session "${sessionId}" under sessionSharingPolicy="${sharing}".`,
+        'SESSION_OWNERSHIP_FORBIDDEN',
+        403,
+      );
+    }
+  }
+
+  #assertSameOwnerOrLocalForSwarmRegistry(ctx?: HandleRpcContext): void {
+    if (ctx?.isRemote !== true) return;
+    const callerPeer = this.#assertRemoteAuthenticatedPeer(ctx);
+    if (!callerPeer || !isSameOwnerPeer(callerPeer, this.policyEngine.getPolicy())) {
+      throw new RemoteAdminForbiddenError(
+        `FORBIDDEN: peer "${callerPeer?.peerHostId ?? 'unknown'}" is not authorized to access same-owner swarm registry.`,
+        'SWARM_REGISTRY_FORBIDDEN',
+        403,
+      );
+    }
+  }
+
+  #rpcSwarmList(
+    _params: RemoteRpcMethods['swarm/list']['params'],
+    ctx?: HandleRpcContext,
+  ): RemoteRpcMethods['swarm/list']['result'] {
+    this.#assertSameOwnerOrLocalForSwarmRegistry(ctx);
+    return {
+      swarms: this.swarmBoardStore.listRegistryEntries(),
+    };
+  }
+
+  #rpcSwarmAnnounce(
+    params: RemoteRpcMethods['swarm/announce']['params'],
+    ctx?: HandleRpcContext,
+  ): RemoteRpcMethods['swarm/announce']['result'] {
+    this.#assertSameOwnerOrLocalForSwarmRegistry(ctx);
+    const parsed = SwarmRegistryEntrySchema.parse(params?.entry) as SwarmRegistryEntry;
+    const stored = this.swarmBoardStore.upsertRegistryEntry(parsed);
+    return {
+      stored: true,
+      entry: stored,
     };
   }
 
@@ -4036,16 +4452,18 @@ export class HostDaemon {
     }
   }
 
-  #assertSessionOwnership(rec: SessionRecord, ctx?: HandleRpcContext): void {
-    if (ctx?.isRemote !== true) return;
-    const callerPeer = this.#assertRemoteAuthenticatedPeer(ctx);
-    if (callerPeer && rec.creatorPeerHostId !== callerPeer.peerHostId) {
-      throw new RemoteAdminForbiddenError(
-        `FORBIDDEN: peer "${callerPeer.peerHostId}" does not own session "${rec.sessionId}".`,
-        'SESSION_OWNERSHIP_FORBIDDEN',
-        403,
-      );
-    }
+  #assertSessionOwnership(
+    rec: SessionRecord,
+    ctx?: HandleRpcContext,
+    access: 'read' | 'mutate' = 'mutate',
+  ): void {
+    this.#assertCreatorPeerOwnership(
+      rec.creatorPeerHostId,
+      rec.effectiveMode,
+      rec.sessionId,
+      ctx,
+      access,
+    );
   }
 
   #assertRemoteAuthenticatedPeer(ctx?: HandleRpcContext): TrustedPeerPolicy | null {
@@ -4457,6 +4875,77 @@ export class HostDaemon {
     };
   }
 
+  #rpcHostGetUpdateStatus(
+    ctx?: HandleRpcContext,
+  ): RemoteRpcMethods['host/getUpdateStatus']['result'] {
+    this.#assertRemoteAuthenticatedPeer(ctx);
+    return this.selfUpdater.getUpdateStatus();
+  }
+
+  #rpcHostSetUpdateConfig(
+    rawParams: RemoteRpcMethods['host/setUpdateConfig']['params'],
+    ctx?: HandleRpcContext,
+  ): RemoteRpcMethods['host/setUpdateConfig']['result'] {
+    const callerPeer = this.#assertRemoteTurboAdminGate(ctx);
+    const parsed = HostSetUpdateConfigParamsSchema.parse(rawParams);
+    const snap = this.selfUpdater.setConfig(parsed.patch);
+    this.auditLog.append({
+      event: 'host.update_config_changed',
+      decision: 'allow',
+      actor: callerPeer
+        ? `${parsed.actor ?? 'human_cli'}:${callerPeer.peerHostId}`
+        : (parsed.actor ?? 'human_cli'),
+      details: {
+        channel: snap.config.channel,
+        autoCheck: snap.config.autoCheck,
+        autoApply: snap.config.autoApply,
+        checkIntervalMinutes: snap.config.checkIntervalMinutes,
+      },
+    });
+    return snap;
+  }
+
+  async #rpcHostApplyUpdate(
+    rawParams: RemoteRpcMethods['host/applyUpdate']['params'],
+    ctx?: HandleRpcContext,
+  ): Promise<RemoteRpcMethods['host/applyUpdate']['result']> {
+    const callerPeer = this.#assertRemoteTurboAdminGate(ctx);
+    const parsed = HostApplyUpdateParamsSchema.parse(rawParams);
+    const actorLabel = callerPeer
+      ? `${parsed.actor ?? 'human_cli'}:${callerPeer.peerHostId}`
+      : (parsed.actor ?? 'human_cli');
+    this.auditLog.append({
+      event: 'host.apply_update_started',
+      decision: 'allow',
+      actor: actorLabel,
+      details: {
+        version: parsed.version ?? 'latest',
+        updateHostDaemon: parsed.updateHostDaemon,
+        updateCli: parsed.updateCli,
+        updatePlugin: parsed.updatePlugin,
+      },
+    });
+    const result = await this.selfUpdater.applyUpdate({
+      ...(parsed.version !== undefined ? { version: parsed.version } : {}),
+      ...(parsed.updateHostDaemon !== undefined ? { updateHostDaemon: parsed.updateHostDaemon } : {}),
+      ...(parsed.updateCli !== undefined ? { updateCli: parsed.updateCli } : {}),
+      ...(parsed.updatePlugin !== undefined ? { updatePlugin: parsed.updatePlugin } : {}),
+    });
+    this.auditLog.append({
+      event: result.ok ? 'host.apply_update_completed' : 'host.apply_update_failed',
+      decision: result.ok ? 'allow' : 'deny',
+      actor: actorLabel,
+      details: {
+        status: result.status,
+        fromVersion: result.fromVersion,
+        toVersion: result.toVersion,
+        updatedComponents: result.updatedComponents,
+        ...(result.error ? { error: result.error } : {}),
+      },
+    });
+    return result;
+  }
+
   async #rpcSessionUpdateControl(
     rawParams: RemoteRpcMethods['session/updateControl']['params'],
     ctx?: HandleRpcContext,
@@ -4589,7 +5078,7 @@ export class HostDaemon {
       throw new Error('session/getTurnQueue requires a non-empty sessionId.');
     }
     const record = this.#requireSession(sessionId);
-    this.#assertSessionOwnership(record, ctx);
+    this.#assertSessionOwnership(record, ctx, 'read');
     const driver = this.driverRegistry.get(record.driverKind);
     const queue: QueuedTurnSummary[] =
       record.lifecycle === 'disposed' || !driver?.getTurnQueue
@@ -4895,6 +5384,7 @@ export class HostDaemon {
       const compositeDriverKey = driverSessionKey(selectedDriverKind, created.driverSessionId);
       this.#sessions.set(sessionId, record);
       this.#driverToSessionId.set(compositeDriverKey, sessionId);
+      this.#recordSessionHistory(record);
 
       const createdEnv = this.#emitEvent(
         'session.created',

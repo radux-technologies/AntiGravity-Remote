@@ -14,3 +14,4 @@ export * from './ahp.js';
 export * from './x509.js';
 export * from './swarm-board.js';
 export * from './swarm-board-client.js';
+export * from './ag2-conversations.js';

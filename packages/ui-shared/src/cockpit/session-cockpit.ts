@@ -222,6 +222,39 @@ export function renderSessionCockpitExtension(opts: {
       openLaunchOrForkDialog({ doc, state, api, ctx, forkFrom: session }),
     );
     topBtns.appendChild(forkBtn);
+
+    const handoffBtn = domEl(doc, 'button', 'agr-btn agr-btn-sm', 'Hand Off to Chat');
+    handoffBtn.type = 'button';
+    handoffBtn.setAttribute('data-action', 'cockpit-handoff-chat');
+    handoffBtn.addEventListener('click', () => {
+      const title = `Handoff: ${session.workspaceId || session.sessionId.slice(0, 12)}`;
+      const summaryText =
+        session.latestSnapshot?.text?.trim() ||
+        `Lifecycle: ${session.lifecycle}, host: ${session.hostId}, workspace: ${session.workspaceId ?? session.workspacePath ?? '-'}`;
+      void api
+        .handoffToChat({
+          title,
+          summaryText,
+          hostId: session.hostId,
+          sessionId: session.sessionId,
+          ...(session.swarmContext?.swarmId ? { swarmId: session.swarmContext.swarmId } : {}),
+        })
+        .then((res) => {
+          ctx.controller.showToast(
+            res.ok && res.conversationId
+              ? `Created Antigravity chat ${res.conversationId}.`
+              : 'Prepared workstream handoff in host chat.',
+            'ok',
+          );
+        })
+        .catch((err) => {
+          ctx.controller.showToast(
+            `Chat handoff failed: ${err instanceof Error ? err.message : String(err)}`,
+            'err',
+          );
+        });
+    });
+    topBtns.appendChild(handoffBtn);
   }
 
   topHead.appendChild(topBtns);
@@ -247,6 +280,14 @@ export function renderSessionCockpitExtension(opts: {
   headLeft.appendChild(createStatusPill(doc, caps.steer ? 'ok' : 'neutral', `Steer: ${caps.steer ? 'Yes' : 'No'}`));
   headLeft.appendChild(createStatusPill(doc, caps.fork ? 'ok' : 'neutral', `Fork: ${caps.fork ? 'Yes' : 'No'}`));
   headLeft.appendChild(createStatusPill(doc, caps.modeSwitch ? 'ok' : 'neutral', `Mode Switch: ${caps.modeSwitch ? 'Yes' : 'No'}`));
+  if (session.ownerScope === 'local_inbound') {
+    headLeft.appendChild(createStatusPill(doc, 'ok', 'Hosted Here'));
+  } else if (session.ownerScope === 'same_owner_peer') {
+    headLeft.appendChild(createStatusPill(doc, 'neutral', 'Fleet Peer'));
+  }
+  if (session.persistedHistory === true) {
+    headLeft.appendChild(createStatusPill(doc, 'neutral', 'History'));
+  }
   ctrlHead.appendChild(headLeft);
   if (session.agentName || session.model) {
     ctrlHead.appendChild(

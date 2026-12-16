@@ -10,7 +10,11 @@ import {
   SwarmBoardModeSchema,
   SwarmBoardSummarySnapshotSchema,
 } from './swarm-board.js';
-import { DEFAULT_MAX_MESSAGE_BYTES, MAX_FINITE_LEASE_TTL_SEC } from './types.js';
+import {
+  DEFAULT_MAX_MESSAGE_BYTES,
+  MAX_FINITE_LEASE_TTL_SEC,
+  normalizeUpdateChannel,
+} from './types.js';
 
 export const HostPlatformSchema = z.enum(['win32', 'linux', 'darwin']);
 export const HostArchSchema = z.enum(['x64', 'arm64']);
@@ -33,6 +37,9 @@ export const TransportKindSchema = z.enum([
 export const HttpsTlsModeSchema = z.enum(['mtls', 'system-ca-pop', 'pinned-pop']);
 export const LandingModeSchema = z.enum(['patch', 'ephemeral_branch']);
 export const SwarmCouncilModeSchema = z.enum(['orchestrate', 'council-build', 'swarm']);
+export const SessionSharingPolicySchema = z.enum(['owner_full', 'owner_observe', 'peer_isolated']);
+export const DesktopBookmarkMirrorModeSchema = z.enum(['off', 'swarms', 'all']);
+export const SessionOwnerScopeSchema = z.enum(['originator', 'local_inbound', 'same_owner_peer']);
 export const AuthHealthWarningKindSchema = z.enum([
   'attestation_expiring',
   'attestation_expired',
@@ -115,7 +122,10 @@ export const EventTypeSchema = z.enum([
 
 export const SetupCardModeSchema = z.enum(['core', 'relay', 'lan_mtls', 'ssh', 'overlay']);
 export const SetupModeSchema = z.enum(['core', 'relay', 'lan_mtls', 'ssh', 'overlay', 'all']);
-export const UpdateChannelSchema = z.enum(['stable', 'prerelease']);
+export const AgentControlPolicySchema = z.enum(['standard', 'updates', 'admin', 'unrestricted']);
+export const UpdateChannelSchema = z
+  .enum(['stable', 'canary', 'prerelease'])
+  .transform((v) => normalizeUpdateChannel(v));
 
 export const SetupPlanOptionsSchema = z
   .object({
@@ -146,6 +156,9 @@ export const UpdateConfigPatchSchema = z
     autoCheck: z.boolean().optional(),
     autoApply: z.boolean().optional(),
     checkIntervalHours: z.number().int().min(1).max(168).optional(),
+    checkIntervalMinutes: z.number().int().min(5).max(10_080).optional(),
+    autoRolloutFleet: z.boolean().optional(),
+    canaryHostId: z.string().min(1).max(128).nullable().optional(),
     updatePlugin: z.boolean().optional(),
     updateHostDaemon: z.boolean().optional(),
     updateCli: z.boolean().optional(),
@@ -706,6 +719,7 @@ export const HostCardSchema = z
     hostId: z.string().regex(/^[a-f0-9]{16,64}$/),
     displayName: z.string().min(1).max(128),
     publicKeyPem: z.string().min(32).max(2048),
+    encryptionPublicKeyPem: z.string().min(32).max(2048).optional(),
     daemonVersion: z.string().min(1).max(64),
     resources: HostResourcesSchema,
     drivers: z.array(HostDriverDescriptorSchema),
@@ -728,6 +742,9 @@ export const HostCardSchema = z
     daemonPid: z.number().int().nonnegative().optional(),
     serviceStatus: DaemonServiceStatusSchema.optional(),
     remoteAdminStatus: RemoteAdminStatusSchema.optional(),
+    agentControlPolicy: AgentControlPolicySchema.optional(),
+    updateChannel: UpdateChannelSchema.optional(),
+    autoUpdateEnabled: z.boolean().optional(),
     transportDiagnostics: z.array(HostTransportDiagnosticSchema).optional(),
     issuedAt: IsoTimestamp,
     signature: z.string().min(16).max(512),
@@ -781,6 +798,8 @@ export const RemoteSessionSummarySchema = z
       })
       .strict(),
     delegationDepth: z.number().int().nonnegative(),
+    ownerScope: SessionOwnerScopeSchema.optional(),
+    persistedHistory: z.boolean().optional(),
     createdAt: IsoTimestamp,
     updatedAt: IsoTimestamp,
   })
@@ -828,6 +847,8 @@ export const TrustedPeerPolicySchema = z
     turboPromotedAt: IsoTimestamp.optional(),
     turboPromotedBy: z.string().min(1).max(128).optional(),
     turboSasFingerprint: z.string().min(8).max(128).optional(),
+    sameOwner: z.boolean().optional(),
+    encryptionPublicKeyPem: z.string().min(32).max(2048).optional(),
   })
   .strict();
 
@@ -850,6 +871,8 @@ export const HostPolicySchema = z
     requirePopOnMtls: z.boolean().optional(),
     allowRemoteAdmin: z.boolean().default(false),
     allowRemoteSecurityEscalation: z.boolean().default(false),
+    agentControlPolicy: AgentControlPolicySchema.optional(),
+    sessionSharingPolicy: SessionSharingPolicySchema.optional(),
     maxConcurrentSessions: z.number().int().min(0),
     maxDepth: z.number().int().min(0),
     rateLimitMessagesPerHour: z.number().int().min(0),
@@ -881,10 +904,17 @@ export const PairingTokenSchema = z
   .strict();
 
 export const HumanApprovalActorSchema = z.enum(['human_mcp_app', 'human_sidecar', 'human_cli']);
+export const ControlApprovalActorSchema = z.enum([
+  'human_mcp_app',
+  'human_sidecar',
+  'human_cli',
+  'mcp_agent',
+]);
 export const ApprovalActorSchema = z.enum([
   'human_mcp_app',
   'human_sidecar',
   'human_cli',
+  'mcp_agent',
   'policy_timeout',
   'a2a_elicitation',
 ]);
@@ -942,7 +972,7 @@ export const ApprovalDecisionSchema = z
     optionId: NonEmptyId.optional(),
     answerText: z.string().max(4096).optional(),
     reason: z.string().max(512).optional(),
-    actor: HumanApprovalActorSchema,
+    actor: ControlApprovalActorSchema,
     signerHostId: NonEmptyId,
     signerPublicKeyPem: z.string().min(32).max(2048),
     decidedAt: IsoTimestamp,
@@ -1014,6 +1044,7 @@ export const KnownHostEntrySchema = z
     hostId: z.string().regex(/^[a-f0-9]{16,64}$/),
     displayName: z.string().min(1).max(128),
     publicKeyPem: z.string().min(32).max(2048),
+    encryptionPublicKeyPem: z.string().min(32).max(2048).optional(),
     transport: KnownHostTransportSchema,
     fallbackTransports: z.array(KnownHostTransportSchema).optional(),
     transports: z.array(KnownHostTransportSchema).optional(),
@@ -1058,13 +1089,15 @@ export const HubEndpointDescriptorSchema = z
 // ---------------------------------------------------------------------------
 
 export const AgentToolInputSchemas = {
-  list_hosts: z
+    list_hosts: z
     .object({
       includeOffline: z.boolean().optional(),
+      includeLocal: z.boolean().optional(),
       platform: HostPlatformSchema.optional(),
       minMemoryGiB: z.number().nonnegative().optional(),
       minCpuCount: z.number().int().positive().optional(),
       includeSessions: z.boolean().optional(),
+      includeHistory: z.boolean().optional(),
       swarmId: SwarmIdSchema.optional(),
       sessionLifecycles: z.array(SessionLifecycleSchema).min(1).max(8).optional(),
     })
@@ -1232,6 +1265,63 @@ export const AgentToolInputSchemas = {
 // Stage 4.5 (v2.2.0) Shared Config, Remote Admin & Control Validation Schemas
 // ---------------------------------------------------------------------------
 
+export const ManageFleetActionSchema = z.enum([
+  'update_status',
+  'check_updates',
+  'apply_update',
+  'rollback_update',
+  'update_config',
+  'run_fleet_upgrade',
+  'fleet_upgrade_status',
+  'host_update_status',
+  'host_update_config',
+  'host_apply_update',
+  'get_hub_config',
+  'update_hub_config',
+  'get_host_config',
+  'update_host_policy',
+  'update_host_daemon_config',
+  'update_known_host',
+  'reload_or_restart_host',
+  'get_host_diagnostics',
+  'get_host_logs',
+  'update_transport_order',
+  'update_session_control',
+  'get_session_queue',
+  'cancel_queued_turn',
+  'discover_swarms',
+  'discover_hosts',
+  'auth_status',
+  'read_audit',
+  'resolve_approval',
+  'pair_host',
+  'pair_discovered',
+  'remove_host',
+  'enroll_host',
+  'manage_lease',
+  'promote_peer_turbo',
+  'revoke_peer',
+  'get_setup_status',
+  'plan_setup',
+  'apply_setup',
+  'get_setup_job',
+]);
+
+export const ManageFleetInputSchema = z
+  .object({
+    action: ManageFleetActionSchema,
+    hostId: NonEmptyId.optional(),
+    params: z.record(z.string(), z.unknown()).optional(),
+  })
+  .strict();
+
+export const ChannelBrokerUrlsSchema = z
+  .object({
+    stable: z.string().min(1).max(512).optional(),
+    canary: z.string().min(1).max(512).optional(),
+  })
+  .strict();
+
 export const HubConfigSchema = z
   .object({
     defaultCallerMode: PermissionModeSchema.optional(),
@@ -1241,10 +1331,13 @@ export const HubConfigSchema = z
     tlsCaPath: z.string().min(1).max(1024).optional(),
     defaultTransportOrder: z.array(TransportKindSchema).min(1).max(8).optional(),
     defaultBrokerUrl: z.string().min(1).max(512).optional(),
+    brokerUrlsByChannel: ChannelBrokerUrlsSchema.optional(),
+    agentControlPolicy: AgentControlPolicySchema.optional(),
     failbackProbeIntervalMs: z.number().int().min(0).optional(),
     allowedIdentitiesByHost: z
       .record(z.string().min(1).max(128), z.array(z.string().min(1).max(320)))
       .optional(),
+    mirrorToDesktopConversations: DesktopBookmarkMirrorModeSchema.optional(),
   })
   .strict();
 
@@ -1259,6 +1352,7 @@ export const KnownHostPatchSchema = z
     fallbackTransports: z.array(KnownHostTransportSchema).optional(),
     overlayOnly: z.boolean().optional(),
     transportOrder: z.array(TransportKindSchema).min(1).max(8).optional(),
+    encryptionPublicKeyPem: z.string().min(32).max(2048).optional(),
   })
   .strict();
 
@@ -1290,6 +1384,8 @@ export const HostPolicyPatchSchema = z
     requirePopOnMtls: z.boolean().optional(),
     allowRemoteAdmin: z.boolean().optional(),
     allowRemoteSecurityEscalation: z.boolean().optional(),
+    agentControlPolicy: AgentControlPolicySchema.optional(),
+    sessionSharingPolicy: SessionSharingPolicySchema.optional(),
     maxConcurrentSessions: z.number().int().min(0).optional(),
     maxDepth: z.number().int().min(0).optional(),
     rateLimitMessagesPerHour: z.number().int().min(0).optional(),
@@ -1435,6 +1531,17 @@ export const HostReloadOrRestartParamsSchema = z
     actor: ApprovalActorSchema,
   })
   .strict();
+
+export const HostSetUpdateConfigParamsSchema = z
+  .object({
+    patch: UpdateConfigPatchSchema,
+    actor: ApprovalActorSchema.optional(),
+  })
+  .strict();
+
+export const HostApplyUpdateParamsSchema = ApplyUpdateInputSchema.extend({
+  actor: ApprovalActorSchema.optional(),
+}).strict();
 
 // ---------------------------------------------------------------------------
 // UI MCP Tool Input Schemas (Capability-Gated on io.modelcontextprotocol/ui)
@@ -1894,6 +2001,23 @@ export const UiToolInputSchemas = {
         ),
       offset: z.number().int().min(0).optional(),
       length: z.number().int().min(1).optional(),
+    })
+    .strict(),
+
+  app_discover_swarms: z
+    .object({
+      refresh: z.boolean().optional(),
+    })
+    .strict(),
+
+  app_handoff_to_chat: z
+    .object({
+      title: z.string().min(1).max(200),
+      summaryText: z.string().min(1).max(16_384),
+      tags: z.array(z.string().min(1).max(64)).max(16).optional(),
+      hostId: NonEmptyId.optional(),
+      sessionId: NonEmptyId.optional(),
+      swarmId: SwarmIdSchema.optional(),
     })
     .strict(),
 } as const;

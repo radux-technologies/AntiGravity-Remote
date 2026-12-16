@@ -1,13 +1,14 @@
 name: antigravity-remote-infra
 description: >-
-  Declarative £0/mo infrastructure for AntiGravity-Remote: Track A Cloudflare Workers
-  OIDC attestation broker & E2EE relay + Track B self-hosted Headscale on GCP Always Free e2-micro.
+  100% Google Cloud Platform declarative Pulumi IaC for AntiGravity-Remote v4.0.0:
+  Track A Cloud Run v2 AuthBroker (Firestore Native + Cloud KMS Ed25519) + COS Relay/SwarmBoard
+  Gateway, and Track B self-hosted Headscale + Litestream WAL backup.
 runtime:
   name: nodejs
   options:
     packagemanager: npm
     typescript: true
-# Strictly project-scoped Pulumi Cloud backend (e.g. your Pulumi org).
+# Strictly project-scoped Pulumi Cloud backend.
 # Keeps this project's remote state completely isolated from any global local backend
 # configured in ~/.pulumi/credentials.json (never run global `pulumi login`).
 backend:

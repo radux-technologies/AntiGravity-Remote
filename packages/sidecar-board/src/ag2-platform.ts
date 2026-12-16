@@ -5,6 +5,21 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { redactSidecarText } from './redact.js';
 
+export {
+  buildHandoffConversationPrompt,
+  createAg2Conversation,
+  DesktopBookmarkSyncer,
+  listAg2Conversations,
+  type Ag2ConversationSummary,
+  type Ag2CreateConversationOptions,
+  type Ag2CreateConversationResult,
+  type Ag2ListConversationsOptions,
+  type Ag2ListConversationsResult,
+  type DesktopBookmarkRecord,
+  type DesktopBookmarkSyncResult,
+  type DesktopBookmarkSyncerOptions,
+} from '@ag-remote/protocol';
+
 const CONVERSATION_ID_RE =
   /^(?:[0-9a-fA-F-]{8,64}|v1\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+)$/;
 const SERVER_NAME_RE = /^[a-zA-Z0-9._:/-]{1,128}$/;

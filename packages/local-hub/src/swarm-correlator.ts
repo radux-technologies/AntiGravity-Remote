@@ -29,6 +29,7 @@ import type {
   SwarmLandingStatus,
   SwarmLocalBoardPost,
   SwarmLocalChannelSummary,
+  SwarmRegistryEntry,
   SwarmWorkstreamSnapshot,
   SwarmWorkstreamThread,
   SwarmWorkstreamWorker,
@@ -1363,6 +1364,7 @@ export interface SwarmCorrelationInput {
   readonly activeTransports?: ReadonlyMap<string, TransportKind | null> | undefined;
   readonly remoteMessagesBySwarmId?: ReadonlyMap<string, readonly RemoteBoardViewerMessage[]> | undefined;
   readonly distributedBoardsBySwarmId?: ReadonlyMap<string, SwarmBoardSummarySnapshot> | undefined;
+  readonly registryEntriesBySwarmId?: ReadonlyMap<string, SwarmRegistryEntry> | undefined;
   readonly swarmId?: string | undefined;
   readonly includeDisposed?: boolean | undefined;
 }
@@ -2083,7 +2085,14 @@ export class SwarmCorrelator {
         env: this.#opts.env,
         homeDir: this.#opts.homeDir,
       });
-      targetSwarmIds = [...new Set([...localIds, ...remoteBySwarm.keys()])].sort();
+      targetSwarmIds = [
+        ...new Set([
+          ...localIds,
+          ...remoteBySwarm.keys(),
+          ...(input.distributedBoardsBySwarmId?.keys() ?? []),
+          ...(input.registryEntriesBySwarmId?.keys() ?? []),
+        ]),
+      ].sort();
     }
 
     const snapshots: SwarmWorkstreamSnapshot[] = [];
@@ -2101,7 +2110,9 @@ export class SwarmCorrelator {
       }
 
       const remoteSessions = remoteBySwarm.get(swarmId) ?? [];
-      if (!local && remoteSessions.length === 0) {
+      const distBoard = input.distributedBoardsBySwarmId?.get(swarmId);
+      const regEntry = input.registryEntriesBySwarmId?.get(swarmId);
+      if (!local && remoteSessions.length === 0 && !distBoard && !regEntry) {
         continue;
       }
 
@@ -2276,9 +2287,13 @@ export class SwarmCorrelator {
     const source: SwarmWorkstreamSnapshot['source'] =
       hasLocal && hasRemote ? 'correlated' : hasLocal ? 'local_only' : 'remote_only';
 
+    const distributedBoard = input.distributedBoardsBySwarmId?.get(swarmId);
+    const registryEntry = input.registryEntriesBySwarmId?.get(swarmId);
+
     const title =
       local?.members?.title ??
       local?.plan?.title ??
+      registryEntry?.title ??
       `Swarm ${swarmId.slice(0, 12)}`;
 
     const councilMode: SwarmCouncilMode | undefined = councilModes.has('orchestrate')
@@ -2292,9 +2307,16 @@ export class SwarmCorrelator {
     const hostCount = (hasLocal ? 1 : 0) + remoteHostIds.size;
     const pendingApprovalCount = workers.reduce((sum, w) => sum + w.pendingApprovals, 0);
 
+    const lastDistributedPostIso =
+      distributedBoard?.posts[distributedBoard.posts.length - 1]?.createdAt;
+    if (lastDistributedPostIso) {
+      timestamps.push(lastDistributedPostIso);
+    }
+    if (registryEntry?.updatedAt) {
+      timestamps.push(registryEntry.updatedAt);
+    }
     timestamps.sort();
     const updatedAt = timestamps[timestamps.length - 1] ?? nowIso;
-    const distributedBoard = input.distributedBoardsBySwarmId?.get(swarmId);
 
     const delegationEdges: SwarmDelegationEdge[] = [];
     const seenEdges = new Set<string>();

@@ -168,5 +168,7 @@ export function createCockpitApi(token: string): SidecarCockpitApi {
     refreshAg2Mcp: (serverName) =>
       post('/api/ag2/refresh-mcp', serverName ? { serverName } : {}),
     nudgeCoordinator: (input) => post('/api/ag2/nudge-coordinator', input),
+    discoverSwarms: (refresh = true) => post('/api/actions/discover-swarms', { refresh }),
+    handoffToChat: (input) => post('/api/actions/handoff-chat', input),
   };
 }

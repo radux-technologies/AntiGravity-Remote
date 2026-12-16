@@ -18,6 +18,7 @@ import {
   SwarmBoardMemberRecordSchema,
   SwarmBoardPostSubmitSchema,
   SwarmIdSchema,
+  SwarmRegistryEntrySchema,
   timingSafeEqualStrings,
   verifyPopSignature,
   type CapabilityLease,
@@ -27,10 +28,11 @@ import {
   type OverlayWhoisAttestation,
   type ParsedPopHeaders,
   type SwarmBoardEncryptedEntry,
+  type SwarmRegistryEntry,
   type TrustedPeerPolicy,
 } from '@ag-remote/protocol';
 import type { HostDaemon } from './daemon.js';
-import { isHttpForbiddenAdminError } from './policy-engine.js';
+import { isHttpForbiddenAdminError, isSameOwnerPeer } from './policy-engine.js';
 import {
   InboundA2aHandler,
   MAX_INBOUND_A2A_BODY_BYTES,
@@ -842,7 +844,17 @@ export class HostHttpsServer {
       return;
     }
 
-    const swarmMatch = /^\/swarm\/([^/]+)\/(posts|events|roster)$/.exec(parsedUrl.pathname);
+    if (parsedUrl.pathname === '/swarm') {
+      const auth = this.#authenticatePhase1(req, parsedUrl);
+      if (!auth.ok) {
+        sendJson(res, auth.status, { error: auth.error });
+        return;
+      }
+      await this.#handleSwarmRegistryListRoute(req, res, parsedUrl, auth);
+      return;
+    }
+
+    const swarmMatch = /^\/swarm\/([^/]+)\/(posts|events|roster|meta)$/.exec(parsedUrl.pathname);
     if (swarmMatch) {
       const auth = this.#authenticatePhase1(req, parsedUrl);
       if (!auth.ok) {
@@ -1257,6 +1269,116 @@ export class HostHttpsServer {
     keepaliveTimer.unref();
   }
 
+  #verifySwarmPeerHeaders(
+    res: ServerResponse,
+    parsedUrl: URL,
+    auth: Phase1AuthOk,
+  ): auth is Phase1AuthOk & {
+    readonly pop: ParsedPopHeaders;
+    readonly knownPeer: TrustedPeerPolicy;
+    readonly authedPeerHostId: string;
+  } {
+    // Unconditionally require Ed25519 PoP + trusted non-revoked peer BEFORE reading body
+    // (including tlsMode="mtls" when requirePopOnMtls is false) so peerId can never be null or spoofed.
+    if (!auth.pop) {
+      this.#auditPopRejection(undefined, 'missing_pop_headers_swarm', parsedUrl.pathname);
+      sendJson(res, 401, {
+        error:
+          'Missing mandatory Ed25519 PoP headers (X-AG-Peer-Id, X-AG-Timestamp, X-AG-Nonce, X-AG-Signature) for swarm board route.',
+      });
+      return false;
+    }
+    if (!auth.knownPeer || !auth.authedPeerHostId) {
+      this.#auditPopRejection(auth.pop.peerHostId, 'untrusted_peer_swarm_board', parsedUrl.pathname);
+      sendJson(res, 403, { error: `UNTRUSTED_PEER: peer "${auth.pop.peerHostId}" is not trusted.` });
+      return false;
+    }
+    if (this.#daemon.policyEngine.isPeerRevoked(auth.authedPeerHostId)) {
+      this.#auditPopRejection(auth.authedPeerHostId, 'peer_revoked_swarm', parsedUrl.pathname);
+      sendJson(res, 403, { error: `PEER_REVOKED: peer "${auth.authedPeerHostId}" has been revoked.` });
+      return false;
+    }
+    return true;
+  }
+
+  async #verifySwarmPeerSignatureAndPin(
+    req: IncomingMessage,
+    res: ServerResponse,
+    parsedUrl: URL,
+    method: string,
+    rawBody: string,
+    pop: ParsedPopHeaders,
+    knownPeer: TrustedPeerPolicy,
+  ): Promise<boolean> {
+    const pathAndQuery = `${parsedUrl.pathname}${parsedUrl.search}`;
+    const bodySha256Hex = method === 'POST' ? computePopBodySha256Hex(rawBody) : EMPTY_BODY_SHA256_HEX;
+    const sigOk = verifyPopSignature(
+      {
+        method: method as 'GET' | 'POST',
+        pathAndQuery,
+        targetHostId: this.#daemon.identity.hostId,
+        peerHostId: pop.peerHostId,
+        timestampMs: pop.timestampMs,
+        nonce: pop.nonce,
+        bodySha256Hex,
+      },
+      pop.signature,
+      knownPeer.publicKeyPem,
+    );
+    if (!sigOk) {
+      this.#auditPopRejection(pop.peerHostId, 'invalid_pop_signature_swarm', parsedUrl.pathname);
+      sendJson(res, 403, { error: 'Invalid Ed25519 PoP signature.' });
+      return false;
+    }
+    if (!this.#popReplayCache.checkAndRemember(pop.peerHostId, pop.nonce, Date.now())) {
+      this.#auditPopRejection(pop.peerHostId, 'nonce_replay', parsedUrl.pathname);
+      sendJson(res, 401, { error: 'PoP nonce replay detected.' });
+      return false;
+    }
+    const pinCheck = await this.#verifyPinnedOverlayPeer(req, knownPeer, parsedUrl.pathname);
+    if (!pinCheck.ok) {
+      sendJson(res, pinCheck.status, { error: pinCheck.error });
+      return false;
+    }
+    return true;
+  }
+
+  async #handleSwarmRegistryListRoute(
+    req: IncomingMessage,
+    res: ServerResponse,
+    parsedUrl: URL,
+    auth: Phase1AuthOk,
+  ): Promise<void> {
+    const method = (req.method ?? 'GET').toUpperCase();
+    if (method !== 'GET') {
+      sendJson(res, 405, { error: 'Method Not Allowed; use GET /swarm.' });
+      return;
+    }
+    if (!this.#verifySwarmPeerHeaders(res, parsedUrl, auth)) {
+      return;
+    }
+    const sigPinOk = await this.#verifySwarmPeerSignatureAndPin(
+      req,
+      res,
+      parsedUrl,
+      method,
+      '',
+      auth.pop,
+      auth.knownPeer,
+    );
+    if (!sigPinOk) return;
+
+    if (!isSameOwnerPeer(auth.knownPeer, this.#daemon.policyEngine.getPolicy())) {
+      sendJson(res, 403, {
+        error: 'SWARM_REGISTRY_FORBIDDEN: peer is not a verified same-owner peer.',
+      });
+      return;
+    }
+    sendJson(res, 200, {
+      swarms: this.#daemon.swarmBoardStore.listRegistryEntries(),
+    });
+  }
+
   async #handleSwarmBoardRoute(
     req: IncomingMessage,
     res: ServerResponse,
@@ -1277,29 +1399,16 @@ export class HostHttpsServer {
       sendJson(res, 405, { error: 'Method Not Allowed; use GET /swarm/:swarmId/events.' });
       return;
     }
+    if (action === 'meta' && method !== 'POST') {
+      sendJson(res, 405, { error: `Method Not Allowed; use POST /swarm/${swarmId}/meta.` });
+      return;
+    }
     if ((action === 'posts' || action === 'roster') && method !== 'GET' && method !== 'POST') {
       sendJson(res, 405, { error: `Method Not Allowed on /swarm/${swarmId}/${action}.` });
       return;
     }
 
-    // Unconditionally require Ed25519 PoP + trusted non-revoked peer BEFORE reading body
-    // (including tlsMode="mtls" when requirePopOnMtls is false) so peerId can never be null or spoofed.
-    if (!auth.pop) {
-      this.#auditPopRejection(undefined, 'missing_pop_headers_swarm', parsedUrl.pathname);
-      sendJson(res, 401, {
-        error:
-          'Missing mandatory Ed25519 PoP headers (X-AG-Peer-Id, X-AG-Timestamp, X-AG-Nonce, X-AG-Signature) for swarm board route.',
-      });
-      return;
-    }
-    if (!auth.knownPeer || !auth.authedPeerHostId) {
-      this.#auditPopRejection(auth.pop.peerHostId, 'untrusted_peer_swarm_board', parsedUrl.pathname);
-      sendJson(res, 403, { error: `UNTRUSTED_PEER: peer "${auth.pop.peerHostId}" is not trusted.` });
-      return;
-    }
-    if (this.#daemon.policyEngine.isPeerRevoked(auth.authedPeerHostId)) {
-      this.#auditPopRejection(auth.authedPeerHostId, 'peer_revoked_swarm', parsedUrl.pathname);
-      sendJson(res, 403, { error: `PEER_REVOKED: peer "${auth.authedPeerHostId}" has been revoked.` });
+    if (!this.#verifySwarmPeerHeaders(res, parsedUrl, auth)) {
       return;
     }
 
@@ -1318,38 +1427,50 @@ export class HostHttpsServer {
       }
     }
 
-    const pathAndQuery = `${parsedUrl.pathname}${parsedUrl.search}`;
-    const bodySha256Hex = method === 'POST' ? computePopBodySha256Hex(rawBody) : EMPTY_BODY_SHA256_HEX;
-    const sigOk = verifyPopSignature(
-      {
-        method: method as 'GET' | 'POST',
-        pathAndQuery,
-        targetHostId: this.#daemon.identity.hostId,
-        peerHostId: auth.pop.peerHostId,
-        timestampMs: auth.pop.timestampMs,
-        nonce: auth.pop.nonce,
-        bodySha256Hex,
-      },
-      auth.pop.signature,
-      auth.knownPeer.publicKeyPem,
+    const sigPinOk = await this.#verifySwarmPeerSignatureAndPin(
+      req,
+      res,
+      parsedUrl,
+      method,
+      rawBody,
+      auth.pop,
+      auth.knownPeer,
     );
-    if (!sigOk) {
-      this.#auditPopRejection(auth.pop.peerHostId, 'invalid_pop_signature_swarm', parsedUrl.pathname);
-      sendJson(res, 403, { error: 'Invalid Ed25519 PoP signature.' });
-      return;
-    }
-    if (!this.#popReplayCache.checkAndRemember(auth.pop.peerHostId, auth.pop.nonce, Date.now())) {
-      this.#auditPopRejection(auth.pop.peerHostId, 'nonce_replay', parsedUrl.pathname);
-      sendJson(res, 401, { error: 'PoP nonce replay detected.' });
-      return;
-    }
-    const pinCheck = await this.#verifyPinnedOverlayPeer(req, auth.knownPeer, parsedUrl.pathname);
-    if (!pinCheck.ok) {
-      sendJson(res, pinCheck.status, { error: pinCheck.error });
-      return;
-    }
+    if (!sigPinOk) return;
 
     const peerId = auth.authedPeerHostId;
+
+    if (action === 'meta' && method === 'POST') {
+      if (!isSameOwnerPeer(auth.knownPeer, this.#daemon.policyEngine.getPolicy())) {
+        sendJson(res, 403, {
+          error: 'SWARM_REGISTRY_FORBIDDEN: peer is not a verified same-owner peer.',
+        });
+        return;
+      }
+      let body: unknown;
+      try {
+        body = JSON.parse(rawBody);
+      } catch {
+        sendJson(res, 400, { error: 'Invalid JSON body.' });
+        return;
+      }
+      const parsedEntry = SwarmRegistryEntrySchema.safeParse(body);
+      if (!parsedEntry.success) {
+        sendJson(res, 400, { error: `Invalid swarm registry entry: ${parsedEntry.error.message}` });
+        return;
+      }
+      if (parsedEntry.data.swarmId !== swarmId) {
+        sendJson(res, 400, {
+          error: `Swarm metadata swarmId "${parsedEntry.data.swarmId}" does not match path "${swarmId}".`,
+        });
+        return;
+      }
+      const savedEntry: SwarmRegistryEntry = this.#daemon.swarmBoardStore.upsertRegistryEntry(
+        parsedEntry.data,
+      );
+      sendJson(res, 200, { stored: true, entry: savedEntry });
+      return;
+    }
 
     if (action === 'posts' && method === 'GET') {
       const since = parseLastEventId(parsedUrl.searchParams.get('since') ?? undefined);

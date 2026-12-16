@@ -8,17 +8,19 @@ import {
   decodeHandshakeFrame,
   decodeRelayFrame,
   deriveHostId,
-  deriveWsOriginFromBrokerUrl,
   E2eeCipherState,
   encodeControlFrame,
   encodeHandshakeFrame,
   fetchRevocations,
   GoogleOidcBrokerAttestationSchema,
+  isLoopbackOrigin,
   normalizeBrokerOrigin,
   registerHost,
   RelayFrameKind,
   requestRelayTicket,
+  resolveVerifiedSplitOriginWsUrl,
   RevocationListFileSchema,
+  validateRemoteSsrfUrl,
   verifyClientFinish,
   verifyGoogleOidcBrokerAttestation,
   writeFileAtomic,
@@ -28,6 +30,7 @@ import {
   type GoogleOidcBrokerAttestation,
   type RevocationEntry,
   type RevocationListFile,
+  type TrustedBrokerKey,
   type TunnelInnerMessage,
 } from '@ag-remote/protocol';
 import { getHostDataPaths, type HostDaemon } from './daemon.js';
@@ -71,7 +74,6 @@ export interface HostRelayConnectorOptions {
 
 interface ValidatedRelayPrereqs {
   readonly brokerOrigin: string;
-  readonly wsOrigin: string;
   readonly attestation: GoogleOidcBrokerAttestation;
 }
 
@@ -182,6 +184,7 @@ export class HostRelayConnector {
   readonly #revokedPeers = new Set<string>();
   readonly #revokedLeases = new Set<string>();
   readonly #revokedOverlayNodes = new Set<string>();
+  readonly #refreshedBrokerKeys: TrustedBrokerKey[] = [];
   #syncingBrokerRevocation = false;
 
   #brokerOrigin: string | null = null;
@@ -265,10 +268,8 @@ export class HostRelayConnector {
     }
 
     let brokerOrigin: string;
-    let wsOrigin: string;
     try {
       brokerOrigin = normalizeBrokerOrigin(this.#rawBrokerUrl);
-      wsOrigin = deriveWsOriginFromBrokerUrl(brokerOrigin);
     } catch {
       throw new Error(`RELAY_FAIL_CLOSED: invalid relay brokerUrl "${this.#rawBrokerUrl}".`);
     }
@@ -326,7 +327,7 @@ export class HostRelayConnector {
       );
     }
 
-    return { brokerOrigin, wsOrigin, attestation };
+    return { brokerOrigin, attestation };
   }
 
   #loadLocalRevocations(): void {
@@ -438,17 +439,34 @@ export class HostRelayConnector {
     if (!policy.enrollment?.enabled) return;
 
     const card = this.#daemon.getSignedHostCard();
-    await registerHost({
+    const res = await registerHost({
       brokerUrl: this.#brokerOrigin,
       identity: this.#daemon.identity,
       attestation: this.#hostAttestation,
       displayName: this.#daemon.identity.displayName,
+      ...(card.encryptionPublicKeyPem
+        ? { encryptionPublicKeyPem: card.encryptionPublicKeyPem }
+        : {}),
       allowedIdentities: policy.enrollment.allowedIdentities,
       transports: card.transports,
       autoEnrollMaxMode: policy.enrollment.autoEnrollMaxMode,
       fetchImpl: this.#fetchImpl,
       timeoutMs: this.#connectTimeoutMs,
     });
+    if (typeof res.relayEndpoint === 'string' && res.relayEndpoint.trim()) {
+      const parsedEndpoint = validateRemoteSsrfUrl(res.relayEndpoint, {
+        allowedProtocols: ['wss:', 'ws:'],
+        allowLoopbackPlaintext: isLoopbackOrigin(this.#brokerOrigin),
+        plaintextProtocols: ['ws:'],
+        label: 'Registered split-origin relayEndpoint',
+      });
+      this.#relayEndpoint = parsedEndpoint.toString();
+      this.#daemon.addTransportDescriptor({
+        kind: 'relay-wss-e2ee',
+        endpoint: this.#relayEndpoint,
+        brokerUrl: this.#brokerOrigin,
+      });
+    }
   }
 
   async start(): Promise<void> {
@@ -470,7 +488,7 @@ export class HostRelayConnector {
 
     this.#brokerOrigin = prereqs.brokerOrigin;
     this.#hostAttestation = prereqs.attestation;
-    this.#relayEndpoint = `${prereqs.wsOrigin}/v1/relay/ws?hostId=${this.#daemon.identity.hostId}`;
+    this.#relayEndpoint = null;
     this.#started = true;
     this.#stopped = false;
 
@@ -508,12 +526,6 @@ export class HostRelayConnector {
         }
       }
       this.disconnectPeerSessions(peerHostId, revReason);
-    });
-
-    this.#daemon.addTransportDescriptor({
-      kind: 'relay-wss-e2ee',
-      endpoint: this.#relayEndpoint,
-      brokerUrl: prereqs.brokerOrigin,
     });
 
     const bootConnect = async () => {
@@ -636,13 +648,40 @@ export class HostRelayConnector {
     });
 
     if (this.#stopped) return;
-    if (normalizeBrokerOrigin(ticketRes.wsUrl) !== this.#brokerOrigin) {
-      throw new Error(
-        `Relay ticket wsUrl origin mismatch: expected ${this.#brokerOrigin}, got ${ticketRes.wsUrl}`,
-      );
+    const policy = this.#daemon.policyEngine.getPolicy();
+    const trustedKeys: TrustedBrokerKey[] = [
+      ...(policy.enrollment?.trustedBrokers ?? []),
+      ...this.#refreshedBrokerKeys,
+    ];
+    const verifiedWs = await resolveVerifiedSplitOriginWsUrl({
+      brokerUrl: this.#brokerOrigin,
+      ticketResponse: ticketRes,
+      kind: 'relay',
+      trustedBrokers: trustedKeys,
+      expectedTargetHostId: this.#daemon.identity.hostId,
+      expectedRole: 'host',
+      expectedPeerHostId: this.#daemon.identity.hostId,
+      fetchImpl: this.#fetchImpl,
+      timeoutMs: this.#connectTimeoutMs,
+    });
+    if (verifiedWs.refreshedTrustedBrokers) {
+      for (const k of verifiedWs.refreshedTrustedBrokers) {
+        if (!this.#refreshedBrokerKeys.some((e) => e.keyId === k.keyId)) {
+          this.#refreshedBrokerKeys.push(k);
+        }
+      }
+    }
+    const derivedEndpoint = `${verifiedWs.wsUrl.origin}/v1/relay/ws?hostId=${this.#daemon.identity.hostId}`;
+    if (this.#relayEndpoint !== derivedEndpoint) {
+      this.#relayEndpoint = derivedEndpoint;
+      this.#daemon.addTransportDescriptor({
+        kind: 'relay-wss-e2ee',
+        endpoint: derivedEndpoint,
+        brokerUrl: this.#brokerOrigin,
+      });
     }
 
-    const ws = this.#webSocketFactory(ticketRes.wsUrl);
+    const ws = this.#webSocketFactory(verifiedWs.wsUrl.toString());
     ws.binaryType = 'arraybuffer';
     this.#ws = ws;
 
@@ -931,8 +970,8 @@ export class HostRelayConnector {
             this.#dropSession(connIdHex);
           }
         } else if (ctrl.type === 'device_revoked') {
-          // Only HostRelayDO emits ZERO_CONN_ID control frames; caller frames are always stamped
-          // with a non-zero connId by HostRelayDO. Ignore caller-forged device_revoked frames.
+          // Only the Relay Gateway emits ZERO_CONN_ID control frames; caller frames are always stamped
+          // with a non-zero connId by the Relay Gateway. Ignore caller-forged device_revoked frames.
           if (connIdHex !== ZERO_CONN_ID_HEX) {
             this.#daemon.auditLog.append({
               event: 'relay.forged_control_ignored',

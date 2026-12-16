@@ -300,7 +300,33 @@ export function renderSwarmCockpitExtension(opts: {
   const topoCard = domEl(doc, 'section', 'agr-cockpit-card');
   const topoHead = domEl(doc, 'div', 'agr-cockpit-between');
   topoHead.appendChild(domEl(doc, 'strong', 'agr-section-title', 'Fleet & Swarm Topology Graph'));
-  topoHead.appendChild(domEl(doc, 'span', 'agr-muted', 'Click any node to jump to host, remote session, or local conversation'));
+  const topoActions = domEl(doc, 'div', 'agr-cockpit-flex');
+  topoActions.appendChild(
+    domEl(doc, 'span', 'agr-muted', 'Click any node to jump to host, remote session, or local conversation'),
+  );
+  const discoverSwarmsBtn = domEl(doc, 'button', 'agr-btn agr-btn-sm agr-btn-primary', 'Discover Fleet Swarms');
+  discoverSwarmsBtn.type = 'button';
+  discoverSwarmsBtn.setAttribute('data-action', 'cockpit-discover-swarms');
+  discoverSwarmsBtn.addEventListener('click', () => {
+    void api
+      .discoverSwarms(true)
+      .then((res) => {
+        state.swarmWorkstreams = res.swarms;
+        ctx.controller.showToast(
+          `Discovered ${res.discoveredCount} federated swarm(s) (${res.swarms.length} workstream(s)).`,
+          'ok',
+        );
+        ctx.controller.render();
+      })
+      .catch((err) => {
+        ctx.controller.showToast(
+          `Swarm discovery failed: ${err instanceof Error ? err.message : String(err)}`,
+          'err',
+        );
+      });
+  });
+  topoActions.appendChild(discoverSwarmsBtn);
+  topoHead.appendChild(topoActions);
   topoCard.appendChild(topoHead);
   topoCard.appendChild(renderTopologyGraphSvg({ doc, state, ctx }));
   root.appendChild(topoCard);

@@ -236,7 +236,7 @@ function generateLoopbackSelfSignedCert() {
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Node RFC 6455 WebSocket + HTTP Mock Cloudflare Relay Broker (`#35` Exact Wire Contract)
+// Pure-Node RFC 6455 WebSocket + HTTP Mock Split-Origin GCP AuthBroker + Relay Gateway (`v4.0.0`)
 // ---------------------------------------------------------------------------
 
 function sendWsFrame(socket, opcode, payload) {
@@ -392,6 +392,7 @@ async function createMockRelayBrokerServer() {
   let ticketRequests = 0;
 
   let origin = '';
+  let relayOrigin = '';
   let wsOrigin = '';
 
   function trustedBrokerKeys() {
@@ -484,6 +485,7 @@ async function createMockRelayBrokerServer() {
     return {
       schemaVersion: 1,
       brokerUrl: origin,
+      relayOrigin,
       keys: [
         {
           kty: 'OKP',
@@ -680,12 +682,14 @@ async function createMockRelayBrokerServer() {
         role: body.role,
         targetHostId: body.targetHostId,
         peerHostId: body.attestation.deviceHostId,
+        relayOrigin,
         iat: nowSec,
         exp: expSec,
       });
 
       return sendJson(res, 200, {
         ticket,
+        relayOrigin,
         wsUrl: `${wsOrigin}/v1/relay/ws?hostId=${body.targetHostId}&role=${body.role}&ticket=${encodeURIComponent(ticket)}`,
         role: body.role,
         targetHostId: body.targetHostId,
@@ -815,15 +819,24 @@ async function createMockRelayBrokerServer() {
     return sendJson(res, 404, { error: 'not_found' });
   });
 
+  // Separate HTTP server simulating the split-origin COS Relay Gateway on a distinct port!
+  const relayServer = createHttpServer((_req, res) => {
+    sendJson(res, 404, { error: 'relay_http_not_found' });
+  });
+
   server.on('connection', (sock) => {
     allSockets.add(sock);
     sock.once('close', () => allSockets.delete(sock));
   });
+  relayServer.on('connection', (sock) => {
+    allSockets.add(sock);
+    sock.once('close', () => allSockets.delete(sock));
+  });
 
-  server.on('upgrade', (req, socket) => {
+  relayServer.on('upgrade', (req, socket) => {
     allSockets.add(socket);
     socket.once('close', () => allSockets.delete(socket));
-    const parsedUrl = new URL(req.url || '/', origin);
+    const parsedUrl = new URL(req.url || '/', relayOrigin);
     if (parsedUrl.pathname !== '/v1/relay/ws') {
       socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
       socket.destroy();
@@ -993,12 +1006,16 @@ async function createMockRelayBrokerServer() {
   });
 
   await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+  await new Promise((resolveListen) => relayServer.listen(0, '127.0.0.1', resolveListen));
   const addr = server.address();
+  const relayAddr = relayServer.address();
   origin = `http://127.0.0.1:${addr.port}`;
-  wsOrigin = `ws://127.0.0.1:${addr.port}`;
+  relayOrigin = `http://127.0.0.1:${relayAddr.port}`;
+  wsOrigin = `ws://127.0.0.1:${relayAddr.port}`;
 
   return {
     origin,
+    relayOrigin,
     wsOrigin,
     brokerKp,
     brokerKeyId,
@@ -1059,7 +1076,11 @@ async function createMockRelayBrokerServer() {
       }
       allSockets.clear();
       server.closeAllConnections?.();
-      await new Promise((r) => server.close(r));
+      relayServer.closeAllConnections?.();
+      await Promise.all([
+        new Promise((r) => server.close(r)),
+        new Promise((r) => relayServer.close(r)),
+      ]);
     },
   };
 }

@@ -176,6 +176,12 @@ export interface CockpitApi {
     readonly model?: string | undefined;
     readonly confirmDirectSend: true;
   }): Promise<{ ok: boolean; conversationId: string; deliveredMessage: string; sentAt: string }>;
+  discoverSwarms(
+    refresh?: boolean,
+  ): Promise<McpToolSchemas['app_discover_swarms']['output']>;
+  handoffToChat(
+    input: McpToolSchemas['app_handoff_to_chat']['input'],
+  ): Promise<McpToolSchemas['app_handoff_to_chat']['output']>;
 }
 
 export type SidecarCockpitApi = CockpitApi;

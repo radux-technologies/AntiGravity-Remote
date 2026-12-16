@@ -3,12 +3,13 @@ import http, { type ClientRequest } from 'node:http';
 import https from 'node:https';
 import type { TLSSocket } from 'node:tls';
 import {
-  deriveWsOriginFromBrokerUrl,
+  normalizeBrokerOrigin,
   requestSwarmTicket,
+  resolveVerifiedSplitOriginHttpUrl,
   type SwarmTicketResponse,
 } from './broker-client.js';
 import { timingSafeEqualStrings, type Ed25519KeyPair } from './crypto.js';
-import type { GoogleOidcBrokerAttestation } from './identity.js';
+import type { GoogleOidcBrokerAttestation, TrustedBrokerKey } from './identity.js';
 import { signHttpPopHeaders } from './pop.js';
 import {
   decryptSwarmBoardPost,
@@ -39,6 +40,7 @@ export interface SwarmBoardClientOptions {
   readonly subscribeAll?: boolean | undefined;
   /** Required for `'broker'` backend. */
   readonly attestation?: GoogleOidcBrokerAttestation | undefined;
+  readonly trustedBrokers?: readonly TrustedBrokerKey[] | undefined;
   readonly allowedHosts?: readonly string[] | undefined;
   /** Required for `'overlay'` backend (target hostId for PoP). */
   readonly targetHostId?: string | undefined;
@@ -80,7 +82,7 @@ function normalizeCertFingerprint(raw: string): string {
  * Dual-backend E2EE Distributed Swarm Board client shared by `HostDaemon` and `LocalHubService`.
  *
  * Supports:
- * - `'broker'`: Cloudflare `SwarmBoardDO` (short-lived `SwarmConnectTicket` + Hibernated WSS + REST replay)
+ * - `'broker'`: Split-origin GCP `AuthBroker` (Cloud Run) + `SwarmBoard` (COS Relay VM, short-lived `SwarmConnectTicket` + WSS + Firestore REST replay)
  * - `'overlay'`: Always-on peer `HostDaemon` HTTPS server (Ed25519 PoP + TLS pinning/mTLS + SSE replay)
  */
 export class SwarmBoardClient {
@@ -93,6 +95,7 @@ export class SwarmBoardClient {
   readonly #channels: readonly string[];
   readonly #subscribeAll: boolean;
   readonly #attestation: GoogleOidcBrokerAttestation | undefined;
+  readonly #trustedBrokers: TrustedBrokerKey[];
   readonly #allowedHosts: readonly string[] | undefined;
   readonly #targetHostId: string | undefined;
   readonly #tlsMode: HttpsTlsMode;
@@ -110,7 +113,13 @@ export class SwarmBoardClient {
   readonly #postsBySeq = new Map<number, SwarmBoardDecryptedPost>();
 
   #lastSeenSeq = 0;
-  #cachedTicket: { readonly ticket: SwarmTicketResponse; readonly expiresAtMs: number } | null = null;
+  #cachedTicket: {
+    readonly ticket: SwarmTicketResponse;
+    readonly relayOrigin: string;
+    readonly wsUrl: URL;
+    readonly postsUrl: URL;
+    readonly expiresAtMs: number;
+  } | null = null;
   #started = false;
   #closed = false;
   #ws: WebSocket | null = null;
@@ -135,6 +144,21 @@ export class SwarmBoardClient {
       opts.channels && opts.channels.length > 0 ? [...opts.channels] : ['main'];
     this.#subscribeAll = opts.subscribeAll === true;
     this.#attestation = opts.attestation;
+    this.#trustedBrokers = [...(opts.trustedBrokers ?? [])];
+    if (opts.attestation) {
+      const attKey: TrustedBrokerKey = {
+        brokerUrl: normalizeBrokerOrigin(opts.attestation.brokerUrl),
+        keyId: opts.attestation.brokerKeyId,
+        publicKeyPem: opts.attestation.brokerPublicKeyPem,
+      };
+      if (
+        !this.#trustedBrokers.some(
+          (k) => k.keyId === attKey.keyId && k.publicKeyPem.trim() === attKey.publicKeyPem.trim(),
+        )
+      ) {
+        this.#trustedBrokers.push(attKey);
+      }
+    }
     this.#allowedHosts = opts.allowedHosts;
     this.#targetHostId = opts.targetHostId;
     this.#tlsMode = opts.tlsMode ?? (opts.ca ? 'mtls' : 'pinned-pop');
@@ -365,13 +389,19 @@ export class SwarmBoardClient {
     return decrypted;
   }
 
-  async #getValidBrokerTicket(forceFresh = false): Promise<SwarmTicketResponse> {
+  async #getValidBrokerTicket(forceFresh = false): Promise<{
+    readonly ticket: SwarmTicketResponse;
+    readonly relayOrigin: string;
+    readonly wsUrl: URL;
+    readonly postsUrl: URL;
+    readonly expiresAtMs: number;
+  }> {
     if (!this.#attestation) {
       throw new Error('Broker SwarmBoardClient requires a valid GoogleOidcBrokerAttestation.');
     }
     const nowMs = Date.now();
     if (!forceFresh && this.#cachedTicket && this.#cachedTicket.expiresAtMs - nowMs > 10_000) {
-      return this.#cachedTicket.ticket;
+      return this.#cachedTicket;
     }
     const ticket = await requestSwarmTicket({
       brokerUrl: this.endpointUrl,
@@ -383,12 +413,32 @@ export class SwarmBoardClient {
       fetchImpl: this.#fetchImpl,
       timeoutMs: this.#timeoutMs,
     });
+    const verified = await resolveVerifiedSplitOriginHttpUrl({
+      brokerUrl: this.endpointUrl,
+      ticketResponse: ticket,
+      trustedBrokers: this.#trustedBrokers,
+      expectedSwarmId: this.swarmId,
+      expectedPeerHostId: this.#identity.hostId,
+      fetchImpl: this.#fetchImpl,
+      timeoutMs: this.#timeoutMs,
+    });
+    if (verified.refreshedTrustedBrokers) {
+      for (const k of verified.refreshedTrustedBrokers) {
+        if (!this.#trustedBrokers.some((existing) => existing.keyId === k.keyId)) {
+          this.#trustedBrokers.push(k);
+        }
+      }
+    }
     const expMs = Date.parse(ticket.expiresAt);
-    this.#cachedTicket = {
+    const entry = {
       ticket,
+      relayOrigin: verified.relayOrigin,
+      wsUrl: verified.wsUrl,
+      postsUrl: verified.postsUrl,
       expiresAtMs: Number.isFinite(expMs) ? expMs : nowMs + 45_000,
     };
-    return ticket;
+    this.#cachedTicket = entry;
+    return entry;
   }
 
   async #brokerFetch(
@@ -396,15 +446,15 @@ export class SwarmBoardClient {
     pathAndQuery: string,
     bodyObj?: unknown,
   ): Promise<unknown> {
-    const ticket = await this.#getValidBrokerTicket(false);
-    const reqUrl = new URL(pathAndQuery, this.endpointUrl);
+    const verifiedTicket = await this.#getValidBrokerTicket(false);
     const bodyStr = bodyObj !== undefined ? JSON.stringify(bodyObj) : undefined;
     const doFetch = this.#fetchImpl ?? globalThis.fetch;
     const signal =
       typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(this.#timeoutMs) : undefined;
 
-    const execute = async (tok: string) =>
-      doFetch(reqUrl.toString(), {
+    const execute = async (relayOrigin: string, tok: string) => {
+      const reqUrl = new URL(pathAndQuery, relayOrigin);
+      return doFetch(reqUrl.toString(), {
         method,
         redirect: 'error',
         headers: {
@@ -416,11 +466,12 @@ export class SwarmBoardClient {
         ...(bodyStr !== undefined ? { body: bodyStr } : {}),
         ...(signal !== undefined ? { signal } : {}),
       });
+    };
 
-    let res = await execute(ticket.ticket);
+    let res = await execute(verifiedTicket.relayOrigin, verifiedTicket.ticket.ticket);
     if (res.status === 401) {
       const fresh = await this.#getValidBrokerTicket(true);
-      res = await execute(fresh.ticket);
+      res = await execute(fresh.relayOrigin, fresh.ticket.ticket);
     }
     let text: string;
     if (res.body && typeof res.body.getReader === 'function') {
@@ -668,10 +719,16 @@ export class SwarmBoardClient {
       return;
     }
 
-    let ticket: SwarmTicketResponse;
+    let verifiedTicket: {
+      readonly ticket: SwarmTicketResponse;
+      readonly relayOrigin: string;
+      readonly wsUrl: URL;
+      readonly postsUrl: URL;
+      readonly expiresAtMs: number;
+    };
     try {
-      // Always mint a fresh one-shot ticket for WebSocket upgrade
-      ticket = await this.#getValidBrokerTicket(true);
+      // Always mint and cryptographically verify a fresh one-shot split-origin ticket for WebSocket upgrade
+      verifiedTicket = await this.#getValidBrokerTicket(true);
     } catch {
       this.#scheduleReconnect();
       return;
@@ -679,18 +736,7 @@ export class SwarmBoardClient {
 
     if (this.#closed || !this.#started) return;
 
-    let wsUrl: URL;
-    try {
-      const expectedWsOrigin = deriveWsOriginFromBrokerUrl(this.endpointUrl);
-      wsUrl = new URL(ticket.wsUrl);
-      if (wsUrl.origin !== expectedWsOrigin || (wsUrl.protocol !== 'wss:' && wsUrl.protocol !== 'ws:')) {
-        this.#scheduleReconnect();
-        return;
-      }
-    } catch {
-      this.#scheduleReconnect();
-      return;
-    }
+    const wsUrl = new URL(verifiedTicket.wsUrl.toString());
     wsUrl.searchParams.set('worker', this.#workerName);
     wsUrl.searchParams.set('channels', this.#channels.join(','));
     if (this.#subscribeAll) {

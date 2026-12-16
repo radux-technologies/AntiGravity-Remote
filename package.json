@@ -1,6 +1,6 @@
 {
   "name": "antigravity-remote",
-  "version": "3.1.0",
+  "version": "4.0.0-canary.1",
   "private": true,
   "type": "module",
   "description": "Cross-host agent-to-agent orchestration plugin, headless Local Hub, Remote Host Daemon (agy acp), Human CLI, and Dual-Surface UI for Antigravity 2.0 and agy CLI.",
@@ -18,7 +18,10 @@
     "test:integration": "node --test tests/integration/*.test.mjs",
     "test:packaging": "node --test tests/packaging/*.test.mjs",
     "test": "npm run typecheck && npm run test:unit && npm run test:integration && npm run test:packaging",
-    "verify": "npm run typecheck && npm run build && npm run test:unit && npm run test:integration && npm run test:packaging"
+    "verify": "npm run typecheck && npm run build && npm run test:unit && npm run test:integration && npm run test:packaging",
+    "version:check": "node scripts/bump-version.mjs --check",
+    "version:canary": "node scripts/bump-version.mjs --canary",
+    "version:stable": "node scripts/bump-version.mjs --stable"
   },
   "devDependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",

@@ -1,12 +1,13 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createPrivateKey, randomBytes, sign as cryptoSign } from 'node:crypto';
 
 import {
   acceptClientHelloAndCreateServerHello,
   attachDeviceSignatureToAttestation,
   BrokerHttpError,
   BrokerQuotaExhaustedError,
+  canonicalJson,
   computeHandshakeTranscriptHash,
   connIdToHex,
   createClientHello,
@@ -26,16 +27,22 @@ import {
   GOOGLE_OIDC_ISSUER,
   hexToConnId,
   isBrokerQuotaExhaustedError,
+  normalizeRelayOrigin,
   pollBrokerAuth,
   processServerHelloAndCreateClientFinish,
   RELAY_FRAME_VERSION,
   RELAY_HEADER_BYTES,
   RELAY_MAX_FRAME_BYTES,
+  RELAY_TICKET_PREFIX,
   RelayFrameKind,
   requestRelayTicket,
+  resolveVerifiedSplitOriginHttpUrl,
+  resolveVerifiedSplitOriginWsUrl,
   signBrokerAttestationPayload,
   signHostCard,
   startBrokerAuth,
+  SWARM_TICKET_PREFIX,
+  verifyBrokerSignedRelayTicket,
   verifyClientFinish,
   verifyGoogleOidcBrokerAttestation,
   verifyHttpPopHeaders,
@@ -748,5 +755,176 @@ describe('BrokerClient PoP Signing, Auto-DeviceSignature & Quota Error Parsing',
         return true;
       },
     );
+  });
+
+  it('verifies split-origin signed tickets, enforces SSRF/tamper protection, and handles KMS key rotation via JWKS', async () => {
+    const splitBrokerUrl = 'https://ag-remote-broker-abc.us-central1.run.app';
+    const splitRelayOrigin = 'https://relay-34-120-1-2.sslip.io';
+    const splitWsUrl = `wss://relay-34-120-1-2.sslip.io/v1/relay/ws?hostId=${deviceKp.hostId}&role=caller&ticket=placeholder`;
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const signTicket = (prefix, claims, privKeyPem) => {
+      const payloadBytes = Buffer.from(canonicalJson(claims), 'utf8');
+      const sig = cryptoSign(null, payloadBytes, createPrivateKey(privKeyPem)).toString('base64url');
+      return `${prefix}${payloadBytes.toString('base64url')}.${sig}`;
+    };
+
+    const trustedBrokers = [
+      { brokerUrl: splitBrokerUrl, keyId: brokerKeyId, publicKeyPem: brokerKp.publicKeyPem },
+    ];
+
+    const validRelayTicket = signTicket(
+      RELAY_TICKET_PREFIX,
+      {
+        v: 1,
+        jti: 'jti-split-1',
+        kid: brokerKeyId,
+        role: 'caller',
+        targetHostId: deviceKp.hostId,
+        peerHostId: brokerKp.hostId,
+        relayOrigin: splitRelayOrigin,
+        iat: nowSec,
+        exp: nowSec + 60,
+      },
+      brokerKp.privateKeyPem,
+    );
+
+    const okWs = await resolveVerifiedSplitOriginWsUrl({
+      brokerUrl: splitBrokerUrl,
+      kind: 'relay',
+      ticketResponse: {
+        ticket: validRelayTicket,
+        relayOrigin: splitRelayOrigin,
+        wsUrl: splitWsUrl,
+      },
+      trustedBrokers,
+      expectedTargetHostId: deviceKp.hostId,
+      expectedRole: 'caller',
+      expectedPeerHostId: brokerKp.hostId,
+    });
+    assert.equal(okWs.relayOrigin, splitRelayOrigin);
+    assert.equal(okWs.wsUrl.origin, 'wss://relay-34-120-1-2.sslip.io');
+
+    // Tampered wsUrl pointing to an attacker origin must fail closed
+    await assert.rejects(
+      () =>
+        resolveVerifiedSplitOriginWsUrl({
+          brokerUrl: splitBrokerUrl,
+          kind: 'relay',
+          ticketResponse: {
+            ticket: validRelayTicket,
+            relayOrigin: splitRelayOrigin,
+            wsUrl: `wss://evil.attacker.example/v1/relay/ws?hostId=${deviceKp.hostId}`,
+          },
+          trustedBrokers,
+          expectedTargetHostId: deviceKp.hostId,
+          expectedRole: 'caller',
+        }),
+      /does not match broker-signed relayOrigin/i,
+    );
+
+    // SSRF targets must be rejected even if signed
+    for (const badTarget of [
+      'https://169.254.169.254',
+      'https://metadata.google.internal',
+      'https://0.0.0.0:8443',
+      'https://255.255.255.255',
+      'http://relay-34-120-1-2.sslip.io',
+      'ws://relay-34-120-1-2.sslip.io',
+    ]) {
+      assert.throws(
+        () => normalizeRelayOrigin(badTarget, { allowLoopbackPlaintext: false }),
+        /SSRF|Plaintext/i,
+      );
+      const ssrfTicket = signTicket(
+        RELAY_TICKET_PREFIX,
+        {
+          v: 1,
+          jti: 'jti-ssrf',
+          kid: brokerKeyId,
+          role: 'caller',
+          targetHostId: deviceKp.hostId,
+          peerHostId: brokerKp.hostId,
+          relayOrigin: badTarget,
+          iat: nowSec,
+          exp: nowSec + 60,
+        },
+        brokerKp.privateKeyPem,
+      );
+      const check = verifyBrokerSignedRelayTicket({
+        ticket: ssrfTicket,
+        brokerUrl: splitBrokerUrl,
+        trustedBrokers,
+        allowLoopbackPlaintext: false,
+      });
+      assert.equal(check.valid, false, `Expected SSRF relayOrigin "${badTarget}" to be rejected`);
+    }
+
+    // Zero-downtime KMS key rotation: ticket signed by rotated key triggers JWKS refresh
+    const rotatedKp = generateEd25519KeyPair();
+    const rotatedKid = `agbk-${rotatedKp.hostId}`;
+    const rotatedSwarmTicket = signTicket(
+      SWARM_TICKET_PREFIX,
+      {
+        v: 1,
+        jti: 'jti-swarm-rot-1',
+        kid: rotatedKid,
+        swarmId: 'swarm-rot-1',
+        boardScope: 'a'.repeat(64),
+        ownerIss: GOOGLE_OIDC_ISSUER,
+        ownerSub: 'sub-rot',
+        peerHostId: deviceKp.hostId,
+        relayOrigin: splitRelayOrigin,
+        iat: nowSec,
+        exp: nowSec + 60,
+      },
+      rotatedKp.privateKeyPem,
+    );
+    let jwksFetched = 0;
+    const rotatedRes = await resolveVerifiedSplitOriginHttpUrl({
+      brokerUrl: splitBrokerUrl,
+      ticketResponse: {
+        ticket: rotatedSwarmTicket,
+        relayOrigin: splitRelayOrigin,
+        swarmId: 'swarm-rot-1',
+        boardScope: 'a'.repeat(64),
+        wsUrl: `wss://relay-34-120-1-2.sslip.io/v1/swarm/swarm-rot-1/ws?ticket=${encodeURIComponent(rotatedSwarmTicket)}`,
+        postsUrl: `${splitRelayOrigin}/v1/swarm/swarm-rot-1/posts`,
+        peerHostId: deviceKp.hostId,
+        expiresAt: new Date((nowSec + 60) * 1000).toISOString(),
+      },
+      trustedBrokers,
+      expectedSwarmId: 'swarm-rot-1',
+      expectedPeerHostId: deviceKp.hostId,
+      fetchImpl: async (url) => {
+        jwksFetched += 1;
+        assert.equal(String(url), `${splitBrokerUrl}/.well-known/ag-broker-jwks.json`);
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            brokerUrl: splitBrokerUrl,
+            relayOrigin: splitRelayOrigin,
+            keys: [
+              {
+                kty: 'OKP',
+                crv: 'Ed25519',
+                alg: 'EdDSA',
+                use: 'sig',
+                kid: rotatedKid,
+                x: 'rot-x',
+                publicKeyPem: rotatedKp.publicKeyPem,
+                status: 'active',
+                createdAt: new Date().toISOString(),
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+    assert.equal(jwksFetched, 1);
+    assert.equal(rotatedRes.relayOrigin, splitRelayOrigin);
+    assert.equal(rotatedRes.postsUrl.origin, splitRelayOrigin);
+    assert.equal(rotatedRes.refreshedTrustedBrokers?.length, 1);
   });
 });

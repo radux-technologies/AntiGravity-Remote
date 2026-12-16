@@ -190,8 +190,8 @@ describe('Plugin Packaging, Bundle Purity, Model-Agnostic Hygiene & Strict Valid
     assert.equal(manifest.displayName, 'Remote Fleet', 'plugin.json displayName must be Remote Fleet');
     assert.match(
       String(manifest.version ?? ''),
-      /^\d+\.\d+\.\d+$/,
-      `plugin.json version must be semver, got: ${manifest.version}`,
+      /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/,
+      `plugin.json version must be SemVer 2.0, got: ${manifest.version}`,
     );
     assert.equal(typeof manifest.description, 'string', 'plugin.json description must be a string');
     assert.ok(
@@ -306,7 +306,7 @@ describe('Plugin Packaging, Bundle Purity, Model-Agnostic Hygiene & Strict Valid
     ];
     const files = [join(REPO_ROOT, 'README.md')];
     for (const r of roots) {
-      files.push(...walkFiles(r, new Set(['node_modules', '.git', 'dist', '.wrangler'])));
+      files.push(...walkFiles(r, new Set(['node_modules', '.git', 'dist'])));
     }
 
     const violations = [];
@@ -321,13 +321,13 @@ describe('Plugin Packaging, Bundle Purity, Model-Agnostic Hygiene & Strict Valid
     assert.deepEqual(violations, [], `Hardcoded model/provider slugs found:\n${violations.join('\n')}`);
   });
 
-  it('enforces version parity across root, all workspace packages, cf-relay-broker, plugin.json, and all runtime version constants', () => {
+  it('enforces version parity across root, all workspace packages, gcp-broker, pulumi, plugin.json, and all runtime version constants', () => {
     const rootPkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'));
     const expectedVersion = String(rootPkg.version ?? '').trim();
     assert.match(
       expectedVersion,
-      /^\d+\.\d+\.\d+$/,
-      `Root package.json version must be semver, got: "${expectedVersion}"`,
+      /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/,
+      `Root package.json version must be SemVer 2.0, got: "${expectedVersion}"`,
     );
 
     const mismatches = [];
@@ -351,11 +351,27 @@ describe('Plugin Packaging, Bundle Purity, Model-Agnostic Hygiene & Strict Valid
       checkVersion(`packages/${pkgName}/package.json`, String(pkgJson.version ?? ''));
     }
 
-    const brokerPkg = JSON.parse(readFileSync(join(REPO_ROOT, 'deploy', 'cf-relay-broker', 'package.json'), 'utf8'));
-    checkVersion('deploy/cf-relay-broker/package.json', String(brokerPkg.version ?? ''));
+    assert.equal(
+      existsSync(join(REPO_ROOT, 'deploy', 'cf-relay-broker')),
+      false,
+      'Legacy deploy/cf-relay-broker must remain removed in pure-GCP v4.0.0',
+    );
+
+    const brokerPkg = JSON.parse(readFileSync(join(REPO_ROOT, 'deploy', 'gcp-broker', 'package.json'), 'utf8'));
+    checkVersion('deploy/gcp-broker/package.json', String(brokerPkg.version ?? ''));
 
     const pulumiPkg = JSON.parse(readFileSync(join(REPO_ROOT, 'deploy', 'pulumi', 'package.json'), 'utf8'));
     checkVersion('deploy/pulumi/package.json', String(pulumiPkg.version ?? ''));
+    assert.equal(
+      pulumiPkg.dependencies?.['@pulumi/cloudflare'],
+      undefined,
+      'deploy/pulumi must remain 100% pure @pulumi/gcp (no @pulumi/cloudflare)',
+    );
+    assert.equal(
+      pulumiPkg.dependencies?.['@pulumi/command'],
+      undefined,
+      'deploy/pulumi must not depend on @pulumi/command shell glue',
+    );
 
     const pluginManifest = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
     checkVersion('plugins/antigravity-remote/plugin.json', String(pluginManifest.version ?? ''));
@@ -414,23 +430,23 @@ describe('Plugin Packaging, Bundle Purity, Model-Agnostic Hygiene & Strict Valid
     assert.ok(sdkDriverMatch, 'Could not locate DEFAULT_DRIVER_VERSION in packages/drivers/src/agy-sdk-driver.ts');
     checkVersion('packages/drivers/src/agy-sdk-driver.ts DEFAULT_DRIVER_VERSION', sdkDriverMatch[1]);
 
-    const brokerDoSrc = readFileSync(
-      join(REPO_ROOT, 'deploy', 'cf-relay-broker', 'src', 'auth-broker-do.ts'),
+    const brokerTypesSrc = readFileSync(
+      join(REPO_ROOT, 'deploy', 'gcp-broker', 'src', 'shared', 'types.ts'),
       'utf8',
     );
-    const brokerHealthVersionMatch = brokerDoSrc.match(
-      /service\s*:\s*['"]ag-remote-broker['"]\s*,\s*version\s*:\s*['"]([^'"]+)['"]/,
+    const brokerHealthVersionMatch = brokerTypesSrc.match(
+      /export\s+const\s+GCP_BROKER_VERSION\s*=\s*['"]([^'"]+)['"]/,
     );
     assert.ok(
       brokerHealthVersionMatch,
-      'Could not locate /health version in deploy/cf-relay-broker/src/auth-broker-do.ts',
+      'Could not locate GCP_BROKER_VERSION in deploy/gcp-broker/src/shared/types.ts',
     );
-    checkVersion('deploy/cf-relay-broker/src/auth-broker-do.ts /health version', brokerHealthVersionMatch[1]);
+    checkVersion('deploy/gcp-broker/src/shared/types.ts GCP_BROKER_VERSION', brokerHealthVersionMatch[1]);
 
     assert.deepEqual(mismatches, [], `Version parity drift detected:\n${mismatches.join('\n')}`);
   });
 
-  it('requires Node >=26.0.0 in root and cf-relay-broker package.json engines.node and targets node26 in scripts/build.mjs', () => {
+  it('requires Node >=26.0.0 in root and gcp-broker package.json engines.node and targets node26 in scripts/build.mjs', () => {
     const rootPkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'));
     const nodeRange = String(rootPkg.engines?.node ?? '').trim();
     const engineMatch = nodeRange.match(/^>=\s*(\d+)\.(\d+)\.(\d+)$/);
@@ -440,16 +456,16 @@ describe('Plugin Packaging, Bundle Purity, Model-Agnostic Hygiene & Strict Valid
       `Root package.json engines.node must require >=26.0.0, got: "${nodeRange}"`,
     );
 
-    const brokerPkg = JSON.parse(readFileSync(join(REPO_ROOT, 'deploy', 'cf-relay-broker', 'package.json'), 'utf8'));
+    const brokerPkg = JSON.parse(readFileSync(join(REPO_ROOT, 'deploy', 'gcp-broker', 'package.json'), 'utf8'));
     const brokerNodeRange = String(brokerPkg.engines?.node ?? '').trim();
     const brokerEngineMatch = brokerNodeRange.match(/^>=\s*(\d+)\.(\d+)\.(\d+)$/);
     assert.ok(
       brokerEngineMatch,
-      `deploy/cf-relay-broker/package.json engines.node must be a >=X.Y.Z constraint, got: "${brokerNodeRange}"`,
+      `deploy/gcp-broker/package.json engines.node must be a >=X.Y.Z constraint, got: "${brokerNodeRange}"`,
     );
     assert.ok(
       Number(brokerEngineMatch[1]) >= 26,
-      `deploy/cf-relay-broker/package.json engines.node must require >=26.0.0, got: "${brokerNodeRange}"`,
+      `deploy/gcp-broker/package.json engines.node must require >=26.0.0, got: "${brokerNodeRange}"`,
     );
 
     const buildScript = readFileSync(join(REPO_ROOT, 'scripts', 'build.mjs'), 'utf8');

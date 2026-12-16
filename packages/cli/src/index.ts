@@ -14,11 +14,14 @@ import {
   UpdateEngine,
 } from '@ag-remote/local-hub';
 import {
+  agentControlPolicyAllows,
+  AgentControlPolicySchema,
   canonicalJson,
   connectLocalIpcClient,
   DEFAULT_AUTO_ENROLL_LEASE_TTL_SEC,
   HttpsTlsModeSchema,
   isProcessAlive,
+  normalizeAgentControlPolicy,
   PermissionModeSchema,
   probeIpcEndpoint,
   RemoteBoardViewerDocSchema,
@@ -28,10 +31,12 @@ import {
   SWARM_BOARD_TOKEN_ENV_VAR,
   TransportKindSchema,
   UpdateChannelSchema,
+  type AgentControlPolicy,
   type AuthHealthWarning,
   type HostCard,
   type HostPlatform,
   type HttpsTlsMode,
+  type HubConfigPatch,
   type KnownHostTransport,
   type LocalHubIpcMessages,
   type LocalIpcClient,
@@ -64,6 +69,7 @@ import {
   formatSetupJobReport,
   formatSetupPlanReport,
   formatSetupStatusReport,
+  formatSwarmsTable,
   formatUpdateStatusReport,
   formatWhoami,
 } from './formatters.js';
@@ -106,7 +112,73 @@ export const PRIVILEGED_CLI_COMMANDS: ReadonlySet<string> = new Set([
   'update rollback',
   'update config',
   'hub stop',
+  'hub config',
 ]);
+
+export interface AssertHumanCliPrivilegeOptions {
+  readonly configDir?: string | undefined;
+  readonly agentControlPolicy?: AgentControlPolicy | undefined;
+}
+
+export function getRequiredAgentPolicyForCliCommand(command: string): AgentControlPolicy | null {
+  const normalized = command.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (
+    normalized === 'update apply' ||
+    normalized === 'update rollback' ||
+    normalized === 'update config' ||
+    normalized === 'hosts upgrade' ||
+    normalized.startsWith('hosts upgrade ')
+  ) {
+    return 'updates';
+  }
+  if (
+    normalized === 'hosts transport-order' ||
+    normalized === 'hub stop' ||
+    normalized === 'hub config'
+  ) {
+    return 'admin';
+  }
+  const isAgentBlockedInit = normalized === 'host init';
+  const isPrivileged =
+    PRIVILEGED_CLI_COMMANDS.has(normalized) ||
+    normalized.startsWith('lease create ') ||
+    normalized.startsWith('lease mint ') ||
+    normalized.startsWith('lease revoke ') ||
+    normalized.startsWith('host allow-identity add ') ||
+    normalized.startsWith('host allow-identity remove ') ||
+    (normalized.startsWith('host init ') &&
+      (normalized.includes('--force') || normalized.includes('--unrestricted-turbo')));
+  if (isPrivileged || isAgentBlockedInit) {
+    return 'unrestricted';
+  }
+  return null;
+}
+
+export function resolveCliAgentControlPolicy(configDir: string): AgentControlPolicy {
+  const hubPath = join(resolve(configDir), 'hub-config.json');
+  if (existsSync(hubPath)) {
+    try {
+      const raw = JSON.parse(readFileSync(hubPath, 'utf8')) as { agentControlPolicy?: unknown };
+      if (raw && typeof raw === 'object' && raw.agentControlPolicy !== undefined) {
+        return normalizeAgentControlPolicy(raw.agentControlPolicy);
+      }
+    } catch {
+      // fall through
+    }
+  }
+  const policyPath = join(resolve(configDir), 'host-policy.json');
+  if (existsSync(policyPath)) {
+    try {
+      const raw = JSON.parse(readFileSync(policyPath, 'utf8')) as { agentControlPolicy?: unknown };
+      if (raw && typeof raw === 'object' && raw.agentControlPolicy !== undefined) {
+        return normalizeAgentControlPolicy(raw.agentControlPolicy);
+      }
+    } catch {
+      // fail-closed 'standard'
+    }
+  }
+  return 'standard';
+}
 
 export class HumanPrivilegeError extends Error {
   constructor(message: string) {
@@ -151,37 +223,38 @@ export function assertHumanCliPrivilege(
   command: string,
   env: NodeJS.ProcessEnv = process.env,
   isTTY: boolean = Boolean(process.stdin.isTTY),
+  opts?: AssertHumanCliPrivilegeOptions,
 ): void {
   const normalized = command.trim().toLowerCase().replace(/\s+/g, ' ');
   const isAgentBlockedInit = normalized === 'host init';
-  const isPrivileged =
-    PRIVILEGED_CLI_COMMANDS.has(normalized) ||
-    normalized.startsWith('hosts upgrade ') ||
-    normalized.startsWith('lease create ') ||
-    normalized.startsWith('lease mint ') ||
-    normalized.startsWith('lease revoke ') ||
-    normalized.startsWith('host allow-identity add ') ||
-    normalized.startsWith('host allow-identity remove ') ||
-    (normalized.startsWith('host init ') &&
-      (normalized.includes('--force') || normalized.includes('--unrestricted-turbo')));
-
-  if (!isPrivileged && !isAgentBlockedInit) return;
+  const requiredTier = getRequiredAgentPolicyForCliCommand(command);
+  if (requiredTier === null) return;
+  const isPrivileged = !isAgentBlockedInit;
 
   const detectedEnv = AGENT_ENV_MARKERS.filter(
     (key) => typeof env[key] === 'string' && env[key]!.trim().length > 0,
   );
-  if (detectedEnv.length > 0) {
+  const blockedByAgentEnv = detectedEnv.length > 0;
+  const blockedByTty = isPrivileged && !isTTY;
+  if (!blockedByAgentEnv && !blockedByTty) return;
+
+  const activePolicy =
+    opts?.agentControlPolicy ??
+    (opts?.configDir ? resolveCliAgentControlPolicy(opts.configDir) : 'standard');
+  if (agentControlPolicyAllows(activePolicy, requiredTier)) {
+    return;
+  }
+
+  if (blockedByAgentEnv) {
     throw new HumanPrivilegeError(
-      `Security refusal: "${command}" cannot run inside an agent shell (detected ${detectedEnv.join(', ')}). Run directly in your interactive terminal.`,
+      `Security refusal: "${command}" cannot run inside an agent shell under agentControlPolicy="${activePolicy}" (requires "${requiredTier}"; detected ${detectedEnv.join(', ')}). Run directly in your interactive terminal or raise agentControlPolicy.`,
     );
   }
   // Allow clean non-agent fresh-install scripts to invoke bare `host init` without a TTY,
   // while strictly requiring an interactive TTY for `--force` / `--unrestricted-turbo` and all other privileged commands.
-  if (isPrivileged && !isTTY) {
-    throw new HumanPrivilegeError(
-      `Security refusal: "${command}" requires an interactive human TTY (stdin is not a TTY).`,
-    );
-  }
+  throw new HumanPrivilegeError(
+    `Security refusal: "${command}" requires an interactive human TTY (stdin is not a TTY; active agentControlPolicy="${activePolicy}", requires "${requiredTier}").`,
+  );
 }
 
 interface ParsedFlags {
@@ -1019,7 +1092,7 @@ function printHelp(): string {
     '  login [--broker <url>] [--headless] [--no-browser]',
     '  logout',
     '  whoami [--json]',
-    '  hub start|status|stop',
+    '  hub start|status|stop|config [--agent-control standard|updates|admin|unrestricted] [--broker <url>] [--broker-canary <url>] [--broker-stable <url>] [--json]',
     '  hosts list|probe|discover [--broker <url>]|drivers <hostId> [--refresh]|remove <hostId>|transport-order <hostId> <order|default>',
     '  hosts upgrade [--hosts <h1,h2|all>] [--canary <hostId>] [--source-host <path>] [--source-cli <path>] [--source-installer <path>] [--dry-run] [--skip-local] [--json]',
     '  swarm --json [--watch] [--roster-only] [--db <db>] <swarmId>',
@@ -1035,7 +1108,7 @@ function printHelp(): string {
     '  lease list [--host <hostId>] | lease revoke <leaseId>',
     '  doctor [core|relay|lan_mtls|ssh|overlay|all] [--json]',
     '  setup [core|relay|lan_mtls|ssh|overlay|all] [--dry-run] [--broker <url>] [--headscale <url>] [--https-port <port>] [--tls-mode mtls|pinned-pop|system-ca-pop] [--install-deps] [--admin-elevate] [--unrestricted-turbo] [--json]',
-    '  update check [--force] [--json] | status [--json] | apply [--version <ver>] [--no-plugin] [--no-host] [--no-cli] [--fleet] [--json] | rollback [--version <ver>] [--json] | config [--repo <owner/repo>] [--channel stable|prerelease] [--auto-check true|false] [--auto-apply true|false] [--json]',
+    '  update check [--force] [--json] | status [--json] | apply [--version <ver>] [--no-plugin] [--no-host] [--no-cli] [--fleet] [--json] | rollback [--version <ver>] [--json] | config [--repo <owner/repo>] [--channel stable|canary] [--interval-minutes <n>] [--auto-check true|false] [--auto-apply true|false] [--auto-rollout-fleet true|false] [--canary-host <id|clear>] [--json]',
     '  host init|enroll|promote-peer|revoke-peer|allow-identity|trust-peer|pair-token|serve|status|drivers',
   ].join('\n');
 }
@@ -1044,6 +1117,7 @@ export interface RunCliOptions {
   readonly env?: NodeJS.ProcessEnv | undefined;
   readonly isTTY?: boolean | undefined;
   readonly configDir?: string | undefined;
+  readonly agentControlPolicy?: AgentControlPolicy | undefined;
   readonly stdin?: NodeJS.ReadableStream | undefined;
   readonly streamStdout?: { write(chunk: string): unknown } | undefined;
   readonly appDataDir?: string | undefined;
@@ -1076,6 +1150,11 @@ export async function runCli(
   const cmd = positionals[0] ?? 'help';
   const sub = positionals[1] ?? '';
 
+  const privOpts: AssertHumanCliPrivilegeOptions = {
+    configDir,
+    ...(opts.agentControlPolicy !== undefined ? { agentControlPolicy: opts.agentControlPolicy } : {}),
+  };
+
   try {
     if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
       return { exitCode: 0, stdout: printHelp() + '\n', stderr: '' };
@@ -1100,7 +1179,7 @@ export async function runCli(
       } else {
         privilegeKey = hostSub ? `host ${hostSub}` : 'host';
       }
-      assertHumanCliPrivilege(privilegeKey, env, isTTY);
+      assertHumanCliPrivilege(privilegeKey, env, isTTY, privOpts);
 
       const hostScript = resolveHostDaemonScript();
       if (!hostScript) {
@@ -1141,7 +1220,7 @@ export async function runCli(
         };
       }
       if (sub === 'stop') {
-        assertHumanCliPrivilege('hub stop', env, isTTY);
+        assertHumanCliPrivilege('hub stop', env, isTTY, privOpts);
         const desc = store.readEndpointDescriptor();
         if (!desc || !isProcessAlive(desc.pid)) {
           return { exitCode: 0, stdout: 'Local Hub is not running.\n', stderr: '' };
@@ -1149,37 +1228,89 @@ export async function runCli(
         process.kill(desc.pid, 'SIGTERM');
         return { exitCode: 0, stdout: `Sent SIGTERM to Local Hub (pid=${desc.pid}).\n`, stderr: '' };
       }
+      if (sub === 'config') {
+        const rawAgentCtrl = typeof flags['agent-control'] === 'string' ? flags['agent-control'].trim() : undefined;
+        const rawBroker = typeof flags['broker'] === 'string' ? flags['broker'].trim() : undefined;
+        const rawBrokerCanary =
+          typeof flags['broker-canary'] === 'string' ? flags['broker-canary'].trim() : undefined;
+        const rawBrokerStable =
+          typeof flags['broker-stable'] === 'string' ? flags['broker-stable'].trim() : undefined;
+        const hasMutation = Boolean(rawAgentCtrl || rawBroker || rawBrokerCanary || rawBrokerStable);
+        if (hasMutation) {
+          // Raising agentControlPolicy itself requires interactive TTY or already being unrestricted
+          assertHumanCliPrivilege(
+            rawAgentCtrl ? 'setup' : 'hub config',
+            env,
+            isTTY,
+            privOpts,
+          );
+          const current = store.loadHubConfig();
+          const patch: HubConfigPatch = {
+            ...(rawAgentCtrl ? { agentControlPolicy: AgentControlPolicySchema.parse(rawAgentCtrl) } : {}),
+            ...(rawBroker ? { defaultBrokerUrl: rawBroker } : {}),
+            ...(rawBrokerCanary || rawBrokerStable
+              ? {
+                  brokerUrlsByChannel: {
+                    ...(current.brokerUrlsByChannel ?? {}),
+                    ...(rawBrokerCanary ? { canary: rawBrokerCanary } : {}),
+                    ...(rawBrokerStable ? { stable: rawBrokerStable } : {}),
+                  },
+                }
+              : {}),
+          };
+          const updated = store.updateHubConfig(patch);
+          return {
+            exitCode: 0,
+            stdout:
+              (jsonOut
+                ? JSON.stringify(updated, null, 2)
+                : `Updated Hub config (${updated.updatedFields.join(', ') || 'no changes'}): agentControlPolicy=${updated.config.agentControlPolicy ?? 'standard'}`) +
+              '\n',
+            stderr: '',
+          };
+        }
+        const cfg = store.loadHubConfig();
+        return {
+          exitCode: 0,
+          stdout:
+            (jsonOut
+              ? JSON.stringify({ config: cfg, configPath: store.hubConfigPath }, null, 2)
+              : `Hub Config (${store.hubConfigPath})\n  agentControlPolicy: ${cfg.agentControlPolicy ?? 'standard'}\n  defaultBrokerUrl:   ${cfg.defaultBrokerUrl ?? '(unset)'}\n  canaryBrokerUrl:    ${cfg.brokerUrlsByChannel?.canary ?? '(inherit default)'}\n  stableBrokerUrl:    ${cfg.brokerUrlsByChannel?.stable ?? '(inherit default)'}`) +
+            '\n',
+          stderr: '',
+        };
+      }
       return { exitCode: 1, stdout: '', stderr: `Unknown hub subcommand: ${sub}\n` };
     }
 
     // Check privileged human-only CLI guards BEFORE connecting to Local Hub!
     if (cmd === 'approve') {
-      assertHumanCliPrivilege('approve', env, isTTY);
+      assertHumanCliPrivilege('approve', env, isTTY, privOpts);
     } else if (cmd === 'deny') {
-      assertHumanCliPrivilege('deny', env, isTTY);
+      assertHumanCliPrivilege('deny', env, isTTY, privOpts);
     } else if (cmd === 'pair') {
-      assertHumanCliPrivilege('pair', env, isTTY);
+      assertHumanCliPrivilege('pair', env, isTTY, privOpts);
     } else if (cmd === 'login') {
-      assertHumanCliPrivilege('login', env, isTTY);
+      assertHumanCliPrivilege('login', env, isTTY, privOpts);
     } else if (cmd === 'logout') {
-      assertHumanCliPrivilege('logout', env, isTTY);
+      assertHumanCliPrivilege('logout', env, isTTY, privOpts);
     } else if (cmd === 'hosts' && sub === 'remove') {
-      assertHumanCliPrivilege('hosts remove', env, isTTY);
+      assertHumanCliPrivilege('hosts remove', env, isTTY, privOpts);
     } else if (cmd === 'hosts' && sub === 'transport-order') {
-      assertHumanCliPrivilege('hosts transport-order', env, isTTY);
+      assertHumanCliPrivilege('hosts transport-order', env, isTTY, privOpts);
     } else if (cmd === 'hosts' && sub === 'upgrade') {
-      assertHumanCliPrivilege('hosts upgrade', env, isTTY);
+      assertHumanCliPrivilege('hosts upgrade', env, isTTY, privOpts);
     } else if (cmd === 'lease' && sub === 'mint') {
-      assertHumanCliPrivilege('lease mint', env, isTTY);
+      assertHumanCliPrivilege('lease mint', env, isTTY, privOpts);
     } else if (cmd === 'lease' && sub === 'create') {
       const modeTag = flags['mode'] === 'turbo' ? ' --mode turbo' : '';
-      assertHumanCliPrivilege(`lease create${modeTag}`, env, isTTY);
+      assertHumanCliPrivilege(`lease create${modeTag}`, env, isTTY, privOpts);
     } else if (cmd === 'lease' && sub === 'revoke') {
-      assertHumanCliPrivilege('lease revoke', env, isTTY);
+      assertHumanCliPrivilege('lease revoke', env, isTTY, privOpts);
     } else if (cmd === 'setup' && flags['dry-run'] !== true) {
-      assertHumanCliPrivilege('setup', env, isTTY);
+      assertHumanCliPrivilege('setup', env, isTTY, privOpts);
     } else if (cmd === 'update' && (sub === 'apply' || sub === 'rollback')) {
-      assertHumanCliPrivilege(`update ${sub}`, env, isTTY);
+      assertHumanCliPrivilege(`update ${sub}`, env, isTTY, privOpts);
     } else if (cmd === 'update' && sub === 'config') {
       const hasConfigMutation =
         flags['repo'] !== undefined ||
@@ -1187,12 +1318,15 @@ export async function runCli(
         flags['auto-check'] !== undefined ||
         flags['auto-apply'] !== undefined ||
         flags['interval-hours'] !== undefined ||
+        flags['interval-minutes'] !== undefined ||
+        flags['auto-rollout-fleet'] !== undefined ||
+        flags['canary-host'] !== undefined ||
         flags['update-plugin'] !== undefined ||
         flags['update-host'] !== undefined ||
         flags['update-cli'] !== undefined ||
         flags['github-token'] !== undefined;
       if (hasConfigMutation) {
-        assertHumanCliPrivilege('update config', env, isTTY);
+        assertHumanCliPrivilege('update config', env, isTTY, privOpts);
       }
     }
 
@@ -1385,6 +1519,38 @@ export async function runCli(
                 })(),
               }
             : {}),
+          ...(flags['interval-minutes'] !== undefined
+            ? {
+                checkIntervalMinutes: (() => {
+                  if (
+                    typeof flags['interval-minutes'] !== 'string' ||
+                    !/^\d+$/.test(flags['interval-minutes'].trim())
+                  ) {
+                    throw new Error(
+                      `Invalid --interval-minutes value: "${String(flags['interval-minutes'])}". Expected an integer between 5 and 10080.`,
+                    );
+                  }
+                  const parsedMinutes = Number.parseInt(flags['interval-minutes'].trim(), 10);
+                  if (!Number.isInteger(parsedMinutes) || parsedMinutes < 5 || parsedMinutes > 10_080) {
+                    throw new Error(
+                      `Invalid --interval-minutes value: ${parsedMinutes}. Expected an integer between 5 and 10080.`,
+                    );
+                  }
+                  return parsedMinutes;
+                })(),
+              }
+            : {}),
+          ...(flags['auto-rollout-fleet'] !== undefined
+            ? { autoRolloutFleet: parseBoolFlag(flags['auto-rollout-fleet']) }
+            : {}),
+          ...(typeof flags['canary-host'] === 'string'
+            ? {
+                canaryHostId:
+                  flags['canary-host'].trim().toLowerCase() === 'clear'
+                    ? null
+                    : flags['canary-host'].trim(),
+              }
+            : {}),
           ...(flags['update-plugin'] !== undefined
             ? { updatePlugin: parseBoolFlag(flags['update-plugin']) }
             : {}),
@@ -1575,6 +1741,26 @@ export async function runCli(
         return {
           exitCode: 0,
           stdout: (jsonOut ? JSON.stringify(doc, null, 2) : humanLines.join('\n')) + '\n',
+          stderr: '',
+        };
+      } finally {
+        hub.close();
+      }
+    }
+
+    if (cmd === 'swarm' && sub === 'list') {
+      await ensureLocalHubRunning({ configDir });
+      const hub = await connectToLocalHub('human_cli', { configDir });
+      try {
+        const refresh = flags['refresh'] === true;
+        const res = await hub.request<LocalHubIpcMessages['hub/discoverSwarms']['result']>(
+          'hub/discoverSwarms',
+          { refresh },
+          30_000,
+        );
+        return {
+          exitCode: 0,
+          stdout: (jsonOut ? JSON.stringify(res, null, 2) : formatSwarmsTable(res.swarms)) + '\n',
           stderr: '',
         };
       } finally {
@@ -2224,6 +2410,26 @@ export async function runCli(
 
       if (cmd === 'sessions') {
         if (sub === 'list' || !sub) {
+          const includeHistory = flags['history'] === true;
+          const includeLocal = flags['local'] === true;
+          if (includeHistory || includeLocal) {
+            const listed = await client.request<LocalHubIpcMessages['hub/listHosts']['result']>(
+              'hub/listHosts',
+              {
+                includeOffline: true,
+                includeLocal,
+                includeSessions: true,
+                includeHistory,
+              },
+              30_000,
+            );
+            const sessions = listed.sessions ?? [];
+            return {
+              exitCode: 0,
+              stdout: (jsonOut ? JSON.stringify(sessions, null, 2) : formatSessionsTable(sessions)) + '\n',
+              stderr: '',
+            };
+          }
           const ov = await client.request<LocalHubIpcMessages['hub/getOverview']['result']>(
             'hub/getOverview',
             { includeOffline: true },

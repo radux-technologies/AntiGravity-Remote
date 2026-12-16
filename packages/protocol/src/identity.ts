@@ -76,7 +76,7 @@ export interface OverlayWhoisAttestation {
 }
 
 export type IdentityAttestation = GoogleOidcBrokerAttestation | OverlayWhoisAttestation;
-/** Alias consumed by Plan 2's Cloudflare Workers Broker & Relay client. */
+/** Alias consumed by the GCP AuthBroker & Relay Gateway client. */
 export type DeviceIdentityAttestation = GoogleOidcBrokerAttestation;
 
 export interface TrustedBrokerKey {
