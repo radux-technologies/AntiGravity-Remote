@@ -213,6 +213,21 @@ jobs:
         if: steps.check_creds.outputs.configured == 'true'
         run: npm --prefix deploy/pulumi ci
 
+      - name: Setup Pulumi CLI
+        if: steps.check_creds.outputs.configured == 'true'
+        uses: pulumi/setup-pulumi@v2
+
+      - name: Refresh Canary stack config from Pulumi Cloud
+        if: steps.check_creds.outputs.configured == 'true'
+        working-directory: deploy/pulumi
+        env:
+          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
+          PULUMI_STACK: ${{ vars.PULUMI_CANARY_STACK || 'radux-technologies/antigravity-remote-infra/canary' }}
+        shell: bash
+        run: |
+          pulumi stack select "$PULUMI_STACK" --non-interactive
+          pulumi config refresh --force --stack "$PULUMI_STACK" --non-interactive
+
       - name: Pin immutable image digests & deploy Pulumi stack canary
         if: steps.check_creds.outputs.configured == 'true'
         uses: pulumi/actions@v6

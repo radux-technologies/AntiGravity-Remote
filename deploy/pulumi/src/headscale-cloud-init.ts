@@ -495,17 +495,19 @@ fi
 # Validate policy HuJSON (stripping leading // comment lines) and Caddyfile before replacing live configuration
 grep -v '^[[:space:]]*//' "\${TMPDIR}/policy.hujson" | jq -e . >/dev/null
 caddy validate --config "\${TMPDIR}/Caddyfile" --adapter caddyfile >/dev/null
+
+# Ensure directories & policy.hujson exist BEFORE headscale configtest (fresh VM boots lack policy.hujson)
+install -d -o headscale -g headscale -m 0750 /etc/headscale /var/lib/headscale /var/run/headscale
+install -o headscale -g headscale -m 0640 "\${TMPDIR}/policy.hujson" /etc/headscale/policy.hujson.new
+mv -f /etc/headscale/policy.hujson.new /etc/headscale/policy.hujson
+
 if command -v headscale >/dev/null 2>&1 && headscale configtest --help >/dev/null 2>&1; then
   headscale configtest -c "\${TMPDIR}/config.yaml" >/dev/null
 fi
 
-# Atomically install configs with strict least-privilege permissions (preserving db.sqlite)
-install -d -o headscale -g headscale -m 0750 /etc/headscale /var/lib/headscale /var/run/headscale
+# Atomically install remaining configs with strict least-privilege permissions (preserving db.sqlite)
 install -o headscale -g headscale -m 0600 "\${TMPDIR}/config.yaml" /etc/headscale/config.yaml.new
 mv -f /etc/headscale/config.yaml.new /etc/headscale/config.yaml
-
-install -o headscale -g headscale -m 0640 "\${TMPDIR}/policy.hujson" /etc/headscale/policy.hujson.new
-mv -f /etc/headscale/policy.hujson.new /etc/headscale/policy.hujson
 
 install -o root -g root -m 0644 "\${TMPDIR}/Caddyfile" /etc/caddy/Caddyfile.new
 mv -f /etc/caddy/Caddyfile.new /etc/caddy/Caddyfile
@@ -514,6 +516,7 @@ if [ -s "\${TMPDIR}/litestream.yml" ]; then
   if ! command -v litestream >/dev/null 2>&1; then
     log "Installing Litestream v${LITESTREAM_VERSION} for continuous SQLite WAL replication..."
     curl -fsSL -o "\${TMPDIR}/litestream.deb" ${JSON.stringify(LITESTREAM_DEB_URL)}
+    echo "${LITESTREAM_DEB_SHA256}  \${TMPDIR}/litestream.deb" | sha256sum -c -
     dpkg -i "\${TMPDIR}/litestream.deb" || apt-get install -f -y
   fi
   install -o root -g root -m 0640 "\${TMPDIR}/litestream.yml" /etc/litestream.yml.new

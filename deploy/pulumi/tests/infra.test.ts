@@ -240,6 +240,14 @@ describe("Pure-GCP v4.0.0 London (europe-west2) Pulumi ComponentResources", () =
     const relayTpl = recordedResources.find((r) => r.type === "gcp:compute/instanceTemplate:InstanceTemplate");
     assert.ok(relayTpl);
     assert.equal(relayTpl.inputs["machineType"], "e2-small");
+    const relayUserData = String((relayTpl.inputs["metadata"] as Record<string, unknown>)["user-data"] ?? "");
+    assert.equal(relayUserData.includes("/usr/bin/mkdir"), false, "COS uses /bin/mkdir, not /usr/bin/mkdir");
+    assert.equal(relayUserData.includes("/bin/mkdir -p /var/lib/ag-remote"), true);
+    assert.equal(relayUserData.includes("ag-remote-firewall.service"), true);
+    assert.equal(relayUserData.includes("80 443 8080 8089"), true);
+    const mig = recordedResources.find((r) => r.type === "gcp:compute/instanceGroupManager:InstanceGroupManager");
+    assert.ok(mig);
+    assert.equal((mig.inputs["updatePolicy"] as Record<string, unknown>)["replacementMethod"], "RECREATE");
     const pic = recordedResources.find((r) => r.type === "gcp:compute/perInstanceConfig:PerInstanceConfig");
     assert.ok(pic, "Expected PerInstanceConfig for Stateful MIG static IP preservation");
     assert.equal(pic.inputs["name"], "ag-remote-relay-1");

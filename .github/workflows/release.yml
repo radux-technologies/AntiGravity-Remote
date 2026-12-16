@@ -4,8 +4,7 @@ on:
   push:
     tags:
       - 'v*.*.*'
-    tags-ignore:
-      - 'v*-*'
+      - '!v*-*'
   workflow_dispatch:
     inputs:
       promote_bump:
@@ -212,9 +211,24 @@ jobs:
         with:
           node-version: '26'
 
-      - name: Install Pulumi CLI & dependencies
+      - name: Install Pulumi dependencies
         if: steps.check_creds.outputs.configured == 'true'
         run: npm --prefix deploy/pulumi ci
+
+      - name: Setup Pulumi CLI
+        if: steps.check_creds.outputs.configured == 'true'
+        uses: pulumi/setup-pulumi@v2
+
+      - name: Refresh Stable stack config from Pulumi Cloud
+        if: steps.check_creds.outputs.configured == 'true'
+        working-directory: deploy/pulumi
+        env:
+          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
+          PULUMI_STACK: ${{ vars.PULUMI_STABLE_STACK || 'radux-technologies/antigravity-remote-infra/stable' }}
+        shell: bash
+        run: |
+          pulumi stack select "$PULUMI_STACK" --non-interactive
+          pulumi config refresh --force --stack "$PULUMI_STACK" --non-interactive
 
       - name: Promote verified Canary digests (or build immutable Stable images)
         id: images
