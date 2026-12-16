@@ -503,7 +503,7 @@ export class A2aV1Driver implements HostDriver {
     this.#env = opts.env ?? process.env;
     this.#fetchImpl = opts.fetchImpl ?? globalThis.fetch;
     this.#defaultTimeoutMs = opts.defaultTimeoutMs ?? DEFAULT_A2A_TIMEOUT_MS;
-    this.#version = opts.driverVersion ?? '4.0.0-canary.2';
+    this.#version = opts.driverVersion ?? '4.0.0-canary.3';
   }
 
   async start(): Promise<void> {

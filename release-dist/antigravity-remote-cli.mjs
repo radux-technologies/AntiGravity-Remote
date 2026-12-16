@@ -30375,7 +30375,7 @@ import { existsSync as existsSync16 } from "node:fs";
 import { homedir as homedir6 } from "node:os";
 import { dirname as dirname8, join as join16, resolve as resolve10 } from "node:path";
 import { fileURLToPath } from "node:url";
-var DEFAULT_LOCAL_HUB_VERSION = "4.0.0-canary.2";
+var DEFAULT_LOCAL_HUB_VERSION = "4.0.0-canary.3";
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }

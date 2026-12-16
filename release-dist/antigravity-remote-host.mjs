@@ -27654,7 +27654,7 @@ var AgyAcpDriver = class {
     this.#healthCheckTimeoutMs = opts.healthCheckTimeoutMs ?? 15e3;
     this.#reapGraceMs = opts.reapGraceMs ?? 2e3;
     this.#execFileImpl = opts.execFileImpl;
-    this.#detectedVersion = opts.driverVersion ?? "4.0.0-canary.2";
+    this.#detectedVersion = opts.driverVersion ?? "4.0.0-canary.3";
   }
   async start() {
     this.#started = true;
@@ -28195,7 +28195,7 @@ var AgyAcpDriver = class {
         "initialize",
         {
           protocolVersion: 1,
-          clientInfo: { name: "antigravity-remote-host", version: "4.0.0-canary.2" },
+          clientInfo: { name: "antigravity-remote-host", version: "4.0.0-canary.3" },
           clientCapabilities: {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false
@@ -29251,7 +29251,7 @@ var A2aV1Driver = class {
     this.#env = opts.env ?? process.env;
     this.#fetchImpl = opts.fetchImpl ?? globalThis.fetch;
     this.#defaultTimeoutMs = opts.defaultTimeoutMs ?? DEFAULT_A2A_TIMEOUT_MS;
-    this.#version = opts.driverVersion ?? "4.0.0-canary.2";
+    this.#version = opts.driverVersion ?? "4.0.0-canary.3";
   }
   async start() {
     this.#started = true;
@@ -30452,7 +30452,7 @@ var MAX_STDERR_TAIL_BYTES2 = 8 * 1024;
 var MAX_ARGUMENTS_PREVIEW_CHARS3 = 4096;
 var SAFE_ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 var SAFE_BARE_EXECUTABLE_RE = /^[a-zA-Z0-9._-]+$/;
-var DEFAULT_DRIVER_VERSION = "4.0.0-canary.2";
+var DEFAULT_DRIVER_VERSION = "4.0.0-canary.3";
 var DEFAULT_HEALTH_CHECK_TIMEOUT_MS = 3e3;
 var HEALTH_PROBE_PYTHON_SNIPPET = [
   "import importlib",
@@ -39318,7 +39318,7 @@ var DaemonLogRingBuffer = class {
 };
 
 // packages/host-daemon/src/daemon.ts
-var DEFAULT_DAEMON_VERSION = "4.0.0-canary.2";
+var DEFAULT_DAEMON_VERSION = "4.0.0-canary.3";
 var DEFAULT_EVENT_RING_CAPACITY = 4096;
 var MAX_TURN_TEXT_BUFFER_BYTES = 256 * 1024;
 var MAX_STORED_DISPOSED_SESSIONS = 256;
