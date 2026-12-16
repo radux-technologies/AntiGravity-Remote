@@ -13,7 +13,7 @@ import {
 } from '@ag-remote/protocol';
 import { getDefaultConfigDir, LocalHubStore } from './store.js';
 
-export const DEFAULT_LOCAL_HUB_VERSION = '4.0.0-canary.1';
+export const DEFAULT_LOCAL_HUB_VERSION = '4.0.0-canary.2';
 
 export interface EnsureLocalHubOptions {
   readonly configDir?: string | undefined;

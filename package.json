@@ -1,6 +1,6 @@
 {
   "name": "antigravity-remote",
-  "version": "4.0.0-canary.1",
+  "version": "4.0.0-canary.2",
   "private": true,
   "type": "module",
   "description": "Cross-host agent-to-agent orchestration plugin, headless Local Hub, Remote Host Daemon (agy acp), Human CLI, and Dual-Surface UI for Antigravity 2.0 and agy CLI.",

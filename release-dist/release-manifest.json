@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "name": "antigravity-remote",
+  "version": "4.0.0-canary.2",
+  "tagName": "v4.0.0-canary.2",
+  "channel": "canary",
+  "builtAt": "2026-12-16T14:32:40.995Z",
+  "minNodeVersion": "26.0.0",
+  "assets": [
+    {
+      "name": "antigravity-remote-cli.mjs",
+      "size": 1333144,
+      "sha256": "db0a8e03d4c95df8164fd6b5737e95e04b446d29d35583957b6ab22b0d68f310"
+    },
+    {
+      "name": "antigravity-remote-host.mjs",
+      "size": 1972216,
+      "sha256": "47f778349c4410807e68ed6cf0ebffcae7a75c06980354004bf3b89c57044f7a"
+    },
+    {
+      "name": "antigravity-remote-plugin-v4.0.0-canary.2.tar.gz",
+      "size": 943017,
+      "sha256": "cebf11ea10d55c98a9264f35d705c529c8ce6fd200955e11a3153eb0e532e177"
+    },
+    {
+      "name": "antigravity-remote-plugin-v4.0.0-canary.2.zip",
+      "size": 952730,
+      "sha256": "3d0f249bef217c8c72540bd37a69930e0c4e21a01ecee2233a338350e9d15595"
+    },
+    {
+      "name": "install-host-service.ps1",
+      "size": 25778,
+      "sha256": "ba24bee2d910f55d4107a931d826bb12594d69cc4b254705acba222e97d636c2"
+    },
+    {
+      "name": "install-host-service.sh",
+      "size": 10476,
+      "sha256": "fc70d3bdd490b7daaef4b4f444548c16f5f6de1e8f3194b0d034f06f9624cddc"
+    },
+    {
+      "name": "install-plugin.ps1",
+      "size": 13232,
+      "sha256": "83cd2b59b6631642071240de9f00fcd86f4e2bcf1c87a18cc684783967143e25"
+    }
+  ]
+}
