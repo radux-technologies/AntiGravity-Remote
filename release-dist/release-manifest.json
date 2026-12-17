@@ -1,31 +1,31 @@
 {
   "schemaVersion": 1,
   "name": "antigravity-remote",
-  "version": "4.0.0-canary.4",
-  "tagName": "v4.0.0-canary.4",
+  "version": "4.0.0-canary.5",
+  "tagName": "v4.0.0-canary.5",
   "channel": "canary",
-  "builtAt": "2026-12-17T20:03:52.281Z",
+  "builtAt": "2026-12-17T20:16:59.080Z",
   "minNodeVersion": "26.0.0",
   "assets": [
     {
       "name": "antigravity-remote-cli.mjs",
-      "size": 1339544,
-      "sha256": "d43be52430f7f068c9989c963bd5e57e678fc21085e258e5f066151585341291"
+      "size": 1340008,
+      "sha256": "8e87d7bde58ca6b8b2fb9885f3d244eb583a1a1a342a7ae40970e579200d2b98"
     },
     {
       "name": "antigravity-remote-host.mjs",
-      "size": 1972886,
-      "sha256": "5a1107d3c70edb1f362a0ceda17d970c695352cf93d5da26c23dc22758493d0b"
+      "size": 1973290,
+      "sha256": "36b0114d8724dcc8bef0e89515c87b2aa6a4d55ee1e540bb0257bea34815a4d6"
     },
     {
-      "name": "antigravity-remote-plugin-v4.0.0-canary.4.tar.gz",
-      "size": 957250,
-      "sha256": "f9cb53c4bcaa85a8ee3cdfe36da7ffe4110978828c77d55660686f40c7975cfc"
+      "name": "antigravity-remote-plugin-v4.0.0-canary.5.tar.gz",
+      "size": 957579,
+      "sha256": "bf398c70ab50134a0196162bea418e825c924f1fc3ece0b5a649432b4bf7d5cf"
     },
     {
-      "name": "antigravity-remote-plugin-v4.0.0-canary.4.zip",
-      "size": 968613,
-      "sha256": "d63e8be264c020b8a460a4f55f268354930871ffa204b24cdad485eda7d99517"
+      "name": "antigravity-remote-plugin-v4.0.0-canary.5.zip",
+      "size": 968956,
+      "sha256": "de6f45fa1609baa7a85b8edfa6d9dae5519528f3e89d5d6ddf0c7865f3fdbdf9"
     },
     {
       "name": "install-host-service.ps1",

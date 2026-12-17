@@ -27675,7 +27675,7 @@ var AgyAcpDriver = class {
     this.#healthCheckTimeoutMs = opts.healthCheckTimeoutMs ?? 15e3;
     this.#reapGraceMs = opts.reapGraceMs ?? 2e3;
     this.#execFileImpl = opts.execFileImpl;
-    this.#detectedVersion = opts.driverVersion ?? "4.0.0-canary.4";
+    this.#detectedVersion = opts.driverVersion ?? "4.0.0-canary.5";
   }
   async start() {
     this.#started = true;
@@ -28216,7 +28216,7 @@ var AgyAcpDriver = class {
         "initialize",
         {
           protocolVersion: 1,
-          clientInfo: { name: "antigravity-remote-host", version: "4.0.0-canary.4" },
+          clientInfo: { name: "antigravity-remote-host", version: "4.0.0-canary.5" },
           clientCapabilities: {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false
@@ -29272,7 +29272,7 @@ var A2aV1Driver = class {
     this.#env = opts.env ?? process.env;
     this.#fetchImpl = opts.fetchImpl ?? globalThis.fetch;
     this.#defaultTimeoutMs = opts.defaultTimeoutMs ?? DEFAULT_A2A_TIMEOUT_MS;
-    this.#version = opts.driverVersion ?? "4.0.0-canary.4";
+    this.#version = opts.driverVersion ?? "4.0.0-canary.5";
   }
   async start() {
     this.#started = true;
@@ -30473,7 +30473,7 @@ var MAX_STDERR_TAIL_BYTES2 = 8 * 1024;
 var MAX_ARGUMENTS_PREVIEW_CHARS3 = 4096;
 var SAFE_ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 var SAFE_BARE_EXECUTABLE_RE = /^[a-zA-Z0-9._-]+$/;
-var DEFAULT_DRIVER_VERSION = "4.0.0-canary.4";
+var DEFAULT_DRIVER_VERSION = "4.0.0-canary.5";
 var DEFAULT_HEALTH_CHECK_TIMEOUT_MS = 3e3;
 var HEALTH_PROBE_PYTHON_SNIPPET = [
   "import importlib",
@@ -39339,7 +39339,7 @@ var DaemonLogRingBuffer = class {
 };
 
 // packages/host-daemon/src/daemon.ts
-var DEFAULT_DAEMON_VERSION = "4.0.0-canary.4";
+var DEFAULT_DAEMON_VERSION = "4.0.0-canary.5";
 var DEFAULT_EVENT_RING_CAPACITY = 4096;
 var MAX_TURN_TEXT_BUFFER_BYTES = 256 * 1024;
 var MAX_STORED_DISPOSED_SESSIONS = 256;
@@ -42823,10 +42823,15 @@ var HostDaemon = class {
       capturedAt: (/* @__PURE__ */ new Date()).toISOString()
     };
   }
+  #stripTransportEnvelopeKeys(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+    const { requestId: _requestId, lease: _lease, ...rest } = raw;
+    return rest;
+  }
   #rpcHostUpdatePolicy(rawParams, ctx) {
     const isRemote = ctx?.isRemote === true;
     const callerPeer = this.#assertRemoteTurboAdminGate(ctx, { requireRemoteAdminEnabled: false });
-    const parsed = HostPolicyUpdateParamsSchema.parse(rawParams);
+    const parsed = HostPolicyUpdateParamsSchema.parse(this.#stripTransportEnvelopeKeys(rawParams));
     const currentPolicy = this.policyEngine.getPolicy();
     const currentDaemonCfg = this.#readCurrentDaemonConfig();
     const currentHash = this.#computeUnifiedConfigHash(currentPolicy, currentDaemonCfg);
@@ -42897,7 +42902,7 @@ var HostDaemon = class {
     const callerPeer = this.#assertRemoteTurboAdminGate(ctx);
     const rawRecord = asRecord3(rawParams);
     assertNoForbiddenDaemonConfigSecrets(rawRecord["patch"], "patch");
-    const parsed = DaemonConfigUpdateParamsSchema.parse(rawParams);
+    const parsed = DaemonConfigUpdateParamsSchema.parse(this.#stripTransportEnvelopeKeys(rawParams));
     if (parsed.confirmHostId !== void 0 && parsed.confirmHostId !== this.identity.hostId) {
       throw new Error(
         `confirmHostId "${parsed.confirmHostId}" does not match target host "${this.identity.hostId}".`
@@ -42960,7 +42965,7 @@ var HostDaemon = class {
   }
   async #rpcHostReloadOrRestart(rawParams, ctx) {
     const callerPeer = this.#assertRemoteTurboAdminGate(ctx);
-    const parsed = HostReloadOrRestartParamsSchema.parse(rawParams);
+    const parsed = HostReloadOrRestartParamsSchema.parse(this.#stripTransportEnvelopeKeys(rawParams));
     if (parsed.confirmHostId !== this.identity.hostId) {
       throw new Error(
         `confirmHostId "${parsed.confirmHostId}" does not match host "${this.identity.hostId}".`
@@ -43098,7 +43103,7 @@ var HostDaemon = class {
   }
   #rpcHostSetUpdateConfig(rawParams, ctx) {
     const callerPeer = this.#assertRemoteTurboAdminGate(ctx);
-    const parsed = HostSetUpdateConfigParamsSchema.parse(rawParams);
+    const parsed = HostSetUpdateConfigParamsSchema.parse(this.#stripTransportEnvelopeKeys(rawParams));
     const snap = this.selfUpdater.setConfig(parsed.patch);
     this.auditLog.append({
       event: "host.update_config_changed",
@@ -43115,7 +43120,7 @@ var HostDaemon = class {
   }
   async #rpcHostApplyUpdate(rawParams, ctx) {
     const callerPeer = this.#assertRemoteTurboAdminGate(ctx);
-    const parsed = HostApplyUpdateParamsSchema.parse(rawParams);
+    const parsed = HostApplyUpdateParamsSchema.parse(this.#stripTransportEnvelopeKeys(rawParams));
     const actorLabel = callerPeer ? `${parsed.actor ?? "human_cli"}:${callerPeer.peerHostId}` : parsed.actor ?? "human_cli";
     this.auditLog.append({
       event: "host.apply_update_started",
@@ -43150,7 +43155,7 @@ var HostDaemon = class {
   }
   async #rpcSessionUpdateControl(rawParams, ctx) {
     const callerPeer = this.#assertRemoteAuthenticatedPeer(ctx);
-    const parsed = SessionControlUpdateSchema.parse(rawParams);
+    const parsed = SessionControlUpdateSchema.parse(this.#stripTransportEnvelopeKeys(rawParams));
     const record2 = this.#requireSession(parsed.sessionId);
     this.#assertSessionOwnership(record2, ctx);
     if (record2.lifecycle === "disposed") {
