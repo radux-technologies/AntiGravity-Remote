@@ -1,6 +1,6 @@
 {
   "name": "@ag-remote/pulumi-infra",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "private": true,
   "description": "100% Pure-GCP declarative Pulumi TypeScript IaC for AntiGravity-Remote v4.0.0: Cloud Run v2 AuthBroker (Firestore Native + Cloud KMS Ed25519), auto-healed COS Relay/SwarmBoard Gateway, and Headscale + Litestream Track B mesh.",
   "main": "index.ts",
