@@ -12,7 +12,7 @@ import {
   type FSWatcher,
 } from 'node:fs';
 import { homedir, hostname } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type {
   EventEnvelope,
@@ -198,7 +198,20 @@ export function resolveBrainDirs(opts: ResolveBrainDirsOptions = {}): string[] {
 
   const execDataDir = env['ANTIGRAVITY_EXECUTABLE_DATA_DIR']?.trim();
   if (execDataDir) {
-    candidates.push(join(resolve(execDataDir), 'brain'));
+    const resolvedExec = resolve(execDataDir);
+    // Antigravity sets ANTIGRAVITY_EXECUTABLE_DATA_DIR to
+    // `<appData>/sidecar_data/<plugin>/<sidecar>/data` for plugin sidecars.
+    // Walk up past `sidecar_data` (matching native swarm_board) when present;
+    // otherwise treat the path directly as an app-data root.
+    let appDataRoot: string | null = null;
+    for (let d = resolvedExec; d !== dirname(d); d = dirname(d)) {
+      const leaf = process.platform === 'win32' ? basename(d).toLowerCase() : basename(d);
+      if (leaf === 'sidecar_data') {
+        appDataRoot = dirname(d);
+        break;
+      }
+    }
+    candidates.push(join(appDataRoot ?? resolvedExec, 'brain'));
   }
 
   if (candidates.length === 0) {

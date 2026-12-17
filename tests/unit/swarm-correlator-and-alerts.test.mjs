@@ -151,6 +151,16 @@ describe('SwarmCorrelator Read-Only Correlation & Security Containment', () => {
     });
     assert.deepEqual(envDirs, [join(sidecarDir, 'brain'), join(execDir, 'brain')]);
 
+    const nestedAppData = join(tmpdir(), 'ag-nested-app-data');
+    const nestedSidecarExec = join(nestedAppData, 'sidecar_data', 'antigravity-remote', 'fleet_board', 'data');
+    assert.deepEqual(
+      resolveBrainDirs({
+        env: { ANTIGRAVITY_EXECUTABLE_DATA_DIR: nestedSidecarExec },
+        homeDir: join(tmpdir(), 'ignored-home'),
+      }),
+      [join(nestedAppData, 'brain')],
+    );
+
     const homeRoot = join(tmpdir(), 'ag-home-fallback');
     assert.deepEqual(resolveBrainDirs({ env: {}, homeDir: homeRoot }), [
       join(homeRoot, '.gemini', 'antigravity', 'brain'),

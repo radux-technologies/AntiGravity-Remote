@@ -274,6 +274,9 @@ export async function ensureLocalHubRunning(
 
   const nodeExec = resolveNodeExecutable({ nodeExecPath: opts.nodeExecPath });
   const logFd = prepareLocalHubLogFd(configDir);
+  const spawnEnv: NodeJS.ProcessEnv = { ...(nodeExec.env ?? process.env) };
+  delete spawnEnv['ANTIGRAVITY_SIDECAR_UI_TOKEN'];
+  delete spawnEnv['ANTIGRAVITY_SIDECAR_WEB_PORT'];
   let spawnError: Error | null = null;
   try {
     const child = spawn(nodeExec.command, [scriptPath, `--config_dir=${configDir}`], {
@@ -281,7 +284,7 @@ export async function ensureLocalHubRunning(
       stdio: logFd !== null ? ['ignore', 'ignore', logFd] : 'ignore',
       windowsHide: true,
       shell: false,
-      ...(nodeExec.env !== undefined ? { env: nodeExec.env } : {}),
+      env: spawnEnv,
     });
     child.once('error', (err) => {
       spawnError = err;
