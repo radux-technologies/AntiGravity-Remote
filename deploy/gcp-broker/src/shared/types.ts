@@ -1,4 +1,4 @@
-export const GCP_BROKER_VERSION = '4.0.0-canary.3';
+export const GCP_BROKER_VERSION = '4.0.0-canary.4';
 
 export const HOST_ID_REGEX = /^[a-f0-9]{16}$/;
 

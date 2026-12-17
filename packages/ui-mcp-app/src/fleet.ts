@@ -744,7 +744,7 @@ export async function mountMcpFleetApp(
   rootElement: HTMLElement,
   opts: { readonly pollIntervalMs?: number } = {},
 ): Promise<MountedMcpFleetApp> {
-  const app = new App({ name: 'Remote Fleet', version: '4.0.0-canary.3' }, {});
+  const app = new App({ name: 'Remote Fleet', version: '4.0.0-canary.4' }, {});
   const scheduler = new ToolCallScheduler(3, 4);
   const rawCaller = createRawToolCaller(app, scheduler);
   const transport = createMcpAppTransport(app, scheduler, rawCaller);

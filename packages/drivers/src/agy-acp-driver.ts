@@ -395,7 +395,7 @@ export class AgyAcpDriver implements HostDriver {
     this.#healthCheckTimeoutMs = opts.healthCheckTimeoutMs ?? 15_000;
     this.#reapGraceMs = opts.reapGraceMs ?? 2_000;
     this.#execFileImpl = opts.execFileImpl;
-    this.#detectedVersion = opts.driverVersion ?? '4.0.0-canary.3';
+    this.#detectedVersion = opts.driverVersion ?? '4.0.0-canary.4';
   }
 
   async start(): Promise<void> {
@@ -1047,7 +1047,7 @@ export class AgyAcpDriver implements HostDriver {
         'initialize',
         {
           protocolVersion: 1,
-          clientInfo: { name: 'antigravity-remote-host', version: '4.0.0-canary.3' },
+          clientInfo: { name: 'antigravity-remote-host', version: '4.0.0-canary.4' },
           clientCapabilities: {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,

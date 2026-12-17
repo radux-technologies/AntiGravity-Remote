@@ -1,6 +1,6 @@
 {
   "name": "@ag-remote/cli",
-  "version": "4.0.0-canary.3",
+  "version": "4.0.0-canary.4",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -12,7 +12,7 @@
     }
   },
   "dependencies": {
-    "@ag-remote/protocol": "4.0.0-canary.3",
-    "@ag-remote/local-hub": "4.0.0-canary.3"
+    "@ag-remote/protocol": "4.0.0-canary.4",
+    "@ag-remote/local-hub": "4.0.0-canary.4"
   }
 }

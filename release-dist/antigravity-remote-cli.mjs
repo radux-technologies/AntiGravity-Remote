@@ -7,7 +7,7 @@ var __export = (target, all) => {
 
 // packages/cli/src/index.ts
 import { spawn as spawn4, spawnSync } from "node:child_process";
-import { closeSync as closeSync3, existsSync as existsSync18, fstatSync as fstatSync3, openSync as openSync3, readFileSync as readFileSync11, readSync as readSync3, realpathSync as realpathSync4 } from "node:fs";
+import { closeSync as closeSync4, existsSync as existsSync18, fstatSync as fstatSync3, openSync as openSync4, readFileSync as readFileSync11, readSync as readSync3, realpathSync as realpathSync4 } from "node:fs";
 import { createServer as createServer2 } from "node:http";
 import { homedir as homedir7, hostname as hostname6 } from "node:os";
 import { dirname as dirname10, isAbsolute as isAbsolute4, join as join18, relative as relative3, resolve as resolve12 } from "node:path";
@@ -22287,27 +22287,54 @@ function probeIpcEndpoint(endpointPath, timeoutMs = 1500) {
     });
   });
 }
+var IPC_PRE_TRANSMISSION_ERROR_CODES = /* @__PURE__ */ new Set(["ECONNREFUSED"]);
+function isConnectEnoent(err, msg) {
+  const errno = err;
+  if (errno?.code === "ENOENT") {
+    if (errno.syscall === "connect") return true;
+    return /^connect ENOENT\b/i.test(msg);
+  }
+  return /^connect ENOENT\b/i.test(msg);
+}
+function isPreTransmissionIpcError(err) {
+  const code = typeof err?.code === "string" ? err.code : void 0;
+  const msg = (err instanceof Error ? err.message : String(err ?? "")).trim();
+  if (code && IPC_PRE_TRANSMISSION_ERROR_CODES.has(code)) return true;
+  if (isConnectEnoent(err, msg)) return true;
+  return /^(?:IPC socket is closed\.|Timed out connecting to local IPC endpoint|connect ECONNREFUSED|ECONNREFUSED)/i.test(
+    msg
+  );
+}
 async function connectLocalIpcClient(opts) {
   const defaultTimeoutMs = opts.timeoutMs ?? 15e3;
   const socket = createConnection(opts.endpointPath);
   await new Promise((resolvePromise, rejectPromise) => {
     const timer = setTimeout(() => {
+      socket.removeListener("connect", onConnect);
+      socket.removeListener("error", onConnectError);
       socket.destroy();
       rejectPromise(new Error(`Timed out connecting to local IPC endpoint ${opts.endpointPath}`));
     }, defaultTimeoutMs);
     timer.unref();
-    socket.once("connect", () => {
+    const onConnect = () => {
       clearTimeout(timer);
+      socket.removeListener("error", onConnectError);
       resolvePromise();
-    });
-    socket.once("error", (err) => {
+    };
+    const onConnectError = (err) => {
       clearTimeout(timer);
+      socket.removeListener("connect", onConnect);
       rejectPromise(err);
-    });
+    };
+    socket.once("connect", onConnect);
+    socket.once("error", onConnectError);
   });
   const framer = new NdjsonFramer();
   const pending = /* @__PURE__ */ new Map();
   const notificationHandlers = /* @__PURE__ */ new Set();
+  const closeHandlers = /* @__PURE__ */ new Set();
+  let closed = false;
+  let closeReason;
   const failAll = (reason) => {
     for (const [id, entry] of pending.entries()) {
       clearTimeout(entry.timer);
@@ -22352,10 +22379,22 @@ async function connectLocalIpcClient(opts) {
     }
   });
   socket.on("close", () => {
-    failAll("IPC connection closed.");
+    closed = true;
+    const reason = closeReason ?? "IPC connection closed.";
+    failAll(reason);
     notificationHandlers.clear();
+    for (const handler of [...closeHandlers]) {
+      try {
+        handler(reason);
+      } catch {
+      }
+    }
+    closeHandlers.clear();
   });
-  socket.on("error", (err) => failAll(`IPC error: ${err.message}`));
+  socket.on("error", (err) => {
+    closeReason = `IPC error: ${err.message}`;
+    failAll(closeReason);
+  });
   const sendRequest = (method, params = {}, timeoutMs = defaultTimeoutMs) => {
     return new Promise((resolvePromise, rejectPromise) => {
       if (socket.destroyed || !socket.writable) {
@@ -22396,6 +22435,23 @@ async function connectLocalIpcClient(opts) {
       return () => {
         notificationHandlers.delete(handler);
       };
+    },
+    onClose(handler) {
+      if (closed) {
+        try {
+          handler(closeReason ?? "IPC connection closed.");
+        } catch {
+        }
+        return () => {
+        };
+      }
+      closeHandlers.add(handler);
+      return () => {
+        closeHandlers.delete(handler);
+      };
+    },
+    isConnected() {
+      return !closed && !socket.destroyed && socket.writable;
     },
     close() {
       notificationHandlers.clear();
@@ -30371,20 +30427,96 @@ import { randomBytes as randomBytes6 } from "node:crypto";
 
 // packages/local-hub/src/launcher.ts
 import { spawn as spawn3 } from "node:child_process";
-import { existsSync as existsSync16 } from "node:fs";
+import {
+  accessSync,
+  closeSync as closeSync3,
+  constants as constants2,
+  existsSync as existsSync16,
+  openSync as openSync3,
+  renameSync as renameSync2,
+  statSync as statSync4,
+  unlinkSync as unlinkSync7
+} from "node:fs";
 import { homedir as homedir6 } from "node:os";
-import { dirname as dirname8, join as join16, resolve as resolve10 } from "node:path";
+import { dirname as dirname8, join as join16, posix, resolve as resolve10, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-var DEFAULT_LOCAL_HUB_VERSION = "4.0.0-canary.3";
+var DEFAULT_LOCAL_HUB_VERSION = "4.0.0-canary.4";
+var LOCAL_HUB_LOG_FILENAME = "local-hub.log";
+var LOCAL_HUB_PREV_LOG_FILENAME = "local-hub.prev.log";
+var MAX_LOCAL_HUB_LOG_BYTES = 256 * 1024;
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
-function resolveDefaultHubScript() {
+function defaultIsExecutableFile(candidate, platform) {
+  try {
+    if (!existsSync16(candidate) || !statSync4(candidate).isFile()) return false;
+    if (platform !== "win32") {
+      accessSync(candidate, constants2.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+function isPlainNodeBinaryName(execPath, platform) {
+  const pathMod = platform === "win32" ? win32 : posix;
+  const leaf = pathMod.basename(execPath).toLowerCase();
+  if (platform === "win32") {
+    return leaf === "node.exe" || leaf === "node";
+  }
+  return leaf === "node" || /^node\d+(?:\.\d+)*$/.test(leaf);
+}
+function resolveNodeExecutable(opts = {}) {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const execPath = opts.execPath ?? process.execPath;
+  const versions = opts.versions ?? process.versions;
+  const home = opts.homeDir ?? homedir6();
+  const checkFile = opts.isExecutableFile ?? (opts.pathExists ? opts.pathExists : (candidate) => defaultIsExecutableFile(candidate, platform));
+  const explicit = opts.nodeExecPath?.trim() || env["ANTIGRAVITY_REMOTE_NODE"]?.trim();
+  if (explicit) {
+    return { command: explicit };
+  }
+  const isElectronHost = Boolean(versions["electron"]) || !isPlainNodeBinaryName(execPath, platform);
+  if (!isElectronHost) {
+    return { command: execPath };
+  }
+  const pathMod = platform === "win32" ? win32 : posix;
+  const pathRaw = env["PATH"] ?? env["Path"] ?? "";
+  const pathDirs = pathRaw.split(pathMod.delimiter).map((s) => s.trim()).filter(Boolean);
+  const names = platform === "win32" ? ["node.exe"] : ["node"];
+  for (const dir of pathDirs) {
+    for (const name of names) {
+      const candidate = pathMod.join(dir, name);
+      if (checkFile(candidate)) {
+        return { command: candidate };
+      }
+    }
+  }
+  const fallbacks = platform === "win32" ? [
+    win32.join(env["ProgramFiles"] || "C:\\Program Files", "nodejs", "node.exe"),
+    win32.join(env["LOCALAPPDATA"] || win32.join(home, "AppData", "Local"), "mise", "shims", "node.exe")
+  ] : ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"];
+  for (const candidate of fallbacks) {
+    if (checkFile(candidate)) {
+      return { command: candidate };
+    }
+  }
+  if (versions["electron"] || execPath) {
+    return {
+      command: execPath,
+      env: { ...env, ELECTRON_RUN_AS_NODE: "1" }
+    };
+  }
+  return { command: "node" };
+}
+function resolveDefaultHubScript(hereOverride) {
   const envOverride = process.env["ANTIGRAVITY_REMOTE_HUB_SCRIPT"]?.trim();
   if (envOverride && existsSync16(envOverride)) return resolve10(envOverride);
-  const here = dirname8(fileURLToPath(import.meta.url));
+  const here = hereOverride ? resolve10(hereOverride) : dirname8(fileURLToPath(import.meta.url));
   const candidates = [
     join16(here, "local-hub.mjs"),
+    resolve10(here, "..", "..", "mcp", "remote_hub", "local-hub.mjs"),
     resolve10(here, "..", "plugins", "antigravity-remote", "mcp", "remote_hub", "local-hub.mjs"),
     join16(homedir6(), ".gemini", "config", "plugins", "antigravity-remote", "mcp", "remote_hub", "local-hub.mjs"),
     join16(here, "index.js")
@@ -30393,6 +30525,33 @@ function resolveDefaultHubScript() {
     if (existsSync16(c)) return c;
   }
   return candidates[0];
+}
+function prepareLocalHubLogFd(configDir, maxBytes = MAX_LOCAL_HUB_LOG_BYTES) {
+  try {
+    ensureOwnerOnlyDir(configDir);
+    const logPath = join16(configDir, LOCAL_HUB_LOG_FILENAME);
+    const prevPath = join16(configDir, LOCAL_HUB_PREV_LOG_FILENAME);
+    if (existsSync16(logPath)) {
+      const size = statSync4(logPath).size;
+      if (size > maxBytes) {
+        try {
+          if (existsSync16(prevPath)) unlinkSync7(prevPath);
+        } catch {
+        }
+        try {
+          renameSync2(logPath, prevPath);
+        } catch {
+          try {
+            unlinkSync7(logPath);
+          } catch {
+          }
+        }
+      }
+    }
+    return openSync3(logPath, "a", 384);
+  } catch {
+    return null;
+  }
 }
 async function ensureLocalHubRunning(opts = {}) {
   const configDir = opts.configDir ?? getDefaultConfigDir();
@@ -30434,33 +30593,72 @@ async function ensureLocalHubRunning(opts = {}) {
       return stillUp;
     }
     store.removeEndpointDescriptor();
+  } else {
+    const stale = store.readEndpointDescriptor();
+    if (stale && !isProcessAlive(stale.pid)) {
+      store.removeEndpointDescriptor();
+    }
   }
   const scriptPath = opts.hubScriptPath ?? resolveDefaultHubScript();
   if (!existsSync16(scriptPath)) {
     throw new Error(`Cannot auto-start Local Hub Daemon: script not found at ${scriptPath}`);
   }
-  const child = spawn3(process.execPath, [scriptPath, `--config_dir=${configDir}`], {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true
-  });
-  child.unref();
+  const nodeExec = resolveNodeExecutable({ nodeExecPath: opts.nodeExecPath });
+  const logFd = prepareLocalHubLogFd(configDir);
+  let spawnError = null;
+  try {
+    const child = spawn3(nodeExec.command, [scriptPath, `--config_dir=${configDir}`], {
+      detached: true,
+      stdio: logFd !== null ? ["ignore", "ignore", logFd] : "ignore",
+      windowsHide: true,
+      shell: false,
+      ...nodeExec.env !== void 0 ? { env: nodeExec.env } : {}
+    });
+    child.once("error", (err) => {
+      spawnError = err;
+    });
+    child.unref();
+  } finally {
+    if (logFd !== null) {
+      try {
+        closeSync3(logFd);
+      } catch {
+      }
+    }
+  }
   const deadline = Date.now() + (opts.timeoutMs ?? 8e3);
   while (Date.now() < deadline) {
+    if (spawnError) {
+      throw new Error(
+        `Cannot auto-start Local Hub Daemon (${nodeExec.command}): ${spawnError.message}`
+      );
+    }
     const ready = await checkLive();
     if (ready) return ready;
     await sleep(150);
   }
-  throw new Error(`Timed out waiting for Local Hub Daemon to start (${scriptPath}).`);
+  throw new Error(
+    `Timed out waiting for Local Hub Daemon to start (${scriptPath}). See ${join16(configDir, LOCAL_HUB_LOG_FILENAME)} for stderr.`
+  );
 }
 async function connectToLocalHub(clientKind, opts = {}) {
-  const desc = await ensureLocalHubRunning(opts);
-  const selectedToken = clientKind === "mcp_agent" ? desc.agentBootToken ?? desc.bootToken : desc.bootToken;
-  return connectLocalIpcClient({
-    endpointPath: desc.pipeOrSocket,
-    bootToken: selectedToken,
-    clientKind
-  });
+  const dialOnce = async () => {
+    const desc = await ensureLocalHubRunning(opts);
+    const selectedToken = clientKind === "mcp_agent" ? desc.agentBootToken ?? desc.bootToken : desc.bootToken;
+    return connectLocalIpcClient({
+      endpointPath: desc.pipeOrSocket,
+      bootToken: selectedToken,
+      clientKind
+    });
+  };
+  try {
+    return await dialOnce();
+  } catch (err) {
+    if (isPreTransmissionIpcError(err)) {
+      return dialOnce();
+    }
+    throw err;
+  }
 }
 
 // packages/cli/src/duration.ts
@@ -30567,7 +30765,7 @@ function formatRemainingDuration(expiresAt, nowMs = Date.now()) {
 // packages/cli/src/fleet-upgrade.ts
 import { execFile as execFile5 } from "node:child_process";
 import { createHash as createHash9, randomBytes as randomBytes7, timingSafeEqual as timingSafeEqual3 } from "node:crypto";
-import { existsSync as existsSync17, readFileSync as readFileSync10, statSync as statSync4 } from "node:fs";
+import { existsSync as existsSync17, readFileSync as readFileSync10, statSync as statSync5 } from "node:fs";
 import { basename as basename5, dirname as dirname9, join as join17, resolve as resolve11 } from "node:path";
 var SAFE_SSH_TARGET_RE3 = /^(?:[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}@)?[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}$/;
 var SAFE_STAGING_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
@@ -30758,7 +30956,7 @@ function resolveUpgradeInstallerPaths(sourceInstallerPath, fallbackSearchDirs = 
     if (!existsSync17(resolved)) {
       throw new Error(`Installer path not found: ${resolved}`);
     }
-    const st = statSync4(resolved);
+    const st = statSync5(resolved);
     if (st.isDirectory()) {
       const ps1 = join17(resolved, "install-host-service.ps1");
       const sh = join17(resolved, "install-host-service.sh");
@@ -30805,7 +31003,7 @@ async function prevalidateLocalBundle(bundlePath, execCommand = defaultExecComma
   if (!existsSync17(resolved)) {
     throw new Error(`Source bundle not found: ${resolved}`);
   }
-  const st = statSync4(resolved);
+  const st = statSync5(resolved);
   if (!st.isFile()) {
     throw new Error(`Source bundle is not a regular file: ${resolved}`);
   }
@@ -32285,7 +32483,7 @@ function readContainedFileUtf8(brainReal, swarmDirReal, fileName, maxBytes) {
       `Security refusal: "${fileName}" escapes swarm/brain root containment.`
     );
   }
-  const fd = openSync3(targetReal, "r");
+  const fd = openSync4(targetReal, "r");
   try {
     const st = fstatSync3(fd);
     if (!st.isFile() || st.size > maxBytes) return null;
@@ -32302,7 +32500,7 @@ function readContainedFileUtf8(brainReal, swarmDirReal, fileName, maxBytes) {
       mtimeIso: st.mtime.toISOString()
     };
   } finally {
-    closeSync3(fd);
+    closeSync4(fd);
   }
 }
 function readContainedBoardTailUtf8(brainReal, swarmDirReal, maxBytes) {
@@ -32314,7 +32512,7 @@ function readContainedBoardTailUtf8(brainReal, swarmDirReal, maxBytes) {
       'Security refusal: "board.jsonl" escapes swarm/brain root containment.'
     );
   }
-  const fd = openSync3(targetReal, "r");
+  const fd = openSync4(targetReal, "r");
   try {
     const st = fstatSync3(fd);
     if (!st.isFile()) return null;
@@ -32333,7 +32531,7 @@ function readContainedBoardTailUtf8(brainReal, swarmDirReal, maxBytes) {
       truncated: startOffset > 0
     };
   } finally {
-    closeSync3(fd);
+    closeSync4(fd);
   }
 }
 function normalizeIsoTime(raw, fallbackIso) {

@@ -2,7 +2,7 @@ import type { AgentControlPolicy } from '@ag-remote/protocol';
 
 export const MCP_SERVER_INFO = {
   name: 'antigravity-remote-hub',
-  version: '4.0.0-canary.3',
+  version: '4.0.0-canary.4',
 } as const;
 
 export const DEFAULT_MCP_PROTOCOL_VERSION = '2025-03-26';

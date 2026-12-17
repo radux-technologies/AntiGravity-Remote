@@ -23802,7 +23802,12 @@ async function createLocalIpcServer(opts) {
     let closedNotified = false;
     const sendResponse = (resp) => {
       if (socket.destroyed || !socket.writable) return;
-      socket.write(encodeNdjsonLine(resp));
+      const line = encodeNdjsonLine(resp);
+      try {
+        socket.write(line);
+      } catch {
+        if (!socket.destroyed) socket.destroy();
+      }
     };
     const pushNotification = (method, params) => {
       if (socket.destroyed || !socket.writable || socket.writableEnded || socket.writableLength > 2 * 1024 * 1024) {
@@ -23824,6 +23829,11 @@ async function createLocalIpcServer(opts) {
       sendResponse({ jsonrpc: "2.0", id, error: { code, message } });
       socket.end();
     };
+    socket.on("error", () => {
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+    });
     socket.on("close", () => {
       activeSockets.delete(socket);
       disconnectController.abort();
@@ -23889,20 +23899,30 @@ async function createLocalIpcServer(opts) {
         void Promise.resolve().then(() => opts.onRequest(method, params, ctx)).then((result) => {
           sendResponse({ jsonrpc: "2.0", id, result });
         }).catch((err) => {
-          const message = err instanceof Error ? err.message : String(err);
-          sendResponse({ jsonrpc: "2.0", id, error: { code: -32e3, message } });
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const message = rawMsg.length > 4096 ? `${rawMsg.slice(0, 4096)}...` : rawMsg;
+          try {
+            sendResponse({ jsonrpc: "2.0", id, error: { code: -32e3, message } });
+          } catch {
+            if (!socket.destroyed) socket.destroy();
+          }
         });
       }
     });
   });
+  const onServerError = (err) => {
+    opts.onError?.(err);
+  };
   await new Promise((resolvePromise, rejectPromise) => {
     server.once("error", rejectPromise);
     server.listen(opts.endpointPath, () => {
       server.removeListener("error", rejectPromise);
+      server.on("error", onServerError);
       if (!isPipe && existsSync4(opts.endpointPath)) {
         try {
           hardenOwnerOnlyAcl(opts.endpointPath, false);
         } catch (err) {
+          server.removeListener("error", onServerError);
           server.close();
           rejectPromise(err);
           return;
@@ -23915,6 +23935,7 @@ async function createLocalIpcServer(opts) {
     endpointPath: opts.endpointPath,
     server,
     async close() {
+      server.removeListener("error", onServerError);
       for (const s of activeSockets) {
         s.destroy();
       }
@@ -27654,7 +27675,7 @@ var AgyAcpDriver = class {
     this.#healthCheckTimeoutMs = opts.healthCheckTimeoutMs ?? 15e3;
     this.#reapGraceMs = opts.reapGraceMs ?? 2e3;
     this.#execFileImpl = opts.execFileImpl;
-    this.#detectedVersion = opts.driverVersion ?? "4.0.0-canary.3";
+    this.#detectedVersion = opts.driverVersion ?? "4.0.0-canary.4";
   }
   async start() {
     this.#started = true;
@@ -28195,7 +28216,7 @@ var AgyAcpDriver = class {
         "initialize",
         {
           protocolVersion: 1,
-          clientInfo: { name: "antigravity-remote-host", version: "4.0.0-canary.3" },
+          clientInfo: { name: "antigravity-remote-host", version: "4.0.0-canary.4" },
           clientCapabilities: {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false
@@ -29251,7 +29272,7 @@ var A2aV1Driver = class {
     this.#env = opts.env ?? process.env;
     this.#fetchImpl = opts.fetchImpl ?? globalThis.fetch;
     this.#defaultTimeoutMs = opts.defaultTimeoutMs ?? DEFAULT_A2A_TIMEOUT_MS;
-    this.#version = opts.driverVersion ?? "4.0.0-canary.3";
+    this.#version = opts.driverVersion ?? "4.0.0-canary.4";
   }
   async start() {
     this.#started = true;
@@ -30452,7 +30473,7 @@ var MAX_STDERR_TAIL_BYTES2 = 8 * 1024;
 var MAX_ARGUMENTS_PREVIEW_CHARS3 = 4096;
 var SAFE_ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 var SAFE_BARE_EXECUTABLE_RE = /^[a-zA-Z0-9._-]+$/;
-var DEFAULT_DRIVER_VERSION = "4.0.0-canary.3";
+var DEFAULT_DRIVER_VERSION = "4.0.0-canary.4";
 var DEFAULT_HEALTH_CHECK_TIMEOUT_MS = 3e3;
 var HEALTH_PROBE_PYTHON_SNIPPET = [
   "import importlib",
@@ -39318,7 +39339,7 @@ var DaemonLogRingBuffer = class {
 };
 
 // packages/host-daemon/src/daemon.ts
-var DEFAULT_DAEMON_VERSION = "4.0.0-canary.3";
+var DEFAULT_DAEMON_VERSION = "4.0.0-canary.4";
 var DEFAULT_EVENT_RING_CAPACITY = 4096;
 var MAX_TURN_TEXT_BUFFER_BYTES = 256 * 1024;
 var MAX_STORED_DISPOSED_SESSIONS = 256;
@@ -42356,6 +42377,8 @@ var HostDaemon = class {
       server.once("error", rejectPromise);
       server.listen(endpointPath, () => {
         server.removeListener("error", rejectPromise);
+        server.on("error", () => {
+        });
         if (!isPipe && existsSync17(endpointPath)) {
           try {
             hardenOwnerOnlyAcl(endpointPath, false);
