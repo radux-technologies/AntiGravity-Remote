@@ -1,6 +1,6 @@
 {
   "name": "@ag-remote/mcp-server",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -12,7 +12,7 @@
     }
   },
   "dependencies": {
-    "@ag-remote/protocol": "4.0.0",
-    "@ag-remote/local-hub": "4.0.0"
+    "@ag-remote/protocol": "5.0.0",
+    "@ag-remote/local-hub": "5.0.0"
   }
 }
