@@ -6,12 +6,11 @@ import {
   fstatSync,
   mkdirSync,
   openSync,
-  readdirSync,
   readFileSync,
   readSync,
   unlinkSync,
 } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   AgentControlPolicySchema,
   canonicalJson,
@@ -100,172 +99,6 @@ export function normalizeKnownHostEntry(entry: KnownHostEntry): KnownHostEntry {
     transports,
     ...(fallbacks.length > 0 ? { fallbackTransports: fallbacks } : {}),
   };
-}
-
-// TODO(v5.1.0-R2): remove ssh-stdio migration helper
-const LEGACY_SSH_TRANSPORT_KEYS = [
-  'sshAlias',
-  'remoteShell',
-  'remoteNodePath',
-  'remoteHostScript',
-] as const;
-
-// TODO(v5.1.0-R2): remove ssh-stdio migration helper
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-// TODO(v5.1.0-R2): remove ssh-stdio migration helper
-function isSshStdioDescriptor(value: unknown): boolean {
-  return isPlainRecord(value) && value['kind'] === 'ssh-stdio';
-}
-
-// TODO(v5.1.0-R2): remove ssh-stdio migration helper
-function hasLegacySshKeys(value: unknown): boolean {
-  if (!isPlainRecord(value)) return false;
-  return LEGACY_SSH_TRANSPORT_KEYS.some((key) => key in value);
-}
-
-// TODO(v5.1.0-R2): remove ssh-stdio migration helper
-function stripLegacySshKeys(obj: Record<string, unknown>): Record<string, unknown> {
-  const next: Record<string, unknown> = { ...obj };
-  for (const key of LEGACY_SSH_TRANSPORT_KEYS) {
-    delete next[key];
-  }
-  return next;
-}
-
-// TODO(v5.1.0-R2): remove ssh-stdio migration helper
-function cachedCardContainsSshStdio(cachedCard: unknown): boolean {
-  if (!isPlainRecord(cachedCard)) return false;
-  if (
-    Array.isArray(cachedCard['transports']) &&
-    cachedCard['transports'].some((t) => isSshStdioDescriptor(t))
-  ) {
-    return true;
-  }
-  if (
-    Array.isArray(cachedCard['transportDiagnostics']) &&
-    cachedCard['transportDiagnostics'].some(
-      (d) => isPlainRecord(d) && (d['transport'] === 'ssh-stdio' || d['kind'] === 'ssh-stdio'),
-    )
-  ) {
-    return true;
-  }
-  return false;
-}
-
-// TODO(v5.1.0-R2): remove ssh-stdio migration helper
-function rawHostNeedsSshRemovalMigration(entry: unknown): boolean {
-  if (!isPlainRecord(entry)) return false;
-  if (hasLegacySshKeys(entry)) return true;
-  if (isSshStdioDescriptor(entry['transport']) || hasLegacySshKeys(entry['transport'])) {
-    return true;
-  }
-  for (const field of ['transports', 'fallbackTransports'] as const) {
-    const list = entry[field];
-    if (Array.isArray(list) && list.some((t) => isSshStdioDescriptor(t) || hasLegacySshKeys(t))) {
-      return true;
-    }
-  }
-  if (
-    Array.isArray(entry['transportOrder']) &&
-    entry['transportOrder'].some((k) => k === 'ssh-stdio')
-  ) {
-    return true;
-  }
-  return cachedCardContainsSshStdio(entry['cachedCard']);
-}
-
-// TODO(v5.1.0-R2): remove ssh-stdio migration helper
-function sameRawTransport(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (!isPlainRecord(a) || !isPlainRecord(b)) return false;
-  return (
-    typeof a['kind'] === 'string' &&
-    typeof b['kind'] === 'string' &&
-    a['kind'] === b['kind'] &&
-    typeof a['endpoint'] === 'string' &&
-    typeof b['endpoint'] === 'string' &&
-    a['endpoint'] === b['endpoint']
-  );
-}
-
-// TODO(v5.1.0-R2): remove ssh-stdio migration helper
-function migrateRawHostEntryForSshRemoval(
-  rawEntry: unknown,
-): { readonly kept?: unknown; readonly quarantined?: unknown } {
-  if (!isPlainRecord(rawEntry)) {
-    return { kept: rawEntry };
-  }
-  const next = stripLegacySshKeys(rawEntry);
-
-  const cleanTransportList = (rawList: unknown): unknown[] | undefined => {
-    if (!Array.isArray(rawList)) return undefined;
-    const out: unknown[] = [];
-    for (const item of rawList) {
-      if (isSshStdioDescriptor(item)) continue;
-      out.push(isPlainRecord(item) ? stripLegacySshKeys(item) : item);
-    }
-    return out;
-  };
-
-  let cleanedTransports = cleanTransportList(rawEntry['transports']);
-  let cleanedFallbacks = cleanTransportList(rawEntry['fallbackTransports']);
-
-  const rawPrimary = rawEntry['transport'];
-  if (isSshStdioDescriptor(rawPrimary)) {
-    const remaining = [...(cleanedTransports ?? []), ...(cleanedFallbacks ?? [])];
-    const promoted = remaining[0];
-    if (promoted === undefined) {
-      return { quarantined: rawEntry };
-    }
-    next['transport'] = promoted;
-    if (cleanedFallbacks !== undefined) {
-      cleanedFallbacks = cleanedFallbacks.filter((t) => !sameRawTransport(t, promoted));
-    }
-    if (cleanedTransports !== undefined) {
-      cleanedTransports = [
-        promoted,
-        ...cleanedTransports.filter((t) => !sameRawTransport(t, promoted)),
-      ];
-    }
-  } else if (rawPrimary !== undefined) {
-    next['transport'] = isPlainRecord(rawPrimary) ? stripLegacySshKeys(rawPrimary) : rawPrimary;
-  } else {
-    const hadSshInLists =
-      (Array.isArray(rawEntry['transports']) &&
-        rawEntry['transports'].some((t) => isSshStdioDescriptor(t))) ||
-      (Array.isArray(rawEntry['fallbackTransports']) &&
-        rawEntry['fallbackTransports'].some((t) => isSshStdioDescriptor(t)));
-    const remaining = [...(cleanedTransports ?? []), ...(cleanedFallbacks ?? [])];
-    if (hadSshInLists && remaining.length === 0) {
-      return { quarantined: rawEntry };
-    }
-  }
-
-  if (cleanedTransports !== undefined) {
-    next['transports'] = cleanedTransports;
-  }
-  if (cleanedFallbacks !== undefined) {
-    if (cleanedFallbacks.length > 0) {
-      next['fallbackTransports'] = cleanedFallbacks;
-    } else {
-      delete next['fallbackTransports'];
-    }
-  }
-
-  if (Array.isArray(rawEntry['transportOrder'])) {
-    const filteredOrder = rawEntry['transportOrder'].filter((k) => k !== 'ssh-stdio');
-    next['transportOrder'] =
-      filteredOrder.length > 0 ? filteredOrder : [...DEFAULT_TRANSPORT_ORDER];
-  }
-
-  if (cachedCardContainsSshStdio(rawEntry['cachedCard'])) {
-    delete next['cachedCard'];
-  }
-
-  return { kept: next };
 }
 
 const MAX_AUDIT_TAIL_READ_BYTES = 512 * 1024;
@@ -723,77 +556,7 @@ export class LocalHubStore {
     try {
       const rawText = readFileSync(this.knownHostsPath, 'utf8');
       const rawJson = JSON.parse(rawText) as unknown;
-
-      // TODO(v5.1.0-R2): remove ssh-stdio migration helper
-      const rawIsObj = isPlainRecord(rawJson);
-      const isV1 = rawIsObj && rawJson['schemaVersion'] === 1;
-      const rawHosts = rawIsObj && Array.isArray(rawJson['hosts']) ? rawJson['hosts'] : null;
-      const needsSshMigration =
-        rawHosts !== null && rawHosts.some((entry) => rawHostNeedsSshRemovalMigration(entry));
-      let candidateJson: unknown = rawJson;
-
-      if (needsSshMigration && rawIsObj && rawHosts !== null) {
-        this.ensureDirs();
-        // Preserve exact v1 backup alongside pre-SSH-removal backup when upgrading a v1 file
-        if (isV1 && !existsSync(this.knownHostsBackupPath)) {
-          writeFileAtomic(this.knownHostsBackupPath, rawText, { ownerOnly: true });
-        }
-        const ts = new Date().toISOString().replace(/[:.]/g, '-');
-        const knownHostsDir = dirname(this.knownHostsPath);
-        const hasPreSshBackup = readdirSync(knownHostsDir).some(
-          (name) => name.startsWith('known-hosts.pre-ssh-removal.') && name.endsWith('.bak.json'),
-        );
-        if (!hasPreSshBackup) {
-          writeFileAtomic(
-            join(knownHostsDir, `known-hosts.pre-ssh-removal.${ts}.bak.json`),
-            rawText,
-            { ownerOnly: true },
-          );
-        }
-
-        const cleanedHosts: unknown[] = [];
-        const quarantined: unknown[] = [];
-        for (const rawEntry of rawHosts) {
-          const outcome = migrateRawHostEntryForSshRemoval(rawEntry);
-          if ('quarantined' in outcome) {
-            quarantined.push(outcome.quarantined);
-            const label =
-              isPlainRecord(rawEntry) && typeof rawEntry['displayName'] === 'string'
-                ? rawEntry['displayName']
-                : 'unknown';
-            const id =
-              isPlainRecord(rawEntry) && typeof rawEntry['hostId'] === 'string'
-                ? rawEntry['hostId']
-                : 'unknown';
-            console.warn(
-              `[local-hub] Quarantined SSH-only known host "${label}" (${id}) during v5.0.0 migration (no non-SSH transport remaining).`,
-            );
-          } else {
-            cleanedHosts.push(outcome.kept);
-          }
-        }
-
-        if (quarantined.length > 0) {
-          writeFileAtomic(
-            join(knownHostsDir, `known-hosts.ssh-only-quarantine.${ts}.json`),
-            JSON.stringify(
-              {
-                schemaVersion: 1,
-                quarantinedAt: new Date().toISOString(),
-                reason: 'ssh-stdio transport removed in v5.0.0',
-                hosts: quarantined,
-              },
-              null,
-              2,
-            ) + '\n',
-            { ownerOnly: true },
-          );
-        }
-
-        candidateJson = { ...rawJson, hosts: cleanedHosts };
-      }
-
-      const wholeParsed = KnownHostsFileSchema.safeParse(candidateJson);
+      const wholeParsed = KnownHostsFileSchema.safeParse(rawJson);
       if (wholeParsed.success) {
         const parsed = wholeParsed.data as KnownHostsFile;
         if (parsed.schemaVersion === 1) {
@@ -820,51 +583,30 @@ export class LocalHubStore {
           });
           return migrated;
         }
-        const normalized = parsed.hosts.map((entry) => normalizeKnownHostEntry(entry));
-        if (needsSshMigration) {
-          const doc: KnownHostsFile = { schemaVersion: 2, hosts: normalized };
-          writeFileAtomic(this.knownHostsPath, JSON.stringify(doc, null, 2) + '\n', {
-            ownerOnly: true,
-          });
-        }
-        return normalized;
+        return parsed.hosts.map((entry) => normalizeKnownHostEntry(entry));
       }
 
       // Per-entry recovery so one stale/invalid cachedCard never wipes the entire fleet registry
       if (
-        isPlainRecord(candidateJson) &&
-        Array.isArray((candidateJson as { hosts?: unknown }).hosts)
+        rawJson &&
+        typeof rawJson === 'object' &&
+        !Array.isArray(rawJson) &&
+        Array.isArray((rawJson as { hosts?: unknown }).hosts)
       ) {
         const recovered: KnownHostEntry[] = [];
-        for (const item of (candidateJson as { hosts: unknown[] }).hosts) {
+        for (const item of (rawJson as { hosts: unknown[] }).hosts) {
           const itemRes = KnownHostEntrySchema.safeParse(item);
           if (itemRes.success) {
             recovered.push(normalizeKnownHostEntry(itemRes.data as KnownHostEntry));
             continue;
           }
-          if (isPlainRecord(item) && 'cachedCard' in item) {
-            const { cachedCard: _omit, ...withoutCachedCard } = item;
+          if (item && typeof item === 'object' && !Array.isArray(item) && 'cachedCard' in item) {
+            const { cachedCard: _omit, ...withoutCachedCard } = item as Record<string, unknown>;
             const strippedRes = KnownHostEntrySchema.safeParse(withoutCachedCard);
             if (strippedRes.success) {
               recovered.push(normalizeKnownHostEntry(strippedRes.data as KnownHostEntry));
             }
           }
-        }
-        if (needsSshMigration) {
-          const persisted = isV1
-            ? recovered.map((entry) => ({
-                ...entry,
-                transportOrder:
-                  entry.transportOrder && entry.transportOrder.length > 0
-                    ? [...entry.transportOrder]
-                    : [...DEFAULT_TRANSPORT_ORDER],
-              }))
-            : recovered;
-          const doc: KnownHostsFile = { schemaVersion: 2, hosts: persisted };
-          writeFileAtomic(this.knownHostsPath, JSON.stringify(doc, null, 2) + '\n', {
-            ownerOnly: true,
-          });
-          return persisted;
         }
         return recovered;
       }

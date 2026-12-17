@@ -4486,17 +4486,13 @@ export class LocalHubService {
           brokerUrl: brokerOrigin,
         };
 
-        // TODO(v5.1.0-R2): remove ssh-stdio filter-on-read
-        const brokerTransports = item.transports.filter(
-          (t) => (t as { kind?: string }).kind !== 'ssh-stdio',
-        );
         const rawTransports: KnownHostTransport[] = [
           ...(existing
             ? existing.transports && existing.transports.length > 0
               ? existing.transports
               : [existing.transport, ...(existing.fallbackTransports ?? [])]
             : []),
-          ...brokerTransports.map((t) => ({
+          ...item.transports.map((t) => ({
             ...t,
             ...(t.kind === 'relay-wss-e2ee' && !t.brokerUrl ? { brokerUrl: brokerOrigin } : {}),
           })),

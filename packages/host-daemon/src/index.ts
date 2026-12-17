@@ -1688,8 +1688,6 @@ export async function runHostDaemonCli(
     const pushSupportedTransport = (transport: unknown): void => {
       if (!transport || typeof transport !== 'object' || Array.isArray(transport)) return;
       const rec = transport as { kind?: unknown; endpoint?: unknown };
-      // TODO(v5.1.0-R2): remove ssh-stdio filter-on-read
-      if (rec.kind === 'ssh-stdio') return;
       if (
         (rec.kind === 'overlay-https' ||
           rec.kind === 'https-mtls' ||
@@ -1938,19 +1936,9 @@ export async function runHostDaemonCli(
         : 'foreground';
     let triggerRestartShutdown: (() => void) | null = null;
 
-    const initialTransports: HostTransportDescriptor[] = [];
-    if (daemonConfig?.transports) {
-      // TODO(v5.1.0-R2): remove ssh-stdio filter-on-read
-      for (const transport of daemonConfig.transports) {
-        if ((transport as { kind?: string }).kind === 'ssh-stdio') {
-          console.warn(
-            `[host-daemon] Ignoring legacy ssh-stdio transport "${transport.endpoint}" in daemon-config.json (removed in v5.0.0).`,
-          );
-          continue;
-        }
-        initialTransports.push(transport);
-      }
-    }
+    const initialTransports: HostTransportDescriptor[] = daemonConfig?.transports
+      ? [...daemonConfig.transports]
+      : [];
 
     const driverRegistry = buildHostDriverRegistry({
       dataDir,

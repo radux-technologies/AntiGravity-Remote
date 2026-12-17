@@ -1034,8 +1034,6 @@ export function validateTransports(raw: unknown): readonly HostTransportDescript
   for (const item of raw) {
     if (!item || typeof item !== 'object') return null;
     const rec = item as Record<string, unknown>;
-    // TODO(v5.1.0-R2): reject ssh-stdio strictly
-    if (rec['kind'] === 'ssh-stdio') continue;
     if (typeof rec['kind'] !== 'string' || !validKinds.has(rec['kind'])) return null;
     if (typeof rec['endpoint'] !== 'string') return null;
     const endpoint = rec['endpoint'].trim();

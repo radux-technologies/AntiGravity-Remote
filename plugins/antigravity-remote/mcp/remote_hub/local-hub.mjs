@@ -20420,12 +20420,6 @@ function stripSignature(obj) {
   const { signature: _sig, ...rest } = obj;
   return rest;
 }
-var WARNED_SSH_STDIO_HOST_IDS = /* @__PURE__ */ new Set();
-function isPlainObject2(value) {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
 function verifyHostCardSignature(rawCard, meta3, expectedPublicKeyPem) {
   const pubKey = expectedPublicKeyPem ?? meta3.publicKeyPem;
   let derivedCardHostId;
@@ -20451,67 +20445,16 @@ function verifyHostCardSignature(rawCard, meta3, expectedPublicKeyPem) {
 }
 function verifyHostCard(card, expectedPublicKeyPem) {
   const parsed = HostCardSchema.safeParse(card);
-  if (parsed.success) {
-    const sigCheck2 = verifyHostCardSignature(
-      card,
-      parsed.data,
-      expectedPublicKeyPem
-    );
-    if (!sigCheck2.valid) return sigCheck2;
-    return { valid: true, card: parsed.data };
-  }
-  if (!isPlainObject2(card)) {
+  if (!parsed.success) {
     return { valid: false, reason: `Invalid HostCard schema: ${parsed.error.message}` };
   }
-  const sanitized = { ...card };
-  let stripped = false;
-  const rawTransports = card["transports"];
-  if (Array.isArray(rawTransports)) {
-    let strippedTransport = false;
-    const filtered = rawTransports.filter((entry) => {
-      if (isPlainObject2(entry) && entry["kind"] === "ssh-stdio" && typeof entry["endpoint"] === "string" && entry["endpoint"].length > 0) {
-        strippedTransport = true;
-        return false;
-      }
-      return true;
-    });
-    if (strippedTransport) {
-      stripped = true;
-      sanitized["transports"] = filtered;
-    }
-  }
-  const rawDiagnostics = card["transportDiagnostics"];
-  if (Array.isArray(rawDiagnostics)) {
-    let strippedDiag = false;
-    const filtered = rawDiagnostics.filter((entry) => {
-      if (isPlainObject2(entry) && entry["transport"] === "ssh-stdio") {
-        strippedDiag = true;
-        return false;
-      }
-      return true;
-    });
-    if (strippedDiag) {
-      stripped = true;
-      sanitized["transportDiagnostics"] = filtered;
-    }
-  }
-  if (!stripped) {
-    return { valid: false, reason: `Invalid HostCard schema: ${parsed.error.message}` };
-  }
-  const sanitizedParsed = HostCardSchema.safeParse(sanitized);
-  if (!sanitizedParsed.success) {
-    return { valid: false, reason: `Invalid HostCard schema: ${parsed.error.message}` };
-  }
-  const sigCheck = verifyHostCardSignature(card, sanitizedParsed.data, expectedPublicKeyPem);
+  const sigCheck = verifyHostCardSignature(
+    card,
+    parsed.data,
+    expectedPublicKeyPem
+  );
   if (!sigCheck.valid) return sigCheck;
-  const verifiedCard = sanitizedParsed.data;
-  if (!WARNED_SSH_STDIO_HOST_IDS.has(verifiedCard.hostId)) {
-    WARNED_SSH_STDIO_HOST_IDS.add(verifiedCard.hostId);
-    console.warn(
-      `[ag-remote/protocol] Stripped deprecated "ssh-stdio" entry from verified HostCard for host ${verifiedCard.hostId} (R1 transitional shim; upgrade peer to v5.0.0+ before v5.1.0).`
-    );
-  }
-  return { valid: true, card: verifiedCard, strippedSshStdio: true };
+  return { valid: true, card: parsed.data };
 }
 function decodePairingToken(encoded) {
   const trimmed = encoded.trim();
@@ -26229,7 +26172,7 @@ import { randomUUID as randomUUID9 } from "node:crypto";
 import { existsSync as existsSync15, mkdirSync as mkdirSync7, readFileSync as readFileSync9, statSync as statSync3 } from "node:fs";
 import { createConnection as createConnection4 } from "node:net";
 import { arch as osArch2, cpus as osCpus, freemem as osFreemem, platform as osPlatform, totalmem as osTotalmem } from "node:os";
-import { dirname as dirname9, join as join14 } from "node:path";
+import { dirname as dirname8, join as join14 } from "node:path";
 
 // packages/transport/src/https-mtls-adapter.ts
 import { createHash as createHash6, randomUUID as randomUUID4 } from "node:crypto";
@@ -28899,12 +28842,11 @@ import {
   fstatSync,
   mkdirSync as mkdirSync3,
   openSync,
-  readdirSync,
   readFileSync as readFileSync3,
   readSync,
   unlinkSync as unlinkSync3
 } from "node:fs";
-import { dirname as dirname5, join as join8, resolve as resolve4 } from "node:path";
+import { join as join8, resolve as resolve4 } from "node:path";
 function resolveDefaultBrokerUrl(hubConfig) {
   return hubConfig.defaultBrokerUrl?.trim() || void 0;
 }
@@ -28934,124 +28876,6 @@ function normalizeKnownHostEntry(entry) {
     transports,
     ...fallbacks.length > 0 ? { fallbackTransports: fallbacks } : {}
   };
-}
-var LEGACY_SSH_TRANSPORT_KEYS = [
-  "sshAlias",
-  "remoteShell",
-  "remoteNodePath",
-  "remoteHostScript"
-];
-function isPlainRecord(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-function isSshStdioDescriptor(value) {
-  return isPlainRecord(value) && value["kind"] === "ssh-stdio";
-}
-function hasLegacySshKeys(value) {
-  if (!isPlainRecord(value)) return false;
-  return LEGACY_SSH_TRANSPORT_KEYS.some((key) => key in value);
-}
-function stripLegacySshKeys(obj) {
-  const next = { ...obj };
-  for (const key of LEGACY_SSH_TRANSPORT_KEYS) {
-    delete next[key];
-  }
-  return next;
-}
-function cachedCardContainsSshStdio(cachedCard) {
-  if (!isPlainRecord(cachedCard)) return false;
-  if (Array.isArray(cachedCard["transports"]) && cachedCard["transports"].some((t) => isSshStdioDescriptor(t))) {
-    return true;
-  }
-  if (Array.isArray(cachedCard["transportDiagnostics"]) && cachedCard["transportDiagnostics"].some(
-    (d) => isPlainRecord(d) && (d["transport"] === "ssh-stdio" || d["kind"] === "ssh-stdio")
-  )) {
-    return true;
-  }
-  return false;
-}
-function rawHostNeedsSshRemovalMigration(entry) {
-  if (!isPlainRecord(entry)) return false;
-  if (hasLegacySshKeys(entry)) return true;
-  if (isSshStdioDescriptor(entry["transport"]) || hasLegacySshKeys(entry["transport"])) {
-    return true;
-  }
-  for (const field of ["transports", "fallbackTransports"]) {
-    const list = entry[field];
-    if (Array.isArray(list) && list.some((t) => isSshStdioDescriptor(t) || hasLegacySshKeys(t))) {
-      return true;
-    }
-  }
-  if (Array.isArray(entry["transportOrder"]) && entry["transportOrder"].some((k) => k === "ssh-stdio")) {
-    return true;
-  }
-  return cachedCardContainsSshStdio(entry["cachedCard"]);
-}
-function sameRawTransport(a, b) {
-  if (a === b) return true;
-  if (!isPlainRecord(a) || !isPlainRecord(b)) return false;
-  return typeof a["kind"] === "string" && typeof b["kind"] === "string" && a["kind"] === b["kind"] && typeof a["endpoint"] === "string" && typeof b["endpoint"] === "string" && a["endpoint"] === b["endpoint"];
-}
-function migrateRawHostEntryForSshRemoval(rawEntry) {
-  if (!isPlainRecord(rawEntry)) {
-    return { kept: rawEntry };
-  }
-  const next = stripLegacySshKeys(rawEntry);
-  const cleanTransportList = (rawList) => {
-    if (!Array.isArray(rawList)) return void 0;
-    const out = [];
-    for (const item of rawList) {
-      if (isSshStdioDescriptor(item)) continue;
-      out.push(isPlainRecord(item) ? stripLegacySshKeys(item) : item);
-    }
-    return out;
-  };
-  let cleanedTransports = cleanTransportList(rawEntry["transports"]);
-  let cleanedFallbacks = cleanTransportList(rawEntry["fallbackTransports"]);
-  const rawPrimary = rawEntry["transport"];
-  if (isSshStdioDescriptor(rawPrimary)) {
-    const remaining = [...cleanedTransports ?? [], ...cleanedFallbacks ?? []];
-    const promoted = remaining[0];
-    if (promoted === void 0) {
-      return { quarantined: rawEntry };
-    }
-    next["transport"] = promoted;
-    if (cleanedFallbacks !== void 0) {
-      cleanedFallbacks = cleanedFallbacks.filter((t) => !sameRawTransport(t, promoted));
-    }
-    if (cleanedTransports !== void 0) {
-      cleanedTransports = [
-        promoted,
-        ...cleanedTransports.filter((t) => !sameRawTransport(t, promoted))
-      ];
-    }
-  } else if (rawPrimary !== void 0) {
-    next["transport"] = isPlainRecord(rawPrimary) ? stripLegacySshKeys(rawPrimary) : rawPrimary;
-  } else {
-    const hadSshInLists = Array.isArray(rawEntry["transports"]) && rawEntry["transports"].some((t) => isSshStdioDescriptor(t)) || Array.isArray(rawEntry["fallbackTransports"]) && rawEntry["fallbackTransports"].some((t) => isSshStdioDescriptor(t));
-    const remaining = [...cleanedTransports ?? [], ...cleanedFallbacks ?? []];
-    if (hadSshInLists && remaining.length === 0) {
-      return { quarantined: rawEntry };
-    }
-  }
-  if (cleanedTransports !== void 0) {
-    next["transports"] = cleanedTransports;
-  }
-  if (cleanedFallbacks !== void 0) {
-    if (cleanedFallbacks.length > 0) {
-      next["fallbackTransports"] = cleanedFallbacks;
-    } else {
-      delete next["fallbackTransports"];
-    }
-  }
-  if (Array.isArray(rawEntry["transportOrder"])) {
-    const filteredOrder = rawEntry["transportOrder"].filter((k) => k !== "ssh-stdio");
-    next["transportOrder"] = filteredOrder.length > 0 ? filteredOrder : [...DEFAULT_TRANSPORT_ORDER];
-  }
-  if (cachedCardContainsSshStdio(rawEntry["cachedCard"])) {
-    delete next["cachedCard"];
-  }
-  return { kept: next };
 }
 var MAX_AUDIT_TAIL_READ_BYTES = 512 * 1024;
 function readTailLinesFromFile(filePath, maxBytes) {
@@ -29415,62 +29239,7 @@ var LocalHubStore = class {
     try {
       const rawText = readFileSync3(this.knownHostsPath, "utf8");
       const rawJson = JSON.parse(rawText);
-      const rawIsObj = isPlainRecord(rawJson);
-      const isV1 = rawIsObj && rawJson["schemaVersion"] === 1;
-      const rawHosts = rawIsObj && Array.isArray(rawJson["hosts"]) ? rawJson["hosts"] : null;
-      const needsSshMigration = rawHosts !== null && rawHosts.some((entry) => rawHostNeedsSshRemovalMigration(entry));
-      let candidateJson = rawJson;
-      if (needsSshMigration && rawIsObj && rawHosts !== null) {
-        this.ensureDirs();
-        if (isV1 && !existsSync8(this.knownHostsBackupPath)) {
-          writeFileAtomic(this.knownHostsBackupPath, rawText, { ownerOnly: true });
-        }
-        const ts = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
-        const knownHostsDir = dirname5(this.knownHostsPath);
-        const hasPreSshBackup = readdirSync(knownHostsDir).some(
-          (name) => name.startsWith("known-hosts.pre-ssh-removal.") && name.endsWith(".bak.json")
-        );
-        if (!hasPreSshBackup) {
-          writeFileAtomic(
-            join8(knownHostsDir, `known-hosts.pre-ssh-removal.${ts}.bak.json`),
-            rawText,
-            { ownerOnly: true }
-          );
-        }
-        const cleanedHosts = [];
-        const quarantined = [];
-        for (const rawEntry of rawHosts) {
-          const outcome = migrateRawHostEntryForSshRemoval(rawEntry);
-          if ("quarantined" in outcome) {
-            quarantined.push(outcome.quarantined);
-            const label = isPlainRecord(rawEntry) && typeof rawEntry["displayName"] === "string" ? rawEntry["displayName"] : "unknown";
-            const id = isPlainRecord(rawEntry) && typeof rawEntry["hostId"] === "string" ? rawEntry["hostId"] : "unknown";
-            console.warn(
-              `[local-hub] Quarantined SSH-only known host "${label}" (${id}) during v5.0.0 migration (no non-SSH transport remaining).`
-            );
-          } else {
-            cleanedHosts.push(outcome.kept);
-          }
-        }
-        if (quarantined.length > 0) {
-          writeFileAtomic(
-            join8(knownHostsDir, `known-hosts.ssh-only-quarantine.${ts}.json`),
-            JSON.stringify(
-              {
-                schemaVersion: 1,
-                quarantinedAt: (/* @__PURE__ */ new Date()).toISOString(),
-                reason: "ssh-stdio transport removed in v5.0.0",
-                hosts: quarantined
-              },
-              null,
-              2
-            ) + "\n",
-            { ownerOnly: true }
-          );
-        }
-        candidateJson = { ...rawJson, hosts: cleanedHosts };
-      }
-      const wholeParsed = KnownHostsFileSchema.safeParse(candidateJson);
+      const wholeParsed = KnownHostsFileSchema.safeParse(rawJson);
       if (wholeParsed.success) {
         const parsed = wholeParsed.data;
         if (parsed.schemaVersion === 1) {
@@ -29479,10 +29248,10 @@ var LocalHubStore = class {
             writeFileAtomic(this.knownHostsBackupPath, rawText, { ownerOnly: true });
           }
           const migrated = parsed.hosts.map((entry) => {
-            const normalized2 = normalizeKnownHostEntry(entry);
+            const normalized = normalizeKnownHostEntry(entry);
             return {
-              ...normalized2,
-              transportOrder: normalized2.transportOrder && normalized2.transportOrder.length > 0 ? [...normalized2.transportOrder] : [...DEFAULT_TRANSPORT_ORDER]
+              ...normalized,
+              transportOrder: normalized.transportOrder && normalized.transportOrder.length > 0 ? [...normalized.transportOrder] : [...DEFAULT_TRANSPORT_ORDER]
             };
           });
           const doc = { schemaVersion: 2, hosts: migrated };
@@ -29491,41 +29260,23 @@ var LocalHubStore = class {
           });
           return migrated;
         }
-        const normalized = parsed.hosts.map((entry) => normalizeKnownHostEntry(entry));
-        if (needsSshMigration) {
-          const doc = { schemaVersion: 2, hosts: normalized };
-          writeFileAtomic(this.knownHostsPath, JSON.stringify(doc, null, 2) + "\n", {
-            ownerOnly: true
-          });
-        }
-        return normalized;
+        return parsed.hosts.map((entry) => normalizeKnownHostEntry(entry));
       }
-      if (isPlainRecord(candidateJson) && Array.isArray(candidateJson.hosts)) {
+      if (rawJson && typeof rawJson === "object" && !Array.isArray(rawJson) && Array.isArray(rawJson.hosts)) {
         const recovered = [];
-        for (const item of candidateJson.hosts) {
+        for (const item of rawJson.hosts) {
           const itemRes = KnownHostEntrySchema.safeParse(item);
           if (itemRes.success) {
             recovered.push(normalizeKnownHostEntry(itemRes.data));
             continue;
           }
-          if (isPlainRecord(item) && "cachedCard" in item) {
+          if (item && typeof item === "object" && !Array.isArray(item) && "cachedCard" in item) {
             const { cachedCard: _omit, ...withoutCachedCard } = item;
             const strippedRes = KnownHostEntrySchema.safeParse(withoutCachedCard);
             if (strippedRes.success) {
               recovered.push(normalizeKnownHostEntry(strippedRes.data));
             }
           }
-        }
-        if (needsSshMigration) {
-          const persisted = isV1 ? recovered.map((entry) => ({
-            ...entry,
-            transportOrder: entry.transportOrder && entry.transportOrder.length > 0 ? [...entry.transportOrder] : [...DEFAULT_TRANSPORT_ORDER]
-          })) : recovered;
-          const doc = { schemaVersion: 2, hosts: persisted };
-          writeFileAtomic(this.knownHostsPath, JSON.stringify(doc, null, 2) + "\n", {
-            ownerOnly: true
-          });
-          return persisted;
         }
         return recovered;
       }
@@ -30021,7 +29772,7 @@ var LocalHostAttachClient = class {
 // packages/local-hub/src/fleet-upgrade.ts
 import { createHash as createHash8 } from "node:crypto";
 import { copyFileSync, existsSync as existsSync10, mkdirSync as mkdirSync4, readFileSync as readFileSync5 } from "node:fs";
-import { dirname as dirname6, resolve as resolve5 } from "node:path";
+import { dirname as dirname5, resolve as resolve5 } from "node:path";
 function sha256FileHex(filePath) {
   const bytes = readFileSync5(filePath);
   return createHash8("sha256").update(bytes).digest("hex");
@@ -30177,7 +29928,7 @@ async function runFleetUpgrade(opts) {
           }
           if (opts.localTargetHostPath) {
             const targetPath = resolve5(opts.localTargetHostPath);
-            mkdirSync4(dirname6(targetPath), { recursive: true });
+            mkdirSync4(dirname5(targetPath), { recursive: true });
             copyFileSync(resolvedSourceHost, targetPath);
             stagedShaVerified = sha256FileHex(targetPath) === localBundleSha256;
             if (!stagedShaVerified) {
@@ -32050,7 +31801,7 @@ import {
   existsSync as existsSync13,
   lstatSync as lstatSync5,
   mkdirSync as mkdirSync6,
-  readdirSync as readdirSync3,
+  readdirSync as readdirSync2,
   readFileSync as readFileSync8,
   rmSync as rmSync2,
   unlinkSync as unlinkSync6
@@ -32063,18 +31814,18 @@ import {
   existsSync as existsSync12,
   lstatSync as lstatSync4,
   mkdirSync as mkdirSync5,
-  readdirSync as readdirSync2,
+  readdirSync,
   readFileSync as readFileSync7,
   rmSync,
   unlinkSync as unlinkSync5
 } from "node:fs";
-import { basename as basename3, dirname as dirname7, join as join11, relative, resolve as resolve7, sep as sep3 } from "node:path";
+import { basename as basename3, dirname as dirname6, join as join11, relative, resolve as resolve7, sep as sep3 } from "node:path";
 function walkRegularFilesStrict(rootDir, opts = {}) {
   const root = resolve7(rootDir);
   if (!existsSync12(root)) return [];
   const results = [];
   const visit2 = (dir) => {
-    const entries = readdirSync2(dir, { withFileTypes: true });
+    const entries = readdirSync(dir, { withFileTypes: true });
     for (const entry of entries) {
       const fullPath = join11(dir, entry.name);
       const stat = lstatSync4(fullPath);
@@ -32164,7 +31915,7 @@ function restoreRollbackSnapshot(opts) {
   let restoredBinFiles = 0;
   if (opts.targetBinDir && existsSync12(opts.rollbackBinDir)) {
     mkdirSync5(opts.targetBinDir, { recursive: true });
-    for (const name of readdirSync2(opts.rollbackBinDir)) {
+    for (const name of readdirSync(opts.rollbackBinDir)) {
       const src = join11(opts.rollbackBinDir, name);
       if (lstatSync4(src).isFile()) {
         writeFileAtomic(join11(opts.targetBinDir, name), readFileSync7(src), { ownerOnly: false });
@@ -32643,7 +32394,7 @@ var UpdateEngine = class {
   #listRollbackVersions() {
     if (!existsSync13(this.#rollbackRootDir)) return [];
     try {
-      return readdirSync3(this.#rollbackRootDir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort((a, b) => compareSemver(b, a));
+      return readdirSync2(this.#rollbackRootDir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort((a, b) => compareSemver(b, a));
     } catch {
       return [];
     }
@@ -33338,7 +33089,7 @@ var UpdateEngine = class {
       }
       return extractedDir;
     }
-    const entries = readdirSync3(extractedDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+    const entries = readdirSync2(extractedDir, { withFileTypes: true }).filter((d) => d.isDirectory());
     if (entries.length === 1) {
       const nested = join12(extractedDir, entries[0].name);
       if (lstatSync5(nested).isSymbolicLink()) {
@@ -33431,14 +33182,14 @@ import {
   existsSync as existsSync14,
   fstatSync as fstatSync2,
   openSync as openSync2,
-  readdirSync as readdirSync4,
+  readdirSync as readdirSync3,
   readSync as readSync2,
   realpathSync as realpathSync3,
   statSync as statSync2,
   watch
 } from "node:fs";
 import { homedir as homedir4, hostname as hostname5 } from "node:os";
-import { basename as basename5, dirname as dirname8, isAbsolute as isAbsolute3, join as join13, relative as relative2, resolve as resolve9, sep as sep4 } from "node:path";
+import { basename as basename5, dirname as dirname7, isAbsolute as isAbsolute3, join as join13, relative as relative2, resolve as resolve9, sep as sep4 } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 var MAX_SWARM_JSON_BYTES = 64 * 1024;
 var MAX_SWARM_BOARD_TAIL_BYTES = 64 * 1024;
@@ -33542,10 +33293,10 @@ function resolveBrainDirs(opts = {}) {
   if (execDataDir) {
     const resolvedExec = resolve9(execDataDir);
     let appDataRoot = null;
-    for (let d = resolvedExec; d !== dirname8(d); d = dirname8(d)) {
+    for (let d = resolvedExec; d !== dirname7(d); d = dirname7(d)) {
       const leaf = process.platform === "win32" ? basename5(d).toLowerCase() : basename5(d);
       if (leaf === "sidecar_data") {
-        appDataRoot = dirname8(d);
+        appDataRoot = dirname7(d);
         break;
       }
     }
@@ -33895,7 +33646,7 @@ function discoverLocalSwarmIds(opts = {}) {
     }
     let entries;
     try {
-      entries = readdirSync4(brainReal, { withFileTypes: true });
+      entries = readdirSync3(brainReal, { withFileTypes: true });
     } catch {
       continue;
     }
@@ -33905,21 +33656,21 @@ function discoverLocalSwarmIds(opts = {}) {
         try {
           const v1Real = realpathSync3(join13(brainReal, "v1"));
           if (!isPathStrictlyInside(brainReal, v1Real)) continue;
-          const realms = readdirSync4(v1Real, { withFileTypes: true });
+          const realms = readdirSync3(v1Real, { withFileTypes: true });
           for (const realmEnt of realms) {
             if (!realmEnt.isDirectory() && !realmEnt.isSymbolicLink()) continue;
             if (!V1_REALM_RE.test(realmEnt.name)) continue;
             try {
               const realmReal = realpathSync3(join13(v1Real, realmEnt.name));
               if (!isPathStrictlyInside(brainReal, realmReal)) continue;
-              const actors = readdirSync4(realmReal, { withFileTypes: true });
+              const actors = readdirSync3(realmReal, { withFileTypes: true });
               for (const actorEnt of actors) {
                 if (!actorEnt.isDirectory() && !actorEnt.isSymbolicLink()) continue;
                 if (!V1_ACTOR_RE.test(actorEnt.name)) continue;
                 try {
                   const actorReal = realpathSync3(join13(realmReal, actorEnt.name));
                   if (!isPathStrictlyInside(brainReal, actorReal)) continue;
-                  const leaves = readdirSync4(actorReal, { withFileTypes: true });
+                  const leaves = readdirSync3(actorReal, { withFileTypes: true });
                   for (const leafEnt of leaves) {
                     if (!leafEnt.isDirectory() && !leafEnt.isSymbolicLink()) continue;
                     const fullId = `v1/${realmEnt.name}/${actorEnt.name}/${leafEnt.name}`;
@@ -35142,7 +34893,7 @@ function readLocalDaemonConfigRaw(configDir) {
     return {};
   }
 }
-function isPlainRecord2(val) {
+function isPlainRecord(val) {
   return Boolean(val) && typeof val === "object" && !Array.isArray(val);
 }
 function mergeNestedDaemonConfigPatch(base, patch, diffOut, prefix = "") {
@@ -35152,7 +34903,7 @@ function mergeNestedDaemonConfigPatch(base, patch, diffOut, prefix = "") {
     if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
     const pathKey = prefix ? `${prefix}.${key}` : key;
     const prev = next[key];
-    if (isPlainRecord2(value) && isPlainRecord2(prev) && (key === "relay" || key === "drivers" || key === "inboundA2a" || key === "a2a" || key === "agySdk" || key === "ahp")) {
+    if (isPlainRecord(value) && isPlainRecord(prev) && (key === "relay" || key === "drivers" || key === "inboundA2a" || key === "a2a" || key === "agySdk" || key === "ahp")) {
       next[key] = mergeNestedDaemonConfigPatch(prev, value, diffOut, pathKey);
     } else {
       if (canonicalJson(prev ?? null) !== canonicalJson(value ?? null)) {
@@ -38318,12 +38069,9 @@ var LocalHubService = class {
           endpoint: item.relayEndpoint,
           brokerUrl: brokerOrigin
         };
-        const brokerTransports = item.transports.filter(
-          (t) => t.kind !== "ssh-stdio"
-        );
         const rawTransports = [
           ...existing ? existing.transports && existing.transports.length > 0 ? existing.transports : [existing.transport, ...existing.fallbackTransports ?? []] : [],
-          ...brokerTransports.map((t) => ({
+          ...item.transports.map((t) => ({
             ...t,
             ...t.kind === "relay-wss-e2ee" && !t.brokerUrl ? { brokerUrl: brokerOrigin } : {}
           })),
@@ -39789,7 +39537,7 @@ var LocalHubService = class {
         }
       }
       const policyPath = join14(this.store.configDir, "host-policy.json");
-      mkdirSync7(dirname9(policyPath), { recursive: true });
+      mkdirSync7(dirname8(policyPath), { recursive: true });
       writeFileAtomic(policyPath, JSON.stringify(nextPolicy, null, 2) + "\n", { ownerOnly: true });
       const configHash = computeLocalConfigHash(nextPolicy, currentDaemon);
       result = {
@@ -39860,7 +39608,7 @@ var LocalHubService = class {
         diffSummary
       );
       const cfgPath = join14(this.store.configDir, "daemon-config.json");
-      mkdirSync7(dirname9(cfgPath), { recursive: true });
+      mkdirSync7(dirname8(cfgPath), { recursive: true });
       writeFileAtomic(cfgPath, JSON.stringify(nextRaw, null, 2) + "\n", { ownerOnly: true });
       const redacted = redactLocalDaemonConfig(nextRaw);
       const configHash = computeLocalConfigHash(currentPolicy, redacted);
@@ -40910,7 +40658,7 @@ import {
   unlinkSync as unlinkSync7
 } from "node:fs";
 import { homedir as homedir5 } from "node:os";
-import { dirname as dirname10, join as join15, posix, resolve as resolve10, win32 } from "node:path";
+import { dirname as dirname9, join as join15, posix, resolve as resolve10, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 var MAX_LOCAL_HUB_LOG_BYTES = 256 * 1024;
 

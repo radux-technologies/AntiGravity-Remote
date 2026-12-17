@@ -142,44 +142,37 @@ describe('GCP Broker & Relay Security Invariants', () => {
     for (const fn of cleanups.reverse()) await fn();
   });
 
-  it('validateTransports strips legacy ssh-stdio in R1 when another valid transport exists and rejects ssh-only arrays', () => {
+  it('validateTransports strictly rejects removed ssh-stdio descriptors (even alongside valid transports)', () => {
     assert.deepEqual(validateTransports(undefined), []);
     assert.equal(validateTransports([]), null);
 
-    // Mixed legacy + valid transport: ssh-stdio is stripped cleanly during R1 rolling upgrade
-    const filtered = validateTransports([
-      { kind: 'ssh-stdio', endpoint: 'legacy-host' },
+    // Valid transport array passes cleanly
+    const valid = validateTransports([
       { kind: 'https-mtls', endpoint: 'https://10.0.0.5:8443', tlsMode: 'mtls' },
       { kind: 'overlay-https', endpoint: 'https://host.tailnet.internal:8443', tlsMode: 'pinned-pop' },
     ]);
-    assert.deepEqual(filtered, [
+    assert.deepEqual(valid, [
       { kind: 'https-mtls', endpoint: 'https://10.0.0.5:8443', tlsMode: 'mtls' },
       { kind: 'overlay-https', endpoint: 'https://host.tailnet.internal:8443', tlsMode: 'pinned-pop' },
     ]);
 
-    // SSH-only arrays fail closed (no remaining supported transport)
+    // Mixed and SSH-only arrays are strictly rejected in R2 (v5.1.0+)
+    assert.equal(
+      validateTransports([
+        { kind: 'ssh-stdio', endpoint: 'legacy-host' },
+        { kind: 'https-mtls', endpoint: 'https://10.0.0.5:8443', tlsMode: 'mtls' },
+      ]),
+      null,
+    );
     assert.equal(validateTransports([{ kind: 'ssh-stdio', endpoint: 'legacy-host' }]), null);
-    assert.equal(
-      validateTransports([
-        { kind: 'ssh-stdio', endpoint: 'legacy-a' },
-        { kind: 'ssh-stdio', endpoint: 'legacy-b' },
-      ]),
-      null,
-    );
 
-    // Unknown kinds and invalid endpoints alongside ssh-stdio are still rejected
+    // Unknown kinds and insecure endpoints are rejected
     assert.equal(
-      validateTransports([
-        { kind: 'ssh-stdio', endpoint: 'legacy-host' },
-        { kind: 'telnet', endpoint: 'telnet://10.0.0.5:23' },
-      ]),
+      validateTransports([{ kind: 'telnet', endpoint: 'telnet://10.0.0.5:23' }]),
       null,
     );
     assert.equal(
-      validateTransports([
-        { kind: 'ssh-stdio', endpoint: 'legacy-host' },
-        { kind: 'https-mtls', endpoint: 'http://insecure.example:8443' },
-      ]),
+      validateTransports([{ kind: 'https-mtls', endpoint: 'http://insecure.example:8443' }]),
       null,
     );
   });

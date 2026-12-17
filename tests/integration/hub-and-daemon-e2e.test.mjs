@@ -2,7 +2,7 @@ import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomBytes, sign as cryptoSign, X509Certificate } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpsRequest } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -1861,7 +1861,7 @@ describe('Cross-Stack E2E: LocalHub + HostDaemon + Sidecar + Transports + Compil
     }
   });
 
-  it('normalizes legacy v1 known-hosts.json non-destructively into v2, strips removed ssh-stdio fallback, and preserves backups', () => {
+  it('normalizes legacy v1 known-hosts.json non-destructively into v2 and preserves v1 backup', () => {
     const cfgDir = makeTmpDir('ag-v1-compat-');
     const store = new LocalHubStore(cfgDir);
     store.ensureDirs();
@@ -1881,10 +1881,8 @@ describe('Cross-Stack E2E: LocalHub + HostDaemon + Sidecar + Transports + Compil
           },
           fallbackTransports: [
             {
-              kind: 'ssh-stdio',
-              endpoint: 'SERVER-01',
-              sshAlias: 'SERVER-01',
-              remoteShell: 'win-pwsh',
+              kind: 'relay-wss-e2ee',
+              endpoint: 'wss://relay.example/v1/relay/ws?hostId=' + remoteKp.hostId,
             },
           ],
           defaultMode: 'turbo',
@@ -1894,29 +1892,24 @@ describe('Cross-Stack E2E: LocalHub + HostDaemon + Sidecar + Transports + Compil
     };
     writeFileSync(store.knownHostsPath, JSON.stringify(v1Doc, null, 2) + '\n', 'utf8');
 
-    // Reading v1 strips legacy ssh-stdio fallback under R1 migration while keeping non-SSH fields intact
+    // Reading v1 upgrades cleanly into schemaVersion 2 while keeping non-SSH fields and creating v1 backup
     const loaded = store.loadKnownHosts();
     assert.equal(loaded.length, 1);
     assert.equal(loaded[0].hostId, remoteKp.hostId);
     assert.equal(loaded[0].transport.kind, 'https-mtls');
-    assert.equal(loaded[0].fallbackTransports, undefined);
-    assert.equal(loaded[0].transports?.length, 1);
+    assert.equal(loaded[0].fallbackTransports?.length, 1);
+    assert.equal(loaded[0].fallbackTransports?.[0].kind, 'relay-wss-e2ee');
+    assert.equal(loaded[0].transports?.length, 2);
     assert.equal(loaded[0].defaultMode, 'turbo');
 
-    // Saving upgrades to schemaVersion 2 and creates exact v1 + pre-SSH-removal backups
     store.saveKnownHosts(loaded);
     assert.equal(existsSync(store.knownHostsBackupPath), true);
-    assert.equal(
-      readdirSync(cfgDir).some((n) => n.startsWith('known-hosts.pre-ssh-removal.') && n.endsWith('.bak.json')),
-      true,
-    );
     const backup = JSON.parse(readFileSync(store.knownHostsBackupPath, 'utf8'));
     assert.equal(backup.schemaVersion, 1);
-    assert.equal(backup.hosts[0].fallbackTransports[0].kind, 'ssh-stdio');
     const upgraded = JSON.parse(readFileSync(store.knownHostsPath, 'utf8'));
     assert.equal(upgraded.schemaVersion, 2);
     assert.equal(upgraded.hosts[0].transport.kind, 'https-mtls');
-    assert.equal(upgraded.hosts[0].fallbackTransports, undefined);
-    assert.equal(upgraded.hosts[0].transports.length, 1);
+    assert.equal(upgraded.hosts[0].fallbackTransports?.length, 1);
+    assert.equal(upgraded.hosts[0].transports.length, 2);
   });
 });
