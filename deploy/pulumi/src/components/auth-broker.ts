@@ -29,11 +29,11 @@ export interface AgRemoteAuthBrokerArgs {
  * Track A Control Plane Component (`ag-remote:infra:AuthBroker`).
  *
  * Provisions:
- * - Firestore (Native Mode) database (`(default)` on `stable`, `ag-remote-canary` on `canary`)
+ * - Firestore (Native Mode) database (`(default)`)
  *   plus native Firestore TTL policies on ephemeral collections (`oauth_sessions`, `pop_nonces`,
  *   `swarm_registry`, `swarm_boards`, `posts`, `ws_ticket_jtis`).
  * - Dedicated Cloud KMS KeyRing + asymmetric `EC_SIGN_ED25519` (`ASYMMETRIC_SIGN`, `SOFTWARE`)
- *   CryptoKey per stack (`protect: true` on `stable`, `deletionPolicy: "ABANDON"` on `canary`).
+ *   CryptoKey (`protect: true`, `deletionPolicy: "PREVENT"`).
  * - Secret Manager storage for `googleClientSecret` (never passed as plaintext env var).
  * - Cloud Run v2 Service with Direct VPC Egress (`PRIVATE_RANGES_ONLY`, $0 fixed connector fee)
  *   and public unauthenticated invoker (protected by Ed25519 `ag-pop-v1` + Google OIDC attestations).
@@ -53,7 +53,6 @@ export class AgRemoteAuthBroker extends pulumi.ComponentResource {
   ) {
     super("ag-remote:infra:AuthBroker", name, {}, opts);
 
-    const isStable = args.channel === "stable";
     const sfx = args.resourceSuffix;
     const childOpts: pulumi.CustomResourceOptions = { parent: this };
 
@@ -65,8 +64,8 @@ export class AgRemoteAuthBroker extends pulumi.ComponentResource {
         name: args.firestoreDatabaseId,
         locationId: args.firestoreLocation,
         type: "FIRESTORE_NATIVE",
-        deleteProtectionState: isStable ? "DELETE_PROTECTION_ENABLED" : "DELETE_PROTECTION_DISABLED",
-        deletionPolicy: isStable ? "ABANDON" : "DELETE",
+        deleteProtectionState: "DELETE_PROTECTION_ENABLED",
+        deletionPolicy: "ABANDON",
       },
       { ...childOpts, dependsOn: [...args.apiDependencies] },
     );
@@ -167,7 +166,7 @@ export class AgRemoteAuthBroker extends pulumi.ComponentResource {
       {
         ...childOpts,
         dependsOn: [...args.apiDependencies],
-        ...(isStable ? { protect: true } : { retainOnDelete: true }),
+        protect: true,
       },
     );
 
@@ -181,8 +180,8 @@ export class AgRemoteAuthBroker extends pulumi.ComponentResource {
           algorithm: "EC_SIGN_ED25519",
           protectionLevel: "SOFTWARE",
         },
-        // GCP KMS keys cannot be permanently deleted; protect on stable and ABANDON on canary teardown.
-        deletionPolicy: isStable ? "PREVENT" : "ABANDON",
+        // GCP KMS keys cannot be permanently deleted; protect and prevent deletion on stable.
+        deletionPolicy: "PREVENT",
         labels: {
           app: "antigravity-remote",
           channel: args.channel,
@@ -192,7 +191,7 @@ export class AgRemoteAuthBroker extends pulumi.ComponentResource {
       {
         ...childOpts,
         dependsOn: [this.kmsKeyRing],
-        ...(isStable ? { protect: true } : {}),
+        protect: true,
       },
     );
 
@@ -301,7 +300,7 @@ export class AgRemoteAuthBroker extends pulumi.ComponentResource {
         name: `ag-remote-broker${sfx}`,
         location: args.gcpRegion,
         ingress: "INGRESS_TRAFFIC_ALL",
-        deletionProtection: isStable,
+        deletionProtection: true,
         labels: {
           app: "antigravity-remote",
           component: "auth-broker",
@@ -312,7 +311,7 @@ export class AgRemoteAuthBroker extends pulumi.ComponentResource {
           serviceAccount: args.brokerServiceAccount.email,
           scaling: {
             minInstanceCount: 0,
-            maxInstanceCount: isStable ? 5 : 2,
+            maxInstanceCount: 5,
           },
           maxInstanceRequestConcurrency: 80,
           timeout: "30s",

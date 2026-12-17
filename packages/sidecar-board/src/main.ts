@@ -3399,12 +3399,14 @@ export async function createStandaloneSidecarServer(
             }
             delete normalizedBody['components'];
           }
+          delete normalizedBody['canaryHostId'];
           const parsed = UiToolInputSchemas.app_update_config.safeParse(normalizedBody);
           if (!parsed.success) {
             sendJson(res, 400, { error: `Invalid update config payload: ${parsed.error.message}` });
             return;
           }
-          const result = await opts.bridge.setUpdateConfig(parsed.data);
+          const { channel: _ignoredChannel, ...forwardPatch } = parsed.data;
+          const result = await opts.bridge.setUpdateConfig(forwardPatch);
           sendJson(res, 200, formatRedactedUpdateStatus(result));
           return;
         }
@@ -3426,7 +3428,6 @@ export async function createStandaloneSidecarServer(
             const schema = z
               .object({
                 hostIds: z.array(z.string().min(1).max(128)).max(128).optional(),
-                canaryHost: z.string().min(1).max(128).optional(),
                 dryRun: z.boolean().optional(),
                 skipLocal: z.boolean().optional(),
                 expectedVersion: z.string().min(1).max(64).optional(),

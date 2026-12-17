@@ -15,7 +15,7 @@ export interface AgRemoteGithubCiArgs {
  * - Creates a dedicated Workload Identity Pool (`ag-remote-github-pool`) and OIDC provider
  *   locked strictly to `assertion.repository == '<owner>/<repo>'`
  * - Creates the `ag-remote-ci` Service Account with least-privilege roles required to push
- *   Artifact Registry digests and run `pulumi up` on `canary` & `stable`
+ *   Artifact Registry digests and run `pulumi up` on `stable`
  * - Zero long-lived GCP JSON keys or credentials ever exist.
  */
 export class AgRemoteGithubCi extends pulumi.ComponentResource {
@@ -97,7 +97,7 @@ export class AgRemoteGithubCi extends pulumi.ComponentResource {
         project: args.gcpProjectId,
         accountId: "ag-remote-ci",
         displayName: "AntiGravity-Remote GitHub Actions CI/CD",
-        description: "Keyless WIF deployment service account for Pulumi canary & stable rollouts",
+        description: "Keyless WIF deployment service account for Pulumi stable rollouts",
       },
       { ...childOpts, dependsOn: allApiDeps },
     );

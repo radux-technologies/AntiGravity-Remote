@@ -582,10 +582,10 @@ describe('Local IPC, Launcher, Sidecar & MCP Server Resilience', () => {
       'session/updateControl',
     ]) {
       const params = buildTransportRpcParams(
-        { method, params: { version: '4.0.0-canary.5' }, lease: fakeLease },
+        { method, params: { version: '4.0.0' }, lease: fakeLease },
         'req-123',
       );
-      assert.deepEqual(params, { version: '4.0.0-canary.5' }, `unexpected envelope keys for ${method}`);
+      assert.deepEqual(params, { version: '4.0.0' }, `unexpected envelope keys for ${method}`);
     }
     const createParams = buildTransportRpcParams(
       { method: 'session/create', params: { workspaceId: 'w1' }, lease: fakeLease },

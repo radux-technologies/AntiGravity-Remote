@@ -128,10 +128,10 @@ antigravity-remote sessions list [--host <id>] [--local] [--history] [--json]
 
 ### Rolling Fleet Upgrade CLI & `agentControlPolicy`
 
-Fleet-wide daemon and CLI rolling upgrades execute **Canary -> Remaining Remote Hosts -> Local** natively over `host/applyUpdate` RPC across all 4 transports (with POSIX + Windows PowerShell SSH fallback for legacy pre-`v3.3.0` hosts):
+Fleet-wide daemon and CLI rolling upgrades execute **Remote -> Local** natively over `host/applyUpdate` RPC across all 4 transports (with POSIX + Windows PowerShell SSH fallback for legacy pre-`v4.0.0` hosts):
 
 ```text
-antigravity-remote hosts upgrade [--hosts <h1,h2|all>] [--canary <hostId>] [--source-host <path>] [--source-cli <path>] [--dry-run] [--skip-local] [--json]
+antigravity-remote hosts upgrade [--hosts <h1,h2|all>] [--source-host <path>] [--source-cli <path>] [--dry-run] [--skip-local] [--json]
 ```
 
 - Verifies `SHA256SUMS.txt` before stopping services, preserves host policy/certificates, probes post-upgrade `host/card` health, and rolls back automatically on failure.

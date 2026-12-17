@@ -348,11 +348,11 @@ async function runStdioRpcSequence(env, messages) {
 
 describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
   it('live stdio MCP server exposes 61 tools + ui:// resource to App 2.0 and ONLY 10 agent tools to agy CLI', async () => {
-    const { htmlPath } = createMockHubFixture();
+    const { dir, htmlPath } = createMockHubFixture();
 
     // 1. App 2.0 client advertising io.modelcontextprotocol/ui
     const appResponses = await runStdioRpcSequence(
-      { ANTIGRAVITY_REMOTE_UI_HTML: htmlPath },
+      { ANTIGRAVITY_REMOTE_UI_HTML: htmlPath, ANTIGRAVITY_REMOTE_CONFIG_DIR: dir },
       [
         {
           jsonrpc: '2.0',
@@ -457,7 +457,7 @@ describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
 
     // 2. agy CLI client (NO io.modelcontextprotocol/ui extension)
     const cliResponses = await runStdioRpcSequence(
-      { ANTIGRAVITY_REMOTE_UI_HTML: htmlPath },
+      { ANTIGRAVITY_REMOTE_UI_HTML: htmlPath, ANTIGRAVITY_REMOTE_CONFIG_DIR: dir },
       [
         {
           jsonrpc: '2.0',
@@ -884,8 +884,11 @@ describe('Human CLI Fail-Closed Anti-Self-Approval Guard (#19 Amendment 1)', () 
       ['lease', 'create', '--host', '0123456789abcdef', '--mode', 'turbo', '--confirm-turbo'],
     ];
 
+    const isoConfigDir = mkdtempSync(join(tmpdir(), 'ag-mcp-cli-priv-iso-'));
+    try {
     for (const args of cases) {
       const res = await runCli(args, {
+        configDir: isoConfigDir,
         env: { ANTIGRAVITY_CONVERSATION_ID: 'agent-conv-1' },
         isTTY: true,
       });
@@ -896,7 +899,7 @@ describe('Human CLI Fail-Closed Anti-Self-Approval Guard (#19 Amendment 1)', () 
       const procRes = await new Promise((resolvePromise, rejectPromise) => {
         const child = spawn(process.execPath, [CLI_DIST, ...args], {
           stdio: ['pipe', 'pipe', 'pipe'],
-          env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: 'agent-conv-1' },
+          env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: 'agent-conv-1', ANTIGRAVITY_REMOTE_CONFIG_DIR: isoConfigDir },
           windowsHide: true,
         });
         let stderr = '';
@@ -909,6 +912,9 @@ describe('Human CLI Fail-Closed Anti-Self-Approval Guard (#19 Amendment 1)', () 
       });
       assert.equal(procRes.code, 1);
       assert.match(procRes.stderr, /Security refusal/);
+    }
+    } finally {
+      rmSync(isoConfigDir, { recursive: true, force: true });
     }
   });
 

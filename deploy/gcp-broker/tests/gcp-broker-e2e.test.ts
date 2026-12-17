@@ -225,7 +225,7 @@ describe('GCP-Native Split-Origin AuthBroker + COS Relay / SwarmBoard Gateway E2
     const dummyBrokerPromise = { origin: '' };
     const relayServers = createRelayGatewayServers({
       config: {
-        channel: 'canary',
+        channel: 'stable',
         brokerPublicOrigin: 'http://127.0.0.1:1', // overridden by custom jwksCache below
         relayPublicOrigin: 'http://127.0.0.1:2', // replaced once listening
         maxCallersPerHost: 8,
@@ -256,7 +256,7 @@ describe('GCP-Native Split-Origin AuthBroker + COS Relay / SwarmBoard Gateway E2
 
     const broker = createAuthBrokerServer({
       config: {
-        channel: 'canary',
+        channel: 'stable',
         brokerPublicOrigin: brokerOrigin,
         relayPublicOrigin: relayOrigin,
         relayInternalUrl,
@@ -275,7 +275,7 @@ describe('GCP-Native Split-Origin AuthBroker + COS Relay / SwarmBoard Gateway E2
 
     const relay = createRelayGatewayServers({
       config: {
-        channel: 'canary',
+        channel: 'stable',
         brokerPublicOrigin: brokerOrigin,
         relayPublicOrigin: relayOrigin,
         maxCallersPerHost: 4,

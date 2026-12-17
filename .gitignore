@@ -5,6 +5,7 @@ packages/*/dist/
 
 # Standalone CLI & Remote Host Daemon build outputs (rebuilt via scripts/build.mjs)
 /dist/
+/release-dist/
 
 # Machine-local overrides, secrets, keys, and logs (never commit)
 *.local.json

@@ -1,7 +1,7 @@
-# Copy to Pulumi.stable.yaml or Pulumi.canary.yaml (or configure via `pulumi config set`).
+# Copy to Pulumi.stable.yaml (or configure via `pulumi config set`).
 # Never commit plaintext secrets — always pass `--secret` for sensitive values or use Pulumi ESC.
 config:
-  antigravity-remote-infra:channel: stable # "stable" or "canary"
+  antigravity-remote-infra:channel: stable
   antigravity-remote-infra:gcpProjectId: your-gcp-project-id
   antigravity-remote-infra:gcpRegion: europe-west2
   antigravity-remote-infra:gcpZone: europe-west2-b
@@ -11,11 +11,11 @@ config:
   antigravity-remote-infra:brokerImageDigest: europe-west2-docker.pkg.dev/your-gcp-project-id/ag-remote-images/auth-broker@sha256:0000000000000000000000000000000000000000000000000000000000000000
   antigravity-remote-infra:relayImageDigest: europe-west2-docker.pkg.dev/your-gcp-project-id/ag-remote-images/relay-gateway@sha256:0000000000000000000000000000000000000000000000000000000000000000
 
-  # Track A COS Relay Gateway sizing (defaults: e2-small on stable, e2-micro on canary)
+  # Track A COS Relay Gateway sizing (default: e2-small)
   antigravity-remote-infra:relayMachineType: e2-small
   antigravity-remote-infra:relayReplicas: "1"
 
-  # Track B Headscale (defaults: true on stable, false on canary)
+  # Track B Headscale (default: true)
   antigravity-remote-infra:deployHeadscale: "true"
   antigravity-remote-infra:enableLitestreamBackup: "true"
   antigravity-remote-infra:headscaleVersion: "0.25.1"

@@ -8,7 +8,7 @@ import { AgRemoteFoundation } from "../src/components/foundation";
 import { AgRemoteGithubCi } from "../src/components/github-ci";
 import { AgRemoteHeadscale } from "../src/components/headscale";
 import { AgRemoteRelayGateway } from "../src/components/relay-gateway";
-import { buildSslipHostname } from "../src/config";
+import { buildSslipHostname, loadInfraConfig } from "../src/config";
 import { renderLitestreamConfigYaml } from "../src/headscale-cloud-init";
 
 interface RecordedResource {
@@ -79,7 +79,6 @@ describe("Pure-GCP v4.0.0 London (europe-west2) Pulumi ComponentResources", () =
       resourceSuffix: "",
       gcpProjectId: "test-project",
       gcpRegion: "europe-west2",
-      shareNetworkWithStable: false,
       sharedVpcName: "ag-remote-headscale-vpc",
       sharedSubnetName: "ag-remote-subnet-euw2",
       sharedSubnetCidr: "10.240.2.0/24",
@@ -275,56 +274,27 @@ describe("Pure-GCP v4.0.0 London (europe-west2) Pulumi ComponentResources", () =
     assert.ok(lsYaml.includes("test-project-ag-headscale-backup"));
   });
 
-  it("isolates canary stack cleanly in europe-west2 (ag-remote-canary Firestore DB, ABANDON KMS policy, shared VPC, zero second Headscale VM)", async () => {
-    recordedResources.length = 0;
+  it("defaults loadInfraConfig to stable and rejects unsupported channels", () => {
+    const baseConfig = {
+      "antigravity-remote-infra:gcpProjectId": "test-project",
+      "antigravity-remote-infra:allowedEmails": JSON.stringify(["ops@radux.example"]),
+    };
 
-    const foundation = new AgRemoteFoundation("foundation-canary", {
-      channel: "canary",
-      resourceSuffix: "-canary",
-      gcpProjectId: "test-project",
-      gcpRegion: "europe-west2",
-      shareNetworkWithStable: true,
-      sharedVpcName: "ag-remote-headscale-vpc",
-      sharedSubnetName: "ag-remote-subnet-euw2",
-      sharedSubnetCidr: "10.240.2.0/24",
-      artifactRepoId: "ag-remote-images",
-      relayInternalIp: "10.240.2.11",
-      enableCloudDnsApi: false,
+    pulumi.runtime.setAllConfig(baseConfig);
+    const cfg = loadInfraConfig();
+    assert.equal(cfg.channel, "stable");
+    assert.equal(cfg.resourceSuffix, "");
+    assert.equal(cfg.deployHeadscale, true);
+    assert.equal(cfg.shareNetworkWithStable, false);
+    assert.equal(cfg.firestoreDatabaseId, "(default)");
+    assert.equal(cfg.enableGithubWif, true);
+    assert.equal(cfg.relayMachineType, "e2-small");
+    assert.equal(cfg.relayInternalIp, "10.240.2.10");
+
+    pulumi.runtime.setAllConfig({
+      ...baseConfig,
+      "antigravity-remote-infra:channel": "canary",
     });
-
-    const broker = new AgRemoteAuthBroker("auth-broker-canary", {
-      channel: "canary",
-      resourceSuffix: "-canary",
-      gcpProjectId: "test-project",
-      gcpRegion: "europe-west2",
-      firestoreLocation: "europe-west2",
-      firestoreDatabaseId: "ag-remote-canary",
-      brokerImageDigest: "europe-west2-docker.pkg.dev/test-project/ag-remote-images/auth-broker@sha256:" + "c".repeat(64),
-      relayPublicOrigin: "https://relay-34-120-10-20.sslip.io",
-      relayInternalUrl: "http://10.240.2.11:8089",
-      vpcName: foundation.vpcName,
-      subnetworkName: foundation.subnetworkName,
-      brokerServiceAccount: foundation.brokerServiceAccount,
-      relayServiceAccount: foundation.relayServiceAccount,
-      enableOidc: false,
-      allowedEmails: ["ops@radux.example"],
-      allowedDomains: [],
-      apiDependencies: foundation.apis,
-    });
-
-    await toPromise(broker.effectiveBrokerUrl);
-
-    const fsDb = recordedResources.find((r) => r.type === "gcp:firestore/database:Database");
-    assert.ok(fsDb);
-    assert.equal(fsDb.inputs["name"], "ag-remote-canary");
-    assert.equal(fsDb.inputs["locationId"], "europe-west2");
-    assert.equal(fsDb.inputs["deletionPolicy"], "DELETE");
-
-    const kmsKey = recordedResources.find((r) => r.type === "gcp:kms/cryptoKey:CryptoKey");
-    assert.ok(kmsKey);
-    assert.equal(kmsKey.inputs["deletionPolicy"], "ABANDON");
-
-    assert.equal(recordedResources.some((r) => r.type === "gcp:compute/network:Network"), false);
-    assert.equal(recordedResources.some((r) => r.type === "gcp:compute/instance:Instance"), false);
+    assert.throws(() => loadInfraConfig(), /Invalid channel "canary"/);
   });
 });

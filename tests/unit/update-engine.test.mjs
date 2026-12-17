@@ -198,11 +198,12 @@ describe('UpdateEngine SemVer, Auth Chain, Config & Test-Env Suppression', () =>
     await engine.checkUpdates({ force: false });
     assert.equal(fetchCount, 1);
 
-    // Switching to prerelease picks v2.2.0-rc.1 (still skipping draft)
+    // Legacy prerelease channel input normalizes to stable and STILL skips rc.1 and draft
     engine.setConfig({ channel: 'prerelease' });
     const preSnap = await engine.checkUpdates({ force: true });
-    assert.equal(preSnap.latestVersion, '2.2.0-rc.1');
-    assert.equal(preSnap.latestRelease?.prerelease, true);
+    assert.equal(preSnap.config.channel, 'stable');
+    assert.equal(preSnap.latestVersion, '2.1.0');
+    assert.equal(preSnap.latestRelease?.prerelease, false);
   });
 });
 

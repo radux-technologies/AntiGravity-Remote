@@ -895,15 +895,16 @@ export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'app_update_config',
     title: 'Update Plugin Auto-Update Settings (Human UI Only)',
     description:
-      'App-only human action configuring GitHub repository, channel (stable/prerelease), autoCheck, autoApply, component flags, or optional owner-only PAT.',
+      'App-only human action configuring GitHub repository, autoCheck, autoApply, polling interval, auto fleet rollout, component flags, or optional owner-only PAT.',
     inputSchema: {
       type: 'object',
       properties: {
         repo: { type: 'string' },
-        channel: { type: 'string', enum: ['stable', 'prerelease'] },
         autoCheck: { type: 'boolean' },
         autoApply: { type: 'boolean' },
         checkIntervalHours: { type: 'integer', minimum: 1, maximum: 168 },
+        checkIntervalMinutes: { type: 'integer', minimum: 5, maximum: 10080 },
+        autoRolloutFleet: { type: 'boolean' },
         updatePlugin: { type: 'boolean' },
         updateHostDaemon: { type: 'boolean' },
         updateCli: { type: 'boolean' },
@@ -1094,12 +1095,11 @@ export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: 'app_run_fleet_upgrade',
     title: 'Run Coordinated Fleet Upgrade (Human UI Only)',
-    description: 'App-only human action launching a canary-first or multi-host fleet upgrade job.',
+    description: 'App-only human action launching a coordinated multi-host rolling fleet upgrade job (Remotes -> Local).',
     inputSchema: {
       type: 'object',
       properties: {
         hostIds: { type: 'array', items: { type: 'string', minLength: 1 } },
-        canaryHost: { type: 'string', minLength: 1 },
         dryRun: { type: 'boolean' },
         skipLocal: { type: 'boolean' },
         expectedVersion: { type: 'string' },

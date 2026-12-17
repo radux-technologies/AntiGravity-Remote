@@ -1162,13 +1162,10 @@ export interface SetupJob {
 // In-Plugin GitHub Update Checker & Auto-Updater (UpdateEngine)
 // ---------------------------------------------------------------------------
 
-export type UpdateChannel = 'stable' | 'canary';
-export type UpdateChannelInput = UpdateChannel | 'prerelease';
+export type UpdateChannel = 'stable';
+export type UpdateChannelInput = UpdateChannel | 'canary' | 'prerelease';
 
-export function normalizeUpdateChannel(raw: unknown): UpdateChannel {
-  if (raw === 'canary' || raw === 'prerelease') {
-    return 'canary';
-  }
+export function normalizeUpdateChannel(_raw?: unknown): UpdateChannel {
   return 'stable';
 }
 
@@ -1190,7 +1187,6 @@ export interface UpdateConfig {
   readonly checkIntervalHours: number;
   readonly checkIntervalMinutes: number;
   readonly autoRolloutFleet: boolean;
-  readonly canaryHostId?: string | undefined;
   readonly updatePlugin: boolean;
   readonly updateHostDaemon: boolean;
   readonly updateCli: boolean;
@@ -1205,7 +1201,6 @@ export interface UpdateConfigPatch {
   readonly checkIntervalHours?: number | undefined;
   readonly checkIntervalMinutes?: number | undefined;
   readonly autoRolloutFleet?: boolean | undefined;
-  readonly canaryHostId?: string | null | undefined;
   readonly updatePlugin?: boolean | undefined;
   readonly updateHostDaemon?: boolean | undefined;
   readonly updateCli?: boolean | undefined;
@@ -1873,7 +1868,6 @@ export interface McpToolSchemas {
   app_run_fleet_upgrade: {
     input: {
       hostIds?: readonly string[] | undefined;
-      canaryHost?: string | undefined;
       dryRun?: boolean | undefined;
       skipLocal?: boolean | undefined;
       expectedVersion?: string | undefined;
@@ -1998,11 +1992,6 @@ export type FleetSnapshot = McpToolSchemas['app_get_fleet_state']['output'];
 // Stage 4.5 (v2.2.0) Shared Config, Remote Admin, Diagnostics & Control Types
 // ---------------------------------------------------------------------------
 
-export interface ChannelBrokerUrls {
-  readonly stable?: string | undefined;
-  readonly canary?: string | undefined;
-}
-
 export interface HubConfig {
   readonly defaultCallerMode?: PermissionMode | undefined;
   readonly defaultMode?: PermissionMode | undefined;
@@ -2011,7 +2000,6 @@ export interface HubConfig {
   readonly tlsCaPath?: string | undefined;
   readonly defaultTransportOrder?: readonly TransportKind[] | undefined;
   readonly defaultBrokerUrl?: string | undefined;
-  readonly brokerUrlsByChannel?: ChannelBrokerUrls | undefined;
   readonly agentControlPolicy?: AgentControlPolicy | undefined;
   readonly failbackProbeIntervalMs?: number | undefined;
   readonly allowedIdentitiesByHost?: Readonly<Record<string, readonly string[]>> | undefined;
@@ -2026,7 +2014,6 @@ export interface HubConfigPatch {
   readonly tlsCaPath?: string | undefined;
   readonly defaultTransportOrder?: readonly TransportKind[] | undefined;
   readonly defaultBrokerUrl?: string | undefined;
-  readonly brokerUrlsByChannel?: ChannelBrokerUrls | undefined;
   readonly agentControlPolicy?: AgentControlPolicy | undefined;
   readonly failbackProbeIntervalMs?: number | undefined;
   readonly allowedIdentitiesByHost?: Readonly<Record<string, readonly string[]>> | undefined;
@@ -2269,7 +2256,7 @@ export interface SessionControlResult {
   readonly message?: string | undefined;
 }
 
-export type FleetUpgradeRole = 'canary' | 'remote' | 'local';
+export type FleetUpgradeRole = 'remote' | 'local';
 
 export type FleetUpgradeHostProgressStatus =
   | 'pending'
@@ -2716,7 +2703,6 @@ export interface LocalHubIpcMessages {
   'hub/runFleetUpgrade': {
     params: {
       hostIds?: readonly string[] | undefined;
-      canaryHost?: string | undefined;
       dryRun?: boolean | undefined;
       skipLocal?: boolean | undefined;
       expectedVersion?: string | undefined;

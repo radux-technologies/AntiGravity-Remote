@@ -184,7 +184,7 @@ describe('GCP Broker & Relay Security Invariants', () => {
 
     const broker = createAuthBrokerServer({
       config: {
-        channel: 'canary',
+        channel: 'stable',
         brokerPublicOrigin: brokerOrigin,
         relayPublicOrigin: relayOrigin,
         relayInternalUrl: `http://127.0.0.1:${internalPort}`,
@@ -196,7 +196,7 @@ describe('GCP Broker & Relay Security Invariants', () => {
     });
     const relay = createRelayGatewayServers({
       config: {
-        channel: 'canary',
+        channel: 'stable',
         brokerPublicOrigin: brokerOrigin,
         relayPublicOrigin: relayOrigin,
         maxCallersPerHost: 1,

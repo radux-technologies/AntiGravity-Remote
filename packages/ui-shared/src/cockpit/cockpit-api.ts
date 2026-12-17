@@ -116,7 +116,6 @@ export interface CockpitApi {
   setUpdateConfig(patch: UpdateConfigPatch): Promise<UpdateStatusSnapshot & { hasGithubToken?: boolean }>;
   runFleetUpgrade(opts: {
     readonly hostIds?: readonly string[] | undefined;
-    readonly canaryHost?: string | undefined;
     readonly dryRun?: boolean | undefined;
     readonly skipLocal?: boolean | undefined;
   }): Promise<FleetUpgradeJobState>;

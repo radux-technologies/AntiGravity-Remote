@@ -635,6 +635,24 @@ export async function handleAgentToolCall(
           ...(args.params ?? {}),
           ...(args.hostId !== undefined ? { hostId: args.hostId } : {}),
         };
+        if (args.action === 'update_config') {
+          delete mergedParams['channel'];
+          delete mergedParams['canaryHostId'];
+        } else if (
+          args.action === 'host_update_config' &&
+          mergedParams['patch'] &&
+          typeof mergedParams['patch'] === 'object' &&
+          !Array.isArray(mergedParams['patch'])
+        ) {
+          const {
+            channel: _ignoredChannel,
+            canaryHostId: _ignoredCanaryHostId,
+            ...cleanPatch
+          } = mergedParams['patch'] as Record<string, unknown>;
+          mergedParams['patch'] = cleanPatch;
+        } else if (args.action === 'run_fleet_upgrade') {
+          delete mergedParams['canaryHost'];
+        }
         const timeoutMs =
           args.action === 'apply_update' ||
           args.action === 'host_apply_update' ||

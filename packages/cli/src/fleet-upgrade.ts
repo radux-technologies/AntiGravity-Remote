@@ -11,7 +11,7 @@ const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const SHELL_METACHAR_RE = /[;|&$`()<>{}[\]!*?~#"'\r\n\0\t\s=\\]/;
 const UNSAFE_UNICODE_CONFUSABLE_RE = /[\u2018-\u201F\u2013-\u2015]/;
 
-export type FleetUpgradeRole = 'canary' | 'remote' | 'local';
+export type FleetUpgradeRole = 'remote' | 'local';
 
 export type FleetUpgradeHostStatus =
   | 'planned'
@@ -161,7 +161,6 @@ export interface FleetUpgradeReport {
 export interface RunFleetUpgradeOptions {
   readonly targets: readonly FleetUpgradeTarget[];
   readonly hostsFilter?: string | undefined;
-  readonly canaryHost?: string | undefined;
   readonly sourceHostPath: string;
   readonly sourceCliPath?: string | undefined;
   readonly sourceInstallerPath?: string | undefined;
@@ -339,15 +338,13 @@ function matchesHostSelector(target: FleetUpgradeTarget, selector: string): bool
 
 /**
  * Computes the strict rolling upgrade rollout order:
- *   1. Canary (explicit `--canary` or first non-local paired host)
- *   2. Remaining remote hosts (in stable order)
- *   3. Local host last (unless `--skip-local`)
+ *   1. Remote hosts (in stable order)
+ *   2. Local host last (unless `--skip-local`)
  */
 export function orderFleetUpgradeTargets(
   allTargets: readonly FleetUpgradeTarget[],
   opts: {
     readonly hostsFilter?: string | undefined;
-    readonly canaryHost?: string | undefined;
     readonly skipLocal?: boolean | undefined;
   } = {},
 ): OrderedFleetUpgradeTarget[] {
@@ -390,40 +387,8 @@ export function orderFleetUpgradeTargets(
     throw new Error('No upgrade targets selected.');
   }
 
-  let canary: FleetUpgradeTarget | undefined;
-  let remainingRemotes: FleetUpgradeTarget[] = [];
-
-  if (opts.canaryHost && opts.canaryHost.trim().length > 0) {
-    const canarySelector = opts.canaryHost.trim();
-    const matchedRemoteIdx = remotes.findIndex((t) => matchesHostSelector(t, canarySelector));
-    if (matchedRemoteIdx >= 0) {
-      canary = remotes[matchedRemoteIdx]!;
-      remainingRemotes = remotes.filter((_, idx) => idx !== matchedRemoteIdx);
-    } else {
-      const matchedLocal = locals.find((t) => matchesHostSelector(t, canarySelector));
-      if (matchedLocal && remotes.length > 0) {
-        throw new Error(
-          `Canary host "${canarySelector}" is the local host, but local host must always upgrade last when remote hosts are included.`,
-        );
-      }
-      if (matchedLocal) {
-        canary = matchedLocal;
-      } else {
-        throw new Error(
-          `Canary host "${canarySelector}" was not found in the selected upgrade targets.`,
-        );
-      }
-    }
-  } else if (remotes.length > 0) {
-    canary = remotes[0]!;
-    remainingRemotes = remotes.slice(1);
-  }
-
   const ordered: OrderedFleetUpgradeTarget[] = [];
-  if (canary && !canary.isLocal) {
-    ordered.push({ ...canary, role: 'canary', orderIndex: ordered.length });
-  }
-  for (const r of remainingRemotes) {
+  for (const r of remotes) {
     ordered.push({ ...r, role: 'remote', orderIndex: ordered.length });
   }
   for (const l of locals) {
@@ -920,7 +885,7 @@ export function buildFleetUpgradeTargetsFromHosts(opts: {
 }
 
 /**
- * Orchestrates an ordered Canary -> Remote -> Local rolling fleet upgrade with:
+ * Orchestrates an ordered Remote -> Local rolling fleet upgrade with:
  *   1. Local `node --check` + SHA-256 pre-validation BEFORE touching any host.
  *   2. Strict SSH alias validation (no leading `-`, no shell metacharacters, `shell: false`).
  *   3. Remote staging + SHA-256 verification BEFORE stopping the service.
@@ -940,10 +905,9 @@ export async function runFleetUpgrade(
     throw new Error(`Invalid stagingId "${stagingId}".`);
   }
 
-  // 1. Order targets strictly: Canary -> Remaining Remotes -> Local
+  // 1. Order targets strictly: Remotes -> Local
   const planOrder = orderFleetUpgradeTargets(options.targets, {
     hostsFilter: options.hostsFilter,
-    canaryHost: options.canaryHost,
     skipLocal: options.skipLocal,
   });
 

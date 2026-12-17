@@ -144,7 +144,7 @@ import {
   type TransportAdapter,
   type TransportRequest,
 } from '@ag-remote/transport';
-import { LocalHubStore, resolveBrokerUrlForChannel, type HubConfig } from './store.js';
+import { LocalHubStore, resolveDefaultBrokerUrl, type HubConfig } from './store.js';
 import { LocalHostAttachClient } from './local-attach-client.js';
 import {
   buildFleetUpgradeTargetsFromHosts,
@@ -811,14 +811,13 @@ export class LocalHubService {
         currentVersion: this.hubVersion,
         fetchImpl: this.#fetchImpl,
         emitEvent: emitLocal,
-        onAutoRolloutFleet: async (version, canaryHostId) => {
+        onAutoRolloutFleet: async (version) => {
           const remotes = this.store
             .loadKnownHosts()
             .filter((h) => h.hostId !== this.identity.hostId);
           if (remotes.length === 0) return;
           await this.runFleetUpgrade({
             expectedVersion: version,
-            ...(canaryHostId ? { canaryHost: canaryHostId } : {}),
             skipLocal: true,
             actor: 'human_cli',
           });
@@ -4481,10 +4480,7 @@ export class LocalHubService {
     const rawBrokerUrl =
       opts.brokerUrl?.trim() ||
       authSession.brokerUrl ||
-      resolveBrokerUrlForChannel(
-        this.store.loadHubConfig(),
-        this.updateEngine.getPublicConfig().channel,
-      );
+      resolveDefaultBrokerUrl(this.store.loadHubConfig());
     if (!rawBrokerUrl) {
       throw new Error('No brokerUrl configured for broker host discovery.');
     }
@@ -4803,7 +4799,7 @@ export class LocalHubService {
       const rawBrokerUrl =
         params.brokerUrl?.trim() ||
         this.#pendingAuth?.brokerUrl ||
-        resolveBrokerUrlForChannel(hubConfig, this.updateEngine.getPublicConfig().channel) ||
+        resolveDefaultBrokerUrl(hubConfig) ||
         process.env['ANTIGRAVITY_REMOTE_BROKER_URL']?.trim();
       if (!sessionId) {
         throw new Error('No active login sessionId to poll. Start login first.');
@@ -4890,7 +4886,7 @@ export class LocalHubService {
     // action === 'start_login'
     const rawBrokerUrl =
       params.brokerUrl?.trim() ||
-      resolveBrokerUrlForChannel(hubConfig, this.updateEngine.getPublicConfig().channel) ||
+      resolveDefaultBrokerUrl(hubConfig) ||
       process.env['ANTIGRAVITY_REMOTE_BROKER_URL']?.trim();
     if (!rawBrokerUrl) {
       throw new Error(
@@ -6878,11 +6874,7 @@ export class LocalHubService {
       skipLocal: params.skipLocal,
       filterHostIds: params.hostIds,
     });
-    const orderedTargets = orderFleetUpgradeTargets(
-      rawTargets,
-      params.canaryHost,
-      params.skipLocal ?? false,
-    );
+    const orderedTargets = orderFleetUpgradeTargets(rawTargets, params.skipLocal ?? false);
 
     const jobId = randomUUID();
     const startedAt = new Date().toISOString();
@@ -6934,7 +6926,6 @@ export class LocalHubService {
       details: {
         jobId,
         dryRun,
-        canaryHost: params.canaryHost ?? null,
         skipLocal: params.skipLocal ?? false,
         targetHostIds: orderedTargets.map((t) => t.hostId),
       },
@@ -6985,7 +6976,6 @@ export class LocalHubService {
       try {
         const report = await runFleetUpgrade({
           targets: rawTargets,
-          canaryHost: params.canaryHost,
           dryRun,
           skipLocal: params.skipLocal,
           expectedVersion: params.expectedVersion,

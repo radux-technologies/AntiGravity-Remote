@@ -122,17 +122,18 @@ function main() {
   }
   const version = String(pkg.version);
   const tagName = `v${version}`;
+  const explicitChannelEq = args.find((a) => a.startsWith('--channel='))?.slice('--channel='.length);
   const explicitChannelIdx = args.indexOf('--channel');
-  const explicitChannel =
-    explicitChannelIdx >= 0 && args[explicitChannelIdx + 1]
-      ? args[explicitChannelIdx + 1].trim().toLowerCase()
-      : undefined;
-  const channel =
-    explicitChannel === 'canary' || explicitChannel === 'stable'
-      ? explicitChannel
-      : version.includes('-')
-        ? 'canary'
-        : 'stable';
+  const explicitChannel = (
+    explicitChannelEq ??
+    (explicitChannelIdx >= 0 && args[explicitChannelIdx + 1] ? args[explicitChannelIdx + 1] : undefined)
+  )
+    ?.trim()
+    .toLowerCase();
+  if (explicitChannel && explicitChannel !== 'stable') {
+    throw new Error(`Unsupported release channel "${explicitChannel}". Only "stable" is supported.`);
+  }
+  const channel = 'stable';
 
   assertCleanPluginTree(pluginDir);
 

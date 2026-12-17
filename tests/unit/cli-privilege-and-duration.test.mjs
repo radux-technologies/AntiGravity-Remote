@@ -151,17 +151,23 @@ describe('CLI Human Privilege Guard & Delegation Parity (Plan 4 Component 1)', (
       ['host', 'init', '--unrestricted-turbo', '--force'],
     ];
 
-    for (const argv of blockedDelegations) {
-      const envBlocked = await runCli(argv, {
-        env: { ANTIGRAVITY_CONVERSATION_ID: 'agent-conv-42' },
-        isTTY: true,
-      });
-      assert.equal(envBlocked.exitCode, 1, `Expected exitCode 1 for ${argv.join(' ')} with agent env`);
-      assert.match(envBlocked.stderr, /Security refusal/);
+    const isoConfigDir = mkdtempSync(join(tmpdir(), 'ag-cli-priv-iso-'));
+    try {
+      for (const argv of blockedDelegations) {
+        const envBlocked = await runCli(argv, {
+          configDir: isoConfigDir,
+          env: { ANTIGRAVITY_CONVERSATION_ID: 'agent-conv-42' },
+          isTTY: true,
+        });
+        assert.equal(envBlocked.exitCode, 1, `Expected exitCode 1 for ${argv.join(' ')} with agent env`);
+        assert.match(envBlocked.stderr, /Security refusal/);
 
-      const nonTtyBlocked = await runCli(argv, { env: {}, isTTY: false });
-      assert.equal(nonTtyBlocked.exitCode, 1, `Expected exitCode 1 for ${argv.join(' ')} without TTY`);
-      assert.match(nonTtyBlocked.stderr, /Security refusal/);
+        const nonTtyBlocked = await runCli(argv, { configDir: isoConfigDir, env: {}, isTTY: false });
+        assert.equal(nonTtyBlocked.exitCode, 1, `Expected exitCode 1 for ${argv.join(' ')} without TTY`);
+        assert.match(nonTtyBlocked.stderr, /Security refusal/);
+      }
+    } finally {
+      rmSync(isoConfigDir, { recursive: true, force: true });
     }
 
     // Agent shells are blocked even on bare `host init` / direct `init`, while clean non-agent
@@ -185,7 +191,9 @@ describe('CLI Human Privilege Guard & Delegation Parity (Plan 4 Component 1)', (
     );
     assert.doesNotThrow(() => assertHostDaemonHumanPrivilege('init', {}, false));
 
-    const agentInitRes = await runCli(['host', 'init', '--data-dir', makeTmpDir('ag-agent-init-')], {
+    const agentInitDir = makeTmpDir('ag-agent-init-');
+    const agentInitRes = await runCli(['host', 'init', '--data-dir', agentInitDir], {
+      configDir: agentInitDir,
       env: { ANTIGRAVITY_CONVERSATION_ID: 'agent-1' },
       isTTY: true,
     });
@@ -732,6 +740,7 @@ describe('Strict Fail-Closed Human Privilege Enforcement (Production)', () => {
     );
 
     const cliInitRes = await runCli(['host', 'init', '--unrestricted-turbo', '--data-dir', tmpDir], {
+      configDir: tmpDir,
       env: { ANTIGRAVITY_CONVERSATION_ID: 'agent-1' },
       isTTY: false,
     });

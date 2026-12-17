@@ -3,7 +3,7 @@
  * Deterministic README media generator for Remote Fleet (`antigravity-remote`).
  *
  * Launches an ephemeral loopback fixture server that serves the real compiled
- * v3.1.0 Sidecar Cockpit (`plugins/antigravity-remote/sidecars/fleet_board`) and
+ * v4.0.0 Sidecar Cockpit (`plugins/antigravity-remote/sidecars/fleet_board`) and
  * MCP App (`plugins/antigravity-remote/mcp/remote_hub/dist/fleet.html`) with
  * curated, zero-PII, 100% model-agnostic fleet fixtures, drives headless
  * Chromium over CDP, and exports adaptive Dark/Light PNGs plus palette-tuned
@@ -1217,7 +1217,7 @@ function createFixtureStore() {
     rollbackAvailable: true,
     rollbackVersion: '3.0.0',
     reloadRequired: false,
-    fleetUpgradeCommand: 'antigravity-remote hosts upgrade --canary host-win-01',
+    fleetUpgradeCommand: 'antigravity-remote hosts upgrade',
   };
 
   let eventCounter = 100;
@@ -1536,7 +1536,7 @@ function createFixtureStore() {
       }
       case 'app_run_fleet_upgrade': {
         return {
-          jobId: 'upg-310-canary',
+          jobId: 'upg-400-rolling',
           status: 'completed',
           dryRun: Boolean(args.dryRun),
           aborted: false,
@@ -1548,7 +1548,7 @@ function createFixtureStore() {
               orderIndex: 0,
               hostId: 'host-win-01',
               displayName: 'dev-win-workstation',
-              role: 'canary',
+              role: 'remote',
               platform: 'win32',
               isLocal: false,
               status: 'upgraded',
@@ -1556,7 +1556,7 @@ function createFixtureStore() {
               daemonVersion: PLUGIN_VERSION,
               sha256Verified: true,
               probeHealthy: true,
-              detail: 'Canary SHA-256 verified & health probe green',
+              detail: 'SHA-256 verified & health probe green',
             },
             {
               orderIndex: 1,

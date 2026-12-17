@@ -19761,10 +19761,7 @@ var DEFAULT_MAX_MESSAGE_BYTES = 64 * 1024;
 var DEFAULT_MAX_PATCH_BYTES = 2 * 1024 * 1024;
 var DEFAULT_MAX_ARTIFACT_CHUNK_BYTES = 256 * 1024;
 var DEFAULT_MAX_STAGE_BYTES = 1024 * 1024;
-function normalizeUpdateChannel(raw) {
-  if (raw === "canary" || raw === "prerelease") {
-    return "canary";
-  }
+function normalizeUpdateChannel(_raw) {
   return "stable";
 }
 
@@ -20788,7 +20785,6 @@ var UpdateConfigPatchSchema = external_exports.object({
   checkIntervalHours: external_exports.number().int().min(1).max(168).optional(),
   checkIntervalMinutes: external_exports.number().int().min(5).max(10080).optional(),
   autoRolloutFleet: external_exports.boolean().optional(),
-  canaryHostId: external_exports.string().min(1).max(128).nullable().optional(),
   updatePlugin: external_exports.boolean().optional(),
   updateHostDaemon: external_exports.boolean().optional(),
   updateCli: external_exports.boolean().optional(),
@@ -21683,10 +21679,6 @@ var ManageFleetInputSchema = external_exports.object({
   hostId: NonEmptyId.optional(),
   params: external_exports.record(external_exports.string(), external_exports.unknown()).optional()
 }).strict();
-var ChannelBrokerUrlsSchema = external_exports.object({
-  stable: external_exports.string().min(1).max(512).optional(),
-  canary: external_exports.string().min(1).max(512).optional()
-}).strict();
 var HubConfigSchema = external_exports.object({
   defaultCallerMode: PermissionModeSchema.optional(),
   defaultMode: PermissionModeSchema.optional(),
@@ -21695,7 +21687,6 @@ var HubConfigSchema = external_exports.object({
   tlsCaPath: external_exports.string().min(1).max(1024).optional(),
   defaultTransportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional(),
   defaultBrokerUrl: external_exports.string().min(1).max(512).optional(),
-  brokerUrlsByChannel: ChannelBrokerUrlsSchema.optional(),
   agentControlPolicy: AgentControlPolicySchema.optional(),
   failbackProbeIntervalMs: external_exports.number().int().min(0).optional(),
   allowedIdentitiesByHost: external_exports.record(external_exports.string().min(1).max(128), external_exports.array(external_exports.string().min(1).max(320))).optional(),
@@ -22041,7 +22032,6 @@ var UiToolInputSchemas = {
   }).strict(),
   app_run_fleet_upgrade: external_exports.object({
     hostIds: external_exports.array(NonEmptyId).max(128).optional(),
-    canaryHost: NonEmptyId.optional(),
     dryRun: external_exports.boolean().optional(),
     skipLocal: external_exports.boolean().optional(),
     expectedVersion: external_exports.string().min(1).max(64).optional(),
@@ -23121,9 +23111,9 @@ var LocalHubStore = class {
       };
       const parseFailbackMs = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : void 0;
       const transportOrder = parseTransportOrder(raw["defaultTransportOrder"]);
-      const brokerUrl = parsePath(raw["defaultBrokerUrl"]);
-      const brokerUrlsParsed = ChannelBrokerUrlsSchema.safeParse(raw["brokerUrlsByChannel"]);
-      const brokerUrlsByChannel = brokerUrlsParsed.success ? brokerUrlsParsed.data : void 0;
+      const legacyBrokerUrls = raw["brokerUrlsByChannel"];
+      const legacyStableBrokerUrl = legacyBrokerUrls && typeof legacyBrokerUrls === "object" && !Array.isArray(legacyBrokerUrls) ? parsePath(legacyBrokerUrls["stable"]) : void 0;
+      const brokerUrl = parsePath(raw["defaultBrokerUrl"]) ?? legacyStableBrokerUrl;
       const agentControlParsed = AgentControlPolicySchema.safeParse(raw["agentControlPolicy"]);
       const agentControlPolicy = agentControlParsed.success ? agentControlParsed.data : void 0;
       const failbackMs = parseFailbackMs(raw["failbackProbeIntervalMs"]);
@@ -23155,7 +23145,6 @@ var LocalHubStore = class {
         ...parsePath(raw["tlsCaPath"]) !== void 0 ? { tlsCaPath: parsePath(raw["tlsCaPath"]) } : {},
         ...transportOrder !== void 0 ? { defaultTransportOrder: transportOrder } : {},
         ...brokerUrl !== void 0 ? { defaultBrokerUrl: brokerUrl } : {},
-        ...brokerUrlsByChannel !== void 0 ? { brokerUrlsByChannel } : {},
         ...agentControlPolicy !== void 0 ? { agentControlPolicy } : {},
         ...failbackMs !== void 0 ? { failbackProbeIntervalMs: failbackMs } : {},
         ...allowedIdentitiesByHost !== void 0 ? { allowedIdentitiesByHost } : {},
@@ -26817,12 +26806,14 @@ async function createStandaloneSidecarServer(opts) {
             }
             delete normalizedBody["components"];
           }
+          delete normalizedBody["canaryHostId"];
           const parsed = UiToolInputSchemas.app_update_config.safeParse(normalizedBody);
           if (!parsed.success) {
             sendJson(res, 400, { error: `Invalid update config payload: ${parsed.error.message}` });
             return;
           }
-          const result = await opts.bridge.setUpdateConfig(parsed.data);
+          const { channel: _ignoredChannel, ...forwardPatch } = parsed.data;
+          const result = await opts.bridge.setUpdateConfig(forwardPatch);
           sendJson(res, 200, formatRedactedUpdateStatus(result));
           return;
         }
@@ -26841,7 +26832,6 @@ async function createStandaloneSidecarServer(opts) {
             const body = await readJsonBody(req);
             const schema = external_exports.object({
               hostIds: external_exports.array(external_exports.string().min(1).max(128)).max(128).optional(),
-              canaryHost: external_exports.string().min(1).max(128).optional(),
               dryRun: external_exports.boolean().optional(),
               skipLocal: external_exports.boolean().optional(),
               expectedVersion: external_exports.string().min(1).max(64).optional(),

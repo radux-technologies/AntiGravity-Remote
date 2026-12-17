@@ -7,7 +7,6 @@ export interface AgRemoteFoundationArgs {
   readonly resourceSuffix: string;
   readonly gcpProjectId: string;
   readonly gcpRegion: string;
-  readonly shareNetworkWithStable: boolean;
   readonly sharedVpcName: string;
   readonly sharedSubnetName: string;
   readonly sharedSubnetCidr: string;
@@ -22,9 +21,8 @@ export interface AgRemoteFoundationArgs {
  * Provisions or attaches:
  * - Required GCP APIs (`compute`, `run`, `firestore`, `cloudkms`, `secretmanager`, `artifactregistry`, optional `dns`)
  * - Dedicated VPC (`ag-remote-headscale-vpc`) & Subnetwork (`ag-remote-headscale-subnet`, `10.240.0.0/24`)
- *   - On `stable`: preserves live resources in-place via `aliases: [{ parent: pulumi.rootStackResource }]`.
- *   - On `canary`: looks up `stable`'s existing VPC/subnet cleanly via `getNetworkOutput` / `getSubnetworkOutput`.
- * - Shared Artifact Registry Docker repository (`ag-remote-images`) on `stable` (referenced by `canary`).
+ *   preserving live resources in-place via `aliases: [{ parent: pulumi.rootStackResource }]`.
+ * - Shared Artifact Registry Docker repository (`ag-remote-images`).
  * - Least-privilege Service Accounts for Cloud Run `AuthBroker` and COS `RelayGateway`.
  * - Reserved static external IPv4 (`STANDARD` tier) + static internal VPC IPv4 for the COS `RelayGateway`
  *   (allocated here so `AuthBroker` knows `RELAY_PUBLIC_ORIGIN` and `RELAY_INTERNAL_URL` with zero circular deps).
@@ -49,7 +47,6 @@ export class AgRemoteFoundation extends pulumi.ComponentResource {
   ) {
     super("ag-remote:infra:Foundation", name, {}, opts);
 
-    const isStable = args.channel === "stable";
     const sfx = args.resourceSuffix;
     const childOpts: pulumi.CustomResourceOptions = { parent: this };
 
@@ -64,7 +61,7 @@ export class AgRemoteFoundation extends pulumi.ComponentResource {
       },
       {
         ...childOpts,
-        ...(isStable ? { aliases: [{ parent: pulumi.rootStackResource }] } : {}),
+        aliases: [{ parent: pulumi.rootStackResource }],
       },
     );
 
@@ -78,7 +75,7 @@ export class AgRemoteFoundation extends pulumi.ComponentResource {
       },
       {
         ...childOpts,
-        ...(isStable ? { aliases: [{ parent: pulumi.rootStackResource }] } : {}),
+        aliases: [{ parent: pulumi.rootStackResource }],
       },
     );
 
@@ -108,87 +105,66 @@ export class AgRemoteFoundation extends pulumi.ComponentResource {
 
     this.apis = [computeApi, secretManagerApi, ...extraApis];
 
-    // 2. VPC & Subnetwork: create on stable (with root aliases preserving live Headscale VPC), lookup on canary.
-    if (args.shareNetworkWithStable && !isStable) {
-      const existingVpc = gcp.compute.getNetworkOutput(
-        { name: args.sharedVpcName, project: args.gcpProjectId },
-        { parent: this },
-      );
-      const existingSubnet = gcp.compute.getSubnetworkOutput(
-        { name: args.sharedSubnetName, region: args.gcpRegion, project: args.gcpProjectId },
-        { parent: this },
-      );
-      this.vpcId = existingVpc.id;
-      this.vpcName = existingVpc.name;
-      this.subnetworkId = existingSubnet.id;
-      this.subnetworkName = existingSubnet.apply((s) => s.name ?? args.sharedSubnetName);
-      this.subnetworkCidr = existingSubnet.apply((s) => s.ipCidrRange ?? args.sharedSubnetCidr);
-    } else {
-      const vpc = new gcp.compute.Network(
-        isStable ? "ag-remote-headscale-vpc" : `ag-remote-vpc${sfx}`,
-        {
-          name: isStable ? args.sharedVpcName : `ag-remote-vpc${sfx}`,
-          project: args.gcpProjectId,
-          autoCreateSubnetworks: false,
-          description: "Isolated VPC network for AntiGravity-Remote (Cloud Run Direct VPC, Relay, Headscale)",
-        },
-        {
-          ...childOpts,
-          dependsOn: [computeApi],
-          ...(isStable ? { aliases: [{ parent: pulumi.rootStackResource }], ignoreChanges: ["description"] } : {}),
-        },
-      );
+    // 2. VPC & Subnetwork (with root aliases preserving live Headscale VPC).
+    const vpc = new gcp.compute.Network(
+      "ag-remote-headscale-vpc",
+      {
+        name: args.sharedVpcName,
+        project: args.gcpProjectId,
+        autoCreateSubnetworks: false,
+        description: "Isolated VPC network for AntiGravity-Remote (Cloud Run Direct VPC, Relay, Headscale)",
+      },
+      {
+        ...childOpts,
+        dependsOn: [computeApi],
+        aliases: [{ parent: pulumi.rootStackResource }],
+        ignoreChanges: ["description"],
+      },
+    );
 
-      const subnet = new gcp.compute.Subnetwork(
-        isStable ? "ag-remote-headscale-subnet" : `ag-remote-subnet${sfx}`,
-        {
-          name: isStable ? args.sharedSubnetName : `ag-remote-subnet${sfx}`,
-          project: args.gcpProjectId,
-          region: args.gcpRegion,
-          network: vpc.id,
-          ipCidrRange: args.sharedSubnetCidr,
-          privateIpGoogleAccess: true,
-        },
-        {
-          ...childOpts,
-          dependsOn: [vpc],
-          ...(isStable ? { aliases: [{ parent: pulumi.rootStackResource }] } : {}),
-        },
-      );
+    const subnet = new gcp.compute.Subnetwork(
+      "ag-remote-headscale-subnet",
+      {
+        name: args.sharedSubnetName,
+        project: args.gcpProjectId,
+        region: args.gcpRegion,
+        network: vpc.id,
+        ipCidrRange: args.sharedSubnetCidr,
+        privateIpGoogleAccess: true,
+      },
+      {
+        ...childOpts,
+        dependsOn: [vpc],
+        aliases: [{ parent: pulumi.rootStackResource }],
+      },
+    );
 
-      this.vpcId = vpc.id;
-      this.vpcName = vpc.name;
-      this.subnetworkId = subnet.id;
-      this.subnetworkName = subnet.name;
-      this.subnetworkCidr = subnet.ipCidrRange.apply((c) => c ?? args.sharedSubnetCidr);
-    }
+    this.vpcId = vpc.id;
+    this.vpcName = vpc.name;
+    this.subnetworkId = subnet.id;
+    this.subnetworkName = subnet.name;
+    this.subnetworkCidr = subnet.ipCidrRange.apply((c) => c ?? args.sharedSubnetCidr);
 
-    // 3. Artifact Registry Docker repository (owned by stable, shared with canary in same project).
-    if (isStable) {
-      const arRepo = new gcp.artifactregistry.Repository(
-        "ag-remote-artifact-repo",
-        {
-          project: args.gcpProjectId,
-          location: args.gcpRegion,
-          repositoryId: args.artifactRepoId,
-          format: "DOCKER",
-          description: "AntiGravity-Remote AuthBroker and COS Relay Gateway container images",
-          cleanupPolicies: [
-            {
-              id: "keep-recent-versions",
-              action: "KEEP",
-              mostRecentVersions: { keepCount: 20 },
-            },
-          ],
-        },
-        { ...childOpts, dependsOn: [...this.apis] },
-      );
-      this.artifactRegistryUrl = pulumi.interpolate`${args.gcpRegion}-docker.pkg.dev/${args.gcpProjectId}/${arRepo.repositoryId}`;
-    } else {
-      this.artifactRegistryUrl = pulumi.output(
-        `${args.gcpRegion}-docker.pkg.dev/${args.gcpProjectId}/${args.artifactRepoId}`,
-      );
-    }
+    // 3. Artifact Registry Docker repository.
+    const arRepo = new gcp.artifactregistry.Repository(
+      "ag-remote-artifact-repo",
+      {
+        project: args.gcpProjectId,
+        location: args.gcpRegion,
+        repositoryId: args.artifactRepoId,
+        format: "DOCKER",
+        description: "AntiGravity-Remote AuthBroker and COS Relay Gateway container images",
+        cleanupPolicies: [
+          {
+            id: "keep-recent-versions",
+            action: "KEEP",
+            mostRecentVersions: { keepCount: 20 },
+          },
+        ],
+      },
+      { ...childOpts, dependsOn: [...this.apis] },
+    );
+    this.artifactRegistryUrl = pulumi.interpolate`${args.gcpRegion}-docker.pkg.dev/${args.gcpProjectId}/${arRepo.repositoryId}`;
 
     // 4. Least-privilege Service Accounts for AuthBroker and RelayGateway (distinct per channel).
     this.brokerServiceAccount = new gcp.serviceaccount.Account(

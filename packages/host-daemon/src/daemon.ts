@@ -1824,7 +1824,7 @@ export class HostDaemon {
       serviceStatus: this.#serviceStatus,
       remoteAdminStatus: computeRemoteAdminStatus(policy),
       agentControlPolicy: normalizeAgentControlPolicy(policy.agentControlPolicy),
-      updateChannel: this.selfUpdater.getConfig().channel,
+      updateChannel: 'stable',
       autoUpdateEnabled: this.selfUpdater.getConfig().autoApply,
       issuedAt: new Date().toISOString(),
     };
@@ -4896,7 +4896,22 @@ export class HostDaemon {
     ctx?: HandleRpcContext,
   ): RemoteRpcMethods['host/setUpdateConfig']['result'] {
     const callerPeer = this.#assertRemoteTurboAdminGate(ctx);
-    const parsed = HostSetUpdateConfigParamsSchema.parse(this.#stripTransportEnvelopeKeys(rawParams));
+    const stripped = this.#stripTransportEnvelopeKeys(rawParams);
+    const sanitized =
+      stripped &&
+      typeof stripped === 'object' &&
+      !Array.isArray(stripped) &&
+      (stripped as Record<string, unknown>)['patch'] &&
+      typeof (stripped as Record<string, unknown>)['patch'] === 'object' &&
+      !Array.isArray((stripped as Record<string, unknown>)['patch'])
+        ? (() => {
+            const { canaryHostId: _legacyCanary, ...restPatch } = (
+              stripped as Record<string, unknown>
+            )['patch'] as Record<string, unknown>;
+            return { ...stripped, patch: restPatch };
+          })()
+        : stripped;
+    const parsed = HostSetUpdateConfigParamsSchema.parse(sanitized);
     const snap = this.selfUpdater.setConfig(parsed.patch);
     this.auditLog.append({
       event: 'host.update_config_changed',

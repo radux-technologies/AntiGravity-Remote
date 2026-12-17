@@ -79,7 +79,6 @@ export type FleetUpgradeExecFn = (
 
 export interface FleetUpgradeRunOptions {
   readonly targets: readonly FleetUpgradeTarget[];
-  readonly canaryHost?: string | undefined;
   readonly dryRun?: boolean | undefined;
   readonly skipLocal?: boolean | undefined;
   readonly expectedVersion?: string | undefined;
@@ -303,7 +302,6 @@ export function buildFleetUpgradeTargetsFromHosts(opts: {
 
 export function orderFleetUpgradeTargets(
   targets: readonly FleetUpgradeTarget[],
-  canaryHost?: string,
   skipLocal = false,
 ): FleetUpgradeTarget[] {
   const deduped: FleetUpgradeTarget[] = [];
@@ -315,35 +313,16 @@ export function orderFleetUpgradeTargets(
     deduped.push(t);
   }
 
-  const normalizedCanary = canaryHost?.trim();
-  let canaryTarget: FleetUpgradeTarget | undefined;
-  if (normalizedCanary) {
-    canaryTarget = deduped.find(
-      (t) =>
-        t.hostId === normalizedCanary ||
-        t.displayName === normalizedCanary ||
-        (t.sshTarget !== undefined && t.sshTarget === normalizedCanary),
-    );
-    if (!canaryTarget) {
-      throw new Error(`Canary host "${normalizedCanary}" was not found among upgrade targets.`);
-    }
-  }
-
   const remotes = deduped
-    .filter((t) => !t.isLocal && t.hostId !== canaryTarget?.hostId)
+    .filter((t) => !t.isLocal)
     .sort((a, b) => a.hostId.localeCompare(b.hostId))
     .map((t): FleetUpgradeTarget => ({ ...t, role: 'remote' }));
 
   const locals = deduped
-    .filter((t) => t.isLocal && t.hostId !== canaryTarget?.hostId)
+    .filter((t) => t.isLocal)
     .map((t): FleetUpgradeTarget => ({ ...t, role: 'local' }));
 
-  const ordered: FleetUpgradeTarget[] = [];
-  if (canaryTarget) {
-    ordered.push({ ...canaryTarget, role: 'canary' });
-  }
-  ordered.push(...remotes, ...locals);
-  return ordered;
+  return [...remotes, ...locals];
 }
 
 function buildRemoteShaCommand(pathExpr: string): string {
@@ -356,7 +335,7 @@ function buildRemoteShaCommand(pathExpr: string): string {
 }
 
 export async function runFleetUpgrade(opts: FleetUpgradeRunOptions): Promise<FleetUpgradeReport> {
-  const ordered = orderFleetUpgradeTargets(opts.targets, opts.canaryHost, opts.skipLocal ?? false);
+  const ordered = orderFleetUpgradeTargets(opts.targets, opts.skipLocal ?? false);
   const logs: string[] = [];
   const results: FleetUpgradeHostResult[] = [];
   const execFn = opts.execCommand ?? defaultExecCommand;

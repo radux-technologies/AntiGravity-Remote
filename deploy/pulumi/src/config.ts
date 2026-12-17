@@ -4,7 +4,6 @@ export const DEFAULT_GCP_REGION = "europe-west2";
 export const DEFAULT_GCP_ZONE = "europe-west2-b";
 export const DEFAULT_HEADSCALE_MACHINE_TYPE = "e2-micro";
 export const DEFAULT_STABLE_RELAY_MACHINE_TYPE = "e2-small";
-export const DEFAULT_CANARY_RELAY_MACHINE_TYPE = "e2-micro";
 export const DEFAULT_GCP_DISK_TYPE = "pd-standard";
 export const DEFAULT_GCP_DISK_SIZE_GB = 20;
 export const DEFAULT_HEADSCALE_VERSION = "0.25.1";
@@ -15,10 +14,9 @@ export const DEFAULT_SHARED_SUBNET_NAME = "ag-remote-subnet-euw2";
 export const DEFAULT_SHARED_SUBNET_CIDR = "10.240.2.0/24";
 export const DEFAULT_ARTIFACT_REPO_ID = "ag-remote-images";
 export const DEFAULT_STABLE_RELAY_INTERNAL_IP = "10.240.2.10";
-export const DEFAULT_CANARY_RELAY_INTERNAL_IP = "10.240.2.11";
 export const DEFAULT_GITHUB_REPOSITORY = "radux-technologies/AntiGravity-Remote";
 
-export type InfraChannel = "stable" | "canary";
+export type InfraChannel = "stable";
 
 const HOSTNAME_RE =
   /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
@@ -139,13 +137,13 @@ export function loadInfraConfig(): InfraConfig {
   const cfg = new pulumi.Config();
 
   const rawChannel = (cfg.get("channel") ?? "stable").trim().toLowerCase();
-  if (rawChannel !== "stable" && rawChannel !== "canary") {
-    throw new Error(`Invalid channel "${rawChannel}". Expected "stable" or "canary".`);
+  if (rawChannel !== "stable") {
+    throw new Error(`Invalid channel "${rawChannel}". Only "stable" is supported.`);
   }
   const channel: InfraChannel = rawChannel;
-  const resourceSuffix = channel === "canary" ? "-canary" : "";
-  const deployHeadscale = cfg.getBoolean("deployHeadscale") ?? channel !== "canary";
-  const shareNetworkWithStable = cfg.getBoolean("shareNetworkWithStable") ?? channel === "canary";
+  const resourceSuffix = "";
+  const deployHeadscale = cfg.getBoolean("deployHeadscale") ?? true;
+  const shareNetworkWithStable = cfg.getBoolean("shareNetworkWithStable") ?? false;
 
   const gcpProjectId = cfg.require("gcpProjectId").trim();
   if (!GCP_ID_RE.test(gcpProjectId)) {
@@ -161,14 +159,12 @@ export function loadInfraConfig(): InfraConfig {
   }
 
   const firestoreLocation = (cfg.get("firestoreLocation") ?? DEFAULT_FIRESTORE_LOCATION).trim();
-  const firestoreDatabaseId = (
-    cfg.get("firestoreDatabaseId") ?? (channel === "canary" ? "ag-remote-canary" : "(default)")
-  ).trim();
+  const firestoreDatabaseId = (cfg.get("firestoreDatabaseId") ?? "(default)").trim();
   const sharedVpcName = (cfg.get("sharedVpcName") ?? DEFAULT_SHARED_VPC_NAME).trim();
   const sharedSubnetName = (cfg.get("sharedSubnetName") ?? DEFAULT_SHARED_SUBNET_NAME).trim();
   const sharedSubnetCidr = (cfg.get("sharedSubnetCidr") ?? DEFAULT_SHARED_SUBNET_CIDR).trim();
   const artifactRepoId = (cfg.get("artifactRepoId") ?? DEFAULT_ARTIFACT_REPO_ID).trim();
-  const enableGithubWif = cfg.getBoolean("enableGithubWif") ?? channel === "stable";
+  const enableGithubWif = cfg.getBoolean("enableGithubWif") ?? true;
   const githubRepository = (cfg.get("githubRepository") ?? DEFAULT_GITHUB_REPOSITORY).trim();
 
   const defaultImageBase = `${gcpRegion}-docker.pkg.dev/${gcpProjectId}/${artifactRepoId}`;
@@ -186,16 +182,14 @@ export function loadInfraConfig(): InfraConfig {
   }
 
   const relayMachineType = (
-    cfg.get("relayMachineType") ??
-    (channel === "canary" ? DEFAULT_CANARY_RELAY_MACHINE_TYPE : DEFAULT_STABLE_RELAY_MACHINE_TYPE)
+    cfg.get("relayMachineType") ?? DEFAULT_STABLE_RELAY_MACHINE_TYPE
   ).trim();
   const relayReplicas = cfg.getNumber("relayReplicas") ?? 1;
   if (!Number.isInteger(relayReplicas) || relayReplicas < 1 || relayReplicas > 3) {
     throw new Error(`relayReplicas must be an integer between 1 and 3 (got ${relayReplicas}).`);
   }
   const relayInternalIp = (
-    cfg.get("relayInternalIp") ??
-    (channel === "canary" ? DEFAULT_CANARY_RELAY_INTERNAL_IP : DEFAULT_STABLE_RELAY_INTERNAL_IP)
+    cfg.get("relayInternalIp") ?? DEFAULT_STABLE_RELAY_INTERNAL_IP
   ).trim();
   if (!IPV4_RE.test(relayInternalIp)) {
     throw new Error(`Invalid relayInternalIp "${relayInternalIp}". Expected private VPC IPv4.`);

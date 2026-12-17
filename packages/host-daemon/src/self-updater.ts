@@ -30,12 +30,33 @@ import {
 } from '@ag-remote/protocol';
 
 export const DEFAULT_HOST_UPDATE_REPO = 'radux-technologies/AntiGravity-Remote';
-const DEFAULT_STABLE_INTERVAL_MINUTES = 720; // 12h
-const DEFAULT_CANARY_INTERVAL_MINUTES = 15;
+const DEFAULT_CHECK_INTERVAL_MINUTES = 720; // 12h
 const MIN_INTERVAL_MINUTES = 5;
 const MAX_INTERVAL_MINUTES = 10_080; // 7d
 const LOCK_STALE_MS = 10 * 60 * 1000;
 const MAX_ASSET_BYTES = 100 * 1024 * 1024;
+const MAX_DOWNLOAD_REDIRECTS = 5;
+const ALLOWED_GITHUB_HOSTS = new Set([
+  'api.github.com',
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+
+function assertAllowedGitHubUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid GitHub release URL: "${rawUrl}"`);
+  }
+  if (parsed.protocol !== 'https:' || !ALLOWED_GITHUB_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw new Error(
+      `Refusing disallowed release download host "${parsed.hostname}"; only official GitHub HTTPS endpoints are permitted.`,
+    );
+  }
+  return parsed;
+}
 
 interface StoredUpdateConfig {
   readonly schemaVersion: 1;
@@ -46,7 +67,6 @@ interface StoredUpdateConfig {
   readonly checkIntervalHours: number;
   readonly checkIntervalMinutes?: number | undefined;
   readonly autoRolloutFleet?: boolean | undefined;
-  readonly canaryHostId?: string | undefined;
   readonly updatePlugin: boolean;
   readonly updateHostDaemon: boolean;
   readonly updateCli: boolean;
@@ -178,12 +198,8 @@ function resolveDefaultPluginDir(env: NodeJS.ProcessEnv): string {
   return join(home, '.gemini', 'config', 'plugins', 'antigravity-remote');
 }
 
-function defaultIntervalMinutesForChannel(channel: UpdateChannel): number {
-  return channel === 'canary' ? DEFAULT_CANARY_INTERVAL_MINUTES : DEFAULT_STABLE_INTERVAL_MINUTES;
-}
-
 function clampIntervalMinutes(minutes: number): number {
-  if (!Number.isFinite(minutes)) return DEFAULT_STABLE_INTERVAL_MINUTES;
+  if (!Number.isFinite(minutes)) return DEFAULT_CHECK_INTERVAL_MINUTES;
   return Math.max(MIN_INTERVAL_MINUTES, Math.min(MAX_INTERVAL_MINUTES, Math.round(minutes)));
 }
 
@@ -252,7 +268,7 @@ export class HostSelfUpdateAgent {
       autoCheck: true,
       autoApply: false,
       checkIntervalHours: 12,
-      checkIntervalMinutes: DEFAULT_STABLE_INTERVAL_MINUTES,
+      checkIntervalMinutes: DEFAULT_CHECK_INTERVAL_MINUTES,
       autoRolloutFleet: false,
       updatePlugin: true,
       updateHostDaemon: true,
@@ -267,7 +283,7 @@ export class HostSelfUpdateAgent {
           ? raw.checkIntervalMinutes
           : typeof raw.checkIntervalHours === 'number' && Number.isFinite(raw.checkIntervalHours)
             ? raw.checkIntervalHours * 60
-            : defaultIntervalMinutesForChannel(channel);
+            : DEFAULT_CHECK_INTERVAL_MINUTES;
       const checkIntervalMinutes = clampIntervalMinutes(rawMinutes);
       return {
         schemaVersion: 1,
@@ -281,9 +297,6 @@ export class HostSelfUpdateAgent {
         checkIntervalHours: Math.max(1, Math.round(checkIntervalMinutes / 60)),
         checkIntervalMinutes,
         autoRolloutFleet: raw.autoRolloutFleet === true,
-        ...(typeof raw.canaryHostId === 'string' && raw.canaryHostId.trim().length > 0
-          ? { canaryHostId: raw.canaryHostId.trim() }
-          : {}),
         updatePlugin: typeof raw.updatePlugin === 'boolean' ? raw.updatePlugin : true,
         updateHostDaemon: typeof raw.updateHostDaemon === 'boolean' ? raw.updateHostDaemon : true,
         updateCli: typeof raw.updateCli === 'boolean' ? raw.updateCli : true,
@@ -348,7 +361,6 @@ export class HostSelfUpdateAgent {
       checkIntervalHours: Math.max(1, Math.round(minutes / 60)),
       checkIntervalMinutes: minutes,
       autoRolloutFleet: cfg.autoRolloutFleet === true,
-      ...(cfg.canaryHostId ? { canaryHostId: cfg.canaryHostId } : {}),
       updatePlugin: cfg.updatePlugin,
       updateHostDaemon: cfg.updateHostDaemon,
       updateCli: cfg.updateCli,
@@ -361,7 +373,14 @@ export class HostSelfUpdateAgent {
   }
 
   setConfig(patch: UpdateConfigPatch): UpdateStatusSnapshot {
-    const parsed = UpdateConfigPatchSchema.parse(patch);
+    const sanitizedPatch =
+      patch && typeof patch === 'object' && !Array.isArray(patch)
+        ? (() => {
+            const { canaryHostId: _legacyCanary, ...rest } = patch as Record<string, unknown>;
+            return rest;
+          })()
+        : patch;
+    const parsed = UpdateConfigPatchSchema.parse(sanitizedPatch);
     const current = this.#readStoredConfig();
     const nextChannel: UpdateChannel =
       parsed.channel !== undefined ? normalizeUpdateChannel(parsed.channel) : current.channel;
@@ -371,8 +390,6 @@ export class HostSelfUpdateAgent {
       nextIntervalMinutes = clampIntervalMinutes(parsed.checkIntervalMinutes);
     } else if (parsed.checkIntervalHours !== undefined) {
       nextIntervalMinutes = clampIntervalMinutes(parsed.checkIntervalHours * 60);
-    } else if (parsed.channel !== undefined && nextChannel !== current.channel) {
-      nextIntervalMinutes = defaultIntervalMinutesForChannel(nextChannel);
     } else {
       nextIntervalMinutes = clampIntervalMinutes(
         current.checkIntervalMinutes ?? current.checkIntervalHours * 60,
@@ -386,13 +403,6 @@ export class HostSelfUpdateAgent {
           ? parsed.githubToken.trim() || undefined
           : current.githubToken;
 
-    const nextCanaryHostId =
-      parsed.canaryHostId === null
-        ? undefined
-        : parsed.canaryHostId !== undefined
-          ? parsed.canaryHostId.trim() || undefined
-          : current.canaryHostId;
-
     const next: StoredUpdateConfig = {
       schemaVersion: 1,
       repo: parsed.repo ?? current.repo,
@@ -402,7 +412,6 @@ export class HostSelfUpdateAgent {
       checkIntervalHours: Math.max(1, Math.round(nextIntervalMinutes / 60)),
       checkIntervalMinutes: nextIntervalMinutes,
       autoRolloutFleet: parsed.autoRolloutFleet ?? current.autoRolloutFleet ?? false,
-      ...(nextCanaryHostId ? { canaryHostId: nextCanaryHostId } : {}),
       updatePlugin: parsed.updatePlugin ?? current.updatePlugin,
       updateHostDaemon: parsed.updateHostDaemon ?? current.updateHostDaemon,
       updateCli: parsed.updateCli ?? current.updateCli,
@@ -455,8 +464,16 @@ export class HostSelfUpdateAgent {
     const cache = this.#readCheckCache();
     const state = this.#readUpdateState();
     const rollbacks = this.#listRollbackVersions();
+    const cachedIsPrerelease = Boolean(
+      cache?.latestRelease &&
+        (cache.latestRelease.prerelease ||
+          (parseSemver(cache.latestRelease.version)?.prerelease.length ?? 0) > 0),
+    );
     const cacheMatches =
-      cache !== null && cache.repo === cfg.repo && cache.channel === cfg.channel;
+      cache !== null &&
+      cache.repo === cfg.repo &&
+      cache.channel === cfg.channel &&
+      !cachedIsPrerelease;
     const latestRelease = cacheMatches ? cache.latestRelease : undefined;
     const latestVersion = latestRelease?.version;
 
@@ -526,11 +543,21 @@ export class HostSelfUpdateAgent {
     const cache = this.#readCheckCache();
     const nowMs = this.#now();
 
+    const cachedIsPrerelease = Boolean(
+      cache?.latestRelease &&
+        (cache.latestRelease.prerelease ||
+          (parseSemver(cache.latestRelease.version)?.prerelease.length ?? 0) > 0),
+    );
+    const cacheReusable =
+      cache !== null &&
+      cache.repo === cfg.repo &&
+      cache.channel === cfg.channel &&
+      !cachedIsPrerelease;
+
     if (
       !opts?.force &&
       cache &&
-      cache.repo === cfg.repo &&
-      cache.channel === cfg.channel &&
+      cacheReusable &&
       Number.isFinite(Date.parse(cache.checkedAt)) &&
       nowMs - Date.parse(cache.checkedAt) < pubCfg.checkIntervalMinutes * 60 * 1000
     ) {
@@ -546,14 +573,16 @@ export class HostSelfUpdateAgent {
     if (auth.token) {
       headers['Authorization'] = `Bearer ${auth.token}`;
     }
-    if (cache && cache.repo === cfg.repo && cache.channel === cfg.channel && cache.etag) {
+    if (cache && cacheReusable && cache.etag) {
       headers['If-None-Match'] = cache.etag;
     }
 
-    const url = `https://api.github.com/repos/${cfg.repo}/releases?per_page=25`;
+    const url = assertAllowedGitHubUrl(
+      `https://api.github.com/repos/${cfg.repo}/releases?per_page=25`,
+    ).toString();
     try {
-      const resp = await this.#fetch(url, { headers });
-      if (resp.status === 304 && cache && cache.repo === cfg.repo && cache.channel === cfg.channel) {
+      const resp = await this.#fetch(url, { headers, redirect: 'error' });
+      if (resp.status === 304 && cache && cacheReusable) {
         this.#writeCheckCache({
           ...cache,
           checkedAt: new Date(nowMs).toISOString(),
@@ -571,8 +600,12 @@ export class HostSelfUpdateAgent {
 
       const rawReleases = (await resp.json()) as GitHubRelease[];
       const candidates = rawReleases
-        .filter((r) => !r.draft && (cfg.channel === 'canary' || !r.prerelease))
-        .filter((r) => parseSemver(r.tag_name) !== null)
+        .filter((r) => {
+          if (r.draft) return false;
+          const parsed = parseSemver(r.tag_name);
+          if (!parsed) return false;
+          return !(Boolean(r.prerelease) || parsed.prerelease.length > 0);
+        })
         .sort((a, b) => compareHostSemver(b.tag_name, a.tag_name));
 
       const chosen = candidates[0];
@@ -616,10 +649,8 @@ export class HostSelfUpdateAgent {
         repo: cfg.repo,
         channel: cfg.channel,
         authSource: auth.source,
-        ...(cache?.etag && cache.repo === cfg.repo && cache.channel === cfg.channel
-          ? { etag: cache.etag }
-          : {}),
-        ...(cache?.latestRelease && cache.repo === cfg.repo && cache.channel === cfg.channel
+        ...(cache && cacheReusable && cache.etag ? { etag: cache.etag } : {}),
+        ...(cache && cacheReusable && cache.latestRelease
           ? { latestRelease: cache.latestRelease }
           : {}),
         lastError: msg,
@@ -669,22 +700,36 @@ export class HostSelfUpdateAgent {
   }
 
   async #downloadAsset(url: string, authToken?: string): Promise<Buffer> {
-    const headers: Record<string, string> = {
-      'User-Agent': `AntiGravity-Remote-Host/${this.#currentVersion}`,
-      Accept: 'application/octet-stream',
-    };
-    if (authToken) {
-      headers['Authorization'] = `Bearer ${authToken}`;
+    let currentUrl = assertAllowedGitHubUrl(url).toString();
+    for (let hop = 0; hop <= MAX_DOWNLOAD_REDIRECTS; hop += 1) {
+      const parsed = assertAllowedGitHubUrl(currentUrl);
+      const isApiHost = parsed.hostname.toLowerCase() === 'api.github.com';
+      const headers: Record<string, string> = {
+        'User-Agent': `AntiGravity-Remote-Host/${this.#currentVersion}`,
+        Accept: 'application/octet-stream',
+      };
+      if (authToken && isApiHost) {
+        headers['Authorization'] = `Bearer ${authToken}`;
+      }
+      const resp = await this.#fetch(currentUrl, { headers, redirect: 'manual' });
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers?.get?.('location');
+        if (!location) {
+          throw new Error(`Redirect (HTTP ${resp.status}) missing Location header.`);
+        }
+        currentUrl = assertAllowedGitHubUrl(new URL(location, currentUrl).toString()).toString();
+        continue;
+      }
+      if (!resp.ok) {
+        throw new Error(`Failed to download release asset (${currentUrl}): HTTP ${resp.status}`);
+      }
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (buf.byteLength > MAX_ASSET_BYTES) {
+        throw new Error(`Downloaded asset exceeds safety limit (${MAX_ASSET_BYTES} bytes).`);
+      }
+      return buf;
     }
-    const resp = await this.#fetch(url, { headers });
-    if (!resp.ok) {
-      throw new Error(`Failed to download release asset (${url}): HTTP ${resp.status}`);
-    }
-    const buf = Buffer.from(await resp.arrayBuffer());
-    if (buf.byteLength > MAX_ASSET_BYTES) {
-      throw new Error(`Downloaded asset exceeds safety limit (${MAX_ASSET_BYTES} bytes).`);
-    }
-    return buf;
+    throw new Error(`Too many redirects (${MAX_DOWNLOAD_REDIRECTS}) while downloading release asset.`);
   }
 
   async #resolveReleaseByVersion(
@@ -694,9 +739,7 @@ export class HostSelfUpdateAgent {
     if (!version) {
       const snap = await this.checkUpdates({ force: true });
       if (!snap.latestRelease) {
-        throw new Error(
-          snap.lastError || `No release found for ${cfg.repo} on channel "${cfg.channel}".`,
-        );
+        throw new Error(snap.lastError || `No release found for ${cfg.repo}.`);
       }
       return snap.latestRelease;
     }
@@ -711,10 +754,10 @@ export class HostSelfUpdateAgent {
     };
     if (auth.token) headers['Authorization'] = `Bearer ${auth.token}`;
 
-    const resp = await this.#fetch(
+    const tagUrl = assertAllowedGitHubUrl(
       `https://api.github.com/repos/${cfg.repo}/releases/tags/${encodeURIComponent(tag)}`,
-      { headers },
-    );
+    ).toString();
+    const resp = await this.#fetch(tagUrl, { headers, redirect: 'error' });
     if (!resp.ok) {
       throw new Error(`GitHub Release "${tag}" not found (HTTP ${resp.status}).`);
     }

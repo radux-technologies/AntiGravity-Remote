@@ -43,10 +43,7 @@ function normalizeAgentControlPolicy(raw) {
 function agentControlPolicyAllows(active, required2) {
   return AGENT_CONTROL_POLICY_RANK[normalizeAgentControlPolicy(active)] >= AGENT_CONTROL_POLICY_RANK[required2];
 }
-function normalizeUpdateChannel(raw) {
-  if (raw === "canary" || raw === "prerelease") {
-    return "canary";
-  }
+function normalizeUpdateChannel(_raw) {
   return "stable";
 }
 
@@ -21320,7 +21317,6 @@ var UpdateConfigPatchSchema = external_exports.object({
   checkIntervalHours: external_exports.number().int().min(1).max(168).optional(),
   checkIntervalMinutes: external_exports.number().int().min(5).max(10080).optional(),
   autoRolloutFleet: external_exports.boolean().optional(),
-  canaryHostId: external_exports.string().min(1).max(128).nullable().optional(),
   updatePlugin: external_exports.boolean().optional(),
   updateHostDaemon: external_exports.boolean().optional(),
   updateCli: external_exports.boolean().optional(),
@@ -22215,10 +22211,6 @@ var ManageFleetInputSchema = external_exports.object({
   hostId: NonEmptyId.optional(),
   params: external_exports.record(external_exports.string(), external_exports.unknown()).optional()
 }).strict();
-var ChannelBrokerUrlsSchema = external_exports.object({
-  stable: external_exports.string().min(1).max(512).optional(),
-  canary: external_exports.string().min(1).max(512).optional()
-}).strict();
 var HubConfigSchema = external_exports.object({
   defaultCallerMode: PermissionModeSchema.optional(),
   defaultMode: PermissionModeSchema.optional(),
@@ -22227,7 +22219,6 @@ var HubConfigSchema = external_exports.object({
   tlsCaPath: external_exports.string().min(1).max(1024).optional(),
   defaultTransportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional(),
   defaultBrokerUrl: external_exports.string().min(1).max(512).optional(),
-  brokerUrlsByChannel: ChannelBrokerUrlsSchema.optional(),
   agentControlPolicy: AgentControlPolicySchema.optional(),
   failbackProbeIntervalMs: external_exports.number().int().min(0).optional(),
   allowedIdentitiesByHost: external_exports.record(external_exports.string().min(1).max(128), external_exports.array(external_exports.string().min(1).max(320))).optional(),
@@ -22573,7 +22564,6 @@ var UiToolInputSchemas = {
   }).strict(),
   app_run_fleet_upgrade: external_exports.object({
     hostIds: external_exports.array(NonEmptyId).max(128).optional(),
-    canaryHost: NonEmptyId.optional(),
     dryRun: external_exports.boolean().optional(),
     skipLocal: external_exports.boolean().optional(),
     expectedVersion: external_exports.string().min(1).max(64).optional(),
@@ -29284,9 +29274,7 @@ import {
   unlinkSync as unlinkSync3
 } from "node:fs";
 import { join as join8, resolve as resolve4 } from "node:path";
-function resolveBrokerUrlForChannel(hubConfig, channel) {
-  const perChannel = hubConfig.brokerUrlsByChannel?.[channel]?.trim();
-  if (perChannel) return perChannel;
+function resolveDefaultBrokerUrl(hubConfig) {
   return hubConfig.defaultBrokerUrl?.trim() || void 0;
 }
 function getDefaultConfigDir() {
@@ -29473,9 +29461,9 @@ var LocalHubStore = class {
       };
       const parseFailbackMs = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : void 0;
       const transportOrder = parseTransportOrder(raw["defaultTransportOrder"]);
-      const brokerUrl = parsePath(raw["defaultBrokerUrl"]);
-      const brokerUrlsParsed = ChannelBrokerUrlsSchema.safeParse(raw["brokerUrlsByChannel"]);
-      const brokerUrlsByChannel = brokerUrlsParsed.success ? brokerUrlsParsed.data : void 0;
+      const legacyBrokerUrls = raw["brokerUrlsByChannel"];
+      const legacyStableBrokerUrl = legacyBrokerUrls && typeof legacyBrokerUrls === "object" && !Array.isArray(legacyBrokerUrls) ? parsePath(legacyBrokerUrls["stable"]) : void 0;
+      const brokerUrl = parsePath(raw["defaultBrokerUrl"]) ?? legacyStableBrokerUrl;
       const agentControlParsed = AgentControlPolicySchema.safeParse(raw["agentControlPolicy"]);
       const agentControlPolicy = agentControlParsed.success ? agentControlParsed.data : void 0;
       const failbackMs = parseFailbackMs(raw["failbackProbeIntervalMs"]);
@@ -29507,7 +29495,6 @@ var LocalHubStore = class {
         ...parsePath(raw["tlsCaPath"]) !== void 0 ? { tlsCaPath: parsePath(raw["tlsCaPath"]) } : {},
         ...transportOrder !== void 0 ? { defaultTransportOrder: transportOrder } : {},
         ...brokerUrl !== void 0 ? { defaultBrokerUrl: brokerUrl } : {},
-        ...brokerUrlsByChannel !== void 0 ? { brokerUrlsByChannel } : {},
         ...agentControlPolicy !== void 0 ? { agentControlPolicy } : {},
         ...failbackMs !== void 0 ? { failbackProbeIntervalMs: failbackMs } : {},
         ...allowedIdentitiesByHost !== void 0 ? { allowedIdentitiesByHost } : {},
@@ -30387,7 +30374,7 @@ function buildFleetUpgradeTargetsFromHosts(opts) {
   }
   return targets;
 }
-function orderFleetUpgradeTargets(targets, canaryHost, skipLocal = false) {
+function orderFleetUpgradeTargets(targets, skipLocal = false) {
   const deduped = [];
   const seen = /* @__PURE__ */ new Set();
   for (const t of targets) {
@@ -30396,31 +30383,16 @@ function orderFleetUpgradeTargets(targets, canaryHost, skipLocal = false) {
     seen.add(t.hostId);
     deduped.push(t);
   }
-  const normalizedCanary = canaryHost?.trim();
-  let canaryTarget;
-  if (normalizedCanary) {
-    canaryTarget = deduped.find(
-      (t) => t.hostId === normalizedCanary || t.displayName === normalizedCanary || t.sshTarget !== void 0 && t.sshTarget === normalizedCanary
-    );
-    if (!canaryTarget) {
-      throw new Error(`Canary host "${normalizedCanary}" was not found among upgrade targets.`);
-    }
-  }
-  const remotes = deduped.filter((t) => !t.isLocal && t.hostId !== canaryTarget?.hostId).sort((a, b) => a.hostId.localeCompare(b.hostId)).map((t) => ({ ...t, role: "remote" }));
-  const locals = deduped.filter((t) => t.isLocal && t.hostId !== canaryTarget?.hostId).map((t) => ({ ...t, role: "local" }));
-  const ordered = [];
-  if (canaryTarget) {
-    ordered.push({ ...canaryTarget, role: "canary" });
-  }
-  ordered.push(...remotes, ...locals);
-  return ordered;
+  const remotes = deduped.filter((t) => !t.isLocal).sort((a, b) => a.hostId.localeCompare(b.hostId)).map((t) => ({ ...t, role: "remote" }));
+  const locals = deduped.filter((t) => t.isLocal).map((t) => ({ ...t, role: "local" }));
+  return [...remotes, ...locals];
 }
 function buildRemoteShaCommand(pathExpr) {
   const quoted = posixSingleQuote(pathExpr);
   return `if command -v sha256sum >/dev/null 2>&1; then sha256sum ${quoted} | awk '{print $1}'; elif command -v shasum >/dev/null 2>&1; then shasum -a 256 ${quoted} | awk '{print $1}'; else node -e 'const fs=require("fs"),c=require("crypto");process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' ${quoted}; fi`;
 }
 async function runFleetUpgrade(opts) {
-  const ordered = orderFleetUpgradeTargets(opts.targets, opts.canaryHost, opts.skipLocal ?? false);
+  const ordered = orderFleetUpgradeTargets(opts.targets, opts.skipLocal ?? false);
   const logs = [];
   const results = [];
   const execFn = opts.execCommand ?? defaultExecCommand;
@@ -32975,8 +32947,7 @@ function generateDetachedRestartWorkerScript() {
 
 // packages/local-hub/src/update-engine.ts
 var DEFAULT_UPDATE_REPO = "radux-technologies/AntiGravity-Remote";
-var DEFAULT_STABLE_CHECK_INTERVAL_MINUTES = 720;
-var DEFAULT_CANARY_CHECK_INTERVAL_MINUTES = 15;
+var DEFAULT_CHECK_INTERVAL_MINUTES = 720;
 var MIN_CHECK_INTERVAL_MINUTES = 5;
 var MAX_CHECK_INTERVAL_MINUTES = 10080;
 var SHARED_UPDATE_LOCK_STALE_MS = 10 * 60 * 1e3;
@@ -33221,15 +33192,13 @@ var UpdateEngine = class {
     const raw = safeReadJson2(this.#configPath);
     const repo = typeof raw?.repo === "string" && isValidGitHubRepoSlug(raw.repo) ? raw.repo : DEFAULT_UPDATE_REPO;
     const channel = normalizeUpdateChannel(raw?.channel);
-    const defaultMinutes = channel === "canary" ? DEFAULT_CANARY_CHECK_INTERVAL_MINUTES : DEFAULT_STABLE_CHECK_INTERVAL_MINUTES;
-    let checkIntervalMinutes = defaultMinutes;
+    let checkIntervalMinutes = DEFAULT_CHECK_INTERVAL_MINUTES;
     if (typeof raw?.checkIntervalMinutes === "number" && Number.isInteger(raw.checkIntervalMinutes) && raw.checkIntervalMinutes >= MIN_CHECK_INTERVAL_MINUTES && raw.checkIntervalMinutes <= MAX_CHECK_INTERVAL_MINUTES) {
       checkIntervalMinutes = raw.checkIntervalMinutes;
     } else if (typeof raw?.checkIntervalHours === "number" && Number.isInteger(raw.checkIntervalHours) && raw.checkIntervalHours >= 1 && raw.checkIntervalHours <= 168) {
       checkIntervalMinutes = raw.checkIntervalHours * 60;
     }
     const checkIntervalHours = Math.max(1, Math.round(checkIntervalMinutes / 60));
-    const canaryHostId = typeof raw?.canaryHostId === "string" && raw.canaryHostId.trim().length > 0 ? raw.canaryHostId.trim() : void 0;
     const githubToken = typeof raw?.githubToken === "string" && raw.githubToken.trim().length > 0 ? raw.githubToken.trim() : void 0;
     return {
       schemaVersion: 1,
@@ -33241,7 +33210,6 @@ var UpdateEngine = class {
       checkIntervalHours,
       checkIntervalMinutes,
       autoRolloutFleet: raw?.autoRolloutFleet === true,
-      ...canaryHostId !== void 0 ? { canaryHostId } : {},
       updatePlugin: raw?.updatePlugin !== false,
       updateHostDaemon: raw?.updateHostDaemon !== false,
       updateCli: raw?.updateCli !== false,
@@ -33259,7 +33227,6 @@ var UpdateEngine = class {
       checkIntervalHours: Math.max(1, Math.round(minutes / 60)),
       checkIntervalMinutes: minutes,
       autoRolloutFleet: stored.autoRolloutFleet === true,
-      ...stored.canaryHostId !== void 0 ? { canaryHostId: stored.canaryHostId } : {},
       updatePlugin: stored.updatePlugin,
       updateHostDaemon: stored.updateHostDaemon,
       updateCli: stored.updateCli,
@@ -33291,17 +33258,8 @@ var UpdateEngine = class {
         );
       }
       nextIntervalMinutes = patch.checkIntervalHours * 60;
-    } else if (patch.channel !== void 0 && nextChannel !== prev.channel) {
-      nextIntervalMinutes = nextChannel === "canary" ? DEFAULT_CANARY_CHECK_INTERVAL_MINUTES : DEFAULT_STABLE_CHECK_INTERVAL_MINUTES;
     }
     const nextIntervalHours = Math.max(1, Math.round(nextIntervalMinutes / 60));
-    let nextCanaryHostId = prev.canaryHostId;
-    if (patch.canaryHostId === null) {
-      nextCanaryHostId = void 0;
-    } else if (typeof patch.canaryHostId === "string") {
-      const trimmed = patch.canaryHostId.trim();
-      nextCanaryHostId = trimmed.length > 0 ? trimmed : void 0;
-    }
     let nextToken = prev.githubToken;
     if (patch.githubToken === null) {
       nextToken = void 0;
@@ -33318,7 +33276,6 @@ var UpdateEngine = class {
       checkIntervalHours: nextIntervalHours,
       checkIntervalMinutes: nextIntervalMinutes,
       autoRolloutFleet: patch.autoRolloutFleet ?? prev.autoRolloutFleet ?? false,
-      ...nextCanaryHostId !== void 0 ? { canaryHostId: nextCanaryHostId } : {},
       updatePlugin: patch.updatePlugin ?? prev.updatePlugin,
       updateHostDaemon: patch.updateHostDaemon ?? prev.updateHostDaemon,
       updateCli: patch.updateCli ?? prev.updateCli,
@@ -33336,7 +33293,6 @@ var UpdateEngine = class {
         checkIntervalHours: next.checkIntervalHours,
         checkIntervalMinutes: next.checkIntervalMinutes,
         autoRolloutFleet: next.autoRolloutFleet,
-        canaryHostId: next.canaryHostId ?? null,
         hasCustomToken: Boolean(next.githubToken)
       }
     });
@@ -33401,7 +33357,10 @@ var UpdateEngine = class {
     const rollbacks = this.#listRollbackVersions();
     const rollbackVersion = runtime.rollbackVersion && rollbacks.includes(runtime.rollbackVersion) ? runtime.rollbackVersion : rollbacks[0];
     const cacheChannel = cache ? normalizeUpdateChannel(cache.channel) : void 0;
-    const latestRelease = cache && cache.repo === config2.repo && cacheChannel === config2.channel ? cache.latestRelease : void 0;
+    const cachedIsPrerelease = Boolean(
+      cache?.latestRelease && (cache.latestRelease.prerelease || (parseSemver(cache.latestRelease.version)?.prerelease.length ?? 0) > 0)
+    );
+    const latestRelease = cache && cache.repo === config2.repo && cacheChannel === config2.channel && !cachedIsPrerelease ? cache.latestRelease : void 0;
     const effectiveCurrent = runtime.appliedVersion && runtime.reloadRequired ? runtime.appliedVersion : this.#currentVersion;
     const updateAvailable = Boolean(
       latestRelease && compareSemver(latestRelease.version, effectiveCurrent) > 0
@@ -33446,17 +33405,21 @@ var UpdateEngine = class {
     const config2 = this.#loadStoredConfig();
     const cache = safeReadJson2(this.#checkCachePath);
     const cacheChannel = cache ? normalizeUpdateChannel(cache.channel) : void 0;
+    const cachedIsPrerelease = Boolean(
+      cache?.latestRelease && (cache.latestRelease.prerelease || (parseSemver(cache.latestRelease.version)?.prerelease.length ?? 0) > 0)
+    );
+    const cacheReusable = Boolean(cache) && cache.repo === config2.repo && cacheChannel === config2.channel && !cachedIsPrerelease;
     const now = this.#nowMs();
     const intervalMinutes = config2.checkIntervalMinutes ?? config2.checkIntervalHours * 60;
     const ttlMs = intervalMinutes * 6e4;
-    if (!opts.force && cache && cache.repo === config2.repo && cacheChannel === config2.channel && Number.isFinite(Date.parse(cache.checkedAt)) && now - Date.parse(cache.checkedAt) < ttlMs) {
+    if (!opts.force && cache && cacheReusable && Number.isFinite(Date.parse(cache.checkedAt)) && now - Date.parse(cache.checkedAt) < ttlMs) {
       return this.getUpdateStatus();
     }
     const auth = await this.resolveGitHubAuth();
     this.#lastAuthSource = auth.source;
     const url2 = `https://api.github.com/repos/${config2.repo}/releases?per_page=25`;
     const reqHeaders = this.#buildGitHubHeaders(auth.token);
-    if (cache && cache.repo === config2.repo && cacheChannel === config2.channel && cache.etag) {
+    if (cache && cacheReusable && cache.etag) {
       reqHeaders["If-None-Match"] = cache.etag;
     }
     try {
@@ -33468,7 +33431,7 @@ var UpdateEngine = class {
         redirect: "error",
         signal: controller.signal
       }).finally(() => clearTimeout(timer));
-      if (res.status === 304 && cache && cache.repo === config2.repo && cacheChannel === config2.channel) {
+      if (res.status === 304 && cache && cacheReusable) {
         this.#lastError = void 0;
         this.#writeCheckCache({
           schemaVersion: 1,
@@ -33492,8 +33455,8 @@ var UpdateEngine = class {
           repo: config2.repo,
           channel: config2.channel,
           authSource: auth.source,
-          ...cache?.etag && cache.repo === config2.repo && cacheChannel === config2.channel ? { etag: cache.etag } : {},
-          ...cache?.latestRelease && cache.repo === config2.repo && cacheChannel === config2.channel ? { latestRelease: cache.latestRelease } : {},
+          ...cache && cacheReusable && cache.etag ? { etag: cache.etag } : {},
+          ...cache && cacheReusable && cache.latestRelease ? { latestRelease: cache.latestRelease } : {},
           lastError: msg
         });
         const snap2 = this.getUpdateStatus();
@@ -33511,7 +33474,7 @@ var UpdateEngine = class {
         const parsed = parseSemver(tag);
         if (!parsed) continue;
         const isPre = Boolean(rel.prerelease) || parsed.prerelease.length > 0;
-        if (config2.channel === "stable" && isPre) continue;
+        if (isPre) continue;
         const assets = (rel.assets ?? []).filter((a) => typeof a.name === "string" && (a.url || a.browser_download_url)).map((a) => ({
           name: a.name,
           size: typeof a.size === "number" ? a.size : 0,
@@ -33553,8 +33516,8 @@ var UpdateEngine = class {
         repo: config2.repo,
         channel: config2.channel,
         authSource: auth.source,
-        ...cache?.etag && cache.repo === config2.repo && cacheChannel === config2.channel ? { etag: cache.etag } : {},
-        ...cache?.latestRelease && cache.repo === config2.repo && cacheChannel === config2.channel ? { latestRelease: cache.latestRelease } : {},
+        ...cache && cacheReusable && cache.etag ? { etag: cache.etag } : {},
+        ...cache && cacheReusable && cache.latestRelease ? { latestRelease: cache.latestRelease } : {},
         lastError: msg
       });
       const snap = this.getUpdateStatus();
@@ -33578,7 +33541,7 @@ var UpdateEngine = class {
     if (cfg.autoApply && status.updateAvailable && status.latestVersion) {
       try {
         if (cfg.autoRolloutFleet && this.#onAutoRolloutFleet) {
-          await this.#onAutoRolloutFleet(status.latestVersion, cfg.canaryHostId);
+          await this.#onAutoRolloutFleet(status.latestVersion);
         }
         await this.applyUpdate({
           version: status.latestVersion,
@@ -36235,12 +36198,11 @@ var LocalHubService = class {
       currentVersion: this.hubVersion,
       fetchImpl: this.#fetchImpl,
       emitEvent: emitLocal,
-      onAutoRolloutFleet: async (version2, canaryHostId) => {
+      onAutoRolloutFleet: async (version2) => {
         const remotes = this.store.loadKnownHosts().filter((h) => h.hostId !== this.identity.hostId);
         if (remotes.length === 0) return;
         await this.runFleetUpgrade({
           expectedVersion: version2,
-          ...canaryHostId ? { canaryHost: canaryHostId } : {},
           skipLocal: true,
           actor: "human_cli"
         });
@@ -39021,10 +38983,7 @@ var LocalHubService = class {
         "Not signed in to a broker (or auth-session.json attestation has expired). Sign in first."
       );
     }
-    const rawBrokerUrl = opts.brokerUrl?.trim() || authSession.brokerUrl || resolveBrokerUrlForChannel(
-      this.store.loadHubConfig(),
-      this.updateEngine.getPublicConfig().channel
-    );
+    const rawBrokerUrl = opts.brokerUrl?.trim() || authSession.brokerUrl || resolveDefaultBrokerUrl(this.store.loadHubConfig());
     if (!rawBrokerUrl) {
       throw new Error("No brokerUrl configured for broker host discovery.");
     }
@@ -39277,7 +39236,7 @@ var LocalHubService = class {
     const hubConfig = this.store.loadHubConfig();
     if (action === "poll_login") {
       const sessionId = params.sessionId?.trim() || this.#pendingAuth?.sessionId;
-      const rawBrokerUrl2 = params.brokerUrl?.trim() || this.#pendingAuth?.brokerUrl || resolveBrokerUrlForChannel(hubConfig, this.updateEngine.getPublicConfig().channel) || process.env["ANTIGRAVITY_REMOTE_BROKER_URL"]?.trim();
+      const rawBrokerUrl2 = params.brokerUrl?.trim() || this.#pendingAuth?.brokerUrl || resolveDefaultBrokerUrl(hubConfig) || process.env["ANTIGRAVITY_REMOTE_BROKER_URL"]?.trim();
       if (!sessionId) {
         throw new Error("No active login sessionId to poll. Start login first.");
       }
@@ -39340,7 +39299,7 @@ var LocalHubService = class {
         expiresAt: session.expiresAt
       };
     }
-    const rawBrokerUrl = params.brokerUrl?.trim() || resolveBrokerUrlForChannel(hubConfig, this.updateEngine.getPublicConfig().channel) || process.env["ANTIGRAVITY_REMOTE_BROKER_URL"]?.trim();
+    const rawBrokerUrl = params.brokerUrl?.trim() || resolveDefaultBrokerUrl(hubConfig) || process.env["ANTIGRAVITY_REMOTE_BROKER_URL"]?.trim();
     if (!rawBrokerUrl) {
       throw new Error(
         "Broker URL is required to sign in. Pass brokerUrl (or set defaultBrokerUrl in hub-config.json / ANTIGRAVITY_REMOTE_BROKER_URL)."
@@ -40917,11 +40876,7 @@ var LocalHubService = class {
       skipLocal: params.skipLocal,
       filterHostIds: params.hostIds
     });
-    const orderedTargets = orderFleetUpgradeTargets(
-      rawTargets,
-      params.canaryHost,
-      params.skipLocal ?? false
-    );
+    const orderedTargets = orderFleetUpgradeTargets(rawTargets, params.skipLocal ?? false);
     const jobId = randomUUID10();
     const startedAt = (/* @__PURE__ */ new Date()).toISOString();
     const dryRun = params.dryRun === true;
@@ -40969,7 +40924,6 @@ var LocalHubService = class {
       details: {
         jobId,
         dryRun,
-        canaryHost: params.canaryHost ?? null,
         skipLocal: params.skipLocal ?? false,
         targetHostIds: orderedTargets.map((t) => t.hostId)
       }
@@ -41011,7 +40965,6 @@ var LocalHubService = class {
       try {
         const report = await runFleetUpgrade({
           targets: rawTargets,
-          canaryHost: params.canaryHost,
           dryRun,
           skipLocal: params.skipLocal,
           expectedVersion: params.expectedVersion,

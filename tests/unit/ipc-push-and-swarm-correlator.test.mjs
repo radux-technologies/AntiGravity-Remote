@@ -1245,16 +1245,15 @@ describe('LocalHubStore HubConfig/KnownHost patches, live IPC push, actor proven
         /CONFIG_HASH_MISMATCH/,
       );
 
-      // Fleet upgrade dry-run canary -> remote -> local ordering + upgrade.progress events via re-subscribed client
+      // Fleet upgrade dry-run remote -> local ordering + upgrade.progress events via re-subscribed client
       await appClient.request('hub/subscribeEvents', {});
       const dryJob = await appClient.request('hub/runFleetUpgrade', {
         dryRun: true,
-        canaryHost: remoteKp.hostId,
         expectedVersion: '2.2.0',
       });
       assert.equal(dryJob.status, 'completed');
       assert.equal(dryJob.hosts.length, 2);
-      assert.equal(dryJob.hosts[0].role, 'canary');
+      assert.equal(dryJob.hosts[0].role, 'remote');
       assert.equal(dryJob.hosts[0].hostId, remoteKp.hostId);
       assert.equal(dryJob.hosts[1].role, 'local');
       assert.equal(dryJob.hosts[1].status, 'planned');
@@ -1271,8 +1270,8 @@ describe('LocalHubStore HubConfig/KnownHost patches, live IPC push, actor proven
         knownHosts: service.store.loadKnownHosts(),
         localHostId: service.identity.hostId,
       });
-      const ordered = orderFleetUpgradeTargets(targets, remoteKp.hostId);
-      assert.equal(ordered[0].role, 'canary');
+      const ordered = orderFleetUpgradeTargets(targets);
+      assert.equal(ordered[0].role, 'remote');
       assert.equal(ordered[ordered.length - 1].isLocal, true);
 
       // Verify async non-dryRun fleet upgrade + automatic rollback when post-upgrade probe fails
@@ -1310,7 +1309,6 @@ describe('LocalHubStore HubConfig/KnownHost patches, live IPC push, actor proven
           if (ev.type === 'upgrade.progress') upgradeEvents.push(ev);
         });
         const asyncJob = await asyncService.runFleetUpgrade({
-          canaryHost: remoteKp.hostId,
           sourceHostPath: bundleFile,
           expectedVersion: '2.2.0',
         });

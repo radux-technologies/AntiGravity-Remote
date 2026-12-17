@@ -568,15 +568,16 @@ export async function handleAppToolCall(
 
       case 'app_update_config': {
         const args = UiToolInputSchemas.app_update_config.parse(obj);
+        const { channel: _ignoredChannel, ...forwardArgs } = args;
         const res = await hub.request<LocalHubIpcMessages['hub/setUpdateConfig']['result']>(
           'hub/setUpdateConfig',
-          args as Record<string, unknown>,
+          forwardArgs as Record<string, unknown>,
         );
         return {
           content: [
             {
               type: 'text',
-              text: `Updated plugin auto-update config (channel=${res.config.channel}, autoApply=${String(res.config.autoApply)}).`,
+              text: `Updated plugin auto-update config (autoCheck=${String(res.config.autoCheck)}, autoApply=${String(res.config.autoApply)}).`,
             },
           ],
           structuredContent: res,

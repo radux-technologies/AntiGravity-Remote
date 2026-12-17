@@ -47,7 +47,6 @@ import type {
   UiSwarmWorkstreamWorker,
   UiTransportClient,
   UpdateAuthSource,
-  UpdateChannel,
   UpdateConfigPatch,
   UpdateStatusSnapshot,
 } from './types.js';
@@ -4953,16 +4952,6 @@ export function createFleetBoardApp(
     if (host.allowArbitraryCwd === true || host.unrestrictedTurbo === true) {
       right.appendChild(el(doc, 'span', 'agr-pill agr-pill-warn mono', 'allowArbitraryCwd'));
     }
-    if (host.updateChannel) {
-      const chanPill = el(
-        doc,
-        'span',
-        host.updateChannel === 'canary' ? 'agr-pill agr-pill-warn mono' : 'agr-pill agr-pill-ok mono',
-        host.updateChannel.toUpperCase(),
-      );
-      chanPill.setAttribute('data-host-channel', host.updateChannel);
-      right.appendChild(chanPill);
-    }
 
     // Shared read-only color-coded Transport Pill (BOTH MCP App and Sidecar)
     const activeTransportKind =
@@ -6890,7 +6879,7 @@ export function createFleetBoardApp(
         card.appendChild(renderSafeCodeBlock(doc, upd.latestRelease.releaseNotesPreview));
       }
 
-      // Config controls: Auto-Apply toggle, Channel selector (Stable/Canary), polling interval, auto fleet rollout, component checkboxes
+      // Config controls: Auto-Apply toggle, polling interval, auto fleet rollout, component checkboxes
       const cfgGrid = el(doc, 'div', 'agr-update-grid');
       const cfgDisabled = Boolean(state.busyActions['updates:config']) || !client.setUpdateConfig;
       const effMinutes = upd.config.checkIntervalMinutes ?? upd.config.checkIntervalHours * 60;
@@ -6925,7 +6914,7 @@ export function createFleetBoardApp(
         void handleUpdateConfig({ autoRolloutFleet: rolloutCb.checked });
       });
       rolloutLabel.appendChild(rolloutCb);
-      rolloutLabel.appendChild(doc.createTextNode('Auto-rollout fleet (Canary -> Remotes -> Local)'));
+      rolloutLabel.appendChild(doc.createTextNode('Auto-rollout fleet (Remotes -> Local)'));
       autoCol.appendChild(rolloutLabel);
 
       autoCol.appendChild(
@@ -6938,39 +6927,16 @@ export function createFleetBoardApp(
       );
       cfgGrid.appendChild(autoCol);
 
-      const channelCol = el(doc, 'div', 'agr-stack-xs');
-      channelCol.appendChild(el(doc, 'label', 'agr-field-label', 'Release Channel'));
-      const chanSel = el(doc, 'select', 'agr-select agr-select-inline');
-      chanSel.disabled = cfgDisabled;
-      chanSel.setAttribute('data-field-id', 'update-channel');
-      const currentChan: UpdateChannel =
-        (upd.config.channel as string) === 'canary' || (upd.config.channel as string) === 'prerelease'
-          ? 'canary'
-          : 'stable';
-      for (const optDef of [
-        { val: 'stable', label: 'Stable' },
-        { val: 'canary', label: 'Canary' },
-      ] as const) {
-        const opt = el(doc, 'option', undefined, optDef.label);
-        opt.value = optDef.val;
-        opt.selected = currentChan === optDef.val;
-        chanSel.appendChild(opt);
-      }
-      chanSel.addEventListener('change', () => {
-        const nextChan: UpdateChannel = chanSel.value === 'canary' ? 'canary' : 'stable';
-        void handleUpdateConfig({ channel: nextChan });
-      });
-      channelCol.appendChild(chanSel);
-
-      channelCol.appendChild(el(doc, 'label', 'agr-field-label', 'Check Interval'));
+      const intervalCol = el(doc, 'div', 'agr-stack-xs');
+      intervalCol.appendChild(el(doc, 'label', 'agr-field-label', 'Check Interval'));
       const intSel = el(doc, 'select', 'agr-select agr-select-inline');
       intSel.disabled = cfgDisabled;
       intSel.setAttribute('data-field-id', 'update-check-interval');
       const intOptions = [
-        { mins: 15, label: '15 minutes (Canary default)' },
+        { mins: 15, label: '15 minutes' },
         { mins: 60, label: '1 hour' },
         { mins: 360, label: '6 hours' },
-        { mins: 720, label: '12 hours (Stable default)' },
+        { mins: 720, label: '12 hours (default)' },
         { mins: 1440, label: '24 hours' },
       ];
       if (!intOptions.some((o) => o.mins === effMinutes)) {
@@ -6988,8 +6954,8 @@ export function createFleetBoardApp(
           void handleUpdateConfig({ checkIntervalMinutes: mins });
         }
       });
-      channelCol.appendChild(intSel);
-      cfgGrid.appendChild(channelCol);
+      intervalCol.appendChild(intSel);
+      cfgGrid.appendChild(intervalCol);
 
       const compCol = el(doc, 'div', 'agr-stack-xs');
       compCol.appendChild(el(doc, 'div', 'agr-field-label', 'Components to Update'));
@@ -7084,7 +7050,7 @@ export function createFleetBoardApp(
       if (fleetCmd) {
         const fleetWrap = el(doc, 'div', 'agr-stack-xs');
         const fleetHead = el(doc, 'div', 'agr-row-between');
-        fleetHead.appendChild(el(doc, 'div', 'agr-field-label', 'Roll Out to Remote Fleet (Canary → Remote → Local)'));
+        fleetHead.appendChild(el(doc, 'div', 'agr-field-label', 'Roll Out to Remote Fleet (Remote → Local)'));
         const copyFleetBtn = el(doc, 'button', 'agr-btn agr-btn-ghost agr-btn-sm', 'Copy Command');
         copyFleetBtn.type = 'button';
         copyFleetBtn.setAttribute('data-action', 'updates-copy-fleet-cmd');

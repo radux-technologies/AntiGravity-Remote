@@ -3,17 +3,13 @@
  * Semantic Versioning 2.0 release & version-parity sync tool for AntiGravity-Remote.
  *
  * Modes:
- *   node scripts/bump-version.mjs --canary [--dry-run] [--json]
- *     Computes the next Canary prerelease (`X.Y.Z-canary.<N>`) from Conventional Commits
- *     since the last Stable `v*.*.*` git tag (feat! / BREAKING CHANGE -> major,
- *     feat -> minor, fix / other -> patch) and increments `<N>` monotonically.
- *
  *   node scripts/bump-version.mjs --stable [--major|--minor|--patch] [--dry-run] [--json]
- *     Promotes a `-canary.<N>` version to `X.Y.Z`, or bumps an already-stable version
- *     from Conventional Commits / explicit bump flag.
+ *     Promotes a prerelease version to `X.Y.Z`, or bumps an already-stable version
+ *     from Conventional Commits (feat! / BREAKING CHANGE -> major, feat -> minor,
+ *     fix / other -> patch) or an explicit bump flag.
  *
  *   node scripts/bump-version.mjs --set <semver> [--dry-run] [--json]
- *     Sets an explicit SemVer 2.0 version (e.g. `3.3.0-canary.1` or `3.3.0`).
+ *     Sets an explicit SemVer 2.0 version (e.g. `4.0.0`).
  *
  *   node scripts/bump-version.mjs --check [--json]
  *     Verifies strict version parity across all workspace manifests and runtime constants.
@@ -28,7 +24,6 @@ const __dirname = dirname(__filename);
 const REPO_ROOT = resolve(__dirname, '..');
 
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
-const CANARY_PRE_RE = /^canary\.(\d+)$/i;
 
 export function parseSemver(raw) {
   const clean = String(raw ?? '').trim().replace(/^v/i, '');
@@ -109,57 +104,6 @@ export function bumpCoreVersion(coreVer, bump) {
   if (bump === 'major') return `${parsed.major + 1}.0.0`;
   if (bump === 'minor') return `${parsed.major}.${parsed.minor + 1}.0`;
   return `${parsed.major}.${parsed.minor}.${parsed.patch + 1}`;
-}
-
-export function computeNextCanaryVersion({ currentVersion, gitTags = [], commitMessages = [] }) {
-  const cur = parseSemver(currentVersion);
-  if (!cur) throw new Error(`Invalid current version: "${currentVersion}"`);
-
-  const parsedTags = gitTags
-    .map((t) => ({ tag: t, parsed: parseSemver(t) }))
-    .filter((entry) => entry.parsed !== null);
-
-  const stableTags = parsedTags
-    .filter((e) => !e.parsed.isPrerelease)
-    .sort((a, b) => compareSemver(b.parsed.normalized, a.parsed.normalized));
-  const latestStable = stableTags[0]?.parsed;
-
-  const bump = classifyConventionalCommits(commitMessages);
-  const bumpFromStable = latestStable ? bumpCoreVersion(latestStable.core, bump) : cur.core;
-
-  // Target core is the highest of: current core (if already ahead of latest stable) or bumped stable core
-  let targetCore;
-  if (!latestStable) {
-    targetCore = cur.isPrerelease ? cur.core : bumpCoreVersion(cur.core, bump);
-  } else if (compareSemver(cur.core, latestStable.core) > 0) {
-    targetCore = compareSemver(cur.core, bumpFromStable) >= 0 ? cur.core : bumpFromStable;
-  } else {
-    targetCore = bumpFromStable;
-  }
-
-  let maxCanaryNum = 0;
-  if (cur.core === targetCore && cur.isPrerelease) {
-    const curM = CANARY_PRE_RE.exec(cur.prereleaseRaw);
-    if (curM) {
-      maxCanaryNum = Math.max(maxCanaryNum, Number.parseInt(curM[1], 10));
-    }
-  }
-  for (const entry of parsedTags) {
-    if (entry.parsed.core !== targetCore || !entry.parsed.isPrerelease) continue;
-    const m = CANARY_PRE_RE.exec(entry.parsed.prereleaseRaw);
-    if (m) {
-      maxCanaryNum = Math.max(maxCanaryNum, Number.parseInt(m[1], 10));
-    }
-  }
-
-  const nextVersion = `${targetCore}-canary.${maxCanaryNum + 1}`;
-  return {
-    version: nextVersion,
-    tagName: `v${nextVersion}`,
-    channel: 'canary',
-    bump,
-    baseStableTag: stableTags[0]?.tag ?? null,
-  };
 }
 
 export function computeNextStableVersion({ currentVersion, explicitBump, commitMessages = [] }) {
@@ -445,7 +389,7 @@ export function applyVersionAcrossRepo(nextVersionRaw, { repoRoot = REPO_ROOT, d
   return {
     version: nextVersion,
     tagName: `v${nextVersion}`,
-    channel: parsed.isPrerelease ? 'canary' : 'stable',
+    channel: 'stable',
     dryRun,
     updatedFiles,
   };
@@ -456,7 +400,6 @@ function main() {
   const asJson = args.includes('--json');
   const dryRun = args.includes('--dry-run');
   const isCheck = args.includes('--check');
-  const isCanary = args.includes('--canary');
   const isStable = args.includes('--stable');
   const setIdx = args.indexOf('--set');
   const explicitSet = setIdx >= 0 ? args[setIdx + 1] : undefined;
@@ -491,18 +434,15 @@ function main() {
     target = {
       version: parsed.normalized,
       tagName: `v${parsed.normalized}`,
-      channel: parsed.isPrerelease ? 'canary' : 'stable',
+      channel: 'stable',
       bump: 'explicit',
     };
-  } else if (isCanary) {
-    const { gitTags, commitMessages } = readGitInfo(REPO_ROOT);
-    target = computeNextCanaryVersion({ currentVersion, gitTags, commitMessages });
   } else if (isStable) {
     const { commitMessages } = readGitInfo(REPO_ROOT);
     target = computeNextStableVersion({ currentVersion, explicitBump, commitMessages });
   } else {
     throw new Error(
-      'Specify one of: --canary, --stable [--major|--minor|--patch], --set <semver>, or --check.',
+      'Specify one of: --stable [--major|--minor|--patch], --set <semver>, or --check.',
     );
   }
 

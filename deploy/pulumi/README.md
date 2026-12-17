@@ -4,10 +4,10 @@
 
 ## Modular `ComponentResource` Architecture
 
-- **`AgRemoteFoundation` (`src/components/foundation.ts`):** Enables required GCP APIs, creates (on `stable`) or reuses (on `canary` via `shareNetworkWithStable: true`) the isolated VPC & subnet, provisions the Artifact Registry Docker repository (`ag-remote-images`), creates least-privilege Service Accounts (`broker`, `relay`), and reserves deterministic static external (`STANDARD` network tier) and internal VPC IPs for the Relay Gateway before Cloud Run starts (eliminating circular dependencies).
-- **`AgRemoteAuthBroker` (`src/components/auth-broker.ts`):** Provisions the Track A Control Plane—serverless **Cloud Run v2** (`*.run.app`) with **Direct VPC Egress** (`PRIVATE_RANGES_ONLY`, `$0` fixed connector fee), **Firestore (Native Mode)** in `europe-west2` (`(default)` on `stable`, `ag-remote-canary` on `canary`) with 8 native server-side TTL `gcp.firestore.Field` policies + 2 composite `gcp.firestore.Index` definitions, **Cloud KMS** (`EC_SIGN_ED25519`, `ASYMMETRIC_SIGN`, `SOFTWARE`, `deletionPolicy: "PREVENT"` + `protect: true` on `stable`; `"ABANDON"` on `canary`), and GCP Secret Manager for the Google OAuth client secret.
-- **`AgRemoteRelayGateway` (`src/components/relay-gateway.ts`):** Provisions the Track A Data Plane—an auto-healed **Container-Optimized OS (`cos-cloud/cos-stable`)** Stateful Managed Instance Group (`gcp.compute.PerInstanceConfig` preserving both static `STANDARD`-tier external IP and static internal VPC IP `10.240.2.10`/`10.240.2.11`, `e2-small` on `stable`, `e2-micro` on `canary`) running Caddy Auto-TLS (`relay-<ip-dashed>.sslip.io`) in front of the pinned `relay-gateway` container (`:8080` public, `:8089` private VPC OIDC-authenticated `/internal/disconnect`).
-- **`AgRemoteHeadscale` (`src/components/headscale.ts` & `src/headscale-cloud-init.ts`):** Provisions Track B on `stable` (skipped automatically on `canary` via `deployHeadscale: false`)—self-hosted Headscale `v0.25.1` + Caddy auto-TLS (`hs-<ip-dashed>.sslip.io`) + Hybrid DERP on a GCP `e2-micro` VM (`europe-west2-b`, `pd-standard` 20 GB, regional `STANDARD` static IPv4, IAP-only SSH `35.235.240.0/20`), plus **Litestream** continuous SQLite WAL replication to a private versioned GCS bucket (`<projectId>-ag-headscale-backup`).
+- **`AgRemoteFoundation` (`src/components/foundation.ts`):** Enables required GCP APIs, creates the isolated VPC & subnet (preserving existing resources via `aliases: [{ parent: pulumi.rootStackResource }]`), provisions the Artifact Registry Docker repository (`ag-remote-images`), creates least-privilege Service Accounts (`broker`, `relay`), and reserves deterministic static external (`STANDARD` network tier) and internal VPC IPs for the Relay Gateway before Cloud Run starts (eliminating circular dependencies).
+- **`AgRemoteAuthBroker` (`src/components/auth-broker.ts`):** Provisions the Track A Control Plane—serverless **Cloud Run v2** (`*.run.app`) with **Direct VPC Egress** (`PRIVATE_RANGES_ONLY`, `$0` fixed connector fee), **Firestore (Native Mode)** in `europe-west2` (`(default)`) with 8 native server-side TTL `gcp.firestore.Field` policies + 2 composite `gcp.firestore.Index` definitions, **Cloud KMS** (`EC_SIGN_ED25519`, `ASYMMETRIC_SIGN`, `SOFTWARE`, `deletionPolicy: "PREVENT"` + `protect: true`), and GCP Secret Manager for the Google OAuth client secret.
+- **`AgRemoteRelayGateway` (`src/components/relay-gateway.ts`):** Provisions the Track A Data Plane—an auto-healed **Container-Optimized OS (`cos-cloud/cos-stable`)** Stateful Managed Instance Group (`gcp.compute.PerInstanceConfig` preserving both static `STANDARD`-tier external IP and static internal VPC IP `10.240.2.10`, default `e2-small`) running Caddy Auto-TLS (`relay-<ip-dashed>.sslip.io`) in front of the pinned `relay-gateway` container (`:8080` public, `:8089` private VPC OIDC-authenticated `/internal/disconnect`).
+- **`AgRemoteHeadscale` (`src/components/headscale.ts` & `src/headscale-cloud-init.ts`):** Provisions Track B (enabled by default; set `deployHeadscale: false` to omit)—self-hosted Headscale `v0.25.1` + Caddy auto-TLS (`hs-<ip-dashed>.sslip.io`) + Hybrid DERP on a GCP `e2-micro` VM (`europe-west2-b`, `pd-standard` 20 GB, regional `STANDARD` static IPv4, IAP-only SSH `35.235.240.0/20`), plus **Litestream** continuous SQLite WAL replication to a private versioned GCS bucket (`<projectId>-ag-headscale-backup`).
 - **`AgRemoteGithubCi` (`src/components/github-ci.ts`):** Provisions 100% keyless GitHub Actions **Workload Identity Federation (WIF)** (`ag-remote-github-pool`, OIDC provider locked strictly to `radux-technologies/AntiGravity-Remote`, and `ag-remote-ci` SA) on `stable`—zero long-lived GCP JSON keys.
 - **`AgRemoteDns` (`src/components/dns.ts`):** Optional 100% **Google Cloud DNS** (`gcp.dns.RecordSet`) + `gcp.cloudrun.DomainMapping` for custom hostnames alongside zero-domain defaults (`*.run.app` and `*.sslip.io`).
 
@@ -33,7 +33,7 @@
    gcloud auth application-default login
    gcloud auth application-default set-quota-project <YOUR_GCP_PROJECT_ID>
    ```
-3. **Container Images in GCP Artifact Registry:** CI builds and pushes immutable `@sha256:...` digests for `auth-broker` and `relay-gateway` automatically via `.github/workflows/canary.yml` and promotes exact digests to `stable` via `.github/workflows/release.yml`. For manual first-time local deploys, build and push both Dockerfiles from `deploy/gcp-broker/` after creating the Artifact Registry repo.
+3. **Container Images in GCP Artifact Registry:** CI builds and pushes immutable `@sha256:...` digests for `auth-broker` and `relay-gateway` and deploys the `stable` stack automatically via `.github/workflows/release.yml` whenever `deploy/gcp-broker` or `deploy/pulumi` changes (or on `workflow_dispatch` with `deploy_infra: true`). For manual first-time local deploys, build and push both Dockerfiles from `deploy/gcp-broker/` after creating the Artifact Registry repo.
 
 ---
 
@@ -74,47 +74,17 @@ If you already deployed the live Track B Headscale VM under `radux-technologies/
 
 ---
 
-## Deploying the Isolated `canary` Stack (Track A Only)
-
-The `canary` stack shares `stable`'s VPC & subnet (`shareNetworkWithStable: true`), skips Headscale (`deployHeadscale: false`), and creates an isolated Cloud Run service, isolated Firestore database (`ag-remote-canary`), isolated Cloud KMS KeyRing (`deletionPolicy: "ABANDON"`), and isolated `e2-micro` COS Relay MIG (`10.240.0.11`):
-
-```pwsh
-cd deploy/pulumi
-$env:PULUMI_ACCESS_TOKEN = "<PULUMI_CLOUD_ACCESS_TOKEN>"
-
-pulumi stack init canary
-pulumi config set channel canary
-pulumi config set deployHeadscale false
-pulumi config set shareNetworkWithStable true
-pulumi config set gcpProjectId "<YOUR_GCP_PROJECT_ID>"
-pulumi config set allowedEmails '["operator@example.com"]'
-pulumi config set brokerImageDigest "europe-west2-docker.pkg.dev/<PROJECT_ID>/ag-remote-images/auth-broker@sha256:<DIGEST>"
-pulumi config set relayImageDigest "europe-west2-docker.pkg.dev/<PROJECT_ID>/ag-remote-images/relay-gateway@sha256:<DIGEST>"
-pulumi preview
-pulumi up
-```
-
-Then add `pulumi stack output oauthRedirectUris --json` to your Google Cloud OAuth 2.0 Web Client and activate OIDC in Phase 2:
-
-```pwsh
-pulumi config set googleClientId "<CLIENT_ID>.apps.googleusercontent.com"
-pulumi config set --secret googleClientSecret "<CLIENT_SECRET>"
-pulumi up
-```
-
----
-
 ## Optional — 100% Google Cloud DNS Custom Domains
 
 Zero-domain defaults (`*.run.app` and `*.sslip.io`) work automatically out of the box. To attach custom hostnames simultaneously with zero cutover downtime:
 
-1. Pre-register `https://broker.example.com/v1/auth/callback` (and `https://hs.example.com/oidc/callback` on `stable`) on your Google OAuth Web Client while keeping the `*.run.app` and `*.sslip.io` URIs intact.
+1. Pre-register `https://broker.example.com/v1/auth/callback` (and `https://hs.example.com/oidc/callback` when Headscale is enabled) on your Google OAuth Web Client while keeping the `*.run.app` and `*.sslip.io` URIs intact.
 2. Configure your existing Google Cloud DNS Managed Zone name and custom hostnames:
    ```pwsh
    pulumi config set gcpDnsZoneName "example-zone"
    pulumi config set customBrokerDomain "broker.example.com"
    pulumi config set customRelayDomain "relay.example.com"
-   pulumi config set customHeadscaleDomain "hs.example.com"   # stable only
+   pulumi config set customHeadscaleDomain "hs.example.com"
    pulumi up
    ```
 
@@ -124,23 +94,23 @@ Zero-domain defaults (`*.run.app` and `*.sslip.io`) work automatically out of th
 
 | Key | Required | Default | Notes |
 | :--- | :---: | :--- | :--- |
-| `channel` | No | `stable` | `stable` (Track A + Track B Headscale) or `canary` (Track A only, suffixed `-canary`) |
+| `channel` | No | `stable` | Release channel (only `stable` is supported) |
 | `gcpProjectId` | Yes | — | Target GCP project ID |
 | `gcpRegion` | No | `europe-west2` | Target GCP region (London, UK South East) |
 | `gcpZone` | No | `europe-west2-b` | Must belong to `gcpRegion` |
-| `deployHeadscale` | No | `true` (`false` on `canary`) | Provisions Track B Headscale VM + Litestream GCS bucket |
-| `shareNetworkWithStable` | No | `false` (`true` on `canary`) | Looks up existing `sharedVpcName` / `sharedSubnetName` instead of creating a new VPC |
+| `deployHeadscale` | No | `true` | Provisions Track B Headscale VM + Litestream GCS bucket |
+| `shareNetworkWithStable` | No | `false` | Reserved legacy option (ignored; `stable` owns the VPC) |
 | `sharedVpcName` | No | `ag-remote-headscale-vpc` | Shared VPC name |
 | `sharedSubnetName` | No | `ag-remote-subnet-euw2` | Shared regional subnet name (`10.240.2.0/24`) |
 | `artifactRepoId` | No | `ag-remote-images` | GCP Artifact Registry Docker repository ID |
 | `brokerImageDigest` | CI/Prod | `.../auth-broker:latest` | Pinned Artifact Registry image ref (`@sha256:...` recommended) |
 | `relayImageDigest` | CI/Prod | `.../relay-gateway:latest` | Pinned Artifact Registry image ref (`@sha256:...` recommended) |
 | `firestoreLocation` | No | `europe-west2` | Firestore Native location (London regional, 3-zone HA, Always Free eligible) |
-| `firestoreDatabaseId` | No | `(default)` / `ag-remote-canary` | Firestore database name per channel |
-| `relayMachineType` | No | `e2-small` (`e2-micro` on `canary`) | COS Relay Stateful MIG machine type |
+| `firestoreDatabaseId` | No | `(default)` | Firestore database name |
+| `relayMachineType` | No | `e2-small` | COS Relay Stateful MIG machine type |
 | `relayReplicas` | No | `1` | MIG target size (`1`–`3`) |
-| `relayInternalIp` | No | `10.240.2.10` (`10.240.2.11` on `canary`) | Reserved private VPC IPv4 for `:8089` Direct VPC Egress disconnect |
-| `enableGithubWif` | No | `true` (`false` on `canary`) | Provisions declarative GitHub Actions keyless WIF pool/provider + `ag-remote-ci` SA |
+| `relayInternalIp` | No | `10.240.2.10` | Reserved private VPC IPv4 for `:8089` Direct VPC Egress disconnect |
+| `enableGithubWif` | No | `true` | Provisions declarative GitHub Actions keyless WIF pool/provider + `ag-remote-ci` SA |
 | `maxCallersPerHost` | No | `16` | Max concurrent caller WebSockets per connected host |
 | `gcpMachineType` | No | `e2-micro` | Headscale VM machine type (Always Free) |
 | `gcpDiskType` | No | `pd-standard` | Headscale boot disk type (Always Free) |
@@ -167,7 +137,7 @@ Zero-domain defaults (`*.run.app` and `*.sslip.io`) work automatically out of th
 | `relayUrl` / `relaySslipUrl` / `relayIp` | Effective COS Relay Gateway HTTPS origin (`relay-<ip>.sslip.io` or custom domain) and static IPv4 |
 | `relayInternalUrl` | Private VPC `:8089` disconnect URL reached by Cloud Run via Direct VPC Egress |
 | `firestoreDatabase` / `kmsKeyName` / `artifactRegistryUrl` | Provisioned GCP control-plane state, KMS signing key, and Artifact Registry base path |
-| `headscaleUrl` / `headscaleIp` / `headscaleBackupBucket` | Track B Headscale URL, static IPv4, and Litestream GCS backup bucket (`null` on `canary`) |
+| `headscaleUrl` / `headscaleIp` / `headscaleBackupBucket` | Track B Headscale URL, static IPv4, and Litestream GCS backup bucket (`null` when `deployHeadscale: false`) |
 | `oauthRedirectUris` | Complete list of exact Authorized Redirect URIs to register on the Google OAuth 2.0 Web Client |
 
 ---

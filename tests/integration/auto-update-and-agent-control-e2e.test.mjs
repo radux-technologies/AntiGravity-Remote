@@ -48,8 +48,8 @@ describe('E2E HostDaemon Self-Update RPC & Rollback Snapshots', () => {
     writeFileSync(join(binDir, 'antigravity-remote-host.mjs'), 'export const VERSION = "3.2.0";\n', 'utf8');
     writeFileSync(join(binDir, 'antigravity-remote-cli.mjs'), 'export const CLI_VERSION = "3.2.0";\n', 'utf8');
 
-    const newHostJs = Buffer.from('export const VERSION = "3.4.0-canary.1";\n', 'utf8');
-    const newCliJs = Buffer.from('export const CLI_VERSION = "3.4.0-canary.1";\n', 'utf8');
+    const newHostJs = Buffer.from('export const VERSION = "4.0.0";\n', 'utf8');
+    const newCliJs = Buffer.from('export const CLI_VERSION = "4.0.0";\n', 'utf8');
     const hostHash = createHash('sha256').update(newHostJs).digest('hex');
     const cliHash = createHash('sha256').update(newCliJs).digest('hex');
     const sumsText = `${hostHash}  antigravity-remote-host.mjs\n${cliHash}  antigravity-remote-cli.mjs\n`;
@@ -59,29 +59,29 @@ describe('E2E HostDaemon Self-Update RPC & Rollback Snapshots', () => {
 
     const mockFetch = async (url) => {
       const u = String(url);
-      if (u.includes('/releases/tags/v3.4.0-canary.1') || u.includes('/releases?')) {
+      if (u.includes('/releases/tags/v4.0.0') || u.includes('/releases?')) {
         const rel = {
-          tag_name: 'v3.4.0-canary.1',
-          name: 'v3.4.0-canary.1',
+          tag_name: 'v4.0.0',
+          name: 'v4.0.0',
           draft: false,
-          prerelease: true,
+          prerelease: false,
           published_at: '2026-12-15T12:00:00Z',
-          html_url: 'https://github.com/radux-technologies/AntiGravity-Remote/releases/tag/v3.4.0-canary.1',
+          html_url: 'https://github.com/radux-technologies/AntiGravity-Remote/releases/tag/v4.0.0',
           assets: [
             {
               name: 'SHA256SUMS.txt',
               size: sumsText.length,
-              browser_download_url: 'https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v3.4.0-canary.1/SHA256SUMS.txt',
+              browser_download_url: 'https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v4.0.0/SHA256SUMS.txt',
             },
             {
               name: 'antigravity-remote-host.mjs',
               size: newHostJs.length,
-              browser_download_url: 'https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v3.4.0-canary.1/antigravity-remote-host.mjs',
+              browser_download_url: 'https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v4.0.0/antigravity-remote-host.mjs',
             },
             {
               name: 'antigravity-remote-cli.mjs',
               size: newCliJs.length,
-              browser_download_url: 'https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v3.4.0-canary.1/antigravity-remote-cli.mjs',
+              browser_download_url: 'https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v4.0.0/antigravity-remote-cli.mjs',
             },
           ],
         };
@@ -116,22 +116,23 @@ describe('E2E HostDaemon Self-Update RPC & Rollback Snapshots', () => {
     });
 
     try {
-      // Configure canary channel via RPC & confirm HostCard reflects updateChannel + autoUpdateEnabled
+      // Legacy canary channel input via RPC coerces cleanly to stable & strips legacy canaryHostId
       const updatedCfg = await daemon.handleRpc('host/setUpdateConfig', {
-        patch: { channel: 'canary', autoCheck: true, autoApply: true, checkIntervalMinutes: 15 },
+        patch: { channel: 'canary', canaryHostId: 'legacy-host', autoCheck: true, autoApply: true, checkIntervalMinutes: 15 },
         actor: 'human_cli',
       });
-      assert.equal(updatedCfg.config.channel, 'canary');
+      assert.equal(updatedCfg.config.channel, 'stable');
       assert.equal(updatedCfg.config.checkIntervalMinutes, 15);
+      assert.equal('canaryHostId' in updatedCfg.config, false);
 
       const card = daemon.getSignedHostCard();
-      assert.equal(card.updateChannel, 'canary');
+      assert.equal(card.updateChannel, 'stable');
       assert.equal(card.autoUpdateEnabled, true);
 
       // Tampered binary MUST fail closed and leave installed bundle intact
       tamperHost = true;
       const badRes = await daemon.handleRpc('host/applyUpdate', {
-        version: '3.4.0-canary.1',
+        version: '4.0.0',
         updatePlugin: false,
         actor: 'human_cli',
       });
@@ -142,16 +143,16 @@ describe('E2E HostDaemon Self-Update RPC & Rollback Snapshots', () => {
       // Verified binary succeeds, writes rollback snapshot, and schedules restart
       tamperHost = false;
       const goodRes = await daemon.handleRpc('host/applyUpdate', {
-        version: '3.4.0-canary.1',
+        version: '4.0.0',
         updatePlugin: false,
         actor: 'human_cli',
       });
       assert.equal(goodRes.ok, true);
       assert.equal(goodRes.status, 'scheduled_restart');
-      assert.equal(goodRes.toVersion, '3.4.0-canary.1');
+      assert.equal(goodRes.toVersion, '4.0.0');
       assert.ok(goodRes.updatedComponents.includes('host_daemon'));
       assert.ok(goodRes.updatedComponents.includes('cli'));
-      assert.match(readFileSync(join(binDir, 'antigravity-remote-host.mjs'), 'utf8'), /3\.4\.0-canary\.1/);
+      assert.match(readFileSync(join(binDir, 'antigravity-remote-host.mjs'), 'utf8'), /4\.0\.0/);
       assert.ok(
         existsSync(join(dataDir, 'updates', 'rollback', '3.2.0', 'bin', 'antigravity-remote-host.mjs')),
         'Rollback snapshot for v3.2.0 must exist',

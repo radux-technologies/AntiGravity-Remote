@@ -14,7 +14,6 @@ import { join, resolve } from 'node:path';
 import {
   AgentControlPolicySchema,
   canonicalJson,
-  ChannelBrokerUrlsSchema,
   decodeSwarmBoardKey,
   DEFAULT_TRANSPORT_ORDER,
   deriveHostId,
@@ -42,7 +41,6 @@ import {
   type AgentControlPolicy,
   type AuditLogEntry,
   type CapabilityLease,
-  type ChannelBrokerUrls,
   type DesktopBookmarkMirrorMode,
   type Ed25519KeyPair,
   type HubConfig,
@@ -57,18 +55,12 @@ import {
   type RemoteSessionState,
   type RevocationListFile,
   type TransportKind,
-  type UpdateChannel,
   type X25519KeyPair,
 } from '@ag-remote/protocol';
 
 export type { HubConfig };
 
-export function resolveBrokerUrlForChannel(
-  hubConfig: HubConfig,
-  channel: UpdateChannel,
-): string | undefined {
-  const perChannel = hubConfig.brokerUrlsByChannel?.[channel]?.trim();
-  if (perChannel) return perChannel;
+export function resolveDefaultBrokerUrl(hubConfig: HubConfig): string | undefined {
   return hubConfig.defaultBrokerUrl?.trim() || undefined;
 }
 
@@ -302,11 +294,13 @@ export class LocalHubStore {
         typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : undefined;
 
       const transportOrder = parseTransportOrder(raw['defaultTransportOrder']);
-      const brokerUrl = parsePath(raw['defaultBrokerUrl']);
-      const brokerUrlsParsed = ChannelBrokerUrlsSchema.safeParse(raw['brokerUrlsByChannel']);
-      const brokerUrlsByChannel: ChannelBrokerUrls | undefined = brokerUrlsParsed.success
-        ? brokerUrlsParsed.data
-        : undefined;
+      // Strip legacy brokerUrlsByChannel on read; promote legacy stable URL only when defaultBrokerUrl is absent.
+      const legacyBrokerUrls = raw['brokerUrlsByChannel'];
+      const legacyStableBrokerUrl =
+        legacyBrokerUrls && typeof legacyBrokerUrls === 'object' && !Array.isArray(legacyBrokerUrls)
+          ? parsePath((legacyBrokerUrls as Record<string, unknown>)['stable'])
+          : undefined;
+      const brokerUrl = parsePath(raw['defaultBrokerUrl']) ?? legacyStableBrokerUrl;
       const agentControlParsed = AgentControlPolicySchema.safeParse(raw['agentControlPolicy']);
       const agentControlPolicy: AgentControlPolicy | undefined = agentControlParsed.success
         ? agentControlParsed.data
@@ -359,7 +353,6 @@ export class LocalHubStore {
           : {}),
         ...(transportOrder !== undefined ? { defaultTransportOrder: transportOrder } : {}),
         ...(brokerUrl !== undefined ? { defaultBrokerUrl: brokerUrl } : {}),
-        ...(brokerUrlsByChannel !== undefined ? { brokerUrlsByChannel } : {}),
         ...(agentControlPolicy !== undefined ? { agentControlPolicy } : {}),
         ...(failbackMs !== undefined ? { failbackProbeIntervalMs: failbackMs } : {}),
         ...(allowedIdentitiesByHost !== undefined ? { allowedIdentitiesByHost } : {}),

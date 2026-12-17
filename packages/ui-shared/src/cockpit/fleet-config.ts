@@ -804,15 +804,6 @@ export function renderFleetCockpitExtension(opts: {
     thLeft.appendChild(domEl(doc, 'strong', 'agr-section-title', `This Host — ${localCard.displayName}`));
     thLeft.appendChild(createStatusPill(doc, 'ok', 'Local Daemon Attached'));
     thLeft.appendChild(createStatusPill(doc, 'neutral', localCard.maxAllowedMode));
-    if (localCard.updateChannel) {
-      thLeft.appendChild(
-        createStatusPill(
-          doc,
-          localCard.updateChannel === 'canary' ? 'warn' : 'ok',
-          localCard.updateChannel.toUpperCase(),
-        ),
-      );
-    }
     if (hostedCount > 0) {
       thLeft.appendChild(createStatusPill(doc, 'ok', `${hostedCount} Hosted Here`));
     }
@@ -948,20 +939,6 @@ export function renderFleetCockpitExtension(opts: {
             body.appendChild(domEl(doc, 'label', 'agr-field-label', 'Agent Control Policy'));
             body.appendChild(hubAcpSel);
 
-            const canaryBrokerIn = domEl(doc, 'input', 'agr-input mono');
-            canaryBrokerIn.type = 'text';
-            canaryBrokerIn.value = res.config.brokerUrlsByChannel?.canary ?? '';
-            canaryBrokerIn.placeholder = 'https://ag-remote-broker-canary-xxx.a.run.app';
-            body.appendChild(domEl(doc, 'label', 'agr-field-label', 'Canary Broker URL (optional)'));
-            body.appendChild(canaryBrokerIn);
-
-            const stableBrokerIn = domEl(doc, 'input', 'agr-input mono');
-            stableBrokerIn.type = 'text';
-            stableBrokerIn.value = res.config.brokerUrlsByChannel?.stable ?? '';
-            stableBrokerIn.placeholder = 'https://ag-remote-broker-xxx.a.run.app';
-            body.appendChild(domEl(doc, 'label', 'agr-field-label', 'Stable Broker URL (optional)'));
-            body.appendChild(stableBrokerIn);
-
             const footer = domEl(doc, 'div', 'agr-dialog-footer');
             const cancel = domEl(doc, 'button', 'agr-btn agr-btn-sm', 'Cancel');
             cancel.type = 'button';
@@ -978,16 +955,10 @@ export function renderFleetCockpitExtension(opts: {
                   GLOBAL_FIRST_TRANSPORT_ORDER.includes(s as TransportKind),
                 );
               const interval = Number.parseInt(failbackIn.value, 10);
-              const nextBrokerByChan: { canary?: string; stable?: string } = {};
-              if (canaryBrokerIn.value.trim()) nextBrokerByChan.canary = canaryBrokerIn.value.trim();
-              if (stableBrokerIn.value.trim()) nextBrokerByChan.stable = stableBrokerIn.value.trim();
               void api
                 .updateHubConfig({
                   defaultMode: defModeSel.value as PermissionMode,
                   ...(brokerIn.value.trim() ? { defaultBrokerUrl: brokerIn.value.trim() } : {}),
-                  ...(Object.keys(nextBrokerByChan).length > 0
-                    ? { brokerUrlsByChannel: nextBrokerByChan }
-                    : {}),
                   agentControlPolicy: hubAcpSel.value as AgentControlPolicy,
                   ...(Number.isInteger(interval) && interval >= 0 ? { failbackProbeIntervalMs: interval } : {}),
                   ...(order.length > 0 ? { defaultTransportOrder: order } : {}),
@@ -1124,19 +1095,9 @@ export function renderSetupCockpitExtension(opts: {
   // 1. Extended Update Config + Rolling Fleet Upgrade Runner
   const upgradeCard = domEl(doc, 'section', 'agr-cockpit-card');
   const upHead = domEl(doc, 'div', 'agr-cockpit-between');
-  upHead.appendChild(domEl(doc, 'strong', 'agr-section-title', 'Rolling Fleet Upgrade (Canary -> Remote -> Local)'));
+  upHead.appendChild(domEl(doc, 'strong', 'agr-section-title', 'Rolling Fleet Upgrade (Remote -> Local)'));
 
   const upBtns = domEl(doc, 'div', 'agr-cockpit-flex');
-  const canarySel = domEl(doc, 'select', 'agr-select');
-  const noneCanary = domEl(doc, 'option', undefined, 'Auto Canary');
-  noneCanary.value = '';
-  canarySel.appendChild(noneCanary);
-  for (const h of state.hosts) {
-    const opt = domEl(doc, 'option', undefined, h.displayName);
-    opt.value = h.hostId;
-    canarySel.appendChild(opt);
-  }
-  upBtns.appendChild(canarySel);
 
   const dryRunBtn = domEl(doc, 'button', 'agr-btn agr-btn-sm', 'Dry-Run Plan');
   dryRunBtn.type = 'button';
@@ -1144,7 +1105,6 @@ export function renderSetupCockpitExtension(opts: {
   dryRunBtn.addEventListener('click', () => {
     void api
       .runFleetUpgrade({
-        ...(canarySel.value ? { canaryHost: canarySel.value } : {}),
         dryRun: true,
       })
       .then((job) => {
@@ -1168,7 +1128,6 @@ export function renderSetupCockpitExtension(opts: {
   runUpgradeBtn.addEventListener('click', () => {
     void api
       .runFleetUpgrade({
-        ...(canarySel.value ? { canaryHost: canarySel.value } : {}),
         dryRun: false,
       })
       .then((job) => {

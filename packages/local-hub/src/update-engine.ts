@@ -42,8 +42,7 @@ import {
 
 export const DEFAULT_UPDATE_REPO = 'radux-technologies/AntiGravity-Remote';
 export const DEFAULT_UPDATE_CHECK_INTERVAL_HOURS = 12;
-export const DEFAULT_STABLE_CHECK_INTERVAL_MINUTES = 720;
-export const DEFAULT_CANARY_CHECK_INTERVAL_MINUTES = 15;
+export const DEFAULT_CHECK_INTERVAL_MINUTES = 720;
 const MIN_CHECK_INTERVAL_MINUTES = 5;
 const MAX_CHECK_INTERVAL_MINUTES = 10_080;
 const SHARED_UPDATE_LOCK_STALE_MS = 10 * 60 * 1000;
@@ -151,9 +150,7 @@ export interface UpdateEngineDeps {
   /** Disable spawning detached restart worker in unit tests. */
   readonly spawnRestartWorker?: boolean | undefined;
   /** Optional callback triggered during passive auto-update when `autoRolloutFleet` is enabled. */
-  readonly onAutoRolloutFleet?:
-    | ((version: string, canaryHostId?: string) => Promise<void>)
-    | undefined;
+  readonly onAutoRolloutFleet?: ((version: string) => Promise<void>) | undefined;
 }
 
 interface StoredUpdateConfigFile {
@@ -165,7 +162,6 @@ interface StoredUpdateConfigFile {
   readonly checkIntervalHours: number;
   readonly checkIntervalMinutes?: number | undefined;
   readonly autoRolloutFleet?: boolean | undefined;
-  readonly canaryHostId?: string | undefined;
   readonly updatePlugin: boolean;
   readonly updateHostDaemon: boolean;
   readonly updateCli: boolean;
@@ -375,9 +371,7 @@ export class UpdateEngine {
   readonly #emitEvent?: ((type: EventType, payload: Record<string, unknown>) => void) | undefined;
   readonly #extractArchiveImpl?: ((archivePath: string, destDir: string) => Promise<void>) | undefined;
   readonly #spawnRestartWorker: boolean;
-  readonly #onAutoRolloutFleet?:
-    | ((version: string, canaryHostId?: string) => Promise<void>)
-    | undefined;
+  readonly #onAutoRolloutFleet?: ((version: string) => Promise<void>) | undefined;
 
   readonly #configPath: string;
   readonly #checkCachePath: string;
@@ -430,11 +424,7 @@ export class UpdateEngine {
         ? raw.repo
         : DEFAULT_UPDATE_REPO;
     const channel: UpdateChannel = normalizeUpdateChannel(raw?.channel);
-    const defaultMinutes =
-      channel === 'canary'
-        ? DEFAULT_CANARY_CHECK_INTERVAL_MINUTES
-        : DEFAULT_STABLE_CHECK_INTERVAL_MINUTES;
-    let checkIntervalMinutes = defaultMinutes;
+    let checkIntervalMinutes = DEFAULT_CHECK_INTERVAL_MINUTES;
     if (
       typeof raw?.checkIntervalMinutes === 'number' &&
       Number.isInteger(raw.checkIntervalMinutes) &&
@@ -451,10 +441,6 @@ export class UpdateEngine {
       checkIntervalMinutes = raw.checkIntervalHours * 60;
     }
     const checkIntervalHours = Math.max(1, Math.round(checkIntervalMinutes / 60));
-    const canaryHostId =
-      typeof raw?.canaryHostId === 'string' && raw.canaryHostId.trim().length > 0
-        ? raw.canaryHostId.trim()
-        : undefined;
     const githubToken =
       typeof raw?.githubToken === 'string' && raw.githubToken.trim().length > 0
         ? raw.githubToken.trim()
@@ -469,7 +455,6 @@ export class UpdateEngine {
       checkIntervalHours,
       checkIntervalMinutes,
       autoRolloutFleet: raw?.autoRolloutFleet === true,
-      ...(canaryHostId !== undefined ? { canaryHostId } : {}),
       updatePlugin: raw?.updatePlugin !== false,
       updateHostDaemon: raw?.updateHostDaemon !== false,
       updateCli: raw?.updateCli !== false,
@@ -488,7 +473,6 @@ export class UpdateEngine {
       checkIntervalHours: Math.max(1, Math.round(minutes / 60)),
       checkIntervalMinutes: minutes,
       autoRolloutFleet: stored.autoRolloutFleet === true,
-      ...(stored.canaryHostId !== undefined ? { canaryHostId: stored.canaryHostId } : {}),
       updatePlugin: stored.updatePlugin,
       updateHostDaemon: stored.updateHostDaemon,
       updateCli: stored.updateCli,
@@ -537,21 +521,8 @@ export class UpdateEngine {
         );
       }
       nextIntervalMinutes = patch.checkIntervalHours * 60;
-    } else if (patch.channel !== undefined && nextChannel !== prev.channel) {
-      nextIntervalMinutes =
-        nextChannel === 'canary'
-          ? DEFAULT_CANARY_CHECK_INTERVAL_MINUTES
-          : DEFAULT_STABLE_CHECK_INTERVAL_MINUTES;
     }
     const nextIntervalHours = Math.max(1, Math.round(nextIntervalMinutes / 60));
-
-    let nextCanaryHostId = prev.canaryHostId;
-    if (patch.canaryHostId === null) {
-      nextCanaryHostId = undefined;
-    } else if (typeof patch.canaryHostId === 'string') {
-      const trimmed = patch.canaryHostId.trim();
-      nextCanaryHostId = trimmed.length > 0 ? trimmed : undefined;
-    }
 
     let nextToken = prev.githubToken;
     if (patch.githubToken === null) {
@@ -570,7 +541,6 @@ export class UpdateEngine {
       checkIntervalHours: nextIntervalHours,
       checkIntervalMinutes: nextIntervalMinutes,
       autoRolloutFleet: patch.autoRolloutFleet ?? prev.autoRolloutFleet ?? false,
-      ...(nextCanaryHostId !== undefined ? { canaryHostId: nextCanaryHostId } : {}),
       updatePlugin: patch.updatePlugin ?? prev.updatePlugin,
       updateHostDaemon: patch.updateHostDaemon ?? prev.updateHostDaemon,
       updateCli: patch.updateCli ?? prev.updateCli,
@@ -589,7 +559,6 @@ export class UpdateEngine {
         checkIntervalHours: next.checkIntervalHours,
         checkIntervalMinutes: next.checkIntervalMinutes,
         autoRolloutFleet: next.autoRolloutFleet,
-        canaryHostId: next.canaryHostId ?? null,
         hasCustomToken: Boolean(next.githubToken),
       },
     });
@@ -678,8 +647,13 @@ export class UpdateEngine {
         : rollbacks[0];
 
     const cacheChannel = cache ? normalizeUpdateChannel(cache.channel) : undefined;
+    const cachedIsPrerelease = Boolean(
+      cache?.latestRelease &&
+        (cache.latestRelease.prerelease ||
+          (parseSemver(cache.latestRelease.version)?.prerelease.length ?? 0) > 0),
+    );
     const latestRelease =
-      cache && cache.repo === config.repo && cacheChannel === config.channel
+      cache && cache.repo === config.repo && cacheChannel === config.channel && !cachedIsPrerelease
         ? cache.latestRelease
         : undefined;
     const effectiveCurrent = runtime.appliedVersion && runtime.reloadRequired
@@ -735,6 +709,16 @@ export class UpdateEngine {
     const config = this.#loadStoredConfig();
     const cache = safeReadJson<StoredUpdateCheckCache>(this.#checkCachePath);
     const cacheChannel = cache ? normalizeUpdateChannel(cache.channel) : undefined;
+    const cachedIsPrerelease = Boolean(
+      cache?.latestRelease &&
+        (cache.latestRelease.prerelease ||
+          (parseSemver(cache.latestRelease.version)?.prerelease.length ?? 0) > 0),
+    );
+    const cacheReusable =
+      Boolean(cache) &&
+      cache!.repo === config.repo &&
+      cacheChannel === config.channel &&
+      !cachedIsPrerelease;
     const now = this.#nowMs();
     const intervalMinutes = config.checkIntervalMinutes ?? config.checkIntervalHours * 60;
     const ttlMs = intervalMinutes * 60_000;
@@ -742,8 +726,7 @@ export class UpdateEngine {
     if (
       !opts.force &&
       cache &&
-      cache.repo === config.repo &&
-      cacheChannel === config.channel &&
+      cacheReusable &&
       Number.isFinite(Date.parse(cache.checkedAt)) &&
       now - Date.parse(cache.checkedAt) < ttlMs
     ) {
@@ -754,7 +737,7 @@ export class UpdateEngine {
     this.#lastAuthSource = auth.source;
     const url = `https://api.github.com/repos/${config.repo}/releases?per_page=25`;
     const reqHeaders = this.#buildGitHubHeaders(auth.token);
-    if (cache && cache.repo === config.repo && cacheChannel === config.channel && cache.etag) {
+    if (cache && cacheReusable && cache.etag) {
       reqHeaders['If-None-Match'] = cache.etag;
     }
 
@@ -768,7 +751,7 @@ export class UpdateEngine {
         signal: controller.signal,
       }).finally(() => clearTimeout(timer));
 
-      if (res.status === 304 && cache && cache.repo === config.repo && cacheChannel === config.channel) {
+      if (res.status === 304 && cache && cacheReusable) {
         this.#lastError = undefined;
         this.#writeCheckCache({
           schemaVersion: 1,
@@ -796,10 +779,8 @@ export class UpdateEngine {
           repo: config.repo,
           channel: config.channel,
           authSource: auth.source,
-          ...(cache?.etag && cache.repo === config.repo && cacheChannel === config.channel
-            ? { etag: cache.etag }
-            : {}),
-          ...(cache?.latestRelease && cache.repo === config.repo && cacheChannel === config.channel
+          ...(cache && cacheReusable && cache.etag ? { etag: cache.etag } : {}),
+          ...(cache && cacheReusable && cache.latestRelease
             ? { latestRelease: cache.latestRelease }
             : {}),
           lastError: msg,
@@ -821,7 +802,7 @@ export class UpdateEngine {
         const parsed = parseSemver(tag);
         if (!parsed) continue;
         const isPre = Boolean(rel.prerelease) || parsed.prerelease.length > 0;
-        if (config.channel === 'stable' && isPre) continue;
+        if (isPre) continue;
 
         const assets: ReleaseAssetInfo[] = (rel.assets ?? [])
           .filter((a) => typeof a.name === 'string' && (a.url || a.browser_download_url))
@@ -869,10 +850,8 @@ export class UpdateEngine {
         repo: config.repo,
         channel: config.channel,
         authSource: auth.source,
-        ...(cache?.etag && cache.repo === config.repo && cacheChannel === config.channel
-          ? { etag: cache.etag }
-          : {}),
-        ...(cache?.latestRelease && cache.repo === config.repo && cacheChannel === config.channel
+        ...(cache && cacheReusable && cache.etag ? { etag: cache.etag } : {}),
+        ...(cache && cacheReusable && cache.latestRelease
           ? { latestRelease: cache.latestRelease }
           : {}),
         lastError: msg,
@@ -900,7 +879,7 @@ export class UpdateEngine {
     if (cfg.autoApply && status.updateAvailable && status.latestVersion) {
       try {
         if (cfg.autoRolloutFleet && this.#onAutoRolloutFleet) {
-          await this.#onAutoRolloutFleet(status.latestVersion, cfg.canaryHostId);
+          await this.#onAutoRolloutFleet(status.latestVersion);
         }
         await this.applyUpdate({
           version: status.latestVersion,

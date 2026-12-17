@@ -30,7 +30,6 @@ import {
   SWARM_BOARD_PIPE_ENV_VAR,
   SWARM_BOARD_TOKEN_ENV_VAR,
   TransportKindSchema,
-  UpdateChannelSchema,
   type AgentControlPolicy,
   type AuthHealthWarning,
   type HostCard,
@@ -1092,9 +1091,9 @@ function printHelp(): string {
     '  login [--broker <url>] [--headless] [--no-browser]',
     '  logout',
     '  whoami [--json]',
-    '  hub start|status|stop|config [--agent-control standard|updates|admin|unrestricted] [--broker <url>] [--broker-canary <url>] [--broker-stable <url>] [--json]',
+    '  hub start|status|stop|config [--agent-control standard|updates|admin|unrestricted] [--broker <url>] [--json]',
     '  hosts list|probe|discover [--broker <url>]|drivers <hostId> [--refresh]|remove <hostId>|transport-order <hostId> <order|default>',
-    '  hosts upgrade [--hosts <h1,h2|all>] [--canary <hostId>] [--source-host <path>] [--source-cli <path>] [--source-installer <path>] [--dry-run] [--skip-local] [--json]',
+    '  hosts upgrade [--hosts <h1,h2|all>] [--source-host <path>] [--source-cli <path>] [--source-installer <path>] [--dry-run] [--skip-local] [--json]',
     '  swarm --json [--watch] [--roster-only] [--db <db>] <swarmId>',
     '  swarm post [--channel <ch>] [--mentions a,b] [--swarm <swarmId>] [--json] "<message>"',
     '  swarm read [--since <seq>] [--limit <n>] [--swarm <swarmId>] [--json]',
@@ -1108,7 +1107,7 @@ function printHelp(): string {
     '  lease list [--host <hostId>] | lease revoke <leaseId>',
     '  doctor [core|relay|lan_mtls|ssh|overlay|all] [--json]',
     '  setup [core|relay|lan_mtls|ssh|overlay|all] [--dry-run] [--broker <url>] [--headscale <url>] [--https-port <port>] [--tls-mode mtls|pinned-pop|system-ca-pop] [--install-deps] [--admin-elevate] [--unrestricted-turbo] [--json]',
-    '  update check [--force] [--json] | status [--json] | apply [--version <ver>] [--no-plugin] [--no-host] [--no-cli] [--fleet] [--json] | rollback [--version <ver>] [--json] | config [--repo <owner/repo>] [--channel stable|canary] [--interval-minutes <n>] [--auto-check true|false] [--auto-apply true|false] [--auto-rollout-fleet true|false] [--canary-host <id|clear>] [--json]',
+    '  update check [--force] [--json] | status [--json] | apply [--version <ver>] [--no-plugin] [--no-host] [--no-cli] [--fleet] [--json] | rollback [--version <ver>] [--json] | config [--repo <owner/repo>] [--interval-minutes <n>] [--auto-check true|false] [--auto-apply true|false] [--auto-rollout-fleet true|false] [--json]',
     '  host init|enroll|promote-peer|revoke-peer|allow-identity|trust-peer|pair-token|serve|status|drivers',
   ].join('\n');
 }
@@ -1231,11 +1230,7 @@ export async function runCli(
       if (sub === 'config') {
         const rawAgentCtrl = typeof flags['agent-control'] === 'string' ? flags['agent-control'].trim() : undefined;
         const rawBroker = typeof flags['broker'] === 'string' ? flags['broker'].trim() : undefined;
-        const rawBrokerCanary =
-          typeof flags['broker-canary'] === 'string' ? flags['broker-canary'].trim() : undefined;
-        const rawBrokerStable =
-          typeof flags['broker-stable'] === 'string' ? flags['broker-stable'].trim() : undefined;
-        const hasMutation = Boolean(rawAgentCtrl || rawBroker || rawBrokerCanary || rawBrokerStable);
+        const hasMutation = Boolean(rawAgentCtrl || rawBroker);
         if (hasMutation) {
           // Raising agentControlPolicy itself requires interactive TTY or already being unrestricted
           assertHumanCliPrivilege(
@@ -1244,19 +1239,9 @@ export async function runCli(
             isTTY,
             privOpts,
           );
-          const current = store.loadHubConfig();
           const patch: HubConfigPatch = {
             ...(rawAgentCtrl ? { agentControlPolicy: AgentControlPolicySchema.parse(rawAgentCtrl) } : {}),
             ...(rawBroker ? { defaultBrokerUrl: rawBroker } : {}),
-            ...(rawBrokerCanary || rawBrokerStable
-              ? {
-                  brokerUrlsByChannel: {
-                    ...(current.brokerUrlsByChannel ?? {}),
-                    ...(rawBrokerCanary ? { canary: rawBrokerCanary } : {}),
-                    ...(rawBrokerStable ? { stable: rawBrokerStable } : {}),
-                  },
-                }
-              : {}),
           };
           const updated = store.updateHubConfig(patch);
           return {
@@ -1275,7 +1260,7 @@ export async function runCli(
           stdout:
             (jsonOut
               ? JSON.stringify({ config: cfg, configPath: store.hubConfigPath }, null, 2)
-              : `Hub Config (${store.hubConfigPath})\n  agentControlPolicy: ${cfg.agentControlPolicy ?? 'standard'}\n  defaultBrokerUrl:   ${cfg.defaultBrokerUrl ?? '(unset)'}\n  canaryBrokerUrl:    ${cfg.brokerUrlsByChannel?.canary ?? '(inherit default)'}\n  stableBrokerUrl:    ${cfg.brokerUrlsByChannel?.stable ?? '(inherit default)'}`) +
+              : `Hub Config (${store.hubConfigPath})\n  agentControlPolicy: ${cfg.agentControlPolicy ?? 'standard'}\n  defaultBrokerUrl:   ${cfg.defaultBrokerUrl ?? '(unset)'}`) +
             '\n',
           stderr: '',
         };
@@ -1314,13 +1299,11 @@ export async function runCli(
     } else if (cmd === 'update' && sub === 'config') {
       const hasConfigMutation =
         flags['repo'] !== undefined ||
-        flags['channel'] !== undefined ||
         flags['auto-check'] !== undefined ||
         flags['auto-apply'] !== undefined ||
         flags['interval-hours'] !== undefined ||
         flags['interval-minutes'] !== undefined ||
         flags['auto-rollout-fleet'] !== undefined ||
-        flags['canary-host'] !== undefined ||
         flags['update-plugin'] !== undefined ||
         flags['update-host'] !== undefined ||
         flags['update-cli'] !== undefined ||
@@ -1489,9 +1472,6 @@ export async function runCli(
           ...(typeof flags['repo'] === 'string' && flags['repo'].trim()
             ? { repo: flags['repo'].trim() }
             : {}),
-          ...(typeof flags['channel'] === 'string'
-            ? { channel: UpdateChannelSchema.parse(flags['channel']) }
-            : {}),
           ...(flags['auto-check'] !== undefined
             ? { autoCheck: parseBoolFlag(flags['auto-check']) }
             : {}),
@@ -1542,14 +1522,6 @@ export async function runCli(
             : {}),
           ...(flags['auto-rollout-fleet'] !== undefined
             ? { autoRolloutFleet: parseBoolFlag(flags['auto-rollout-fleet']) }
-            : {}),
-          ...(typeof flags['canary-host'] === 'string'
-            ? {
-                canaryHostId:
-                  flags['canary-host'].trim().toLowerCase() === 'clear'
-                    ? null
-                    : flags['canary-host'].trim(),
-              }
             : {}),
           ...(flags['update-plugin'] !== undefined
             ? { updatePlugin: parseBoolFlag(flags['update-plugin']) }
@@ -1953,10 +1925,6 @@ export async function runCli(
         typeof flags['hosts'] === 'string' && flags['hosts'].trim()
           ? flags['hosts'].trim()
           : undefined;
-      const canaryHost =
-        typeof flags['canary'] === 'string' && flags['canary'].trim()
-          ? flags['canary'].trim()
-          : undefined;
       const sourceHostPath =
         (typeof flags['source-host'] === 'string' && flags['source-host'].trim()
           ? flags['source-host'].trim()
@@ -2101,7 +2069,6 @@ export async function runCli(
         const report = await runFleetUpgrade({
           targets,
           hostsFilter,
-          canaryHost,
           sourceHostPath,
           ...(sourceCliPath ? { sourceCliPath } : {}),
           ...(sourceInstallerPath ? { sourceInstallerPath } : {}),

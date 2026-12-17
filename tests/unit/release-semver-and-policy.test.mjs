@@ -8,14 +8,15 @@ import {
   checkVersionParity,
   classifyConventionalCommits,
   compareSemver as compareBumpSemver,
-  computeNextCanaryVersion,
   computeNextStableVersion,
   parseSemver as parseBumpSemver,
 } from '../../scripts/bump-version.mjs';
 import {
   generateEd25519KeyPair,
   signApprovalDecision,
+  signHostCard,
   verifyApprovalDecision,
+  verifyHostCard,
 } from '../../packages/protocol/dist/index.js';
 import {
   assertHostDaemonHumanPrivilege,
@@ -50,8 +51,8 @@ after(() => {
   }
 });
 
-describe('SemVer 2.0 Bump Engine & Two-Tier Canary/Stable Strategy', () => {
-  it('parses, compares, and computes Canary and Stable versions from Conventional Commits', () => {
+describe('SemVer 2.0 Bump Engine & Single-Stream Stable Strategy', () => {
+  it('parses, compares, and computes Stable SemVer versions from Conventional Commits', () => {
     assert.deepEqual(parseBumpSemver('v3.3.0-canary.12'), {
       major: 3,
       minor: 3,
@@ -69,7 +70,7 @@ describe('SemVer 2.0 Bump Engine & Two-Tier Canary/Stable Strategy', () => {
     assert.equal(compareBumpSemver('3.3.0', '3.3.0'), 0);
 
     assert.equal(classifyConventionalCommits(['fix: patch bug']), 'patch');
-    assert.equal(classifyConventionalCommits(['feat(ui): add canary badge', 'fix: typo']), 'minor');
+    assert.equal(classifyConventionalCommits(['feat(ui): add status badge', 'fix: typo']), 'minor');
     assert.equal(classifyConventionalCommits(['feat!: break wire format']), 'major');
     assert.equal(
       classifyConventionalCommits(['chore: cleanup\n\nBREAKING CHANGE: drop legacy key']),
@@ -77,72 +78,28 @@ describe('SemVer 2.0 Bump Engine & Two-Tier Canary/Stable Strategy', () => {
     );
     assert.equal(classifyConventionalCommits([]), 'patch');
 
-    // Stable -> Canary
+    // Prerelease -> Stable promotion & Stable -> Stable bump
     assert.equal(
-      computeNextCanaryVersion({
-        currentVersion: '3.2.0',
-        gitTags: ['v3.2.0'],
-        commitMessages: ['feat: canary channel'],
-      }).version,
-      '3.3.0-canary.1',
-    );
-    assert.equal(
-      computeNextCanaryVersion({
-        currentVersion: '3.2.0',
-        gitTags: ['v3.2.0'],
-        commitMessages: ['fix: small fix'],
-      }).version,
-      '3.2.1-canary.1',
-    );
-    assert.equal(
-      computeNextCanaryVersion({
-        currentVersion: '3.2.0',
-        gitTags: ['v3.2.0'],
-        commitMessages: ['feat!: breaking'],
-      }).version,
-      '4.0.0-canary.1',
-    );
-
-    // Canary -> Next Canary
-    assert.equal(
-      computeNextCanaryVersion({
-        currentVersion: '3.3.0-canary.1',
-        gitTags: ['v3.2.0', 'v3.3.0-canary.1'],
-        commitMessages: ['fix: bug'],
-      }).version,
-      '3.3.0-canary.2',
-    );
-    assert.equal(
-      computeNextCanaryVersion({
-        currentVersion: '3.3.0-canary.2',
-        gitTags: ['v3.2.0', 'v3.3.0-canary.1', 'v3.3.0-canary.2'],
-        commitMessages: ['feat: more'],
-      }).version,
-      '3.3.0-canary.3',
-    );
-    assert.equal(
-      computeNextCanaryVersion({
-        currentVersion: '3.3.0-canary.2',
-        gitTags: ['v3.2.0', 'v3.3.0-canary.2'],
-        commitMessages: ['feat!: break'],
-      }).version,
-      '4.0.0-canary.1',
-    );
-
-    // Canary -> Stable promotion & Stable -> Stable bump
-    assert.equal(
-      computeNextStableVersion({ currentVersion: '3.3.0-canary.5', commitMessages: ['fix: polish'] })
+      computeNextStableVersion({ currentVersion: '4.0.0-canary.6', commitMessages: ['fix: polish'] })
         .version,
-      '3.3.0',
+      '4.0.0',
     );
     assert.equal(
-      computeNextStableVersion({ currentVersion: '3.2.0', commitMessages: ['feat: feature'] })
+      computeNextStableVersion({ currentVersion: '4.0.0', commitMessages: ['feat: feature'] })
         .version,
-      '3.3.0',
+      '4.1.0',
     );
     assert.equal(
-      computeNextStableVersion({ currentVersion: '3.2.0', commitMessages: ['fix: bug'] }).version,
-      '3.2.1',
+      computeNextStableVersion({ currentVersion: '4.0.0', commitMessages: ['fix: bug'] }).version,
+      '4.0.1',
+    );
+    assert.equal(
+      computeNextStableVersion({ currentVersion: '4.0.0', commitMessages: ['feat!: break'] }).version,
+      '5.0.0',
+    );
+    assert.equal(
+      computeNextStableVersion({ currentVersion: '4.0.0', explicitBump: 'minor' }).version,
+      '4.1.0',
     );
   });
 
@@ -156,37 +113,91 @@ describe('SemVer 2.0 Bump Engine & Two-Tier Canary/Stable Strategy', () => {
   });
 });
 
-describe('UpdateEngine Canary Channel, 15-Min Polling & ETag 304 Caching', () => {
-  it('normalizes legacy prerelease -> canary, defaults canary poll to 15m, and honors HTTP 304 Not Modified', async () => {
+describe('UpdateEngine Stable-Only Channel, Configurable Polling, Legacy Read Tolerance & ETag 304', () => {
+  it('coerces legacy prerelease/canary -> stable, ignores prereleases, strips legacy config keys, and honors HTTP 304', async () => {
     const dir = makeTempDir('ag-upd-etag-');
+    // Seed legacy configs containing removed canary fields to prove strict-Zod read tolerance
+    writeFileSync(
+      join(dir, 'update-config.json'),
+      JSON.stringify({
+        repo: 'radux-technologies/AntiGravity-Remote',
+        channel: 'canary',
+        autoCheck: true,
+        autoApply: true,
+        checkIntervalMinutes: 15,
+        autoRolloutFleet: true,
+        canaryHostId: 'd52f1860f737f43c',
+      }),
+      'utf8',
+    );
+    writeFileSync(
+      join(dir, 'hub-config.json'),
+      JSON.stringify({
+        brokerUrlsByChannel: {
+          canary: 'https://ag-remote-broker-canary.example.run.app',
+          stable: 'https://ag-remote-broker.example.run.app',
+        },
+        agentControlPolicy: 'standard',
+      }),
+      'utf8',
+    );
+
     const store = new LocalHubStore(dir);
+    const loadedHubCfg = store.loadHubConfig();
+    assert.equal(loadedHubCfg.defaultBrokerUrl, 'https://ag-remote-broker.example.run.app');
+    assert.equal('brokerUrlsByChannel' in loadedHubCfg, false);
+
+    // Legacy signed HostCard with updateChannel: 'canary' must still pass Ed25519 verification
+    const kp = generateEd25519KeyPair();
+    const legacyCard = signHostCard(
+      {
+        schemaVersion: 1,
+        hostId: kp.hostId,
+        displayName: 'LegacyPeer',
+        publicKeyPem: kp.publicKeyPem,
+        daemonVersion: '4.0.0-canary.6',
+        resources: { platform: 'win32', arch: 'x64', cpuCount: 4, memoryBytes: 8e9, freeMemoryBytes: 4e9 },
+        drivers: [],
+        transports: [{ kind: 'https-mtls', endpoint: 'https://legacy.example:8443' }],
+        workspaces: [],
+        maxAllowedMode: 'bridged',
+        defaultMode: 'bridged',
+        activeSessions: 0,
+        pendingCreations: 0,
+        updateChannel: 'canary',
+        issuedAt: '2026-12-17T00:00:00.000Z',
+      },
+      kp.privateKeyPem,
+    );
+    assert.equal(verifyHostCard(legacyCard, kp.publicKeyPem).valid, true);
+
     let nowMs = Date.parse('2026-12-15T12:00:00Z');
     const seenIfNoneMatch = [];
 
     const mockReleases = [
       {
-        tag_name: 'v3.3.0-canary.2',
-        name: 'v3.3.0-canary.2',
+        tag_name: 'v4.1.0-canary.2',
+        name: 'v4.1.0-canary.2',
         draft: false,
         prerelease: true,
         published_at: '2026-12-15T11:30:00Z',
-        html_url: 'https://github.com/radux-technologies/AntiGravity-Remote/releases/tag/v3.3.0-canary.2',
+        html_url: 'https://github.com/radux-technologies/AntiGravity-Remote/releases/tag/v4.1.0-canary.2',
         assets: [],
       },
       {
-        tag_name: 'v3.2.0',
-        name: 'v3.2.0',
+        tag_name: 'v4.0.0',
+        name: 'v4.0.0',
         draft: false,
         prerelease: false,
         published_at: '2026-12-14T11:30:00Z',
-        html_url: 'https://github.com/radux-technologies/AntiGravity-Remote/releases/tag/v3.2.0',
+        html_url: 'https://github.com/radux-technologies/AntiGravity-Remote/releases/tag/v4.0.0',
         assets: [],
       },
     ];
 
     const engine = new UpdateEngine({
       store,
-      currentVersion: '3.2.0',
+      currentVersion: '4.0.0-canary.6',
       nowMs: () => nowMs,
       env: {},
       execFileImpl: async () => ({ ok: false, exitCode: 1, stdout: '', stderr: '', notFound: true }),
@@ -194,31 +205,35 @@ describe('UpdateEngine Canary Channel, 15-Min Polling & ETag 304 Caching', () =>
         const hdrs = init?.headers ?? {};
         const inm = hdrs['If-None-Match'] ?? hdrs['if-none-match'] ?? null;
         seenIfNoneMatch.push(inm);
-        if (inm === 'W/"etag-canary-1"') {
+        if (inm === 'W/"etag-stable-1"') {
           return new Response(null, { status: 304 });
         }
         return new Response(JSON.stringify(mockReleases), {
           status: 200,
-          headers: { etag: 'W/"etag-canary-1"', 'content-type': 'application/json' },
+          headers: { etag: 'W/"etag-stable-1"', 'content-type': 'application/json' },
         });
       },
     });
 
-    // Legacy 'prerelease' normalizes cleanly to 'canary' with 15-minute poll default
+    // Loaded legacy config coerced to stable, preserved checkIntervalMinutes=15, stripped canaryHostId
+    const initial = engine.getUpdateStatus();
+    assert.equal(initial.config.channel, 'stable');
+    assert.equal(initial.config.checkIntervalMinutes, 15);
+    assert.equal('canaryHostId' in initial.config, false);
+
+    // Legacy 'prerelease' input also normalizes cleanly to 'stable'
     const cfgSnap = engine.setConfig({
       channel: 'prerelease',
       autoApply: true,
       autoRolloutFleet: true,
-      canaryHostId: 'd52f1860f737f43c',
     });
-    assert.equal(cfgSnap.config.channel, 'canary');
+    assert.equal(cfgSnap.config.channel, 'stable');
     assert.equal(cfgSnap.config.checkIntervalMinutes, 15);
     assert.equal(cfgSnap.config.autoRolloutFleet, true);
-    assert.equal(cfgSnap.config.canaryHostId, 'd52f1860f737f43c');
 
-    // First check gets 200 + stores ETag
+    // First check gets 200, skips v4.1.0-canary.2 prerelease, picks v4.0.0, stores ETag
     const first = await engine.checkUpdates({ force: true });
-    assert.equal(first.latestVersion, '3.3.0-canary.2');
+    assert.equal(first.latestVersion, '4.0.0');
     assert.equal(first.updateAvailable, true);
     assert.equal(seenIfNoneMatch.length, 1);
     assert.equal(seenIfNoneMatch[0], null);
@@ -232,8 +247,8 @@ describe('UpdateEngine Canary Channel, 15-Min Polling & ETag 304 Caching', () =>
     nowMs += 6 * 60 * 1000;
     const second = await engine.checkUpdates({ force: false });
     assert.equal(seenIfNoneMatch.length, 2);
-    assert.equal(seenIfNoneMatch[1], 'W/"etag-canary-1"');
-    assert.equal(second.latestVersion, '3.3.0-canary.2');
+    assert.equal(seenIfNoneMatch[1], 'W/"etag-stable-1"');
+    assert.equal(second.latestVersion, '4.0.0');
     assert.equal(second.updateAvailable, true);
     assert.equal(second.lastError, undefined);
   });
@@ -346,7 +361,7 @@ describe('4-Tier agentControlPolicy Across CLI, HostDaemon, Policy Engine & Appr
 });
 
 describe('Fleet Upgrade Native RPC Rollout & Windows PowerShell SSH Fallback', () => {
-  it('prefers native host/applyUpdate RPC over SSH and orders Canary -> Remote -> Local', async () => {
+  it('prefers native host/applyUpdate RPC over SSH and orders Remotes -> Local', async () => {
     const order = [];
     const sshCalls = [];
     const targets = [
@@ -357,15 +372,14 @@ describe('Fleet Upgrade Native RPC Rollout & Windows PowerShell SSH Fallback', (
 
     const report = await runFleetUpgrade({
       targets,
-      canaryHost: 'rem-a',
-      expectedVersion: '3.3.0-canary.1',
+      expectedVersion: '4.0.0',
       applyRemoteUpdateRpc: async (target, version) => {
         order.push(`rpc:${target.hostId}:${version}`);
         return {
           ok: true,
           status: 'applied',
           fromVersion: '3.2.0',
-          toVersion: version ?? '3.3.0-canary.1',
+          toVersion: version ?? '4.0.0',
           updatedComponents: ['host_daemon'],
           reloadRequired: false,
           mcpRefreshed: false,
@@ -374,7 +388,7 @@ describe('Fleet Upgrade Native RPC Rollout & Windows PowerShell SSH Fallback', (
       },
       probeHost: async (target) => {
         order.push(`probe:${target.hostId}`);
-        return { ok: true, daemonVersion: '3.3.0-canary.1' };
+        return { ok: true, daemonVersion: '4.0.0' };
       },
       execCommand: async (file, args) => {
         sshCalls.push([file, ...args]);
@@ -385,9 +399,9 @@ describe('Fleet Upgrade Native RPC Rollout & Windows PowerShell SSH Fallback', (
     assert.equal(report.ok, true);
     assert.equal(sshCalls.length, 0, 'SSH must not be invoked when native RPC succeeds');
     assert.deepEqual(order, [
-      'rpc:rem-a:3.3.0-canary.1',
+      'rpc:rem-a:4.0.0',
       'probe:rem-a',
-      'rpc:rem-b:3.3.0-canary.1',
+      'rpc:rem-b:4.0.0',
       'probe:rem-b',
       'probe:local-1',
     ]);
@@ -396,7 +410,7 @@ describe('Fleet Upgrade Native RPC Rollout & Windows PowerShell SSH Fallback', (
   it('falls back to Windows PowerShell SSH commands (not POSIX mkdir -p) for legacy win32 hosts', async () => {
     const dir = makeTempDir('ag-win-ssh-');
     const bundlePath = join(dir, 'antigravity-remote-host.mjs');
-    const payload = 'export const v = "3.3.0-canary.1";\n';
+    const payload = 'export const v = "4.0.0";\n';
     writeFileSync(bundlePath, payload, 'utf8');
     const expectedSha = createHash('sha256').update(payload).digest('hex');
 
@@ -407,7 +421,7 @@ describe('Fleet Upgrade Native RPC Rollout & Windows PowerShell SSH Fallback', (
           hostId: 'win-legacy',
           displayName: 'RDX-WIN-SVR2',
           platform: 'win32',
-          role: 'canary',
+          role: 'remote',
           isLocal: false,
           sshTarget: 'rdx-win-svr2',
           remoteShell: 'win-pwsh',
@@ -415,12 +429,12 @@ describe('Fleet Upgrade Native RPC Rollout & Windows PowerShell SSH Fallback', (
         },
       ],
       skipLocal: true,
-      expectedVersion: '3.3.0-canary.1',
+      expectedVersion: '4.0.0',
       sourceHostPath: bundlePath,
       applyRemoteUpdateRpc: async () => {
         throw new Error('Method not found: host/applyUpdate');
       },
-      probeHost: async () => ({ ok: true, daemonVersion: '3.3.0-canary.1' }),
+      probeHost: async () => ({ ok: true, daemonVersion: '4.0.0' }),
       execCommand: async (file, args) => {
         recordedCmds.push({ file, args });
         const lastArg = args[args.length - 1] ?? '';

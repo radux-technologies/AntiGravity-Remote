@@ -201,8 +201,10 @@ describe('Plan C Component 4 — Human Privilege Guard for hosts upgrade', () =>
       assertHumanCliPrivilege('swarm', { ANTIGRAVITY_CONVERSATION_ID: 'agent-conv-1' }, false),
     );
 
-    // End-to-end runCli check: refuses BEFORE touching bundles or Hub
+    // End-to-end runCli check: refuses BEFORE touching bundles or Hub (isolated standard-policy configDir)
+    const isoConfigDir = makeTmpDir('ag-upgrade-priv-iso-');
     const agentRes = await runCli(['hosts', 'upgrade', '--dry-run'], {
+      configDir: isoConfigDir,
       env: { ANTIGRAVITY_CONVERSATION_ID: 'agent-conv-99' },
       isTTY: true,
     });
@@ -210,6 +212,7 @@ describe('Plan C Component 4 — Human Privilege Guard for hosts upgrade', () =>
     assert.match(agentRes.stderr, /Security refusal/);
 
     const nonTtyRes = await runCli(['hosts', 'upgrade', '--dry-run'], {
+      configDir: isoConfigDir,
       env: {},
       isTTY: false,
     });
@@ -278,34 +281,21 @@ describe('Plan C Component 4 — Fleet Rolling Upgrade Ordering, SSH Safety, SHA
     assert.equal(commandsCalled, 0, 'Unsafe SSH alias must abort before running any command');
   });
 
-  it('orders targets strictly Canary -> Remaining Remotes -> Local, supports --canary and --skip-local', () => {
+  it('orders targets strictly Remotes -> Local and supports --skip-local', () => {
     const targets = makeSampleTargets();
 
-    // Default: first non-local (LAPTOP-01) is canary, SERVER-01 is remote, WORKSTATION-01 is local last
+    // Default: all non-local remotes first (sorted), WORKSTATION-01 local last
     const defaultOrder = orderFleetUpgradeTargets(targets);
     assert.deepEqual(
       defaultOrder.map((t) => `${t.role}:${t.displayName}`),
-      ['canary:LAPTOP-01', 'remote:SERVER-01', 'local:WORKSTATION-01'],
-    );
-
-    // Explicit --canary SERVER-01 promotes SERVER-01 to index 0, keeps local last
-    const customCanary = orderFleetUpgradeTargets(targets, { canaryHost: 'SERVER-01' });
-    assert.deepEqual(
-      customCanary.map((t) => `${t.role}:${t.displayName}`),
-      ['canary:SERVER-01', 'remote:LAPTOP-01', 'local:WORKSTATION-01'],
+      ['remote:LAPTOP-01', 'remote:SERVER-01', 'local:WORKSTATION-01'],
     );
 
     // --skip-local removes local host
     const skipLocal = orderFleetUpgradeTargets(targets, { skipLocal: true });
     assert.deepEqual(
       skipLocal.map((t) => `${t.role}:${t.displayName}`),
-      ['canary:LAPTOP-01', 'remote:SERVER-01'],
-    );
-
-    // Cannot designate local host as canary while remotes exist
-    assert.throws(
-      () => orderFleetUpgradeTargets(targets, { canaryHost: 'WORKSTATION-01' }),
-      /local host must always upgrade last/i,
+      ['remote:LAPTOP-01', 'remote:SERVER-01'],
     );
 
     // buildFleetUpgradeTargetsFromHosts maps known-hosts + local cleanly
@@ -365,7 +355,7 @@ describe('Plan C Component 4 — Fleet Rolling Upgrade Ordering, SSH Safety, SHA
     );
     assert.equal(mutations, 0);
 
-    // --dry-run validates bundles + hashes + returns Canary -> Remote -> Local plan with zero mutations
+    // --dry-run validates bundles + hashes + returns Remote -> Local plan with zero mutations
     const dryRes = await runCli(
       [
         'hosts',
@@ -416,7 +406,7 @@ describe('Plan C Component 4 — Fleet Rolling Upgrade Ordering, SSH Safety, SHA
     assert.deepEqual(
       parsed.results.map((r) => `${r.role}:${r.displayName}:${r.status}`),
       [
-        'canary:LAPTOP-01:planned',
+        'remote:LAPTOP-01:planned',
         'remote:SERVER-01:planned',
         'local:WORKSTATION-01:planned',
       ],
@@ -554,7 +544,7 @@ describe('Plan C Component 4 — Fleet Rolling Upgrade Ordering, SSH Safety, SHA
     ]);
 
     assert.equal(report.results[0].status, 'upgraded');
-    assert.equal(report.results[0].role, 'canary');
+    assert.equal(report.results[0].role, 'remote');
     assert.equal(report.results[1].status, 'rolled_back');
     assert.equal(report.results[1].rollbackAttempted, true);
     assert.equal(report.results[1].rollbackSucceeded, true);
@@ -613,7 +603,7 @@ describe('Plan C Component 4 — Fleet Rolling Upgrade Ordering, SSH Safety, SHA
 
     const formatted = formatFleetUpgradeReport(report);
     assert.match(formatted, /ABORTED/);
-    assert.match(formatted, /CANARY/);
+    assert.match(formatted, /REMOTE/);
     assert.match(formatted, /LAPTOP-01/);
     assert.match(formatted, /restored \.prev/);
     assert.match(formatted, /skipped/);

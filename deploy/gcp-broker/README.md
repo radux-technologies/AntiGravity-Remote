@@ -58,14 +58,14 @@ flowchart LR
 | Variable | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
 | `PORT` | No | `8080` | HTTP listen port (Cloud Run injects `PORT=8080`) |
-| `CHANNEL` | No | `stable` | Release channel (`stable` or `canary`) |
+| `CHANNEL` | No | `stable` | Release channel label reported on `/health` (`stable`) |
 | `BROKER_PUBLIC_ORIGIN` | No | Request origin | Explicit canonical public broker URL (recommended for custom domains) |
 | `RELAY_PUBLIC_ORIGIN` | Yes | — | Public HTTPS origin of the paired Relay Gateway signed into tickets |
 | `RELAY_INTERNAL_URL` | No | — | Private VPC `:8089` URL of the Relay Gateway (e.g., `http://10.240.0.10:8089`) |
 | `KMS_CRYPTO_KEY_NAME` | Prod | — | Full Cloud KMS CryptoKey resource path (`projects/.../cryptoKeys/...`) |
 | `LOCAL_BROKER_SIGNING_KEY_PEM` | Dev only | Ephemeral | Local Ed25519 PEM used only when `KMS_CRYPTO_KEY_NAME` is unset |
 | `GCP_PROJECT` / `GOOGLE_CLOUD_PROJECT` | Prod | ADC default | GCP project ID for Firestore |
-| `FIRESTORE_DATABASE_ID` | No | `(default)` | Firestore database name (`(default)` on `stable`, `ag-remote-canary` on `canary`) |
+| `FIRESTORE_DATABASE_ID` | No | `(default)` | Firestore database name |
 | `GOOGLE_CLIENT_ID` | Phase 2 | — | Google OAuth 2.0 Web Client ID |
 | `GOOGLE_CLIENT_SECRET` | Phase 2 | — | Google OAuth 2.0 Web Client Secret (mounted via GCP Secret Manager) |
 | `ALLOWED_EMAILS` | Yes* | — | Comma-separated authorized operator emails |
@@ -80,7 +80,7 @@ flowchart LR
 | :--- | :---: | :--- | :--- |
 | `PORT` | No | `8080` | Public HTTP/WS listener (fronted by Caddy Auto-TLS `:443`) |
 | `INTERNAL_PORT` | No | `8089` | Private VPC HTTP listener for `/internal/disconnect` |
-| `CHANNEL` | No | `stable` | Release channel (`stable` or `canary`) |
+| `CHANNEL` | No | `stable` | Release channel label reported on `/health` (`stable`) |
 | `BROKER_PUBLIC_ORIGIN` | Yes | — | Public HTTPS origin of `AuthBroker` (used to fetch `/.well-known/jwks.json`) |
 | `RELAY_PUBLIC_ORIGIN` | Yes | — | Canonical public HTTPS origin verified against ticket `relayOrigin` claims |
 | `RELAY_INTERNAL_AUDIENCE` | Prod | — | Expected GCP OIDC token `aud` claim on `:8089` |

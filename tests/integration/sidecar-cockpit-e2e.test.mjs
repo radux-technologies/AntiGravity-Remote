@@ -592,7 +592,7 @@ describe('Sidecar Cockpit E2E (Named-Pipe Push, ETag Delta, Sovereign Admin, Ses
         return { currentVersion: '2.2.0', updateAvailable: false, state: 'idle', repo: p.repo ?? 'radux-technologies/AntiGravity-Remote', authSource: 'config_pat', config: { repo: p.repo ?? 'radux-technologies/AntiGravity-Remote', channel: p.channel ?? 'stable', autoCheck: p.autoCheck ?? true, autoApply: p.autoApply ?? false, checkIntervalHours: p.checkIntervalHours ?? 12, updatePlugin: p.updatePlugin ?? true, updateHostDaemon: p.updateHostDaemon ?? true, updateCli: p.updateCli ?? true, hasCustomToken: true }, rollbackAvailable: false, reloadRequired: false };
       },
       async runFleetUpgrade(i) {
-        return { jobId: 'up-job-99', status: 'completed', dryRun: Boolean(i.dryRun), aborted: false, startedAt: new Date().toISOString(), hosts: [{ orderIndex: 0, hostId: 'aaaaaaaaaaaaaaaa', displayName: 'BuildHost', role: 'canary', platform: 'linux', isLocal: false, status: 'upgraded' }] };
+        return { jobId: 'up-job-99', status: 'completed', dryRun: Boolean(i.dryRun), aborted: false, startedAt: new Date().toISOString(), hosts: [{ orderIndex: 0, hostId: 'aaaaaaaaaaaaaaaa', displayName: 'BuildHost', role: 'remote', platform: 'linux', isLocal: false, status: 'upgraded' }] };
       },
       async getFleetUpgradeStatus(i) {
         return { job: { jobId: i?.jobId ?? 'up-job-99', status: 'completed', dryRun: true, aborted: false, startedAt: new Date().toISOString(), hosts: [] } };
@@ -728,7 +728,7 @@ describe('Sidecar Cockpit E2E (Named-Pipe Push, ETag Delta, Sovereign Admin, Ses
       method: 'POST',
       path: '/api/updates/fleet-upgrade',
       headers: postHeaders,
-      body: JSON.stringify({ dryRun: true, canaryHost: 'aaaaaaaaaaaaaaaa' }),
+      body: JSON.stringify({ dryRun: true }),
     });
     assert.equal(upJob.status, 200);
     assert.equal(upJob.json.jobId, 'up-job-99');

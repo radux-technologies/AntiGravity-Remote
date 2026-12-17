@@ -34,7 +34,6 @@ const foundation = new AgRemoteFoundation(
     resourceSuffix: cfg.resourceSuffix,
     gcpProjectId: cfg.gcpProjectId,
     gcpRegion: cfg.gcpRegion,
-    shareNetworkWithStable: cfg.shareNetworkWithStable,
     sharedVpcName: cfg.sharedVpcName,
     sharedSubnetName: cfg.sharedSubnetName,
     sharedSubnetCidr: cfg.sharedSubnetCidr,
@@ -112,7 +111,7 @@ const relayGateway = new AgRemoteRelayGateway(
 );
 
 // 4. Track B Overlay Mesh: Self-Hosted Headscale + Embedded DERP + Litestream GCS WAL Backup
-//    Preserves live Headscale VM in-place on `stable`; skipped automatically on `canary` (deployHeadscale=false).
+//    Preserves live Headscale VM in-place on `stable` (set deployHeadscale=false to omit).
 let headscale: AgRemoteHeadscale | undefined;
 if (cfg.deployHeadscale) {
   headscale = new AgRemoteHeadscale(
@@ -143,7 +142,7 @@ if (cfg.deployHeadscale) {
   );
 }
 
-// 5. Optional Declarative Keyless GitHub Actions WIF (default enabled on `stable`, disabled on `canary`)
+// 5. Optional Declarative Keyless GitHub Actions WIF (default enabled on `stable`)
 let githubCi: AgRemoteGithubCi | undefined;
 if (cfg.enableGithubWif) {
   githubCi = new AgRemoteGithubCi(
@@ -202,7 +201,7 @@ export const nextStepsNote = pulumi
   ])
   .apply(([broker, relay, hs]) => {
     const notes: string[] = [
-      `GCP ${cfg.channel} stack active: AuthBroker=${broker}, RelayGateway=${relay}${hs ? `, Headscale=${hs}` : " (Track-A-only canary; shares Stable Headscale)"}.`,
+      `GCP ${cfg.channel} stack active: AuthBroker=${broker}, RelayGateway=${relay}${hs ? `, Headscale=${hs}` : " (Track A only; Headscale disabled)"}.`,
     ];
     if (!cfg.enableOidc) {
       notes.push(

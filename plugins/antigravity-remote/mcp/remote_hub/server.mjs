@@ -85,10 +85,7 @@ var MANAGE_FLEET_ACTION_REQUIRED_POLICY = {
   apply_setup: "unrestricted",
   get_setup_job: "unrestricted"
 };
-function normalizeUpdateChannel(raw) {
-  if (raw === "canary" || raw === "prerelease") {
-    return "canary";
-  }
+function normalizeUpdateChannel(_raw) {
   return "stable";
 }
 
@@ -20876,7 +20873,6 @@ var UpdateConfigPatchSchema = external_exports.object({
   checkIntervalHours: external_exports.number().int().min(1).max(168).optional(),
   checkIntervalMinutes: external_exports.number().int().min(5).max(10080).optional(),
   autoRolloutFleet: external_exports.boolean().optional(),
-  canaryHostId: external_exports.string().min(1).max(128).nullable().optional(),
   updatePlugin: external_exports.boolean().optional(),
   updateHostDaemon: external_exports.boolean().optional(),
   updateCli: external_exports.boolean().optional(),
@@ -21771,10 +21767,6 @@ var ManageFleetInputSchema = external_exports.object({
   hostId: NonEmptyId.optional(),
   params: external_exports.record(external_exports.string(), external_exports.unknown()).optional()
 }).strict();
-var ChannelBrokerUrlsSchema = external_exports.object({
-  stable: external_exports.string().min(1).max(512).optional(),
-  canary: external_exports.string().min(1).max(512).optional()
-}).strict();
 var HubConfigSchema = external_exports.object({
   defaultCallerMode: PermissionModeSchema.optional(),
   defaultMode: PermissionModeSchema.optional(),
@@ -21783,7 +21775,6 @@ var HubConfigSchema = external_exports.object({
   tlsCaPath: external_exports.string().min(1).max(1024).optional(),
   defaultTransportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional(),
   defaultBrokerUrl: external_exports.string().min(1).max(512).optional(),
-  brokerUrlsByChannel: ChannelBrokerUrlsSchema.optional(),
   agentControlPolicy: AgentControlPolicySchema.optional(),
   failbackProbeIntervalMs: external_exports.number().int().min(0).optional(),
   allowedIdentitiesByHost: external_exports.record(external_exports.string().min(1).max(128), external_exports.array(external_exports.string().min(1).max(320))).optional(),
@@ -22129,7 +22120,6 @@ var UiToolInputSchemas = {
   }).strict(),
   app_run_fleet_upgrade: external_exports.object({
     hostIds: external_exports.array(NonEmptyId).max(128).optional(),
-    canaryHost: NonEmptyId.optional(),
     dryRun: external_exports.boolean().optional(),
     skipLocal: external_exports.boolean().optional(),
     expectedVersion: external_exports.string().min(1).max(64).optional(),
@@ -26436,9 +26426,9 @@ var LocalHubStore = class {
       };
       const parseFailbackMs = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : void 0;
       const transportOrder = parseTransportOrder(raw["defaultTransportOrder"]);
-      const brokerUrl = parsePath(raw["defaultBrokerUrl"]);
-      const brokerUrlsParsed = ChannelBrokerUrlsSchema.safeParse(raw["brokerUrlsByChannel"]);
-      const brokerUrlsByChannel = brokerUrlsParsed.success ? brokerUrlsParsed.data : void 0;
+      const legacyBrokerUrls = raw["brokerUrlsByChannel"];
+      const legacyStableBrokerUrl = legacyBrokerUrls && typeof legacyBrokerUrls === "object" && !Array.isArray(legacyBrokerUrls) ? parsePath(legacyBrokerUrls["stable"]) : void 0;
+      const brokerUrl = parsePath(raw["defaultBrokerUrl"]) ?? legacyStableBrokerUrl;
       const agentControlParsed = AgentControlPolicySchema.safeParse(raw["agentControlPolicy"]);
       const agentControlPolicy = agentControlParsed.success ? agentControlParsed.data : void 0;
       const failbackMs = parseFailbackMs(raw["failbackProbeIntervalMs"]);
@@ -26470,7 +26460,6 @@ var LocalHubStore = class {
         ...parsePath(raw["tlsCaPath"]) !== void 0 ? { tlsCaPath: parsePath(raw["tlsCaPath"]) } : {},
         ...transportOrder !== void 0 ? { defaultTransportOrder: transportOrder } : {},
         ...brokerUrl !== void 0 ? { defaultBrokerUrl: brokerUrl } : {},
-        ...brokerUrlsByChannel !== void 0 ? { brokerUrlsByChannel } : {},
         ...agentControlPolicy !== void 0 ? { agentControlPolicy } : {},
         ...failbackMs !== void 0 ? { failbackProbeIntervalMs: failbackMs } : {},
         ...allowedIdentitiesByHost !== void 0 ? { allowedIdentitiesByHost } : {},
@@ -27791,6 +27780,19 @@ ${preview.text}`
           ...args.params ?? {},
           ...args.hostId !== void 0 ? { hostId: args.hostId } : {}
         };
+        if (args.action === "update_config") {
+          delete mergedParams["channel"];
+          delete mergedParams["canaryHostId"];
+        } else if (args.action === "host_update_config" && mergedParams["patch"] && typeof mergedParams["patch"] === "object" && !Array.isArray(mergedParams["patch"])) {
+          const {
+            channel: _ignoredChannel,
+            canaryHostId: _ignoredCanaryHostId,
+            ...cleanPatch
+          } = mergedParams["patch"];
+          mergedParams["patch"] = cleanPatch;
+        } else if (args.action === "run_fleet_upgrade") {
+          delete mergedParams["canaryHost"];
+        }
         const timeoutMs = args.action === "apply_update" || args.action === "host_apply_update" || args.action === "run_fleet_upgrade" || args.action === "apply_setup" ? 12e4 : 3e4;
         const res = await hub.request(ipcMethod, mergedParams, timeoutMs);
         return {
@@ -28297,15 +28299,16 @@ async function handleAppToolCall(name, rawArgs, hub) {
       }
       case "app_update_config": {
         const args = UiToolInputSchemas.app_update_config.parse(obj);
+        const { channel: _ignoredChannel, ...forwardArgs } = args;
         const res = await hub.request(
           "hub/setUpdateConfig",
-          args
+          forwardArgs
         );
         return {
           content: [
             {
               type: "text",
-              text: `Updated plugin auto-update config (channel=${res.config.channel}, autoApply=${String(res.config.autoApply)}).`
+              text: `Updated plugin auto-update config (autoCheck=${String(res.config.autoCheck)}, autoApply=${String(res.config.autoApply)}).`
             }
           ],
           structuredContent: res
@@ -29639,15 +29642,16 @@ var UI_TOOL_DEFINITIONS = [
   {
     name: "app_update_config",
     title: "Update Plugin Auto-Update Settings (Human UI Only)",
-    description: "App-only human action configuring GitHub repository, channel (stable/prerelease), autoCheck, autoApply, component flags, or optional owner-only PAT.",
+    description: "App-only human action configuring GitHub repository, autoCheck, autoApply, polling interval, auto fleet rollout, component flags, or optional owner-only PAT.",
     inputSchema: {
       type: "object",
       properties: {
         repo: { type: "string" },
-        channel: { type: "string", enum: ["stable", "prerelease"] },
         autoCheck: { type: "boolean" },
         autoApply: { type: "boolean" },
         checkIntervalHours: { type: "integer", minimum: 1, maximum: 168 },
+        checkIntervalMinutes: { type: "integer", minimum: 5, maximum: 10080 },
+        autoRolloutFleet: { type: "boolean" },
         updatePlugin: { type: "boolean" },
         updateHostDaemon: { type: "boolean" },
         updateCli: { type: "boolean" },
@@ -29838,12 +29842,11 @@ var UI_TOOL_DEFINITIONS = [
   {
     name: "app_run_fleet_upgrade",
     title: "Run Coordinated Fleet Upgrade (Human UI Only)",
-    description: "App-only human action launching a canary-first or multi-host fleet upgrade job.",
+    description: "App-only human action launching a coordinated multi-host rolling fleet upgrade job (Remotes -> Local).",
     inputSchema: {
       type: "object",
       properties: {
         hostIds: { type: "array", items: { type: "string", minLength: 1 } },
-        canaryHost: { type: "string", minLength: 1 },
         dryRun: { type: "boolean" },
         skipLocal: { type: "boolean" },
         expectedVersion: { type: "string" },

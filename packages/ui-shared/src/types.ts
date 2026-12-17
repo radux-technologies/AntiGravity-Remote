@@ -393,8 +393,8 @@ export interface AppApplySetupInput {
   readonly options?: SetupPlanOptions | undefined;
 }
 
-export type UpdateChannel = 'stable' | 'canary';
-export type UpdateChannelInput = UpdateChannel | 'prerelease';
+export type UpdateChannel = 'stable';
+export type UpdateChannelInput = UpdateChannel | 'canary' | 'prerelease';
 export type UpdateAuthSource = 'gh_cli' | 'env_token' | 'config_pat' | 'public' | 'none';
 export type UpdateStateKind =
   | 'up_to_date'
@@ -413,7 +413,6 @@ export interface UpdateConfig {
   readonly checkIntervalHours: number;
   readonly checkIntervalMinutes?: number | undefined;
   readonly autoRolloutFleet?: boolean | undefined;
-  readonly canaryHostId?: string | undefined;
   readonly updatePlugin: boolean;
   readonly updateHostDaemon: boolean;
   readonly updateCli: boolean;
@@ -428,7 +427,6 @@ export interface UpdateConfigPatch {
   readonly checkIntervalHours?: number | undefined;
   readonly checkIntervalMinutes?: number | undefined;
   readonly autoRolloutFleet?: boolean | undefined;
-  readonly canaryHostId?: string | null | undefined;
   readonly updatePlugin?: boolean | undefined;
   readonly updateHostDaemon?: boolean | undefined;
   readonly updateCli?: boolean | undefined;

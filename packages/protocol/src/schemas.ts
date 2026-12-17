@@ -123,6 +123,8 @@ export const EventTypeSchema = z.enum([
 export const SetupCardModeSchema = z.enum(['core', 'relay', 'lan_mtls', 'ssh', 'overlay']);
 export const SetupModeSchema = z.enum(['core', 'relay', 'lan_mtls', 'ssh', 'overlay', 'all']);
 export const AgentControlPolicySchema = z.enum(['standard', 'updates', 'admin', 'unrestricted']);
+// Accept legacy 'canary' / 'prerelease' values on read (e.g. HostCards signed by older peers)
+// and coerce them to 'stable' without mutating raw inputs passed to verifyHostCard.
 export const UpdateChannelSchema = z
   .enum(['stable', 'canary', 'prerelease'])
   .transform((v) => normalizeUpdateChannel(v));
@@ -158,7 +160,6 @@ export const UpdateConfigPatchSchema = z
     checkIntervalHours: z.number().int().min(1).max(168).optional(),
     checkIntervalMinutes: z.number().int().min(5).max(10_080).optional(),
     autoRolloutFleet: z.boolean().optional(),
-    canaryHostId: z.string().min(1).max(128).nullable().optional(),
     updatePlugin: z.boolean().optional(),
     updateHostDaemon: z.boolean().optional(),
     updateCli: z.boolean().optional(),
@@ -1315,13 +1316,6 @@ export const ManageFleetInputSchema = z
   })
   .strict();
 
-export const ChannelBrokerUrlsSchema = z
-  .object({
-    stable: z.string().min(1).max(512).optional(),
-    canary: z.string().min(1).max(512).optional(),
-  })
-  .strict();
-
 export const HubConfigSchema = z
   .object({
     defaultCallerMode: PermissionModeSchema.optional(),
@@ -1331,7 +1325,6 @@ export const HubConfigSchema = z
     tlsCaPath: z.string().min(1).max(1024).optional(),
     defaultTransportOrder: z.array(TransportKindSchema).min(1).max(8).optional(),
     defaultBrokerUrl: z.string().min(1).max(512).optional(),
-    brokerUrlsByChannel: ChannelBrokerUrlsSchema.optional(),
     agentControlPolicy: AgentControlPolicySchema.optional(),
     failbackProbeIntervalMs: z.number().int().min(0).optional(),
     allowedIdentitiesByHost: z
@@ -1862,7 +1855,6 @@ export const UiToolInputSchemas = {
   app_run_fleet_upgrade: z
     .object({
       hostIds: z.array(NonEmptyId).max(128).optional(),
-      canaryHost: NonEmptyId.optional(),
       dryRun: z.boolean().optional(),
       skipLocal: z.boolean().optional(),
       expectedVersion: z.string().min(1).max(64).optional(),

@@ -1,14 +1,19 @@
-name: Stable Release & GCP Infra Promote
+name: Release & GCP Infra Deploy
 
 on:
   push:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
     tags:
       - 'v*.*.*'
       - '!v*-*'
   workflow_dispatch:
     inputs:
-      promote_bump:
-        description: 'Promote current Canary to Stable (auto) or force patch/minor/major bump'
+      bump:
+        description: 'Compute next SemVer from commits (auto) or force patch/minor/major bump'
         required: false
         default: 'auto'
         type: choice
@@ -18,7 +23,7 @@ on:
           - minor
           - major
       deploy_infra:
-        description: 'Promote verified Artifact Registry digests & deploy Pulumi stable stack'
+        description: 'Build Artifact Registry images & deploy Pulumi stable stack'
         required: false
         default: true
         type: boolean
@@ -31,7 +36,8 @@ concurrency:
 
 jobs:
   verify-and-package:
-    name: Promote/Verify & Package Stable Release (Node 26)
+    name: Bump, Verify & Package Release (Node 26)
+    if: "startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' || (!contains(github.event.head_commit.message, '[skip ci]') && !startsWith(github.event.head_commit.message, 'chore(release):'))"
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -39,11 +45,42 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      infra_changed: ${{ steps.infra_diff.outputs.changed }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+
+      - name: Detect infrastructure changes since previous release tag
+        id: infra_diff
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DEPLOY_INFRA: ${{ inputs.deploy_infra }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$DEPLOY_INFRA" = "true" ]; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+          if [ "$IS_TAG" = "true" ]; then
+            PREV_TAG="$(git tag -l 'v*.*.*' --sort=-v:refname | grep -v '-' | grep -Fxv "${GITHUB_REF_NAME}" | head -n 1 || true)"
+          else
+            PREV_TAG="$(git tag -l 'v*.*.*' --sort=-v:refname | grep -v '-' | head -n 1 || true)"
+          fi
+          echo "Previous stable tag: ${PREV_TAG:-<none>}"
+          if [ -z "$PREV_TAG" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only "$PREV_TAG" HEAD -- deploy/gcp-broker deploy/pulumi | grep -q .; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Setup Node.js 26
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -54,23 +91,15 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Resolve or promote Stable SemVer 2.0 version
+      - name: Resolve or bump SemVer 2.0 version
         id: meta
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          PROMOTE_BUMP: ${{ inputs.promote_bump }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/') }}
+          BUMP: ${{ inputs.bump }}
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            BUMP_ARGS=(--stable --json)
-            if [ "$PROMOTE_BUMP" = "patch" ] || [ "$PROMOTE_BUMP" = "minor" ] || [ "$PROMOTE_BUMP" = "major" ]; then
-              BUMP_ARGS+=("--${PROMOTE_BUMP}")
-            fi
-            OUT="$(node scripts/bump-version.mjs "${BUMP_ARGS[@]}")"
-            echo "$OUT"
-            VERSION="$(node -e "const d = JSON.parse(process.argv[1]); console.log(d.version);" "$OUT")"
-            TAG="$(node -e "const d = JSON.parse(process.argv[1]); console.log(d.tagName);" "$OUT")"
-          else
+          if [ "$IS_TAG" = "true" ]; then
             PKG_VERSION="$(node -p "require('./package.json').version")"
             TAG="${GITHUB_REF_NAME}"
             if [ "$TAG" != "v${PKG_VERSION}" ]; then
@@ -78,10 +107,19 @@ jobs:
               exit 1
             fi
             if [[ "$TAG" == *-* ]]; then
-              echo "Prerelease tag $TAG should be published by canary.yml, not stable release.yml." >&2
+              echo "Prerelease tag $TAG is not supported; only stable vX.Y.Z tags are published." >&2
               exit 1
             fi
             VERSION="${PKG_VERSION}"
+          else
+            BUMP_ARGS=(--stable --json)
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && { [ "$BUMP" = "patch" ] || [ "$BUMP" = "minor" ] || [ "$BUMP" = "major" ]; }; then
+              BUMP_ARGS+=("--${BUMP}")
+            fi
+            OUT="$(node scripts/bump-version.mjs "${BUMP_ARGS[@]}")"
+            echo "$OUT"
+            VERSION="$(node -e "const d = JSON.parse(process.argv[1]); console.log(d.version);" "$OUT")"
+            TAG="$(node -e "const d = JSON.parse(process.argv[1]); console.log(d.tagName);" "$OUT")"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -105,22 +143,31 @@ jobs:
           npm run typecheck
           npm test
 
-      - name: Package Stable release assets & SHA256SUMS
-        run: node scripts/package-release.mjs --channel stable
+      - name: Package release assets & SHA256SUMS
+        run: node scripts/package-release.mjs
 
-      - name: Commit & tag promoted Stable version (workflow_dispatch only)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Commit & tag version bump
+        if: "!startsWith(github.ref, 'refs/tags/')"
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         shell: bash
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
+          git add -- package.json package-lock.json packages/*/package.json deploy/gcp-broker/package.json deploy/pulumi/package.json plugins/antigravity-remote/ \
+            packages/mcp-server/src/tool-registry.ts \
+            packages/host-daemon/src/daemon.ts \
+            packages/ui-mcp-app/src/fleet.ts \
+            packages/local-hub/src/hub-service.ts \
+            packages/local-hub/src/launcher.ts \
+            packages/drivers/src/agy-acp-driver.ts \
+            packages/drivers/src/a2a-v1-driver.ts \
+            packages/drivers/src/agy-sdk-driver.ts \
+            deploy/gcp-broker/src/shared/types.ts
           if ! git diff --cached --quiet; then
             git commit -m "chore(release): ${RELEASE_TAG} [skip ci]"
           fi
-          git tag -a "$RELEASE_TAG" -m "AntiGravity Remote Stable ${RELEASE_TAG}"
+          git tag -a "$RELEASE_TAG" -m "AntiGravity Remote ${RELEASE_TAG}"
           git push origin HEAD:main --follow-tags
 
       - name: Upload packaged release assets
@@ -162,9 +209,9 @@ jobs:
             --generate-notes
 
   deploy-stable-infra:
-    name: Promote Images & Deploy GCP Stable Stack (Pulumi stable)
+    name: Build Images & Deploy GCP Stable Stack (Pulumi stable)
     needs: [verify-and-package, publish-release]
-    if: github.event_name != 'workflow_dispatch' || inputs.deploy_infra == true
+    if: "needs.verify-and-package.outputs.infra_changed == 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -230,7 +277,7 @@ jobs:
           pulumi stack select "$PULUMI_STACK" --non-interactive
           pulumi config refresh --force --stack "$PULUMI_STACK" --non-interactive
 
-      - name: Promote verified Canary digests (or build immutable Stable images)
+      - name: Build & push immutable AuthBroker and RelayGateway container images
         id: images
         if: steps.check_creds.outputs.configured == 'true'
         env:
@@ -238,43 +285,19 @@ jobs:
           GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
           AR_REPO: ${{ vars.GCP_ARTIFACT_REPO || 'ag-remote-images' }}
           RELEASE_TAG: ${{ needs.verify-and-package.outputs.tag }}
-          CANARY_STACK: ${{ vars.PULUMI_CANARY_STACK || 'radux-technologies/antigravity-remote-infra/canary' }}
-          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
         shell: bash
         run: |
           REGISTRY="${GCP_REGION}-docker.pkg.dev"
           REPO_BASE="${REGISTRY}/${GCP_PROJECT_ID}/${AR_REPO}"
           gcloud auth configure-docker "${REGISTRY}" --quiet
 
-          # Attempt digest promotion from the latest verified canary tag on the same code
-          LATEST_CANARY_TAG="$(git tag -l "${RELEASE_TAG}-canary.*" --sort=-v:refname | head -n 1 || true)"
-          BROKER_DIGEST=""
-          RELAY_DIGEST=""
+          docker build -f deploy/gcp-broker/Dockerfile.broker -t "${REPO_BASE}/auth-broker:${RELEASE_TAG}" deploy/gcp-broker
+          docker push "${REPO_BASE}/auth-broker:${RELEASE_TAG}"
+          BROKER_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${REPO_BASE}/auth-broker:${RELEASE_TAG}")"
 
-          if [ -n "$LATEST_CANARY_TAG" ]; then
-            if gcloud artifacts docker images describe "${REPO_BASE}/auth-broker:${LATEST_CANARY_TAG}" --format='value(image_summary.digest)' >/tmp/broker.sha 2>/dev/null \
-              && gcloud artifacts docker images describe "${REPO_BASE}/relay-gateway:${LATEST_CANARY_TAG}" --format='value(image_summary.digest)' >/tmp/relay.sha 2>/dev/null; then
-              B_SHA="$(cat /tmp/broker.sha)"
-              R_SHA="$(cat /tmp/relay.sha)"
-              if [ -n "$B_SHA" ] && [ -n "$R_SHA" ]; then
-                gcloud artifacts docker tags add "${REPO_BASE}/auth-broker@${B_SHA}" "${REPO_BASE}/auth-broker:${RELEASE_TAG}" --quiet
-                gcloud artifacts docker tags add "${REPO_BASE}/relay-gateway@${R_SHA}" "${REPO_BASE}/relay-gateway:${RELEASE_TAG}" --quiet
-                BROKER_DIGEST="${REPO_BASE}/auth-broker@${B_SHA}"
-                RELAY_DIGEST="${REPO_BASE}/relay-gateway@${R_SHA}"
-                echo "Promoted verified Canary digests from ${LATEST_CANARY_TAG} without rebuilding." >> "$GITHUB_STEP_SUMMARY"
-              fi
-            fi
-          fi
-
-          if [ -z "$BROKER_DIGEST" ] || [ -z "$RELAY_DIGEST" ]; then
-            docker build -f deploy/gcp-broker/Dockerfile.broker -t "${REPO_BASE}/auth-broker:${RELEASE_TAG}" deploy/gcp-broker
-            docker push "${REPO_BASE}/auth-broker:${RELEASE_TAG}"
-            BROKER_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${REPO_BASE}/auth-broker:${RELEASE_TAG}")"
-
-            docker build -f deploy/gcp-broker/Dockerfile.relay -t "${REPO_BASE}/relay-gateway:${RELEASE_TAG}" deploy/gcp-broker
-            docker push "${REPO_BASE}/relay-gateway:${RELEASE_TAG}"
-            RELAY_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${REPO_BASE}/relay-gateway:${RELEASE_TAG}")"
-          fi
+          docker build -f deploy/gcp-broker/Dockerfile.relay -t "${REPO_BASE}/relay-gateway:${RELEASE_TAG}" deploy/gcp-broker
+          docker push "${REPO_BASE}/relay-gateway:${RELEASE_TAG}"
+          RELAY_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${REPO_BASE}/relay-gateway:${RELEASE_TAG}")"
 
           echo "broker_digest=${BROKER_DIGEST}" >> "$GITHUB_OUTPUT"
           echo "relay_digest=${RELAY_DIGEST}" >> "$GITHUB_OUTPUT"

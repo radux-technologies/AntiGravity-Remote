@@ -59,8 +59,7 @@ export class AgRemoteHeadscale extends pulumi.ComponentResource {
   ) {
     super("ag-remote:infra:Headscale", name, {}, opts);
 
-    const isStable = args.channel === "stable";
-    const rootAliasOpt = isStable ? { aliases: [{ parent: pulumi.rootStackResource }] } : {};
+    const rootAliasOpt = { aliases: [{ parent: pulumi.rootStackResource }] };
     const childOpts: pulumi.CustomResourceOptions = { parent: this };
 
     // 1. Dedicated least-privilege Service Account (preserved in-place on stable)
@@ -198,7 +197,7 @@ export class AgRemoteHeadscale extends pulumi.ComponentResource {
             managed_by: "pulumi",
           },
         },
-        { ...childOpts, protect: isStable },
+        { ...childOpts, protect: true },
       );
 
       const bucketIam = new gcp.storage.BucketIAMMember(
