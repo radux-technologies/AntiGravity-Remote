@@ -12,6 +12,10 @@ import { delimiter, dirname, isAbsolute, join, resolve as resolvePath, sep } fro
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import {
+  DEFAULT_LOCAL_HUB_VERSION,
+  ensureLocalHubRunning,
+} from '@ag-remote/local-hub/launcher';
+import {
   AgentToolInputSchemas,
   AutoEnrollPermissionModeSchema,
   buildHandoffConversationPrompt,
@@ -27,10 +31,14 @@ import {
   HubConfigPatchSchema,
   HubEndpointDescriptorSchema,
   IdentityMatchRuleSchema,
+  isLocalIpcTransportError,
+  isPreTransmissionIpcError,
+  isProcessAlive,
   KnownHostPatchSchema,
   KnownHostTransportSchema,
   listAg2Conversations,
   PermissionModeSchema,
+  resolveCanonicalConfigDir,
   SessionControlUpdateSchema,
   timingSafeEqualStrings,
   TransportKindSchema,
@@ -46,6 +54,7 @@ import {
   type HostCard,
   type HostIdentityAndTransportSummary,
   type HostTransportStatus,
+  type HubEndpointDescriptor,
   type LocalHubIpcMessages,
   type LocalIpcClient,
   type McpToolSchemas,
@@ -342,6 +351,10 @@ export interface SidecarHubBridge {
   subscribeEvents?(listener: (event: EventEnvelope) => void): () => void;
   /** Returns true when Named-Pipe push subscription is actively established with Local Hub. */
   isPushSubscribed?(): boolean;
+  /** Optional current Local Hub connectivity status for honest SSE UI badges. */
+  getHubStatus?(): SidecarHubStatus;
+  /** Optional subscription invoked when Local Hub connectivity transitions. */
+  subscribeHubStatus?(listener: (status: SidecarHubStatus) => void): () => void;
   /** Optional replay lookup for SSE Last-Event-ID. */
   getEventsAfter?(
     lastEventId: string,
@@ -401,32 +414,113 @@ export function resolvePreloadJs(opts: ResolvePreloadOptions = {}): {
   };
 }
 
+export interface SidecarHubStatus {
+  readonly connected: boolean;
+  readonly detail?: string | undefined;
+}
+
 export interface LocalIpcHubBridgeOptions {
   readonly configDir?: string | undefined;
   readonly endpointFile?: string | undefined;
   readonly timeoutMs?: number | undefined;
+  /**
+   * Automatically verify liveness and spawn the headless Local Hub Daemon via Node.js
+   * when missing or stale. Defaults to `true` unless an explicit `endpointFile` is passed.
+   */
+  readonly autoStartHub?: boolean | undefined;
+  readonly hubScriptPath?: string | undefined;
+  readonly nodeExecPath?: string | undefined;
+  readonly expectedVersion?: string | undefined;
+  readonly restartOnVersionMismatch?: boolean | undefined;
+  readonly spawnCooldownMs?: number | undefined;
+  readonly ensureHubRunning?: typeof ensureLocalHubRunning | undefined;
+}
+
+const READ_ONLY_HUB_METHOD_RE =
+  /^hub\/(?:get|list|poll|read|discover|check|subscribe|plan)[A-Z]/;
+
+function isReadOnlyHubMethod(method: string): boolean {
+  return READ_ONLY_HUB_METHOD_RE.test(method);
+}
+
+function isHubUnavailableError(err: unknown): boolean {
+  const code =
+    typeof (err as { code?: unknown } | null | undefined)?.code === 'string'
+      ? ((err as { code: string }).code)
+      : undefined;
+  if (code === 'HUB_UNAVAILABLE') return true;
+  if (isLocalIpcTransportError(err)) return true;
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).trim();
+  return /Local Hub Daemon endpoint file not found|Local Hub Daemon is not running|Local Hub Daemon is unavailable|Timed out waiting for Local Hub Daemon|Cannot auto-start Local Hub Daemon/i.test(
+    msg,
+  );
+}
+
+function makeHubUnavailableError(message: string): Error & { code: string } {
+  const err = new Error(message) as Error & { code: string };
+  err.code = 'HUB_UNAVAILABLE';
+  return err;
+}
+
+function formatHubStatusFrame(status: SidecarHubStatus): string {
+  const payload = {
+    connected: status.connected,
+    detail: status.detail
+      ? redactSidecarText(status.detail).slice(0, 200)
+      : status.connected
+        ? 'Live'
+        : 'Hub disconnected — reconnecting...',
+  };
+  return `event: hub_status\ndata: ${JSON.stringify(payload)}\n\n`;
 }
 
 /**
  * Connects lazily to the Headless Local Hub Daemon via `@ag-remote/protocol`'s
- * `connectLocalIpcClient` and `hub-endpoint.json` (`clientKind: 'sidecar_ui'`).
+ * `connectLocalIpcClient` (`clientKind: 'sidecar_ui'`), automatically checking
+ * liveness and spawning/reconnecting the hub daemon via Node.js when enabled.
  */
 export function createLocalIpcHubBridge(opts: LocalIpcHubBridgeOptions = {}): SidecarHubBridge {
-  const endpointFile =
-    opts.endpointFile ??
-    join(
-      opts.configDir ?? join(homedir(), '.gemini', 'config', 'antigravity-remote'),
-      'hub-endpoint.json',
-    );
+  const configDir =
+    opts.configDir ??
+    (opts.endpointFile
+      ? dirname(resolvePath(opts.endpointFile))
+      : resolveCanonicalConfigDir({ argv: process.argv.slice(2) }).configDir);
+  const endpointFile = opts.endpointFile ?? join(configDir, 'hub-endpoint.json');
   const timeoutMs = opts.timeoutMs ?? 15_000;
+  const autoStartHub = opts.autoStartHub ?? opts.endpointFile === undefined;
+  const spawnCooldownMs = opts.spawnCooldownMs ?? 5_000;
+  const ensureHub = opts.ensureHubRunning ?? ensureLocalHubRunning;
 
   let client: LocalIpcClient | null = null;
   let connecting: Promise<LocalIpcClient> | null = null;
   const eventListeners = new Set<(event: EventEnvelope) => void>();
+  const statusListeners = new Set<(status: SidecarHubStatus) => void>();
   let notificationUnsub: (() => void) | null = null;
+  let closeUnsub: (() => void) | null = null;
   let lastSeenHubSeq: number | undefined;
   let pushSubscribed = false;
   let closedBridge = false;
+  let hubConnected: boolean | null = null;
+  let hubDetail: string | undefined;
+  let lastAutoStartFailureAt = 0;
+  let lastAutoStartError: unknown = null;
+
+  const emitHubStatus = (connected: boolean, detail?: string): void => {
+    if (hubConnected === connected && hubDetail === detail) return;
+    hubConnected = connected;
+    hubDetail = detail;
+    const snapshot: SidecarHubStatus = {
+      connected,
+      ...(detail !== undefined ? { detail } : {}),
+    };
+    for (const listener of [...statusListeners]) {
+      try {
+        listener(snapshot);
+      } catch {
+        // keep status fanout isolated
+      }
+    }
+  };
 
   const subscribeClientToPush = async (ipc: LocalIpcClient): Promise<void> => {
     if (closedBridge || eventListeners.size === 0) return;
@@ -445,24 +539,137 @@ export function createLocalIpcHubBridge(opts: LocalIpcHubBridgeOptions = {}): Si
     }
   };
 
-  const ensureClient = async (): Promise<LocalIpcClient> => {
-    if (client) return client;
-    if (connecting) return connecting;
+  const resetClient = (): void => {
+    notificationUnsub?.();
+    notificationUnsub = null;
+    closeUnsub?.();
+    closeUnsub = null;
+    pushSubscribed = false;
+    if (client) {
+      const prev = client;
+      client = null;
+      try {
+        prev.close();
+      } catch {
+        // ignore
+      }
+    }
+  };
 
-    connecting = (async () => {
+  const readEndpointDescriptor = (): HubEndpointDescriptor | null => {
+    if (!existsSync(endpointFile)) return null;
+    try {
+      const raw = JSON.parse(readFileSync(endpointFile, 'utf8')) as unknown;
+      return HubEndpointDescriptorSchema.parse(raw);
+    } catch {
+      return null;
+    }
+  };
+
+  const resolveDescriptorAndDial = async (): Promise<LocalIpcClient> => {
+    if (!autoStartHub) {
       if (!existsSync(endpointFile)) {
-        throw new Error(
+        throw makeHubUnavailableError(
           `Local Hub Daemon endpoint file not found (${endpointFile}). Start the Local Hub Daemon first.`,
         );
       }
       const raw = JSON.parse(readFileSync(endpointFile, 'utf8')) as unknown;
       const descriptor = HubEndpointDescriptorSchema.parse(raw);
-      const connected = await connectLocalIpcClient({
+      if (!isProcessAlive(descriptor.pid)) {
+        throw makeHubUnavailableError(
+          `Local Hub Daemon is not running (stale PID ${descriptor.pid} for ${descriptor.pipeOrSocket}).`,
+        );
+      }
+      return connectLocalIpcClient({
         endpointPath: descriptor.pipeOrSocket,
         bootToken: descriptor.bootToken,
         clientKind: 'sidecar_ui',
         timeoutMs,
       });
+    }
+
+    const ensureDescriptor = async (): Promise<HubEndpointDescriptor> => {
+      const existing = readEndpointDescriptor();
+      const inCooldown =
+        spawnCooldownMs > 0 &&
+        lastAutoStartFailureAt > 0 &&
+        Date.now() - lastAutoStartFailureAt < spawnCooldownMs;
+      if (inCooldown && (!existing || !isProcessAlive(existing.pid))) {
+        throw lastAutoStartError instanceof Error
+          ? lastAutoStartError
+          : makeHubUnavailableError('Local Hub Daemon is unavailable (waiting before respawn retry).');
+      }
+
+      try {
+        const descriptor = await ensureHub({
+          configDir,
+          hubScriptPath: opts.hubScriptPath,
+          nodeExecPath: opts.nodeExecPath,
+          timeoutMs,
+          expectedVersion: opts.expectedVersion,
+          restartOnVersionMismatch: opts.restartOnVersionMismatch,
+        });
+        lastAutoStartFailureAt = 0;
+        lastAutoStartError = null;
+        return descriptor;
+      } catch (err) {
+        lastAutoStartFailureAt = Date.now();
+        lastAutoStartError = err;
+        throw err;
+      }
+    };
+
+    const descriptor = await ensureDescriptor();
+    try {
+      return await connectLocalIpcClient({
+        endpointPath: descriptor.pipeOrSocket,
+        bootToken: descriptor.bootToken,
+        clientKind: 'sidecar_ui',
+        timeoutMs,
+      });
+    } catch (err) {
+      // Only retry ensureDescriptor once if the hub died between ensureHub() succeeding and dial.
+      if (isPreTransmissionIpcError(err) && !closedBridge) {
+        const nextDescriptor = await ensureDescriptor();
+        return connectLocalIpcClient({
+          endpointPath: nextDescriptor.pipeOrSocket,
+          bootToken: nextDescriptor.bootToken,
+          clientKind: 'sidecar_ui',
+          timeoutMs,
+        });
+      }
+      throw err;
+    }
+  };
+
+  const ensureClient = async (): Promise<LocalIpcClient> => {
+    if (client && client.isConnected?.() === false) {
+      resetClient();
+    }
+    if (client) return client;
+    if (connecting) return connecting;
+    if (closedBridge) {
+      throw makeHubUnavailableError('Local Hub Daemon bridge is closed.');
+    }
+
+    connecting = (async () => {
+      let connected: LocalIpcClient;
+      try {
+        connected = await resolveDescriptorAndDial();
+      } catch (err) {
+        if (isHubUnavailableError(err)) {
+          emitHubStatus(false, 'Hub disconnected — reconnecting...');
+        }
+        throw err;
+      }
+      if (closedBridge) {
+        try {
+          connected.close();
+        } catch {
+          // ignore
+        }
+        throw makeHubUnavailableError('Local Hub Daemon bridge is closed.');
+      }
       notificationUnsub?.();
       notificationUnsub = connected.onNotification((method, params) => {
         if (method !== 'ipc/event') return;
@@ -479,7 +686,18 @@ export function createLocalIpcHubBridge(opts: LocalIpcHubBridgeOptions = {}): Si
           }
         }
       });
+      closeUnsub?.();
+      closeUnsub =
+        connected.onClose?.(() => {
+          if (client === connected) {
+            resetClient();
+            if (!closedBridge) {
+              emitHubStatus(false, 'Hub disconnected — reconnecting...');
+            }
+          }
+        }) ?? null;
       client = connected;
+      emitHubStatus(true, 'Live');
       if (eventListeners.size > 0) {
         await subscribeClientToPush(connected);
       }
@@ -491,48 +709,42 @@ export function createLocalIpcHubBridge(opts: LocalIpcHubBridgeOptions = {}): Si
     return connecting;
   };
 
-  const isIpcTransportError = (err: unknown): boolean => {
-    const msg = (err instanceof Error ? err.message : String(err ?? '')).trim();
-    return /^(?:IPC socket is closed\.|IPC connection closed\.|IPC error:|IPC framing error|IPC request .+ timed out|Local IPC|read E|write E|connect E|EPIPE|ECONNRESET|ENOENT)/i.test(
-      msg,
-    );
-  };
-
-  const resetClient = (): void => {
-    notificationUnsub?.();
-    notificationUnsub = null;
-    pushSubscribed = false;
-    if (client) {
-      try {
-        client.close();
-      } catch {
-        // ignore
-      }
-      client = null;
-    }
-  };
-
   const callHub = async <TResult>(
     method: string,
     params: Record<string, unknown> = {},
     callTimeoutMs: number = timeoutMs,
   ): Promise<TResult> => {
-    try {
-      const ipc = await ensureClient();
-      return await ipc.request<TResult>(method, params, callTimeoutMs);
-    } catch (err) {
-      if (isIpcTransportError(err)) {
-        const msg = err instanceof Error ? err.message : String(err ?? '');
-        // Drop stale IPC handle so next request reconnects and re-subscribes cleanly;
-        // preserve healthy pipe + push subscription on normal application RPC errors.
-        resetClient();
-        if (msg === 'IPC socket is closed.' && !closedBridge) {
-          const reconnected = await ensureClient();
-          return await reconnected.request<TResult>(method, params, callTimeoutMs);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let gotClient = false;
+      try {
+        const ipc = await ensureClient();
+        gotClient = true;
+        const result = await ipc.request<TResult>(method, params, callTimeoutMs);
+        if (hubConnected !== true) {
+          emitHubStatus(true, 'Live');
         }
+        return result;
+      } catch (err) {
+        if (isHubUnavailableError(err)) {
+          // Drop stale IPC handle so next request reconnects and re-subscribes cleanly;
+          // preserve healthy pipe + push subscription on normal application RPC errors.
+          resetClient();
+          if (!closedBridge) {
+            emitHubStatus(false, 'Hub disconnected — reconnecting...');
+          }
+          const canRetry =
+            gotClient &&
+            attempt === 0 &&
+            !closedBridge &&
+            (isPreTransmissionIpcError(err) || isReadOnlyHubMethod(method));
+          if (canRetry) {
+            continue;
+          }
+        }
+        throw err;
       }
-      throw err;
     }
+    throw makeHubUnavailableError('Local Hub Daemon is unavailable.');
   };
 
   return {
@@ -730,22 +942,25 @@ export function createLocalIpcHubBridge(opts: LocalIpcHubBridgeOptions = {}): Si
       };
     },
     isPushSubscribed() {
-      return pushSubscribed && client !== null;
+      return pushSubscribed && client !== null && client.isConnected?.() !== false;
+    },
+    getHubStatus() {
+      return {
+        connected: hubConnected !== false,
+        ...(hubDetail !== undefined ? { detail: hubDetail } : {}),
+      };
+    },
+    subscribeHubStatus(listener) {
+      statusListeners.add(listener);
+      return () => {
+        statusListeners.delete(listener);
+      };
     },
     close() {
       closedBridge = true;
       eventListeners.clear();
-      notificationUnsub?.();
-      notificationUnsub = null;
-      pushSubscribed = false;
-      if (client) {
-        try {
-          client.close();
-        } catch {
-          // ignore
-        }
-        client = null;
-      }
+      statusListeners.clear();
+      resetClient();
     },
   };
 }
@@ -1720,6 +1935,12 @@ function inferSidecarErrorDetails(err: unknown): {
   if ((err as { name?: string })?.name === 'ZodError' || /\b(?:confirmHostId|confirmDirectSend|confirmTurbo|Invalid |Validation|requires )\b/i.test(message)) {
     return { status: 400, message, ...(code ? { code } : {}) };
   }
+  if (isHubUnavailableError(err)) {
+    const clean = message.startsWith('Local Hub Daemon')
+      ? message
+      : `Local Hub Daemon is unavailable (${message}).`;
+    return { status: 503, message: clean, code: 'HUB_UNAVAILABLE' };
+  }
   if (/Unknown hostId|Unknown session|not found/i.test(message)) {
     return { status: 404, message, ...(code ? { code } : {}) };
   }
@@ -1925,6 +2146,25 @@ export async function createStandaloneSidecarServer(
     handleBookmarkMirrorEvent(event);
   };
 
+  let lastHubStatus: SidecarHubStatus | null = null;
+  const broadcastHubStatus = (status: SidecarHubStatus) => {
+    if (closed) return;
+    if (lastHubStatus && lastHubStatus.connected === status.connected && lastHubStatus.detail === status.detail) {
+      return;
+    }
+    lastHubStatus = status;
+    const frame = formatHubStatusFrame(status);
+    for (const sseClient of sseClients) {
+      if (!sseClient.writableEnded && !sseClient.destroyed) {
+        sseClient.write(frame);
+      }
+    }
+  };
+
+  const unsubscribeHubStatus = opts.bridge.subscribeHubStatus?.((st) => {
+    broadcastHubStatus(st);
+  });
+
   const unsubscribeBridge = opts.bridge.subscribeEvents?.((ev) => {
     pushEvent(ev);
   });
@@ -1947,6 +2187,9 @@ export async function createStandaloneSidecarServer(
         .pollEvents({ ...cursors }, 100)
         .then((res) => {
           if (closed) return;
+          if (lastHubStatus?.connected === false) {
+            broadcastHubStatus({ connected: true, detail: 'Live' });
+          }
           for (const ev of res.events ?? []) {
             pushEvent(ev);
           }
@@ -1956,8 +2199,11 @@ export async function createStandaloneSidecarServer(
             }
           }
         })
-        .catch(() => {
-          // Hub daemon may be restarting; retry on next tick
+        .catch((err) => {
+          // Hub daemon may be restarting; surface disconnected status and retry on next tick
+          if (!closed && isHubUnavailableError(err)) {
+            broadcastHubStatus({ connected: false, detail: 'Hub disconnected — reconnecting...' });
+          }
         })
         .finally(() => {
           pollInFlight = false;
@@ -2326,6 +2572,10 @@ export async function createStandaloneSidecarServer(
           });
           res.flushHeaders?.();
           res.write('retry: 3000\n: connected\n\n');
+          const initialHubStatus = lastHubStatus ?? opts.bridge.getHubStatus?.() ?? null;
+          if (initialHubStatus && initialHubStatus.connected === false) {
+            res.write(formatHubStatusFrame(initialHubStatus));
+          }
 
           const lastEventId =
             getHeaderString(req, 'last-event-id')?.trim() ||
@@ -4081,6 +4331,7 @@ export async function createStandaloneSidecarServer(
       closed = true;
       if (pollTimer !== null) clearInterval(pollTimer);
       unsubscribeBridge?.();
+      unsubscribeHubStatus?.();
       for (const client of sseClients) {
         try {
           client.end();
@@ -4110,7 +4361,11 @@ export async function startSidecarFromEnv(): Promise<StandaloneSidecarServerHand
     );
   }
 
-  const bridge = createLocalIpcHubBridge();
+  const bridge = createLocalIpcHubBridge({
+    autoStartHub: true,
+    expectedVersion: DEFAULT_LOCAL_HUB_VERSION,
+    restartOnVersionMismatch: true,
+  });
   const handle = await createStandaloneSidecarServer({
     port,
     uiToken,

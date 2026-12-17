@@ -3175,7 +3175,7 @@ export class LocalHubService {
     params: LocalHubIpcMessages['hub/getSwarmWorkstreams']['params'] = {},
   ): LocalHubIpcMessages['hub/getSwarmWorkstreams']['result'] {
     const { hostDisplayNames, activeTransports } = this.#collectHostMetadataMaps();
-    const swarms = this.#swarmCorrelator.correlateWorkstreams({
+    const rawSwarms = this.#swarmCorrelator.correlateWorkstreams({
       sessions: [...this.#sessions.values()],
       hostDisplayNames,
       activeTransports,
@@ -3184,6 +3184,7 @@ export class LocalHubService {
       swarmId: params.swarmId,
       includeDisposed: params.includeDisposed,
     });
+    const swarms = fitSwarmWorkstreamsToIpcBudget(rawSwarms);
     return {
       swarms,
       updatedAt: new Date().toISOString(),
@@ -7149,4 +7150,110 @@ export class LocalHubService {
       recentJobs,
     };
   }
+}
+
+const DEFAULT_SWARM_WORKSTREAMS_IPC_BUDGET_BYTES = 2_500_000;
+
+function trimPostText(text: string, maxChars: number): string {
+  return text.length <= maxChars ? text : `${text.slice(0, maxChars)}…`;
+}
+
+function compactSwarmSnapshot(
+  sw: SwarmWorkstreamSnapshot,
+  maxLocalPosts: number,
+  maxRemotePosts: number,
+  maxTextChars: number,
+): SwarmWorkstreamSnapshot {
+  let nextLocal = sw.localBoardPosts;
+  if (nextLocal) {
+    if (maxLocalPosts <= 0) {
+      nextLocal = undefined;
+    } else {
+      nextLocal = nextLocal.slice(-maxLocalPosts).map((p) =>
+        p.text.length <= maxTextChars ? p : { ...p, text: trimPostText(p.text, maxTextChars) },
+      );
+    }
+  }
+  let nextDist = sw.distributedBoard;
+  if (nextDist && nextDist.posts.length > 0) {
+    const trimmed =
+      maxRemotePosts <= 0
+        ? []
+        : nextDist.posts.slice(-maxRemotePosts).map((p) =>
+            p.text.length <= maxTextChars ? p : { ...p, text: trimPostText(p.text, maxTextChars) },
+          );
+    nextDist = { ...nextDist, posts: trimmed };
+  }
+  const { localBoardPosts: _omitLocal, distributedBoard: _omitDist, ...rest } = sw;
+  return {
+    ...rest,
+    ...(nextDist !== undefined ? { distributedBoard: nextDist } : {}),
+    ...(nextLocal !== undefined && nextLocal.length > 0 ? { localBoardPosts: nextLocal } : {}),
+  };
+}
+
+/**
+ * Progressively compacts inline board post payloads so `hub/getSwarmWorkstreams` and
+ * `hub/discoverSwarms` responses stay comfortably under the 4 MiB NDJSON IPC frame ceiling
+ * even on workstations with dozens of historical local Antigravity swarms.
+ */
+export function fitSwarmWorkstreamsToIpcBudget(
+  swarms: readonly SwarmWorkstreamSnapshot[],
+  maxBytes: number = DEFAULT_SWARM_WORKSTREAMS_IPC_BUDGET_BYTES,
+): SwarmWorkstreamSnapshot[] {
+  const list = [...swarms];
+  const measure = (items: readonly SwarmWorkstreamSnapshot[]): number =>
+    Buffer.byteLength(JSON.stringify(items), 'utf8');
+
+  if (list.length === 0 || measure(list) <= maxBytes) {
+    return list;
+  }
+
+  // Pass 1: Keep up to 40 recent posts per swarm (matches UI feed window), capping text to 2 KiB
+  const pass1 = list.map((sw) => compactSwarmSnapshot(sw, 40, 40, 2000));
+  if (measure(pass1) <= maxBytes) return pass1;
+
+  // Pass 2: Keep up to 20 posts on active swarms and 10 on the 15 most recently updated inactive swarms
+  const recentInactiveIds = new Set(
+    [...list]
+      .filter((sw) => sw.activeWorkerCount === 0)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, 15)
+      .map((sw) => sw.swarmId),
+  );
+  const pass2 = list.map((sw) => {
+    if (sw.activeWorkerCount > 0) return compactSwarmSnapshot(sw, 20, 20, 512);
+    if (recentInactiveIds.has(sw.swarmId)) return compactSwarmSnapshot(sw, 10, 10, 512);
+    return compactSwarmSnapshot(sw, 0, 0, 256);
+  });
+  if (measure(pass2) <= maxBytes) return pass2;
+
+  // Pass 3: Keep up to 5 tiny posts on active swarms only; drop inline posts on inactive swarms
+  const pass3 = list.map((sw) =>
+    sw.activeWorkerCount > 0
+      ? compactSwarmSnapshot(sw, 5, 5, 256)
+      : compactSwarmSnapshot(sw, 0, 0, 128),
+  );
+  if (measure(pass3) <= maxBytes) return pass3;
+
+  // Pass 4: Strip all inline posts across swarms
+  const pass4 = list.map((sw) => compactSwarmSnapshot(sw, 0, 0, 128));
+  if (measure(pass4) <= maxBytes) return pass4;
+
+  // Pass 5: Retain active swarms first, then most recently updated swarms within budget
+  const prioritized = [...pass4].sort((a, b) => {
+    if ((a.activeWorkerCount > 0) !== (b.activeWorkerCount > 0)) {
+      return a.activeWorkerCount > 0 ? -1 : 1;
+    }
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
+  const kept: SwarmWorkstreamSnapshot[] = [];
+  let runningBytes = 2; // "[]"
+  for (const sw of prioritized) {
+    const swBytes = Buffer.byteLength(JSON.stringify(sw), 'utf8') + (kept.length > 0 ? 1 : 0);
+    if (runningBytes + swBytes > maxBytes) break;
+    kept.push(sw);
+    runningBytes += swBytes;
+  }
+  return kept;
 }

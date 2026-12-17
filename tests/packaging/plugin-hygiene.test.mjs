@@ -233,6 +233,24 @@ describe('Plugin Packaging, Bundle Purity, Model-Agnostic Hygiene & Strict Valid
     assert.equal(sidecar.ui_config?.views?.[0]?.entrypoint, 'SIDECAR_UI_ENTRYPOINT_AUX_PANE');
     assert.equal(sidecar.ui_config?.views?.[0]?.title, 'Remote Fleet');
 
+    // MCP server config contract: no eager tool flags; wait_remote_event stays background=always
+    const mcpConfigPath = join(PLUGIN_ROOT, 'mcp_config.json');
+    const mcpConfig = JSON.parse(readFileSync(mcpConfigPath, 'utf8'));
+    const hubServer = mcpConfig.mcpServers?.hub;
+    assert.ok(hubServer && typeof hubServer === 'object', 'mcp_config.json must define mcpServers.hub');
+    assert.equal(hubServer.tools?.wait_remote_event?.background, 'always');
+    for (const [toolName, toolCfg] of Object.entries(hubServer.tools ?? {})) {
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(toolCfg ?? {}, 'eager'),
+        false,
+        `mcp_config.json tool "${toolName}" must not set "eager"`,
+      );
+      assert.ok(
+        toolCfg && typeof toolCfg === 'object' && Object.keys(toolCfg).length > 0,
+        `mcp_config.json tool "${toolName}" must not be an empty stub`,
+      );
+    }
+
     // Plugin rules/AGENTS.md must remain plain markdown with no YAML frontmatter and Plan 4 guardrails
     const rulesPath = join(PLUGIN_ROOT, 'rules', 'AGENTS.md');
     const rulesText = readFileSync(rulesPath, 'utf8');

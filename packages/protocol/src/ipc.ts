@@ -171,6 +171,7 @@ export interface LocalIpcServerOptions {
     ctx: LocalIpcClientContext,
   ) => Promise<unknown> | unknown;
   readonly onSocketClosed?: ((socketId: string) => void) | undefined;
+  readonly onError?: ((err: Error) => void) | undefined;
 }
 
 export interface LocalIpcServerHandle {
@@ -233,7 +234,15 @@ export async function createLocalIpcServer(
 
     const sendResponse = (resp: LocalIpcResponseMessage) => {
       if (socket.destroyed || !socket.writable) return;
-      socket.write(encodeNdjsonLine(resp));
+      // Encode BEFORE socket.write try/catch so oversized/unserializable payloads propagate
+      // to the RPC .catch() handler (returning a bounded JSON-RPC error) instead of tearing down
+      // an otherwise healthy IPC connection.
+      const line = encodeNdjsonLine(resp);
+      try {
+        socket.write(line);
+      } catch {
+        if (!socket.destroyed) socket.destroy();
+      }
     };
 
     const pushNotification = (method: string, params: Record<string, unknown>): boolean => {
@@ -262,6 +271,14 @@ export async function createLocalIpcServer(
       sendResponse({ jsonrpc: '2.0', id, error: { code, message } });
       socket.end();
     };
+
+    socket.on('error', () => {
+      // Abrupt client disconnects (e.g. EPIPE/ECONNRESET on Windows named pipes) must never
+      // crash the host IPC server via an unhandled 'error' event; 'close' performs cleanup.
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+    });
 
     socket.on('close', () => {
       activeSockets.delete(socket);
@@ -343,21 +360,32 @@ export async function createLocalIpcServer(
             sendResponse({ jsonrpc: '2.0', id, result });
           })
           .catch((err) => {
-            const message = err instanceof Error ? err.message : String(err);
-            sendResponse({ jsonrpc: '2.0', id, error: { code: -32000, message } });
+            const rawMsg = err instanceof Error ? err.message : String(err);
+            const message = rawMsg.length > 4096 ? `${rawMsg.slice(0, 4096)}...` : rawMsg;
+            try {
+              sendResponse({ jsonrpc: '2.0', id, error: { code: -32000, message } });
+            } catch {
+              if (!socket.destroyed) socket.destroy();
+            }
           });
       }
     });
   });
 
+  const onServerError = (err: Error) => {
+    opts.onError?.(err);
+  };
+
   await new Promise<void>((resolvePromise, rejectPromise) => {
     server.once('error', rejectPromise);
     server.listen(opts.endpointPath, () => {
       server.removeListener('error', rejectPromise);
+      server.on('error', onServerError);
       if (!isPipe && existsSync(opts.endpointPath)) {
         try {
           hardenOwnerOnlyAcl(opts.endpointPath, false);
         } catch (err) {
+          server.removeListener('error', onServerError);
           server.close();
           rejectPromise(err);
           return;
@@ -371,6 +399,7 @@ export async function createLocalIpcServer(
     endpointPath: opts.endpointPath,
     server,
     async close() {
+      server.removeListener('error', onServerError);
       for (const s of activeSockets) {
         s.destroy();
       }
@@ -393,6 +422,56 @@ export interface LocalIpcClientOptions {
   readonly timeoutMs?: number;
 }
 
+const IPC_TRANSPORT_ERROR_CODES = new Set([
+  'EPIPE',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ERR_STREAM_WRITE_AFTER_END',
+  'ERR_STREAM_DESTROYED',
+]);
+
+const IPC_PRE_TRANSMISSION_ERROR_CODES = new Set(['ECONNREFUSED']);
+
+function isConnectEnoent(err: unknown, msg: string): boolean {
+  const errno = err as NodeJS.ErrnoException | null | undefined;
+  if (errno?.code === 'ENOENT') {
+    if (errno.syscall === 'connect') return true;
+    // Exclude filesystem errors like "ENOENT: no such file or directory"
+    return /^connect ENOENT\b/i.test(msg);
+  }
+  return /^connect ENOENT\b/i.test(msg);
+}
+
+export function isLocalIpcTransportError(err: unknown): boolean {
+  const code =
+    typeof (err as NodeJS.ErrnoException | null | undefined)?.code === 'string'
+      ? (err as NodeJS.ErrnoException).code
+      : undefined;
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).trim();
+  if (code && IPC_TRANSPORT_ERROR_CODES.has(code)) return true;
+  if (isConnectEnoent(err, msg)) return true;
+  return /^(?:IPC socket is closed\.|IPC connection closed\.|IPC error:|IPC framing error|IPC request .+ timed out|Timed out connecting to local IPC endpoint|Local IPC|read E|write E|connect E|EPIPE|ECONNRESET|ECONNREFUSED)/i.test(
+    msg,
+  );
+}
+
+/**
+ * Returns true when an IPC error guarantees the request was never transmitted over
+ * the underlying pipe/socket (safe to retry even for mutating RPCs after reconnect).
+ */
+export function isPreTransmissionIpcError(err: unknown): boolean {
+  const code =
+    typeof (err as NodeJS.ErrnoException | null | undefined)?.code === 'string'
+      ? (err as NodeJS.ErrnoException).code
+      : undefined;
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).trim();
+  if (code && IPC_PRE_TRANSMISSION_ERROR_CODES.has(code)) return true;
+  if (isConnectEnoent(err, msg)) return true;
+  return /^(?:IPC socket is closed\.|Timed out connecting to local IPC endpoint|connect ECONNREFUSED|ECONNREFUSED)/i.test(
+    msg,
+  );
+}
+
 export interface LocalIpcClient {
   readonly hubHostId: string;
   readonly hubVersion: string;
@@ -402,6 +481,8 @@ export interface LocalIpcClient {
     timeoutMs?: number,
   ): Promise<TResult>;
   onNotification(handler: (method: string, params: Record<string, unknown>) => void): () => void;
+  onClose?(handler: (reason?: string) => void): () => void;
+  isConnected?(): boolean;
   close(): void;
 }
 
@@ -413,19 +494,26 @@ export async function connectLocalIpcClient(
 
   await new Promise<void>((resolvePromise, rejectPromise) => {
     const timer = setTimeout(() => {
+      socket.removeListener('connect', onConnect);
+      socket.removeListener('error', onConnectError);
       socket.destroy();
       rejectPromise(new Error(`Timed out connecting to local IPC endpoint ${opts.endpointPath}`));
     }, defaultTimeoutMs);
     timer.unref();
 
-    socket.once('connect', () => {
+    const onConnect = () => {
       clearTimeout(timer);
+      socket.removeListener('error', onConnectError);
       resolvePromise();
-    });
-    socket.once('error', (err) => {
+    };
+    const onConnectError = (err: Error) => {
       clearTimeout(timer);
+      socket.removeListener('connect', onConnect);
       rejectPromise(err);
-    });
+    };
+
+    socket.once('connect', onConnect);
+    socket.once('error', onConnectError);
   });
 
   const framer = new NdjsonFramer();
@@ -438,6 +526,9 @@ export async function connectLocalIpcClient(
     }
   >();
   const notificationHandlers = new Set<(method: string, params: Record<string, unknown>) => void>();
+  const closeHandlers = new Set<(reason?: string) => void>();
+  let closed = false;
+  let closeReason: string | undefined;
 
   const failAll = (reason: string) => {
     for (const [id, entry] of pending.entries()) {
@@ -491,10 +582,23 @@ export async function connectLocalIpcClient(
   });
 
   socket.on('close', () => {
-    failAll('IPC connection closed.');
+    closed = true;
+    const reason = closeReason ?? 'IPC connection closed.';
+    failAll(reason);
     notificationHandlers.clear();
+    for (const handler of [...closeHandlers]) {
+      try {
+        handler(reason);
+      } catch {
+        // Keep close callbacks isolated
+      }
+    }
+    closeHandlers.clear();
   });
-  socket.on('error', (err) => failAll(`IPC error: ${err.message}`));
+  socket.on('error', (err) => {
+    closeReason = `IPC error: ${err.message}`;
+    failAll(closeReason);
+  });
 
   const sendRequest = <TResult = unknown>(
     method: string,
@@ -544,6 +648,23 @@ export async function connectLocalIpcClient(
       return () => {
         notificationHandlers.delete(handler);
       };
+    },
+    onClose(handler) {
+      if (closed) {
+        try {
+          handler(closeReason ?? 'IPC connection closed.');
+        } catch {
+          // ignore
+        }
+        return () => {};
+      }
+      closeHandlers.add(handler);
+      return () => {
+        closeHandlers.delete(handler);
+      };
+    },
+    isConnected() {
+      return !closed && !socket.destroyed && socket.writable;
     },
     close() {
       notificationHandlers.clear();

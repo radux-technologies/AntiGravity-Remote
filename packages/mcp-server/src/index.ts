@@ -4,11 +4,14 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { connectToLocalHub } from '@ag-remote/local-hub';
 import {
+  isLocalIpcTransportError,
+  isPreTransmissionIpcError,
   NdjsonFramer,
   normalizeAgentControlPolicy,
   resolveCanonicalConfigDir,
   timingSafeEqualStrings,
   type AgentControlPolicy,
+  type LocalIpcClient,
   type LocalIpcClientKind,
 } from '@ag-remote/protocol';
 import { handleAgentToolCall, type HubRpcClient } from './handlers-agent.js';
@@ -36,6 +39,7 @@ const __dirname = dirname(__filename);
 export interface McpSessionOptions {
   readonly agentHubClient?: HubRpcClient | undefined;
   readonly appHubClient?: HubRpcClient | undefined;
+  readonly hubFactory?: ((kind: LocalIpcClientKind) => Promise<LocalIpcClient>) | undefined;
   readonly configDir?: string | undefined;
   readonly pluginDataDir?: string | undefined;
   readonly uiHtmlPath?: string | undefined;
@@ -78,8 +82,131 @@ function resolveUiHtmlPath(override?: string): string {
 export function createMcpSession(opts: McpSessionOptions = {}) {
   let supportsUiExtension = false;
   const uiSessionNonce = opts.uiSessionNonce ?? randomBytes(32).toString('base64url');
-  let lazyAgentHub: Promise<HubRpcClient> | null = null;
-  let lazyAppHub: Promise<HubRpcClient> | null = null;
+  interface ManagedHubSlot {
+    promise: Promise<LocalIpcClient> | null;
+    client: LocalIpcClient | null;
+    unsubClose: (() => void) | null;
+  }
+
+  const agentSlot: ManagedHubSlot = { promise: null, client: null, unsubClose: null };
+  const appSlot: ManagedHubSlot = { promise: null, client: null, unsubClose: null };
+  let sessionClosed = false;
+
+  const getSlot = (kind: LocalIpcClientKind): ManagedHubSlot =>
+    kind === 'mcp_app_ui' ? appSlot : agentSlot;
+
+  const clearSlotIfMatching = (
+    slot: ManagedHubSlot,
+    matchPromise?: Promise<LocalIpcClient> | null,
+    matchClient?: LocalIpcClient | null,
+  ): void => {
+    if (matchPromise && slot.promise !== matchPromise) return;
+    if (matchClient && slot.client !== matchClient && slot.promise !== null) return;
+    const prevUnsub = slot.unsubClose;
+    const prevClient = slot.client;
+    slot.promise = null;
+    slot.client = null;
+    slot.unsubClose = null;
+    prevUnsub?.();
+    if (prevClient) {
+      try {
+        prevClient.close();
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  };
+
+  const dialManagedHub = (kind: LocalIpcClientKind): Promise<LocalIpcClient> => {
+    if (sessionClosed) {
+      return Promise.reject(new Error('MCP session is closed.'));
+    }
+    const slot = getSlot(kind);
+    if (slot.client && slot.client.isConnected?.() === false) {
+      clearSlotIfMatching(slot, undefined, slot.client);
+    }
+    if (slot.promise) return slot.promise;
+
+    const connectPromise = opts.hubFactory
+      ? opts.hubFactory(kind)
+      : connectToLocalHub(kind, {
+          configDir: opts.configDir,
+          expectedVersion: MCP_SERVER_INFO.version,
+          restartOnVersionMismatch: true,
+        });
+
+    slot.promise = connectPromise;
+    connectPromise.then(
+      (connected) => {
+        if (sessionClosed || slot.promise !== connectPromise) {
+          try {
+            connected.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        slot.client = connected;
+        slot.unsubClose =
+          connected.onClose?.(() => {
+            clearSlotIfMatching(slot, connectPromise, connected);
+          }) ?? null;
+      },
+      () => {
+        if (slot.promise === connectPromise) {
+          slot.promise = null;
+          slot.client = null;
+        }
+      },
+    );
+    return connectPromise;
+  };
+
+  const createManagedProxy = (kind: LocalIpcClientKind): HubRpcClient => {
+    const slot = getSlot(kind);
+    return {
+      async request<TResult = unknown>(
+        method: string,
+        params?: Record<string, unknown>,
+        timeoutMs?: number,
+      ): Promise<TResult> {
+        let currentPromise = dialManagedHub(kind);
+        let currentClient: LocalIpcClient;
+        try {
+          currentClient = await currentPromise;
+        } catch (err) {
+          clearSlotIfMatching(slot, currentPromise);
+          throw err;
+        }
+        try {
+          return await currentClient.request<TResult>(method, params, timeoutMs);
+        } catch (err) {
+          if (isLocalIpcTransportError(err)) {
+            clearSlotIfMatching(slot, currentPromise, currentClient);
+            if (isPreTransmissionIpcError(err) && !sessionClosed) {
+              const nextPromise = dialManagedHub(kind);
+              const nextClient = await nextPromise;
+              try {
+                return await nextClient.request<TResult>(method, params, timeoutMs);
+              } catch (retryErr) {
+                if (isLocalIpcTransportError(retryErr)) {
+                  clearSlotIfMatching(slot, nextPromise, nextClient);
+                }
+                throw retryErr;
+              }
+            }
+          }
+          throw err;
+        }
+      },
+      close() {
+        clearSlotIfMatching(slot);
+      },
+    };
+  };
+
+  const managedAgentProxy = createManagedProxy('mcp_agent');
+  const managedAppProxy = createManagedProxy('mcp_app_ui');
 
   const resolveActiveAgentControlPolicy = (): AgentControlPolicy => {
     if (opts.agentControlPolicy !== undefined) {
@@ -99,24 +226,10 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
     if (kind === 'mcp_app_ui') {
       if (opts.appHubClient) return Promise.resolve(opts.appHubClient);
       if (opts.agentHubClient) return Promise.resolve(opts.agentHubClient);
-      if (!lazyAppHub) {
-        lazyAppHub = connectToLocalHub('mcp_app_ui', {
-          configDir: opts.configDir,
-          expectedVersion: MCP_SERVER_INFO.version,
-          restartOnVersionMismatch: true,
-        });
-      }
-      return lazyAppHub;
+      return Promise.resolve(managedAppProxy);
     }
     if (opts.agentHubClient) return Promise.resolve(opts.agentHubClient);
-    if (!lazyAgentHub) {
-      lazyAgentHub = connectToLocalHub('mcp_agent', {
-        configDir: opts.configDir,
-        expectedVersion: MCP_SERVER_INFO.version,
-        restartOnVersionMismatch: true,
-      });
-    }
-    return lazyAgentHub;
+    return Promise.resolve(managedAgentProxy);
   };
 
   async function handleMessage(rawMessage: unknown): Promise<JsonRpcResponse | null> {
@@ -304,8 +417,13 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
     },
     handleMessage,
     async close() {
-      if (lazyAgentHub) (await lazyAgentHub).close?.();
-      if (lazyAppHub) (await lazyAppHub).close?.();
+      sessionClosed = true;
+      const pendingAgent = agentSlot.promise;
+      const pendingApp = appSlot.promise;
+      clearSlotIfMatching(agentSlot);
+      clearSlotIfMatching(appSlot);
+      if (pendingAgent) await pendingAgent.then((c) => c.close(), () => {});
+      if (pendingApp) await pendingApp.then((c) => c.close(), () => {});
     },
   };
 }

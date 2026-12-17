@@ -22,13 +22,16 @@ export async function startLocalHubDaemon(
   const running = await startHubIpcServer({ service });
 
   const shutdown = () => {
-    void running.close().finally(() => process.exit(0));
+    void running
+      .close()
+      .catch(() => {})
+      .finally(() => process.exit(0));
   };
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
 
   process.stderr.write(
-    `[local-hub] listening on ${running.descriptor.pipeOrSocket} (hostId=${running.descriptor.hostId})\n`,
+    `[local-hub] listening on ${running.descriptor.pipeOrSocket} (pid=${process.pid}, hostId=${running.descriptor.hostId}, startedAt=${new Date().toISOString()})\n`,
   );
   return running;
 }

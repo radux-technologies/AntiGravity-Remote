@@ -603,24 +603,41 @@ export function mountSidecarFrontend(rootElement: HTMLElement): MountedSidecarBo
   let reconnectDelayMs = 1000;
   let latestEtag: string | undefined;
   let latestSinceSeq = 0;
+  let hubDisconnected = false;
+
+  const isHubUnavailableMessage = (msg: string | null | undefined): boolean =>
+    Boolean(
+      msg &&
+        /HUB_UNAVAILABLE|Local Hub Daemon|IPC socket|IPC connection|IPC error|ENOENT|ECONNREFUSED|ECONNRESET|EPIPE|HTTP 503/i.test(
+          msg,
+        ),
+    );
 
   const refreshAll = () => {
     void controller.refresh().then(() => {
-      if (!destroyed) {
-        void controller.refreshLeases();
-        void controller.refreshUpdateStatus();
-        if (controller.state.activeTab === 'audit' && controller.state.auditEntries.length === 0) {
-          void controller.refreshAudit();
-        } else if (controller.state.activeTab === 'setup') {
-          void controller.refreshSetupStatus();
-        } else if (controller.state.activeTab === 'swarm') {
-          void controller.refreshSwarmWorkstreams();
-        } else if (
-          controller.state.activeTab === 'sessions' &&
-          controller.state.selectedSessionId
-        ) {
-          void controller.refreshSessionStream(controller.state.selectedSessionId);
-        }
+      if (destroyed) return;
+      if (isHubUnavailableMessage(controller.state.lastRefreshError)) {
+        hubDisconnected = true;
+        controller.setConnectionStatus('reconnecting', 'Hub reconnecting...');
+        return;
+      }
+      if (!controller.state.lastRefreshError && hubDisconnected) {
+        hubDisconnected = false;
+        controller.setConnectionStatus('live', isRemoteHost() ? 'Gateway Sync' : 'Live');
+      }
+      void controller.refreshLeases();
+      void controller.refreshUpdateStatus();
+      if (controller.state.activeTab === 'audit' && controller.state.auditEntries.length === 0) {
+        void controller.refreshAudit();
+      } else if (controller.state.activeTab === 'setup') {
+        void controller.refreshSetupStatus();
+      } else if (controller.state.activeTab === 'swarm') {
+        void controller.refreshSwarmWorkstreams();
+      } else if (
+        controller.state.activeTab === 'sessions' &&
+        controller.state.selectedSessionId
+      ) {
+        void controller.refreshSessionStream(controller.state.selectedSessionId);
       }
     });
   };
@@ -745,7 +762,11 @@ export function mountSidecarFrontend(rootElement: HTMLElement): MountedSidecarBo
         sseErrorCount = 0;
         reconnectDelayMs = 1000;
         stopPollingFallback();
-        controller.setConnectionStatus('live', 'Live');
+        if (hubDisconnected) {
+          controller.setConnectionStatus('reconnecting', 'Hub reconnecting...');
+        } else {
+          controller.setConnectionStatus('live', 'Live');
+        }
         refreshAll();
       };
 
@@ -767,6 +788,28 @@ export function mountSidecarFrontend(rootElement: HTMLElement): MountedSidecarBo
         const msg = ev as MessageEvent<string>;
         if (typeof msg.data === 'string') {
           handleEventPayload(msg.data);
+        }
+      });
+      es.addEventListener('hub_status', (ev) => {
+        if (destroyed) return;
+        const msg = ev as MessageEvent<string>;
+        if (typeof msg.data !== 'string') return;
+        try {
+          const status = JSON.parse(msg.data) as { connected?: unknown; detail?: unknown };
+          const detail = typeof status.detail === 'string' && status.detail.trim() ? status.detail.trim() : undefined;
+          if (status.connected === false) {
+            hubDisconnected = true;
+            controller.setConnectionStatus('reconnecting', detail ?? 'Hub disconnected...');
+          } else if (status.connected === true) {
+            const wasDown = hubDisconnected;
+            hubDisconnected = false;
+            controller.setConnectionStatus('live', detail ?? 'Live');
+            if (wasDown || controller.state.lastRefreshError) {
+              refreshAll();
+            }
+          }
+        } catch {
+          // ignore malformed hub_status frame
         }
       });
 

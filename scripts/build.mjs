@@ -58,6 +58,7 @@ function workspaceAliasPlugin() {
     ['@ag-remote/transport', join(REPO_ROOT, 'packages', 'transport', 'src', 'index.ts')],
     ['@ag-remote/host-daemon', join(REPO_ROOT, 'packages', 'host-daemon', 'src', 'index.ts')],
     ['@ag-remote/local-hub', join(REPO_ROOT, 'packages', 'local-hub', 'src', 'index.ts')],
+    ['@ag-remote/local-hub/launcher', join(REPO_ROOT, 'packages', 'local-hub', 'src', 'launcher.ts')],
     ['@ag-remote/mcp-server', join(REPO_ROOT, 'packages', 'mcp-server', 'src', 'index.ts')],
     ['@ag-remote/cli', join(REPO_ROOT, 'packages', 'cli', 'src', 'index.ts')],
     ['@ag-remote/ui-shared', join(REPO_ROOT, 'packages', 'ui-shared', 'src', 'index.ts')],
@@ -68,7 +69,7 @@ function workspaceAliasPlugin() {
   return {
     name: 'ag-remote-workspace-alias',
     setup(build) {
-      build.onResolve({ filter: /^@ag-remote\/[^/]+$/ }, (args) => {
+      build.onResolve({ filter: /^@ag-remote\/[^/]+(?:\/[^/]+)?$/ }, (args) => {
         const target = pkgMap.get(args.path);
         if (target && existsSync(target)) {
           return { path: target };

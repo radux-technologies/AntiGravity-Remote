@@ -22406,27 +22406,70 @@ function probeIpcEndpoint(endpointPath, timeoutMs = 1500) {
     });
   });
 }
+var IPC_TRANSPORT_ERROR_CODES = /* @__PURE__ */ new Set([
+  "EPIPE",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ERR_STREAM_WRITE_AFTER_END",
+  "ERR_STREAM_DESTROYED"
+]);
+var IPC_PRE_TRANSMISSION_ERROR_CODES = /* @__PURE__ */ new Set(["ECONNREFUSED"]);
+function isConnectEnoent(err, msg) {
+  const errno = err;
+  if (errno?.code === "ENOENT") {
+    if (errno.syscall === "connect") return true;
+    return /^connect ENOENT\b/i.test(msg);
+  }
+  return /^connect ENOENT\b/i.test(msg);
+}
+function isLocalIpcTransportError(err) {
+  const code = typeof err?.code === "string" ? err.code : void 0;
+  const msg = (err instanceof Error ? err.message : String(err ?? "")).trim();
+  if (code && IPC_TRANSPORT_ERROR_CODES.has(code)) return true;
+  if (isConnectEnoent(err, msg)) return true;
+  return /^(?:IPC socket is closed\.|IPC connection closed\.|IPC error:|IPC framing error|IPC request .+ timed out|Timed out connecting to local IPC endpoint|Local IPC|read E|write E|connect E|EPIPE|ECONNRESET|ECONNREFUSED)/i.test(
+    msg
+  );
+}
+function isPreTransmissionIpcError(err) {
+  const code = typeof err?.code === "string" ? err.code : void 0;
+  const msg = (err instanceof Error ? err.message : String(err ?? "")).trim();
+  if (code && IPC_PRE_TRANSMISSION_ERROR_CODES.has(code)) return true;
+  if (isConnectEnoent(err, msg)) return true;
+  return /^(?:IPC socket is closed\.|Timed out connecting to local IPC endpoint|connect ECONNREFUSED|ECONNREFUSED)/i.test(
+    msg
+  );
+}
 async function connectLocalIpcClient(opts) {
   const defaultTimeoutMs = opts.timeoutMs ?? 15e3;
   const socket = createConnection(opts.endpointPath);
   await new Promise((resolvePromise, rejectPromise) => {
     const timer = setTimeout(() => {
+      socket.removeListener("connect", onConnect);
+      socket.removeListener("error", onConnectError);
       socket.destroy();
       rejectPromise(new Error(`Timed out connecting to local IPC endpoint ${opts.endpointPath}`));
     }, defaultTimeoutMs);
     timer.unref();
-    socket.once("connect", () => {
+    const onConnect = () => {
       clearTimeout(timer);
+      socket.removeListener("error", onConnectError);
       resolvePromise();
-    });
-    socket.once("error", (err) => {
+    };
+    const onConnectError = (err) => {
       clearTimeout(timer);
+      socket.removeListener("connect", onConnect);
       rejectPromise(err);
-    });
+    };
+    socket.once("connect", onConnect);
+    socket.once("error", onConnectError);
   });
   const framer = new NdjsonFramer();
   const pending = /* @__PURE__ */ new Map();
   const notificationHandlers = /* @__PURE__ */ new Set();
+  const closeHandlers = /* @__PURE__ */ new Set();
+  let closed = false;
+  let closeReason;
   const failAll = (reason) => {
     for (const [id, entry] of pending.entries()) {
       clearTimeout(entry.timer);
@@ -22471,10 +22514,22 @@ async function connectLocalIpcClient(opts) {
     }
   });
   socket.on("close", () => {
-    failAll("IPC connection closed.");
+    closed = true;
+    const reason = closeReason ?? "IPC connection closed.";
+    failAll(reason);
     notificationHandlers.clear();
+    for (const handler of [...closeHandlers]) {
+      try {
+        handler(reason);
+      } catch {
+      }
+    }
+    closeHandlers.clear();
   });
-  socket.on("error", (err) => failAll(`IPC error: ${err.message}`));
+  socket.on("error", (err) => {
+    closeReason = `IPC error: ${err.message}`;
+    failAll(closeReason);
+  });
   const sendRequest = (method, params = {}, timeoutMs = defaultTimeoutMs) => {
     return new Promise((resolvePromise, rejectPromise) => {
       if (socket.destroyed || !socket.writable) {
@@ -22515,6 +22570,23 @@ async function connectLocalIpcClient(opts) {
       return () => {
         notificationHandlers.delete(handler);
       };
+    },
+    onClose(handler) {
+      if (closed) {
+        try {
+          handler(closeReason ?? "IPC connection closed.");
+        } catch {
+        }
+        return () => {
+        };
+      }
+      closeHandlers.add(handler);
+      return () => {
+        closeHandlers.delete(handler);
+      };
+    },
+    isConnected() {
+      return !closed && !socket.destroyed && socket.writable;
     },
     close() {
       notificationHandlers.clear();
@@ -26975,20 +27047,96 @@ import { randomBytes as randomBytes6 } from "node:crypto";
 
 // packages/local-hub/src/launcher.ts
 import { spawn as spawn3 } from "node:child_process";
-import { existsSync as existsSync16 } from "node:fs";
+import {
+  accessSync,
+  closeSync as closeSync3,
+  constants as constants2,
+  existsSync as existsSync16,
+  openSync as openSync3,
+  renameSync as renameSync2,
+  statSync as statSync4,
+  unlinkSync as unlinkSync7
+} from "node:fs";
 import { homedir as homedir6 } from "node:os";
-import { dirname as dirname8, join as join16, resolve as resolve10 } from "node:path";
+import { dirname as dirname8, join as join16, posix, resolve as resolve10, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 var DEFAULT_LOCAL_HUB_VERSION = "4.0.0-canary.3";
+var LOCAL_HUB_LOG_FILENAME = "local-hub.log";
+var LOCAL_HUB_PREV_LOG_FILENAME = "local-hub.prev.log";
+var MAX_LOCAL_HUB_LOG_BYTES = 256 * 1024;
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
-function resolveDefaultHubScript() {
+function defaultIsExecutableFile(candidate, platform) {
+  try {
+    if (!existsSync16(candidate) || !statSync4(candidate).isFile()) return false;
+    if (platform !== "win32") {
+      accessSync(candidate, constants2.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+function isPlainNodeBinaryName(execPath, platform) {
+  const pathMod = platform === "win32" ? win32 : posix;
+  const leaf = pathMod.basename(execPath).toLowerCase();
+  if (platform === "win32") {
+    return leaf === "node.exe" || leaf === "node";
+  }
+  return leaf === "node" || /^node\d+(?:\.\d+)*$/.test(leaf);
+}
+function resolveNodeExecutable(opts = {}) {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const execPath = opts.execPath ?? process.execPath;
+  const versions = opts.versions ?? process.versions;
+  const home = opts.homeDir ?? homedir6();
+  const checkFile = opts.isExecutableFile ?? (opts.pathExists ? opts.pathExists : (candidate) => defaultIsExecutableFile(candidate, platform));
+  const explicit = opts.nodeExecPath?.trim() || env["ANTIGRAVITY_REMOTE_NODE"]?.trim();
+  if (explicit) {
+    return { command: explicit };
+  }
+  const isElectronHost = Boolean(versions["electron"]) || !isPlainNodeBinaryName(execPath, platform);
+  if (!isElectronHost) {
+    return { command: execPath };
+  }
+  const pathMod = platform === "win32" ? win32 : posix;
+  const pathRaw = env["PATH"] ?? env["Path"] ?? "";
+  const pathDirs = pathRaw.split(pathMod.delimiter).map((s) => s.trim()).filter(Boolean);
+  const names = platform === "win32" ? ["node.exe"] : ["node"];
+  for (const dir of pathDirs) {
+    for (const name of names) {
+      const candidate = pathMod.join(dir, name);
+      if (checkFile(candidate)) {
+        return { command: candidate };
+      }
+    }
+  }
+  const fallbacks = platform === "win32" ? [
+    win32.join(env["ProgramFiles"] || "C:\\Program Files", "nodejs", "node.exe"),
+    win32.join(env["LOCALAPPDATA"] || win32.join(home, "AppData", "Local"), "mise", "shims", "node.exe")
+  ] : ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"];
+  for (const candidate of fallbacks) {
+    if (checkFile(candidate)) {
+      return { command: candidate };
+    }
+  }
+  if (versions["electron"] || execPath) {
+    return {
+      command: execPath,
+      env: { ...env, ELECTRON_RUN_AS_NODE: "1" }
+    };
+  }
+  return { command: "node" };
+}
+function resolveDefaultHubScript(hereOverride) {
   const envOverride = process.env["ANTIGRAVITY_REMOTE_HUB_SCRIPT"]?.trim();
   if (envOverride && existsSync16(envOverride)) return resolve10(envOverride);
-  const here = dirname8(fileURLToPath(import.meta.url));
+  const here = hereOverride ? resolve10(hereOverride) : dirname8(fileURLToPath(import.meta.url));
   const candidates = [
     join16(here, "local-hub.mjs"),
+    resolve10(here, "..", "..", "mcp", "remote_hub", "local-hub.mjs"),
     resolve10(here, "..", "plugins", "antigravity-remote", "mcp", "remote_hub", "local-hub.mjs"),
     join16(homedir6(), ".gemini", "config", "plugins", "antigravity-remote", "mcp", "remote_hub", "local-hub.mjs"),
     join16(here, "index.js")
@@ -26997,6 +27145,33 @@ function resolveDefaultHubScript() {
     if (existsSync16(c)) return c;
   }
   return candidates[0];
+}
+function prepareLocalHubLogFd(configDir, maxBytes = MAX_LOCAL_HUB_LOG_BYTES) {
+  try {
+    ensureOwnerOnlyDir(configDir);
+    const logPath = join16(configDir, LOCAL_HUB_LOG_FILENAME);
+    const prevPath = join16(configDir, LOCAL_HUB_PREV_LOG_FILENAME);
+    if (existsSync16(logPath)) {
+      const size = statSync4(logPath).size;
+      if (size > maxBytes) {
+        try {
+          if (existsSync16(prevPath)) unlinkSync7(prevPath);
+        } catch {
+        }
+        try {
+          renameSync2(logPath, prevPath);
+        } catch {
+          try {
+            unlinkSync7(logPath);
+          } catch {
+          }
+        }
+      }
+    }
+    return openSync3(logPath, "a", 384);
+  } catch {
+    return null;
+  }
 }
 async function ensureLocalHubRunning(opts = {}) {
   const configDir = opts.configDir ?? getDefaultConfigDir();
@@ -27038,33 +27213,72 @@ async function ensureLocalHubRunning(opts = {}) {
       return stillUp;
     }
     store.removeEndpointDescriptor();
+  } else {
+    const stale = store.readEndpointDescriptor();
+    if (stale && !isProcessAlive(stale.pid)) {
+      store.removeEndpointDescriptor();
+    }
   }
   const scriptPath = opts.hubScriptPath ?? resolveDefaultHubScript();
   if (!existsSync16(scriptPath)) {
     throw new Error(`Cannot auto-start Local Hub Daemon: script not found at ${scriptPath}`);
   }
-  const child = spawn3(process.execPath, [scriptPath, `--config_dir=${configDir}`], {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true
-  });
-  child.unref();
+  const nodeExec = resolveNodeExecutable({ nodeExecPath: opts.nodeExecPath });
+  const logFd = prepareLocalHubLogFd(configDir);
+  let spawnError = null;
+  try {
+    const child = spawn3(nodeExec.command, [scriptPath, `--config_dir=${configDir}`], {
+      detached: true,
+      stdio: logFd !== null ? ["ignore", "ignore", logFd] : "ignore",
+      windowsHide: true,
+      shell: false,
+      ...nodeExec.env !== void 0 ? { env: nodeExec.env } : {}
+    });
+    child.once("error", (err) => {
+      spawnError = err;
+    });
+    child.unref();
+  } finally {
+    if (logFd !== null) {
+      try {
+        closeSync3(logFd);
+      } catch {
+      }
+    }
+  }
   const deadline = Date.now() + (opts.timeoutMs ?? 8e3);
   while (Date.now() < deadline) {
+    if (spawnError) {
+      throw new Error(
+        `Cannot auto-start Local Hub Daemon (${nodeExec.command}): ${spawnError.message}`
+      );
+    }
     const ready = await checkLive();
     if (ready) return ready;
     await sleep(150);
   }
-  throw new Error(`Timed out waiting for Local Hub Daemon to start (${scriptPath}).`);
+  throw new Error(
+    `Timed out waiting for Local Hub Daemon to start (${scriptPath}). See ${join16(configDir, LOCAL_HUB_LOG_FILENAME)} for stderr.`
+  );
 }
 async function connectToLocalHub(clientKind, opts = {}) {
-  const desc = await ensureLocalHubRunning(opts);
-  const selectedToken = clientKind === "mcp_agent" ? desc.agentBootToken ?? desc.bootToken : desc.bootToken;
-  return connectLocalIpcClient({
-    endpointPath: desc.pipeOrSocket,
-    bootToken: selectedToken,
-    clientKind
-  });
+  const dialOnce = async () => {
+    const desc = await ensureLocalHubRunning(opts);
+    const selectedToken = clientKind === "mcp_agent" ? desc.agentBootToken ?? desc.bootToken : desc.bootToken;
+    return connectLocalIpcClient({
+      endpointPath: desc.pipeOrSocket,
+      bootToken: selectedToken,
+      clientKind
+    });
+  };
+  try {
+    return await dialOnce();
+  } catch (err) {
+    if (isPreTransmissionIpcError(err)) {
+      return dialOnce();
+    }
+    throw err;
+  }
 }
 
 // packages/mcp-server/src/handlers-agent.ts
@@ -29988,8 +30202,104 @@ function resolveUiHtmlPath(override) {
 function createMcpSession(opts = {}) {
   let supportsUiExtension = false;
   const uiSessionNonce = opts.uiSessionNonce ?? randomBytes7(32).toString("base64url");
-  let lazyAgentHub = null;
-  let lazyAppHub = null;
+  const agentSlot = { promise: null, client: null, unsubClose: null };
+  const appSlot = { promise: null, client: null, unsubClose: null };
+  let sessionClosed = false;
+  const getSlot = (kind) => kind === "mcp_app_ui" ? appSlot : agentSlot;
+  const clearSlotIfMatching = (slot, matchPromise, matchClient) => {
+    if (matchPromise && slot.promise !== matchPromise) return;
+    if (matchClient && slot.client !== matchClient && slot.promise !== null) return;
+    const prevUnsub = slot.unsubClose;
+    const prevClient = slot.client;
+    slot.promise = null;
+    slot.client = null;
+    slot.unsubClose = null;
+    prevUnsub?.();
+    if (prevClient) {
+      try {
+        prevClient.close();
+      } catch {
+      }
+    }
+  };
+  const dialManagedHub = (kind) => {
+    if (sessionClosed) {
+      return Promise.reject(new Error("MCP session is closed."));
+    }
+    const slot = getSlot(kind);
+    if (slot.client && slot.client.isConnected?.() === false) {
+      clearSlotIfMatching(slot, void 0, slot.client);
+    }
+    if (slot.promise) return slot.promise;
+    const connectPromise = opts.hubFactory ? opts.hubFactory(kind) : connectToLocalHub(kind, {
+      configDir: opts.configDir,
+      expectedVersion: MCP_SERVER_INFO.version,
+      restartOnVersionMismatch: true
+    });
+    slot.promise = connectPromise;
+    connectPromise.then(
+      (connected) => {
+        if (sessionClosed || slot.promise !== connectPromise) {
+          try {
+            connected.close();
+          } catch {
+          }
+          return;
+        }
+        slot.client = connected;
+        slot.unsubClose = connected.onClose?.(() => {
+          clearSlotIfMatching(slot, connectPromise, connected);
+        }) ?? null;
+      },
+      () => {
+        if (slot.promise === connectPromise) {
+          slot.promise = null;
+          slot.client = null;
+        }
+      }
+    );
+    return connectPromise;
+  };
+  const createManagedProxy = (kind) => {
+    const slot = getSlot(kind);
+    return {
+      async request(method, params, timeoutMs) {
+        let currentPromise = dialManagedHub(kind);
+        let currentClient;
+        try {
+          currentClient = await currentPromise;
+        } catch (err) {
+          clearSlotIfMatching(slot, currentPromise);
+          throw err;
+        }
+        try {
+          return await currentClient.request(method, params, timeoutMs);
+        } catch (err) {
+          if (isLocalIpcTransportError(err)) {
+            clearSlotIfMatching(slot, currentPromise, currentClient);
+            if (isPreTransmissionIpcError(err) && !sessionClosed) {
+              const nextPromise = dialManagedHub(kind);
+              const nextClient = await nextPromise;
+              try {
+                return await nextClient.request(method, params, timeoutMs);
+              } catch (retryErr) {
+                if (isLocalIpcTransportError(retryErr)) {
+                  clearSlotIfMatching(slot, nextPromise, nextClient);
+                }
+                throw retryErr;
+              }
+            }
+          }
+          throw err;
+        }
+      },
+      close() {
+        clearSlotIfMatching(slot);
+      }
+    };
+  };
+  const managedAgentProxy = createManagedProxy("mcp_agent");
+  const managedAppProxy = createManagedProxy("mcp_app_ui");
   const resolveActiveAgentControlPolicy = () => {
     if (opts.agentControlPolicy !== void 0) {
       return normalizeAgentControlPolicy(opts.agentControlPolicy);
@@ -30006,24 +30316,10 @@ function createMcpSession(opts = {}) {
     if (kind === "mcp_app_ui") {
       if (opts.appHubClient) return Promise.resolve(opts.appHubClient);
       if (opts.agentHubClient) return Promise.resolve(opts.agentHubClient);
-      if (!lazyAppHub) {
-        lazyAppHub = connectToLocalHub("mcp_app_ui", {
-          configDir: opts.configDir,
-          expectedVersion: MCP_SERVER_INFO.version,
-          restartOnVersionMismatch: true
-        });
-      }
-      return lazyAppHub;
+      return Promise.resolve(managedAppProxy);
     }
     if (opts.agentHubClient) return Promise.resolve(opts.agentHubClient);
-    if (!lazyAgentHub) {
-      lazyAgentHub = connectToLocalHub("mcp_agent", {
-        configDir: opts.configDir,
-        expectedVersion: MCP_SERVER_INFO.version,
-        restartOnVersionMismatch: true
-      });
-    }
-    return lazyAgentHub;
+    return Promise.resolve(managedAgentProxy);
   };
   async function handleMessage(rawMessage) {
     if (!rawMessage || typeof rawMessage !== "object" || Array.isArray(rawMessage)) {
@@ -30167,8 +30463,15 @@ function createMcpSession(opts = {}) {
     },
     handleMessage,
     async close() {
-      if (lazyAgentHub) (await lazyAgentHub).close?.();
-      if (lazyAppHub) (await lazyAppHub).close?.();
+      sessionClosed = true;
+      const pendingAgent = agentSlot.promise;
+      const pendingApp = appSlot.promise;
+      clearSlotIfMatching(agentSlot);
+      clearSlotIfMatching(appSlot);
+      if (pendingAgent) await pendingAgent.then((c) => c.close(), () => {
+      });
+      if (pendingApp) await pendingApp.then((c) => c.close(), () => {
+      });
     }
   };
 }

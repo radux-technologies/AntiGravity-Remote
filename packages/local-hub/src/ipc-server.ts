@@ -170,6 +170,13 @@ export async function startHubIpcServer(
       onSocketClosed(socketId: string) {
         eventSubscriptions.delete(socketId);
       },
+      onError(err: Error) {
+        try {
+          process.stderr.write(`[local-hub] ${new Date().toISOString()} IPC server error: ${err.message}\n`);
+        } catch {
+          // ignore stderr failures
+        }
+      },
       async onRequest(method: string, params: Record<string, unknown>, ctx: LocalIpcClientContext) {
         if (ctx.clientKind === 'mcp_agent') {
           const requiredPolicy = getRequiredAgentPolicyForIpcMethod(method);

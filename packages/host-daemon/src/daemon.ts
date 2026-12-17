@@ -4000,6 +4000,9 @@ export class HostDaemon {
       server.once('error', rejectPromise);
       server.listen(endpointPath, () => {
         server.removeListener('error', rejectPromise);
+        server.on('error', () => {
+          // Keep post-listen attach pipe errors non-fatal; individual sockets handle cleanup.
+        });
         if (!isPipe && existsSync(endpointPath)) {
           try {
             hardenOwnerOnlyAcl(endpointPath, false);

@@ -12,6 +12,7 @@
     }
   },
   "dependencies": {
+    "@ag-remote/local-hub": "4.0.0-canary.3",
     "@ag-remote/protocol": "4.0.0-canary.3",
     "@ag-remote/ui-shared": "4.0.0-canary.3"
   }

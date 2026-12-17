@@ -6,13 +6,13 @@ var __export = (target, all) => {
 
 // packages/sidecar-board/src/main.ts
 import { createHash as createHash6, randomBytes as randomBytes6, randomUUID as randomUUID4 } from "node:crypto";
-import { existsSync as existsSync6, mkdirSync as mkdirSync3, readFileSync as readFileSync2 } from "node:fs";
+import { existsSync as existsSync8, mkdirSync as mkdirSync4, readFileSync as readFileSync3 } from "node:fs";
 import {
   createServer as createServer2
 } from "node:http";
-import { homedir as homedir4, hostname as hostname4 } from "node:os";
-import { delimiter, dirname as dirname6, isAbsolute as isAbsolute3, join as join6, resolve as resolvePath } from "node:path";
-import { fileURLToPath as fileURLToPath2 } from "node:url";
+import { homedir as homedir5, hostname as hostname4 } from "node:os";
+import { delimiter, dirname as dirname7, isAbsolute as isAbsolute3, join as join8, resolve as resolvePath } from "node:path";
+import { fileURLToPath as fileURLToPath3 } from "node:url";
 
 // node_modules/zod/v4/classic/external.js
 var external_exports = {};
@@ -5081,7 +5081,7 @@ var recursive = /* @__PURE__ */ new WeakMap();
 var NONE = 0;
 var ASSUMED = 1;
 var PROVEN = 2;
-function isRecursive(inst, stack, resolve5) {
+function isRecursive(inst, stack, resolve7) {
   const cached2 = recursive.get(inst);
   if (cached2 !== void 0)
     return cached2 ? PROVEN : NONE;
@@ -5091,7 +5091,7 @@ function isRecursive(inst, stack, resolve5) {
   let result = NONE;
   const check2 = (child) => {
     if (result !== PROVEN && child?._zod) {
-      const answer = isRecursive(child, stack, resolve5);
+      const answer = isRecursive(child, stack, resolve7);
       if (answer > result)
         result = answer;
     }
@@ -5102,7 +5102,7 @@ function isRecursive(inst, stack, resolve5) {
       const desc = Object.getOwnPropertyDescriptor(sh, key);
       if (spread && !desc.enumerable)
         continue;
-      const child = desc.get ? ASSUMED : desc.value?._zod ? isRecursive(desc.value, stack, resolve5) : NONE;
+      const child = desc.get ? ASSUMED : desc.value?._zod ? isRecursive(desc.value, stack, resolve7) : NONE;
       if (child > answer)
         answer = child;
     }
@@ -5166,7 +5166,7 @@ function isRecursive(inst, stack, resolve5) {
       break;
     // `$ZodLazy` caches its inner on the def, so a resolved edge is followed exactly
     case "lazy": {
-      const inner = def._cachedInner ?? (resolve5 ? inst._zod.innerType : void 0);
+      const inner = def._cachedInner ?? (resolve7 ? inst._zod.innerType : void 0);
       merge2(inner ? isRecursive(inner, stack, false) : ASSUMED);
       break;
     }
@@ -19731,6 +19731,22 @@ function date4(params) {
   return _coercedDate(ZodDate, params);
 }
 
+// packages/local-hub/src/launcher.ts
+import { spawn } from "node:child_process";
+import {
+  accessSync,
+  closeSync as closeSync2,
+  constants,
+  existsSync as existsSync6,
+  openSync as openSync2,
+  renameSync as renameSync2,
+  statSync as statSync2,
+  unlinkSync as unlinkSync4
+} from "node:fs";
+import { homedir as homedir3 } from "node:os";
+import { dirname as dirname5, join as join6, posix, resolve as resolve5, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
+
 // packages/protocol/src/types.ts
 var DEFAULT_TRANSPORT_ORDER = [
   "overlay-https",
@@ -20309,13 +20325,86 @@ import {
 } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname } from "node:path";
+function canonicalJson(value) {
+  if (value === null) return "null";
+  const t = typeof value;
+  if (t === "boolean" || t === "string") return JSON.stringify(value);
+  if (t === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error("Cannot canonically serialize non-finite number.");
+    }
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    const parts = value.map((item) => item === void 0 ? "null" : canonicalJson(item));
+    return `[${parts.join(",")}]`;
+  }
+  if (t === "object") {
+    const rec = value;
+    const keys = Object.keys(rec).filter((k) => rec[k] !== void 0).sort();
+    const parts = keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(rec[k])}`);
+    return `{${parts.join(",")}}`;
+  }
+  throw new Error(`Unsupported value type in canonicalJson: ${t}`);
+}
+function sha256Hex(data) {
+  return createHash("sha256").update(data).digest("hex");
+}
 function timingSafeEqualStrings(a, b) {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
   if (bufA.length !== bufB.length) return false;
   return timingSafeEqual(bufA, bufB);
 }
+function deriveHostId(publicKeyPem) {
+  const pubKey = createPublicKey(publicKeyPem);
+  const spkiDer = pubKey.export({ type: "spki", format: "der" });
+  return sha256Hex(Buffer.from(spkiDer)).slice(0, 16);
+}
 var STATIC_X25519_SPKI_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
+function generateEd25519KeyPair() {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  return {
+    hostId: deriveHostId(publicKeyPem),
+    publicKeyPem,
+    privateKeyPem
+  };
+}
+function generateStaticX25519KeyPair() {
+  const { publicKey, privateKey } = generateKeyPairSync("x25519");
+  const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  return {
+    publicKeyPem,
+    privateKeyPem
+  };
+}
+function validateX25519PublicKeyPem(pem) {
+  if (typeof pem !== "string" || pem.trim().length === 0 || pem.length > 2048) {
+    return false;
+  }
+  try {
+    const key = createPublicKey(pem);
+    if (key.asymmetricKeyType !== "x25519") return false;
+    const spkiDer = Buffer.from(key.export({ type: "spki", format: "der" }));
+    return spkiDer.byteLength === STATIC_X25519_SPKI_PREFIX.byteLength + 32 && spkiDer.subarray(0, STATIC_X25519_SPKI_PREFIX.byteLength).equals(STATIC_X25519_SPKI_PREFIX);
+  } catch {
+    return false;
+  }
+}
+function validateX25519PrivateKeyPem(pem) {
+  if (typeof pem !== "string" || pem.trim().length === 0 || pem.length > 4096) {
+    return false;
+  }
+  try {
+    const key = createPrivateKey(pem);
+    return key.asymmetricKeyType === "x25519";
+  } catch {
+    return false;
+  }
+}
 var MAX_DELEGATION_TOKEN_TTL_SEC = 7 * 86400;
 var cachedWindowsPrincipal = null;
 function resolveCurrentWindowsPrincipal() {
@@ -20390,6 +20479,7 @@ function writeFileAtomic(targetPath, content, opts = {}) {
 
 // packages/protocol/src/swarm-board.ts
 var X25519_SPKI_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
+var SWARM_BOARD_KEY_BYTES = 32;
 var SWARM_BOARD_MAX_CIPHERTEXT_BYTES = 64 * 1024;
 var SWARM_BOARD_MAX_WAKE_TARGETS = 16;
 var SWARM_BOARD_DEFAULT_TTL_MS = 30 * 864e5;
@@ -20558,6 +20648,21 @@ var SwarmRegistryEntrySchema = external_exports.object({
   createdAt: external_exports.string().min(10).max(64),
   updatedAt: external_exports.string().min(10).max(64)
 }).strict();
+function generateSwarmBoardKey() {
+  return randomBytes2(SWARM_BOARD_KEY_BYTES).toString("base64url");
+}
+function decodeSwarmBoardKey(boardKeyB64u) {
+  if (typeof boardKeyB64u !== "string" || !/^[A-Za-z0-9_-]{40,64}$/.test(boardKeyB64u.trim())) {
+    throw new Error("Invalid swarm board E2EE key format.");
+  }
+  const raw = Buffer.from(boardKeyB64u.trim(), "base64url");
+  if (raw.byteLength !== SWARM_BOARD_KEY_BYTES) {
+    throw new Error(
+      `Invalid swarm board E2EE key length: expected ${SWARM_BOARD_KEY_BYTES} bytes, got ${raw.byteLength}.`
+    );
+  }
+  return raw;
+}
 
 // packages/protocol/src/schemas.ts
 var HostPlatformSchema = external_exports.enum(["win32", "linux", "darwin"]);
@@ -22116,27 +22221,105 @@ import { existsSync as existsSync4, mkdirSync as mkdirSync2, unlinkSync as unlin
 import { createConnection, createServer } from "node:net";
 import { homedir, tmpdir, userInfo as userInfo2 } from "node:os";
 import { dirname as dirname4, join as join3 } from "node:path";
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = err?.code;
+    return code === "EPERM";
+  }
+}
+function probeIpcEndpoint(endpointPath, timeoutMs = 1500) {
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolvePromise(ok);
+    };
+    const socket = createConnection(endpointPath);
+    const timer = setTimeout(() => {
+      socket.destroy();
+      done(false);
+    }, timeoutMs);
+    timer.unref();
+    socket.once("connect", () => {
+      clearTimeout(timer);
+      socket.end();
+      done(true);
+    });
+    socket.once("error", () => {
+      clearTimeout(timer);
+      done(false);
+    });
+  });
+}
+var IPC_TRANSPORT_ERROR_CODES = /* @__PURE__ */ new Set([
+  "EPIPE",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ERR_STREAM_WRITE_AFTER_END",
+  "ERR_STREAM_DESTROYED"
+]);
+var IPC_PRE_TRANSMISSION_ERROR_CODES = /* @__PURE__ */ new Set(["ECONNREFUSED"]);
+function isConnectEnoent(err, msg) {
+  const errno = err;
+  if (errno?.code === "ENOENT") {
+    if (errno.syscall === "connect") return true;
+    return /^connect ENOENT\b/i.test(msg);
+  }
+  return /^connect ENOENT\b/i.test(msg);
+}
+function isLocalIpcTransportError(err) {
+  const code = typeof err?.code === "string" ? err.code : void 0;
+  const msg = (err instanceof Error ? err.message : String(err ?? "")).trim();
+  if (code && IPC_TRANSPORT_ERROR_CODES.has(code)) return true;
+  if (isConnectEnoent(err, msg)) return true;
+  return /^(?:IPC socket is closed\.|IPC connection closed\.|IPC error:|IPC framing error|IPC request .+ timed out|Timed out connecting to local IPC endpoint|Local IPC|read E|write E|connect E|EPIPE|ECONNRESET|ECONNREFUSED)/i.test(
+    msg
+  );
+}
+function isPreTransmissionIpcError(err) {
+  const code = typeof err?.code === "string" ? err.code : void 0;
+  const msg = (err instanceof Error ? err.message : String(err ?? "")).trim();
+  if (code && IPC_PRE_TRANSMISSION_ERROR_CODES.has(code)) return true;
+  if (isConnectEnoent(err, msg)) return true;
+  return /^(?:IPC socket is closed\.|Timed out connecting to local IPC endpoint|connect ECONNREFUSED|ECONNREFUSED)/i.test(
+    msg
+  );
+}
 async function connectLocalIpcClient(opts) {
   const defaultTimeoutMs = opts.timeoutMs ?? 15e3;
   const socket = createConnection(opts.endpointPath);
   await new Promise((resolvePromise, rejectPromise) => {
     const timer = setTimeout(() => {
+      socket.removeListener("connect", onConnect);
+      socket.removeListener("error", onConnectError);
       socket.destroy();
       rejectPromise(new Error(`Timed out connecting to local IPC endpoint ${opts.endpointPath}`));
     }, defaultTimeoutMs);
     timer.unref();
-    socket.once("connect", () => {
+    const onConnect = () => {
       clearTimeout(timer);
+      socket.removeListener("error", onConnectError);
       resolvePromise();
-    });
-    socket.once("error", (err) => {
+    };
+    const onConnectError = (err) => {
       clearTimeout(timer);
+      socket.removeListener("connect", onConnect);
       rejectPromise(err);
-    });
+    };
+    socket.once("connect", onConnect);
+    socket.once("error", onConnectError);
   });
   const framer = new NdjsonFramer();
   const pending = /* @__PURE__ */ new Map();
   const notificationHandlers = /* @__PURE__ */ new Set();
+  const closeHandlers = /* @__PURE__ */ new Set();
+  let closed = false;
+  let closeReason;
   const failAll = (reason) => {
     for (const [id, entry] of pending.entries()) {
       clearTimeout(entry.timer);
@@ -22181,10 +22364,22 @@ async function connectLocalIpcClient(opts) {
     }
   });
   socket.on("close", () => {
-    failAll("IPC connection closed.");
+    closed = true;
+    const reason = closeReason ?? "IPC connection closed.";
+    failAll(reason);
     notificationHandlers.clear();
+    for (const handler of [...closeHandlers]) {
+      try {
+        handler(reason);
+      } catch {
+      }
+    }
+    closeHandlers.clear();
   });
-  socket.on("error", (err) => failAll(`IPC error: ${err.message}`));
+  socket.on("error", (err) => {
+    closeReason = `IPC error: ${err.message}`;
+    failAll(closeReason);
+  });
   const sendRequest = (method, params = {}, timeoutMs = defaultTimeoutMs) => {
     return new Promise((resolvePromise, rejectPromise) => {
       if (socket.destroyed || !socket.writable) {
@@ -22226,6 +22421,23 @@ async function connectLocalIpcClient(opts) {
         notificationHandlers.delete(handler);
       };
     },
+    onClose(handler) {
+      if (closed) {
+        try {
+          handler(closeReason ?? "IPC connection closed.");
+        } catch {
+        }
+        return () => {
+        };
+      }
+      closeHandlers.add(handler);
+      return () => {
+        closeHandlers.delete(handler);
+      };
+    },
+    isConnected() {
+      return !closed && !socket.destroyed && socket.writable;
+    },
     close() {
       notificationHandlers.clear();
       socket.end();
@@ -22254,6 +22466,59 @@ import {
 // packages/protocol/src/paths.ts
 import { homedir as homedir2 } from "node:os";
 import { join as join4, resolve as resolve3 } from "node:path";
+function getDefaultCanonicalConfigDir(homeDir) {
+  return resolve3(join4(homeDir ?? homedir2(), ".gemini", "config", "antigravity-remote"));
+}
+function readCliFlagValue(argv, names) {
+  let found;
+  const nameSet = new Set(names);
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (!arg.startsWith("--")) continue;
+    const eqIdx = arg.indexOf("=");
+    if (eqIdx > 2) {
+      const flagName2 = arg.slice(2, eqIdx);
+      if (nameSet.has(flagName2)) {
+        const val = arg.slice(eqIdx + 1).trim();
+        if (val.length > 0) found = val;
+      }
+      continue;
+    }
+    const flagName = arg.slice(2);
+    if (nameSet.has(flagName)) {
+      const next = argv[i + 1];
+      if (next !== void 0 && !next.startsWith("--")) {
+        const val = next.trim();
+        if (val.length > 0) found = val;
+        i += 1;
+      }
+    }
+  }
+  return found;
+}
+function resolveCanonicalConfigDir(opts = {}) {
+  const argv = opts.argv ?? [];
+  const env = opts.env ?? process.env;
+  const acceptLegacy = opts.acceptLegacyDataDirAsConfig === true;
+  const cliConfigDir = readCliFlagValue(
+    argv,
+    acceptLegacy ? ["config-dir", "config_dir", "data-dir", "data_dir"] : ["config-dir", "config_dir"]
+  );
+  const envConfigDir = env["ANTIGRAVITY_REMOTE_CONFIG_DIR"]?.trim() || (acceptLegacy ? env["ANTIGRAVITY_REMOTE_DATA_DIR"]?.trim() : void 0) || void 0;
+  const rawConfigDir = cliConfigDir ?? envConfigDir;
+  const configDir = rawConfigDir ? resolve3(rawConfigDir) : getDefaultCanonicalConfigDir(opts.homeDir);
+  const cliPluginDataDir = readCliFlagValue(
+    argv,
+    acceptLegacy ? ["plugin-data-dir", "plugin_data_dir"] : ["plugin-data-dir", "plugin_data_dir", "data-dir", "data_dir"]
+  );
+  const envPluginDataDir = env["ANTIGRAVITY_REMOTE_PLUGIN_DATA_DIR"]?.trim() || void 0;
+  const rawPluginDataDir = cliPluginDataDir ?? envPluginDataDir;
+  const pluginDataDir = rawPluginDataDir ? resolve3(rawPluginDataDir) : void 0;
+  return {
+    configDir,
+    ...pluginDataDir !== void 0 ? { pluginDataDir } : {}
+  };
+}
 
 // packages/protocol/src/e2ee.ts
 import {
@@ -22658,12 +22923,942 @@ var DesktopBookmarkSyncer = class {
   }
 };
 
+// packages/local-hub/src/store.ts
+import { createPrivateKey as createPrivateKey6, createPublicKey as createPublicKey8 } from "node:crypto";
+import {
+  appendFileSync,
+  closeSync,
+  existsSync as existsSync5,
+  fstatSync,
+  mkdirSync as mkdirSync3,
+  openSync,
+  readFileSync,
+  readSync,
+  unlinkSync as unlinkSync3
+} from "node:fs";
+import { join as join5, resolve as resolve4 } from "node:path";
+function getDefaultConfigDir() {
+  return resolveCanonicalConfigDir().configDir;
+}
+function normalizeKnownHostEntry(entry) {
+  const rawList = [
+    entry.transport,
+    ...entry.transports ?? [],
+    ...entry.fallbackTransports ?? []
+  ];
+  const seen = /* @__PURE__ */ new Set();
+  const transports = [];
+  for (const t of rawList) {
+    const key = `${t.kind}\0${t.endpoint}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    transports.push(t);
+  }
+  const primary = transports[0] ?? entry.transport;
+  const fallbacks = transports.slice(1);
+  return {
+    ...entry,
+    transport: primary,
+    transports,
+    ...fallbacks.length > 0 ? { fallbackTransports: fallbacks } : {}
+  };
+}
+var MAX_AUDIT_TAIL_READ_BYTES = 512 * 1024;
+function readTailLinesFromFile(filePath, maxBytes) {
+  if (!existsSync5(filePath)) return [];
+  const fd = openSync(filePath, "r");
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size <= 0) return [];
+    const startOffset = st.size > maxBytes ? st.size - maxBytes : 0;
+    const toRead = st.size - startOffset;
+    const buf = Buffer.allocUnsafe(toRead);
+    let total = 0;
+    while (total < toRead) {
+      const n = readSync(fd, buf, total, toRead - total, startOffset + total);
+      if (n <= 0) break;
+      total += n;
+    }
+    const text = buf.subarray(0, total).toString("utf8");
+    const lines = text.split(/\r?\n/);
+    if (startOffset > 0 && lines.length > 0) {
+      lines.shift();
+    }
+    return lines.map((l) => l.trim()).filter(Boolean);
+  } finally {
+    closeSync(fd);
+  }
+}
+var LocalHubStore = class {
+  configDir;
+  keysDir;
+  certsDir;
+  auditDir;
+  identityPath;
+  encryptionPrivateKeyPath;
+  encryptionPublicKeyPath;
+  authSessionPath;
+  swarmKeysPath;
+  desktopBookmarksPath;
+  revocationsPath;
+  hubConfigPath;
+  knownHostsPath;
+  knownHostsBackupPath;
+  leasesPath;
+  sessionsCachePath;
+  endpointPath;
+  auditFilePath;
+  #lastAuditHash = "0".repeat(64);
+  #lastAuditSeq = 0;
+  #auditStateSynced = false;
+  constructor(configDir = getDefaultConfigDir()) {
+    this.configDir = resolve4(configDir);
+    this.keysDir = join5(this.configDir, "keys");
+    this.certsDir = join5(this.configDir, "certs");
+    this.auditDir = join5(this.configDir, "audit");
+    this.identityPath = join5(this.keysDir, "local-identity.json");
+    this.encryptionPrivateKeyPath = join5(this.keysDir, "host-x25519.key");
+    this.encryptionPublicKeyPath = join5(this.keysDir, "host-x25519.pub");
+    this.authSessionPath = join5(this.keysDir, "auth-session.json");
+    this.swarmKeysPath = join5(this.keysDir, "swarm-keys.json");
+    this.desktopBookmarksPath = join5(this.configDir, "desktop-bookmarks.json");
+    this.revocationsPath = join5(this.configDir, "revocations.json");
+    this.hubConfigPath = join5(this.configDir, "hub-config.json");
+    this.knownHostsPath = join5(this.configDir, "known-hosts.json");
+    this.knownHostsBackupPath = join5(this.configDir, "known-hosts.v1.bak.json");
+    this.leasesPath = join5(this.configDir, "leases.json");
+    this.sessionsCachePath = join5(this.configDir, "sessions-cache.json");
+    this.endpointPath = join5(this.configDir, "hub-endpoint.json");
+    this.auditFilePath = join5(this.auditDir, "hub.jsonl");
+  }
+  ensureDirs() {
+    ensureOwnerOnlyDir(this.configDir);
+    ensureOwnerOnlyDir(this.keysDir);
+    if (!existsSync5(this.auditDir)) {
+      mkdirSync3(this.auditDir, { recursive: true, mode: 448 });
+    }
+    ensureOwnerOnlyDir(this.auditDir);
+  }
+  loadOrCreateIdentity() {
+    this.ensureDirs();
+    if (existsSync5(this.identityPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(this.identityPath, "utf8"));
+        if (parsed.hostId && parsed.publicKeyPem && parsed.privateKeyPem) {
+          const derivedPubPem = createPublicKey8(createPrivateKey6(parsed.privateKeyPem)).export({ type: "spki", format: "pem" }).toString();
+          if (deriveHostId(derivedPubPem) === parsed.hostId && deriveHostId(parsed.publicKeyPem) === parsed.hostId) {
+            return parsed;
+          }
+        }
+      } catch {
+      }
+    }
+    const hostIdentityMetaPath = join5(this.configDir, "host-identity.json");
+    const hostPrivateKeyPath = join5(this.keysDir, "host.key");
+    if (existsSync5(hostIdentityMetaPath) && existsSync5(hostPrivateKeyPath)) {
+      try {
+        const meta3 = JSON.parse(readFileSync(hostIdentityMetaPath, "utf8"));
+        const privateKeyPem = readFileSync(hostPrivateKeyPath, "utf8");
+        if (typeof meta3.hostId === "string" && typeof meta3.publicKeyPem === "string" && privateKeyPem.includes("PRIVATE KEY")) {
+          const derivedPubPem = createPublicKey8(createPrivateKey6(privateKeyPem)).export({ type: "spki", format: "pem" }).toString();
+          if (deriveHostId(derivedPubPem) === meta3.hostId && deriveHostId(meta3.publicKeyPem) === meta3.hostId) {
+            const adopted = {
+              hostId: meta3.hostId,
+              publicKeyPem: meta3.publicKeyPem,
+              privateKeyPem
+            };
+            writeFileAtomic(this.identityPath, JSON.stringify(adopted, null, 2) + "\n", {
+              ownerOnly: true
+            });
+            return adopted;
+          }
+        }
+      } catch {
+      }
+    }
+    const fresh = generateEd25519KeyPair();
+    writeFileAtomic(this.identityPath, JSON.stringify(fresh, null, 2) + "\n", { ownerOnly: true });
+    return fresh;
+  }
+  loadOrCreateX25519KeyPair() {
+    this.ensureDirs();
+    if (existsSync5(this.encryptionPrivateKeyPath) && existsSync5(this.encryptionPublicKeyPath)) {
+      try {
+        const privateKeyPem = readFileSync(this.encryptionPrivateKeyPath, "utf8");
+        const publicKeyPem = readFileSync(this.encryptionPublicKeyPath, "utf8");
+        if (validateX25519PrivateKeyPem(privateKeyPem) && validateX25519PublicKeyPem(publicKeyPem)) {
+          return { publicKeyPem, privateKeyPem };
+        }
+      } catch {
+      }
+    }
+    const fresh = generateStaticX25519KeyPair();
+    writeFileAtomic(this.encryptionPrivateKeyPath, fresh.privateKeyPem, { ownerOnly: true });
+    writeFileAtomic(this.encryptionPublicKeyPath, fresh.publicKeyPem, { ownerOnly: false });
+    return fresh;
+  }
+  loadHubConfig() {
+    if (!existsSync5(this.hubConfigPath)) return {};
+    try {
+      const raw = JSON.parse(readFileSync(this.hubConfigPath, "utf8"));
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+      const parseMode = (v) => {
+        if (typeof v !== "string") return void 0;
+        const parsed = PermissionModeSchema.safeParse(v);
+        return parsed.success ? parsed.data : void 0;
+      };
+      const parsePath = (v) => typeof v === "string" && v.trim().length > 0 ? v.trim() : void 0;
+      const parseTransportOrder = (v) => {
+        if (!Array.isArray(v)) return void 0;
+        const parsed = [];
+        for (const item of v) {
+          const res = TransportKindSchema.safeParse(item);
+          if (res.success && !parsed.includes(res.data)) {
+            parsed.push(res.data);
+          }
+        }
+        return parsed.length > 0 ? parsed : void 0;
+      };
+      const parseFailbackMs = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : void 0;
+      const transportOrder = parseTransportOrder(raw["defaultTransportOrder"]);
+      const brokerUrl = parsePath(raw["defaultBrokerUrl"]);
+      const brokerUrlsParsed = ChannelBrokerUrlsSchema.safeParse(raw["brokerUrlsByChannel"]);
+      const brokerUrlsByChannel = brokerUrlsParsed.success ? brokerUrlsParsed.data : void 0;
+      const agentControlParsed = AgentControlPolicySchema.safeParse(raw["agentControlPolicy"]);
+      const agentControlPolicy = agentControlParsed.success ? agentControlParsed.data : void 0;
+      const failbackMs = parseFailbackMs(raw["failbackProbeIntervalMs"]);
+      const mirrorParsed = DesktopBookmarkMirrorModeSchema.safeParse(
+        raw["mirrorToDesktopConversations"]
+      );
+      const mirrorToDesktopConversations = mirrorParsed.success ? mirrorParsed.data : void 0;
+      let allowedIdentitiesByHost;
+      if (raw["allowedIdentitiesByHost"] && typeof raw["allowedIdentitiesByHost"] === "object" && !Array.isArray(raw["allowedIdentitiesByHost"])) {
+        const mapped = {};
+        for (const [k, v] of Object.entries(
+          raw["allowedIdentitiesByHost"]
+        )) {
+          if (Array.isArray(v)) {
+            mapped[k] = [
+              ...new Set(
+                v.filter((item) => typeof item === "string" && item.trim().length > 0).map((item) => item.trim())
+              )
+            ];
+          }
+        }
+        allowedIdentitiesByHost = mapped;
+      }
+      return {
+        ...parseMode(raw["defaultCallerMode"]) !== void 0 ? { defaultCallerMode: parseMode(raw["defaultCallerMode"]) } : {},
+        ...parseMode(raw["defaultMode"]) !== void 0 ? { defaultMode: parseMode(raw["defaultMode"]) } : {},
+        ...parsePath(raw["tlsCertPath"]) !== void 0 ? { tlsCertPath: parsePath(raw["tlsCertPath"]) } : {},
+        ...parsePath(raw["tlsKeyPath"]) !== void 0 ? { tlsKeyPath: parsePath(raw["tlsKeyPath"]) } : {},
+        ...parsePath(raw["tlsCaPath"]) !== void 0 ? { tlsCaPath: parsePath(raw["tlsCaPath"]) } : {},
+        ...transportOrder !== void 0 ? { defaultTransportOrder: transportOrder } : {},
+        ...brokerUrl !== void 0 ? { defaultBrokerUrl: brokerUrl } : {},
+        ...brokerUrlsByChannel !== void 0 ? { brokerUrlsByChannel } : {},
+        ...agentControlPolicy !== void 0 ? { agentControlPolicy } : {},
+        ...failbackMs !== void 0 ? { failbackProbeIntervalMs: failbackMs } : {},
+        ...allowedIdentitiesByHost !== void 0 ? { allowedIdentitiesByHost } : {},
+        ...mirrorToDesktopConversations !== void 0 ? { mirrorToDesktopConversations } : {}
+      };
+    } catch {
+      return {};
+    }
+  }
+  saveHubConfig(config2) {
+    this.ensureDirs();
+    writeFileAtomic(this.hubConfigPath, JSON.stringify(config2, null, 2) + "\n", { ownerOnly: true });
+  }
+  updateHubConfig(patch) {
+    const validated = HubConfigPatchSchema.parse(patch);
+    const current = this.loadHubConfig();
+    const dedupeTransportOrder = (order) => {
+      const seen = [];
+      for (const kind of order) {
+        if (!seen.includes(kind)) seen.push(kind);
+      }
+      return seen;
+    };
+    const normalizeAllowedIdentities = (map2) => {
+      const out = {};
+      for (const [hostKey, ids] of Object.entries(map2)) {
+        out[hostKey] = [...new Set(ids.map((id) => id.trim()).filter((id) => id.length > 0))];
+      }
+      return out;
+    };
+    const merged = { ...current };
+    const updatedFields = [];
+    for (const [key, rawValue] of Object.entries(validated)) {
+      if (rawValue === void 0) continue;
+      let nextValue = rawValue;
+      if (key === "defaultTransportOrder" && Array.isArray(rawValue)) {
+        nextValue = dedupeTransportOrder(rawValue);
+      } else if (key === "allowedIdentitiesByHost" && rawValue && typeof rawValue === "object" && !Array.isArray(rawValue)) {
+        nextValue = normalizeAllowedIdentities(
+          rawValue
+        );
+      }
+      const prevValue = current[key];
+      if (canonicalJson(prevValue ?? null) !== canonicalJson(nextValue ?? null)) {
+        updatedFields.push(key);
+      }
+      merged[key] = nextValue;
+    }
+    const parsedConfig = HubConfigSchema.parse(merged);
+    this.saveHubConfig(parsedConfig);
+    const warnings = [];
+    if (Boolean(parsedConfig.tlsCertPath) !== Boolean(parsedConfig.tlsKeyPath)) {
+      warnings.push(
+        "Both tlsCertPath and tlsKeyPath should be configured together for mTLS client authentication."
+      );
+    }
+    if (parsedConfig.failbackProbeIntervalMs === 0) {
+      warnings.push("failbackProbeIntervalMs is set to 0; automatic transport failback probing is disabled.");
+    }
+    return { config: parsedConfig, updatedFields, warnings };
+  }
+  loadAuthSession() {
+    if (!existsSync5(this.authSessionPath)) return null;
+    try {
+      const parsed = LocalAuthSessionSchema.parse(
+        JSON.parse(readFileSync(this.authSessionPath, "utf8"))
+      );
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+  saveAuthSession(session) {
+    this.ensureDirs();
+    const validated = LocalAuthSessionSchema.parse(session);
+    writeFileAtomic(this.authSessionPath, JSON.stringify(validated, null, 2) + "\n", {
+      ownerOnly: true
+    });
+  }
+  clearAuthSession() {
+    if (!existsSync5(this.authSessionPath)) return false;
+    try {
+      unlinkSync3(this.authSessionPath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  loadSwarmBoardKeys() {
+    const out = /* @__PURE__ */ Object.create(null);
+    if (!existsSync5(this.swarmKeysPath)) return out;
+    try {
+      const parsed = JSON.parse(readFileSync(this.swarmKeysPath, "utf8"));
+      if (parsed && typeof parsed === "object" && parsed.keys && typeof parsed.keys === "object") {
+        for (const [k, v] of Object.entries(parsed.keys)) {
+          if (!SwarmIdSchema.safeParse(k).success) continue;
+          if (typeof v !== "string") continue;
+          try {
+            decodeSwarmBoardKey(v);
+            out[k] = v.trim();
+          } catch {
+          }
+        }
+      }
+      return out;
+    } catch {
+      return out;
+    }
+  }
+  getOrCreateSwarmBoardKey(swarmId) {
+    const validId = SwarmIdSchema.parse(swarmId);
+    const keys = this.loadSwarmBoardKeys();
+    if (Object.hasOwn(keys, validId)) {
+      return keys[validId];
+    }
+    const fresh = generateSwarmBoardKey();
+    keys[validId] = fresh;
+    this.ensureDirs();
+    writeFileAtomic(
+      this.swarmKeysPath,
+      JSON.stringify({ schemaVersion: 1, keys }, null, 2) + "\n",
+      { ownerOnly: true }
+    );
+    return fresh;
+  }
+  setSwarmBoardKey(swarmId, boardKeyB64u) {
+    const validId = SwarmIdSchema.parse(swarmId);
+    decodeSwarmBoardKey(boardKeyB64u);
+    const keys = this.loadSwarmBoardKeys();
+    keys[validId] = boardKeyB64u.trim();
+    this.ensureDirs();
+    writeFileAtomic(
+      this.swarmKeysPath,
+      JSON.stringify({ schemaVersion: 1, keys }, null, 2) + "\n",
+      { ownerOnly: true }
+    );
+  }
+  loadRevocations() {
+    if (!existsSync5(this.revocationsPath)) {
+      return {
+        schemaVersion: 1,
+        updatedAt: (/* @__PURE__ */ new Date(0)).toISOString(),
+        entries: []
+      };
+    }
+    try {
+      const parsed = RevocationListFileSchema.parse(
+        JSON.parse(readFileSync(this.revocationsPath, "utf8"))
+      );
+      return parsed;
+    } catch {
+      return {
+        schemaVersion: 1,
+        updatedAt: (/* @__PURE__ */ new Date(0)).toISOString(),
+        entries: []
+      };
+    }
+  }
+  saveRevocations(file2) {
+    this.ensureDirs();
+    const validated = RevocationListFileSchema.parse(file2);
+    writeFileAtomic(this.revocationsPath, JSON.stringify(validated, null, 2) + "\n", {
+      ownerOnly: true
+    });
+  }
+  loadKnownHosts() {
+    if (!existsSync5(this.knownHostsPath)) return [];
+    try {
+      const rawText = readFileSync(this.knownHostsPath, "utf8");
+      const rawJson = JSON.parse(rawText);
+      const wholeParsed = KnownHostsFileSchema.safeParse(rawJson);
+      if (wholeParsed.success) {
+        const parsed = wholeParsed.data;
+        if (parsed.schemaVersion === 1) {
+          this.ensureDirs();
+          if (!existsSync5(this.knownHostsBackupPath)) {
+            writeFileAtomic(this.knownHostsBackupPath, rawText, { ownerOnly: true });
+          }
+          const migrated = parsed.hosts.map((entry) => {
+            const normalized = normalizeKnownHostEntry(entry);
+            return {
+              ...normalized,
+              transportOrder: normalized.transportOrder && normalized.transportOrder.length > 0 ? [...normalized.transportOrder] : [...DEFAULT_TRANSPORT_ORDER]
+            };
+          });
+          const doc = { schemaVersion: 2, hosts: migrated };
+          writeFileAtomic(this.knownHostsPath, JSON.stringify(doc, null, 2) + "\n", {
+            ownerOnly: true
+          });
+          return migrated;
+        }
+        return parsed.hosts.map((entry) => normalizeKnownHostEntry(entry));
+      }
+      if (rawJson && typeof rawJson === "object" && !Array.isArray(rawJson) && Array.isArray(rawJson.hosts)) {
+        const recovered = [];
+        for (const item of rawJson.hosts) {
+          const itemRes = KnownHostEntrySchema.safeParse(item);
+          if (itemRes.success) {
+            recovered.push(normalizeKnownHostEntry(itemRes.data));
+            continue;
+          }
+          if (item && typeof item === "object" && !Array.isArray(item) && "cachedCard" in item) {
+            const { cachedCard: _omit, ...withoutCachedCard } = item;
+            const strippedRes = KnownHostEntrySchema.safeParse(withoutCachedCard);
+            if (strippedRes.success) {
+              recovered.push(normalizeKnownHostEntry(strippedRes.data));
+            }
+          }
+        }
+        return recovered;
+      }
+      return [];
+    } catch {
+      return [];
+    }
+  }
+  saveKnownHosts(hosts) {
+    this.ensureDirs();
+    if (existsSync5(this.knownHostsPath) && !existsSync5(this.knownHostsBackupPath)) {
+      try {
+        const existingRaw = readFileSync(this.knownHostsPath, "utf8");
+        const existingParsed = JSON.parse(existingRaw);
+        if (existingParsed && existingParsed.schemaVersion === 1) {
+          writeFileAtomic(this.knownHostsBackupPath, existingRaw, { ownerOnly: true });
+        }
+      } catch {
+      }
+    }
+    const normalized = hosts.map((entry) => normalizeKnownHostEntry(entry));
+    const doc = { schemaVersion: 2, hosts: normalized };
+    writeFileAtomic(this.knownHostsPath, JSON.stringify(doc, null, 2) + "\n", { ownerOnly: true });
+  }
+  upsertKnownHost(entry) {
+    const existing = this.loadKnownHosts().filter((h) => h.hostId !== entry.hostId);
+    const next = [...existing, entry];
+    this.saveKnownHosts(next);
+    return next;
+  }
+  removeKnownHost(hostId) {
+    const existing = this.loadKnownHosts();
+    const next = existing.filter((h) => h.hostId !== hostId);
+    if (next.length === existing.length) return false;
+    this.saveKnownHosts(next);
+    return true;
+  }
+  updateKnownHost(hostId, patch) {
+    const validated = KnownHostPatchSchema.parse(patch);
+    const allHosts = this.loadKnownHosts();
+    const index = allHosts.findIndex((h) => h.hostId === hostId);
+    if (index < 0) {
+      throw new Error(`Unknown hostId: ${hostId}`);
+    }
+    const existing = allHosts[index];
+    const updatedFields = [];
+    if (validated.displayName !== void 0 && validated.displayName !== existing.displayName) {
+      updatedFields.push("displayName");
+    }
+    if (validated.defaultMode !== void 0 && validated.defaultMode !== existing.defaultMode) {
+      updatedFields.push("defaultMode");
+    }
+    if (validated.encryptionPublicKeyPem !== void 0 && validated.encryptionPublicKeyPem !== existing.encryptionPublicKeyPem) {
+      updatedFields.push("encryptionPublicKeyPem");
+    }
+    let nextTransportOrder = existing.transportOrder ? [...existing.transportOrder] : void 0;
+    if (validated.transportOrder !== void 0) {
+      const deduped = [];
+      for (const kind of validated.transportOrder) {
+        if (!deduped.includes(kind)) deduped.push(kind);
+      }
+      if (canonicalJson(existing.transportOrder ?? null) !== canonicalJson(deduped)) {
+        updatedFields.push("transportOrder");
+      }
+      nextTransportOrder = deduped;
+    }
+    const basePrimary = { ...existing.transport };
+    const existingFallbacks = (existing.fallbackTransports ?? (existing.transports ? existing.transports.slice(1) : [])).map((t) => ({ ...t }));
+    let nextFallbacks = validated.fallbackTransports !== void 0 ? validated.fallbackTransports.map((t) => ({ ...t })) : existingFallbacks;
+    if (validated.fallbackTransports !== void 0 && canonicalJson(existingFallbacks) !== canonicalJson(nextFallbacks)) {
+      updatedFields.push("fallbackTransports");
+    }
+    const hasHttpsTransport = basePrimary.kind === "https-mtls" || nextFallbacks.some((t) => t.kind === "https-mtls");
+    const applyTransportPatch = (t, isPrimary) => {
+      let next = { ...t };
+      if (t.kind === "ssh-stdio") {
+        if (validated.sshAlias !== void 0) {
+          next = { ...next, sshAlias: validated.sshAlias };
+        }
+        if (validated.remoteShell !== void 0) {
+          next = { ...next, remoteShell: validated.remoteShell };
+        }
+      }
+      if (validated.overlayOnly !== void 0 && (t.kind === "https-mtls" || !hasHttpsTransport && isPrimary)) {
+        next = { ...next, overlayOnly: validated.overlayOnly };
+      }
+      return next;
+    };
+    const nextPrimary = applyTransportPatch(basePrimary, true);
+    nextFallbacks = nextFallbacks.map((t) => applyTransportPatch(t, false));
+    if ((validated.sshAlias !== void 0 || validated.remoteShell !== void 0) && nextPrimary.kind !== "ssh-stdio" && !nextFallbacks.some((t) => t.kind === "ssh-stdio")) {
+      const sshEndpoint = validated.sshAlias ?? existing.displayName;
+      nextFallbacks.push({
+        kind: "ssh-stdio",
+        endpoint: sshEndpoint,
+        ...validated.sshAlias !== void 0 ? { sshAlias: validated.sshAlias } : {},
+        ...validated.remoteShell !== void 0 ? { remoteShell: validated.remoteShell } : {}
+      });
+    }
+    if (validated.sshAlias !== void 0) {
+      const prevAliases = [existing.transport, ...existing.transports ?? []].filter((t) => t.kind === "ssh-stdio").map((t) => t.sshAlias);
+      if (!prevAliases.includes(validated.sshAlias)) {
+        updatedFields.push("sshAlias");
+      }
+    }
+    if (validated.remoteShell !== void 0) {
+      const prevShells = [existing.transport, ...existing.transports ?? []].filter((t) => t.kind === "ssh-stdio").map((t) => t.remoteShell);
+      if (!prevShells.includes(validated.remoteShell)) {
+        updatedFields.push("remoteShell");
+      }
+    }
+    if (validated.overlayOnly !== void 0) {
+      const prevOverlays = [existing.transport, ...existing.transports ?? []].filter((t) => t.kind === "https-mtls" || !hasHttpsTransport).map((t) => t.overlayOnly);
+      if (!prevOverlays.every((v) => v === validated.overlayOnly)) {
+        updatedFields.push("overlayOnly");
+      }
+    }
+    const candidate = {
+      ...existing,
+      displayName: validated.displayName ?? existing.displayName,
+      ...validated.defaultMode !== void 0 ? { defaultMode: validated.defaultMode } : existing.defaultMode !== void 0 ? { defaultMode: existing.defaultMode } : {},
+      ...validated.encryptionPublicKeyPem !== void 0 ? { encryptionPublicKeyPem: validated.encryptionPublicKeyPem } : {},
+      ...nextTransportOrder !== void 0 ? { transportOrder: nextTransportOrder } : {},
+      transport: nextPrimary,
+      transports: [nextPrimary, ...nextFallbacks],
+      ...nextFallbacks.length > 0 ? { fallbackTransports: nextFallbacks } : {}
+    };
+    if (nextFallbacks.length === 0) {
+      delete candidate.fallbackTransports;
+    }
+    const normalized = normalizeKnownHostEntry(candidate);
+    const nextHosts = allHosts.map((h, i) => i === index ? normalized : h);
+    KnownHostsFileSchema.parse({ schemaVersion: 2, hosts: nextHosts });
+    this.saveKnownHosts(nextHosts);
+    return { host: normalized, updatedFields };
+  }
+  loadLeases() {
+    if (!existsSync5(this.leasesPath)) return [];
+    try {
+      const parsed = JSON.parse(readFileSync(this.leasesPath, "utf8"));
+      return Array.isArray(parsed.leases) ? parsed.leases : [];
+    } catch {
+      return [];
+    }
+  }
+  saveLeases(leases) {
+    this.ensureDirs();
+    writeFileAtomic(
+      this.leasesPath,
+      JSON.stringify({ schemaVersion: 1, leases: [...leases] }, null, 2) + "\n",
+      { ownerOnly: true }
+    );
+  }
+  loadSessionsCache() {
+    if (!existsSync5(this.sessionsCachePath)) return [];
+    try {
+      const parsed = JSON.parse(readFileSync(this.sessionsCachePath, "utf8"));
+      return Array.isArray(parsed.sessions) ? parsed.sessions : [];
+    } catch {
+      return [];
+    }
+  }
+  saveSessionsCache(sessions) {
+    this.ensureDirs();
+    writeFileAtomic(
+      this.sessionsCachePath,
+      JSON.stringify({ schemaVersion: 1, sessions: [...sessions] }, null, 2) + "\n",
+      { ownerOnly: true }
+    );
+  }
+  readEndpointDescriptor() {
+    if (!existsSync5(this.endpointPath)) return null;
+    try {
+      const parsed = HubEndpointDescriptorSchema.parse(
+        JSON.parse(readFileSync(this.endpointPath, "utf8"))
+      );
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+  writeEndpointDescriptor(desc) {
+    this.ensureDirs();
+    writeFileAtomic(this.endpointPath, JSON.stringify(desc, null, 2) + "\n", { ownerOnly: true });
+  }
+  removeEndpointDescriptor() {
+    if (existsSync5(this.endpointPath)) {
+      try {
+        unlinkSync3(this.endpointPath);
+      } catch {
+      }
+    }
+  }
+  loadDesktopBookmarks() {
+    const out = /* @__PURE__ */ Object.create(null);
+    if (!existsSync5(this.desktopBookmarksPath)) return out;
+    try {
+      const parsed = JSON.parse(readFileSync(this.desktopBookmarksPath, "utf8"));
+      if (parsed && typeof parsed === "object" && parsed.bookmarks && typeof parsed.bookmarks === "object") {
+        for (const [key, val] of Object.entries(parsed.bookmarks)) {
+          if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+          if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+          const rec = val;
+          if (typeof rec["conversationId"] === "string" && typeof rec["title"] === "string" && typeof rec["createdAt"] === "string" && typeof rec["updatedAt"] === "string") {
+            out[key] = {
+              key,
+              conversationId: rec["conversationId"],
+              title: rec["title"],
+              createdAt: rec["createdAt"],
+              updatedAt: rec["updatedAt"]
+            };
+          }
+        }
+      }
+      return out;
+    } catch {
+      return out;
+    }
+  }
+  saveDesktopBookmark(key, record2) {
+    if (!key || key === "__proto__" || key === "constructor" || key === "prototype") {
+      throw new Error("Invalid bookmark key.");
+    }
+    const existing = this.loadDesktopBookmarks();
+    existing[key] = { ...record2, key };
+    this.ensureDirs();
+    writeFileAtomic(
+      this.desktopBookmarksPath,
+      JSON.stringify({ schemaVersion: 1, bookmarks: existing }, null, 2) + "\n",
+      { ownerOnly: true }
+    );
+  }
+  #syncAuditChainState() {
+    if (this.#auditStateSynced) return;
+    this.#auditStateSynced = true;
+    const lines = readTailLinesFromFile(this.auditFilePath, MAX_AUDIT_TAIL_READ_BYTES);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      try {
+        const parsed = JSON.parse(lines[i]);
+        if (typeof parsed.seq === "number" && Number.isInteger(parsed.seq) && typeof parsed.entryHash === "string" && parsed.entryHash.length === 64) {
+          this.#lastAuditSeq = parsed.seq;
+          this.#lastAuditHash = parsed.entryHash;
+          break;
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+  appendAudit(entry) {
+    this.ensureDirs();
+    this.#syncAuditChainState();
+    this.#lastAuditSeq += 1;
+    const base = {
+      seq: this.#lastAuditSeq,
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      hostId: entry.hostId,
+      ...entry.sessionId !== void 0 ? { sessionId: entry.sessionId } : {},
+      event: entry.event,
+      ...entry.effectiveMode !== void 0 ? { effectiveMode: entry.effectiveMode } : {},
+      ...entry.decision !== void 0 ? { decision: entry.decision } : {},
+      ...entry.actor !== void 0 ? { actor: entry.actor } : {},
+      details: entry.details,
+      prevHash: this.#lastAuditHash
+    };
+    const entryHash = sha256Hex(canonicalJson(base));
+    const full = { ...base, entryHash };
+    this.#lastAuditHash = entryHash;
+    appendFileSync(this.auditFilePath, JSON.stringify(full) + "\n", { encoding: "utf8", mode: 384 });
+    return full;
+  }
+  readAuditTail(limit = 100) {
+    const clampedLimit = Math.max(1, Math.min(2e3, Math.floor(limit)));
+    const lines = readTailLinesFromFile(this.auditFilePath, MAX_AUDIT_TAIL_READ_BYTES);
+    const slice = lines.slice(Math.max(0, lines.length - clampedLimit));
+    const out = [];
+    for (const line of slice) {
+      try {
+        out.push(JSON.parse(line));
+      } catch {
+      }
+    }
+    return out;
+  }
+};
+
+// packages/local-hub/src/launcher.ts
+var DEFAULT_LOCAL_HUB_VERSION = "4.0.0-canary.3";
+var LOCAL_HUB_LOG_FILENAME = "local-hub.log";
+var LOCAL_HUB_PREV_LOG_FILENAME = "local-hub.prev.log";
+var MAX_LOCAL_HUB_LOG_BYTES = 256 * 1024;
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+function defaultIsExecutableFile(candidate, platform) {
+  try {
+    if (!existsSync6(candidate) || !statSync2(candidate).isFile()) return false;
+    if (platform !== "win32") {
+      accessSync(candidate, constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+function isPlainNodeBinaryName(execPath, platform) {
+  const pathMod = platform === "win32" ? win32 : posix;
+  const leaf = pathMod.basename(execPath).toLowerCase();
+  if (platform === "win32") {
+    return leaf === "node.exe" || leaf === "node";
+  }
+  return leaf === "node" || /^node\d+(?:\.\d+)*$/.test(leaf);
+}
+function resolveNodeExecutable(opts = {}) {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const execPath = opts.execPath ?? process.execPath;
+  const versions = opts.versions ?? process.versions;
+  const home = opts.homeDir ?? homedir3();
+  const checkFile = opts.isExecutableFile ?? (opts.pathExists ? opts.pathExists : (candidate) => defaultIsExecutableFile(candidate, platform));
+  const explicit = opts.nodeExecPath?.trim() || env["ANTIGRAVITY_REMOTE_NODE"]?.trim();
+  if (explicit) {
+    return { command: explicit };
+  }
+  const isElectronHost = Boolean(versions["electron"]) || !isPlainNodeBinaryName(execPath, platform);
+  if (!isElectronHost) {
+    return { command: execPath };
+  }
+  const pathMod = platform === "win32" ? win32 : posix;
+  const pathRaw = env["PATH"] ?? env["Path"] ?? "";
+  const pathDirs = pathRaw.split(pathMod.delimiter).map((s) => s.trim()).filter(Boolean);
+  const names = platform === "win32" ? ["node.exe"] : ["node"];
+  for (const dir of pathDirs) {
+    for (const name of names) {
+      const candidate = pathMod.join(dir, name);
+      if (checkFile(candidate)) {
+        return { command: candidate };
+      }
+    }
+  }
+  const fallbacks = platform === "win32" ? [
+    win32.join(env["ProgramFiles"] || "C:\\Program Files", "nodejs", "node.exe"),
+    win32.join(env["LOCALAPPDATA"] || win32.join(home, "AppData", "Local"), "mise", "shims", "node.exe")
+  ] : ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"];
+  for (const candidate of fallbacks) {
+    if (checkFile(candidate)) {
+      return { command: candidate };
+    }
+  }
+  if (versions["electron"] || execPath) {
+    return {
+      command: execPath,
+      env: { ...env, ELECTRON_RUN_AS_NODE: "1" }
+    };
+  }
+  return { command: "node" };
+}
+function resolveDefaultHubScript(hereOverride) {
+  const envOverride = process.env["ANTIGRAVITY_REMOTE_HUB_SCRIPT"]?.trim();
+  if (envOverride && existsSync6(envOverride)) return resolve5(envOverride);
+  const here = hereOverride ? resolve5(hereOverride) : dirname5(fileURLToPath(import.meta.url));
+  const candidates = [
+    join6(here, "local-hub.mjs"),
+    resolve5(here, "..", "..", "mcp", "remote_hub", "local-hub.mjs"),
+    resolve5(here, "..", "plugins", "antigravity-remote", "mcp", "remote_hub", "local-hub.mjs"),
+    join6(homedir3(), ".gemini", "config", "plugins", "antigravity-remote", "mcp", "remote_hub", "local-hub.mjs"),
+    join6(here, "index.js")
+  ];
+  for (const c of candidates) {
+    if (existsSync6(c)) return c;
+  }
+  return candidates[0];
+}
+function prepareLocalHubLogFd(configDir, maxBytes = MAX_LOCAL_HUB_LOG_BYTES) {
+  try {
+    ensureOwnerOnlyDir(configDir);
+    const logPath = join6(configDir, LOCAL_HUB_LOG_FILENAME);
+    const prevPath = join6(configDir, LOCAL_HUB_PREV_LOG_FILENAME);
+    if (existsSync6(logPath)) {
+      const size = statSync2(logPath).size;
+      if (size > maxBytes) {
+        try {
+          if (existsSync6(prevPath)) unlinkSync4(prevPath);
+        } catch {
+        }
+        try {
+          renameSync2(logPath, prevPath);
+        } catch {
+          try {
+            unlinkSync4(logPath);
+          } catch {
+          }
+        }
+      }
+    }
+    return openSync2(logPath, "a", 384);
+  } catch {
+    return null;
+  }
+}
+async function ensureLocalHubRunning(opts = {}) {
+  const configDir = opts.configDir ?? getDefaultConfigDir();
+  const store = new LocalHubStore(configDir);
+  const checkLive = async () => {
+    const desc = store.readEndpointDescriptor();
+    if (!desc) return null;
+    if (!isProcessAlive(desc.pid)) return null;
+    const ok = await probeIpcEndpoint(desc.pipeOrSocket, 800);
+    return ok ? desc : null;
+  };
+  const live = await checkLive();
+  const expectedVersion = opts.expectedVersion;
+  const shouldCheckVersion = opts.restartOnVersionMismatch === true || expectedVersion !== void 0;
+  const targetVersion = expectedVersion ?? DEFAULT_LOCAL_HUB_VERSION;
+  if (live) {
+    if (!shouldCheckVersion || live.version === targetVersion) {
+      return live;
+    }
+    if (live.pid !== process.pid && isProcessAlive(live.pid)) {
+      try {
+        process.kill(live.pid, "SIGTERM");
+      } catch {
+      }
+      const stopDeadline = Date.now() + 4e3;
+      while (Date.now() < stopDeadline && isProcessAlive(live.pid)) {
+        await sleep(100);
+      }
+      if (isProcessAlive(live.pid)) {
+        try {
+          process.kill(live.pid, "SIGKILL");
+        } catch {
+        }
+        await sleep(150);
+      }
+    }
+    const stillUp = await checkLive();
+    if (stillUp && stillUp.version === targetVersion) {
+      return stillUp;
+    }
+    store.removeEndpointDescriptor();
+  } else {
+    const stale = store.readEndpointDescriptor();
+    if (stale && !isProcessAlive(stale.pid)) {
+      store.removeEndpointDescriptor();
+    }
+  }
+  const scriptPath = opts.hubScriptPath ?? resolveDefaultHubScript();
+  if (!existsSync6(scriptPath)) {
+    throw new Error(`Cannot auto-start Local Hub Daemon: script not found at ${scriptPath}`);
+  }
+  const nodeExec = resolveNodeExecutable({ nodeExecPath: opts.nodeExecPath });
+  const logFd = prepareLocalHubLogFd(configDir);
+  let spawnError = null;
+  try {
+    const child = spawn(nodeExec.command, [scriptPath, `--config_dir=${configDir}`], {
+      detached: true,
+      stdio: logFd !== null ? ["ignore", "ignore", logFd] : "ignore",
+      windowsHide: true,
+      shell: false,
+      ...nodeExec.env !== void 0 ? { env: nodeExec.env } : {}
+    });
+    child.once("error", (err) => {
+      spawnError = err;
+    });
+    child.unref();
+  } finally {
+    if (logFd !== null) {
+      try {
+        closeSync2(logFd);
+      } catch {
+      }
+    }
+  }
+  const deadline = Date.now() + (opts.timeoutMs ?? 8e3);
+  while (Date.now() < deadline) {
+    if (spawnError) {
+      throw new Error(
+        `Cannot auto-start Local Hub Daemon (${nodeExec.command}): ${spawnError.message}`
+      );
+    }
+    const ready = await checkLive();
+    if (ready) return ready;
+    await sleep(150);
+  }
+  throw new Error(
+    `Timed out waiting for Local Hub Daemon to start (${scriptPath}). See ${join6(configDir, LOCAL_HUB_LOG_FILENAME)} for stderr.`
+  );
+}
+
 // packages/sidecar-board/src/ag2-platform.ts
 import { execFile } from "node:child_process";
-import { existsSync as existsSync5, readFileSync, statSync as statSync2 } from "node:fs";
-import { homedir as homedir3 } from "node:os";
-import { basename as basename3, dirname as dirname5, join as join5, resolve as resolve4 } from "node:path";
-import { fileURLToPath } from "node:url";
+import { existsSync as existsSync7, readFileSync as readFileSync2, statSync as statSync3 } from "node:fs";
+import { homedir as homedir4 } from "node:os";
+import { basename as basename3, dirname as dirname6, join as join7, resolve as resolve6 } from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // packages/sidecar-board/src/redact.ts
 function redactSidecarText(raw) {
@@ -22764,10 +23959,10 @@ function normalizeLoopbackLsBaseUrl(rawAddress) {
 }
 function readPluginJsonVersion(dirPath) {
   if (!dirPath) return void 0;
-  const manifestPath = join5(dirPath, "plugin.json");
-  if (!existsSync5(manifestPath)) return void 0;
+  const manifestPath = join7(dirPath, "plugin.json");
+  if (!existsSync7(manifestPath)) return void 0;
   try {
-    const parsed = JSON.parse(readFileSync(manifestPath, "utf8"));
+    const parsed = JSON.parse(readFileSync2(manifestPath, "utf8"));
     return typeof parsed["version"] === "string" ? parsed["version"] : void 0;
   } catch {
     return void 0;
@@ -22775,17 +23970,17 @@ function readPluginJsonVersion(dirPath) {
 }
 function detectDefaultRepoPluginDir() {
   const envDir = process.env["ANTIGRAVITY_REMOTE_REPO_PLUGIN_DIR"]?.trim();
-  if (envDir && existsSync5(join5(envDir, "plugin.json"))) {
+  if (envDir && existsSync7(join7(envDir, "plugin.json"))) {
     return envDir;
   }
   try {
-    const here = dirname5(fileURLToPath(import.meta.url));
+    const here = dirname6(fileURLToPath2(import.meta.url));
     const candidates = [
-      resolve4(here, "..", "..", "..", "plugins", "antigravity-remote"),
-      resolve4(process.cwd(), "plugins", "antigravity-remote")
+      resolve6(here, "..", "..", "..", "plugins", "antigravity-remote"),
+      resolve6(process.cwd(), "plugins", "antigravity-remote")
     ];
     for (const c of candidates) {
-      if (existsSync5(join5(c, "plugin.json"))) return c;
+      if (existsSync7(join7(c, "plugin.json"))) return c;
     }
   } catch {
   }
@@ -22793,8 +23988,8 @@ function detectDefaultRepoPluginDir() {
 }
 function computeAg2PluginDrift(opts) {
   const dirName = assertValidPluginDir(opts.targetPluginDir);
-  const pluginsRoot = resolve4(homedir3(), ".gemini", "config", "plugins");
-  const defaultInstalledDir = resolve4(pluginsRoot, dirName);
+  const pluginsRoot = resolve6(homedir4(), ".gemini", "config", "plugins");
+  const defaultInstalledDir = resolve6(pluginsRoot, dirName);
   if (!defaultInstalledDir.startsWith(`${pluginsRoot}\\`) && !defaultInstalledDir.startsWith(`${pluginsRoot}/`)) {
     throw new Ag2PlatformError("Resolved pluginDir escapes plugins root.", 400, "INVALID_PLUGIN_DIR");
   }
@@ -22803,18 +23998,18 @@ function computeAg2PluginDrift(opts) {
   const installedVersion = readPluginJsonVersion(installedDir);
   const workspaceVersion = readPluginJsonVersion(repoDir);
   const staleFiles = [];
-  if (repoDir && existsSync5(repoDir) && existsSync5(installedDir)) {
+  if (repoDir && existsSync7(repoDir) && existsSync7(installedDir)) {
     for (const rel of DRIFT_TRACKED_FILES) {
-      const repoFile = join5(repoDir, ...rel.split("/"));
-      const instFile = join5(installedDir, ...rel.split("/"));
-      if (!existsSync5(repoFile)) continue;
-      if (!existsSync5(instFile)) {
+      const repoFile = join7(repoDir, ...rel.split("/"));
+      const instFile = join7(installedDir, ...rel.split("/"));
+      if (!existsSync7(repoFile)) continue;
+      if (!existsSync7(instFile)) {
         staleFiles.push(rel);
         continue;
       }
       try {
-        const rs = statSync2(repoFile);
-        const is = statSync2(instFile);
+        const rs = statSync3(repoFile);
+        const is = statSync3(instFile);
         if (rs.mtimeMs > is.mtimeMs + 1e3 || rs.size !== is.size) {
           staleFiles.push(rel);
         }
@@ -23207,8 +24402,8 @@ async function nudgeLocalCoordinator(opts) {
 }
 
 // packages/sidecar-board/src/main.ts
-var __filename = fileURLToPath2(import.meta.url);
-var __dirname = dirname6(__filename);
+var __filename = fileURLToPath3(import.meta.url);
+var __dirname = dirname7(__filename);
 var BIND_HOST = "127.0.0.1";
 var MAX_JSON_BODY_BYTES = 128 * 1024;
 var MAX_SSE_BUFFER_SIZE = 2048;
@@ -23293,18 +24488,18 @@ function resolvePreloadJs(opts = {}) {
   const rawNodePath = opts.nodePath ?? process.env["NODE_PATH"] ?? "";
   if (rawNodePath) {
     for (const entry of rawNodePath.split(delimiter).map((s) => s.trim()).filter(Boolean)) {
-      candidates.push(join6(entry, "sidecar_sdk", "preload.js"));
+      candidates.push(join8(entry, "sidecar_sdk", "preload.js"));
     }
   }
-  const home = opts.homeDir ?? homedir4();
+  const home = opts.homeDir ?? homedir5();
   candidates.push(
-    join6(home, ".gemini", "antigravity", "lib", "node_modules", "sidecar_sdk", "preload.js")
+    join8(home, ".gemini", "antigravity", "lib", "node_modules", "sidecar_sdk", "preload.js")
   );
   for (const candidate of candidates) {
     try {
-      if (existsSync6(candidate)) {
+      if (existsSync8(candidate)) {
         return {
-          source: readFileSync2(candidate, "utf8"),
+          source: readFileSync3(candidate, "utf8"),
           path: candidate,
           isStub: false
         };
@@ -23321,19 +24516,69 @@ function resolvePreloadJs(opts = {}) {
     isStub: true
   };
 }
-function createLocalIpcHubBridge(opts = {}) {
-  const endpointFile = opts.endpointFile ?? join6(
-    opts.configDir ?? join6(homedir4(), ".gemini", "config", "antigravity-remote"),
-    "hub-endpoint.json"
+var READ_ONLY_HUB_METHOD_RE = /^hub\/(?:get|list|poll|read|discover|check|subscribe|plan)[A-Z]/;
+function isReadOnlyHubMethod(method) {
+  return READ_ONLY_HUB_METHOD_RE.test(method);
+}
+function isHubUnavailableError(err) {
+  const code = typeof err?.code === "string" ? err.code : void 0;
+  if (code === "HUB_UNAVAILABLE") return true;
+  if (isLocalIpcTransportError(err)) return true;
+  const msg = (err instanceof Error ? err.message : String(err ?? "")).trim();
+  return /Local Hub Daemon endpoint file not found|Local Hub Daemon is not running|Local Hub Daemon is unavailable|Timed out waiting for Local Hub Daemon|Cannot auto-start Local Hub Daemon/i.test(
+    msg
   );
+}
+function makeHubUnavailableError(message) {
+  const err = new Error(message);
+  err.code = "HUB_UNAVAILABLE";
+  return err;
+}
+function formatHubStatusFrame(status) {
+  const payload = {
+    connected: status.connected,
+    detail: status.detail ? redactSidecarText(status.detail).slice(0, 200) : status.connected ? "Live" : "Hub disconnected \u2014 reconnecting..."
+  };
+  return `event: hub_status
+data: ${JSON.stringify(payload)}
+
+`;
+}
+function createLocalIpcHubBridge(opts = {}) {
+  const configDir = opts.configDir ?? (opts.endpointFile ? dirname7(resolvePath(opts.endpointFile)) : resolveCanonicalConfigDir({ argv: process.argv.slice(2) }).configDir);
+  const endpointFile = opts.endpointFile ?? join8(configDir, "hub-endpoint.json");
   const timeoutMs = opts.timeoutMs ?? 15e3;
+  const autoStartHub = opts.autoStartHub ?? opts.endpointFile === void 0;
+  const spawnCooldownMs = opts.spawnCooldownMs ?? 5e3;
+  const ensureHub = opts.ensureHubRunning ?? ensureLocalHubRunning;
   let client = null;
   let connecting = null;
   const eventListeners = /* @__PURE__ */ new Set();
+  const statusListeners = /* @__PURE__ */ new Set();
   let notificationUnsub = null;
+  let closeUnsub = null;
   let lastSeenHubSeq;
   let pushSubscribed = false;
   let closedBridge = false;
+  let hubConnected = null;
+  let hubDetail;
+  let lastAutoStartFailureAt = 0;
+  let lastAutoStartError = null;
+  const emitHubStatus = (connected, detail) => {
+    if (hubConnected === connected && hubDetail === detail) return;
+    hubConnected = connected;
+    hubDetail = detail;
+    const snapshot = {
+      connected,
+      ...detail !== void 0 ? { detail } : {}
+    };
+    for (const listener of [...statusListeners]) {
+      try {
+        listener(snapshot);
+      } catch {
+      }
+    }
+  };
   const subscribeClientToPush = async (ipc) => {
     if (closedBridge || eventListeners.size === 0) return;
     try {
@@ -23350,23 +24595,122 @@ function createLocalIpcHubBridge(opts = {}) {
       pushSubscribed = false;
     }
   };
-  const ensureClient = async () => {
-    if (client) return client;
-    if (connecting) return connecting;
-    connecting = (async () => {
-      if (!existsSync6(endpointFile)) {
-        throw new Error(
+  const resetClient = () => {
+    notificationUnsub?.();
+    notificationUnsub = null;
+    closeUnsub?.();
+    closeUnsub = null;
+    pushSubscribed = false;
+    if (client) {
+      const prev = client;
+      client = null;
+      try {
+        prev.close();
+      } catch {
+      }
+    }
+  };
+  const readEndpointDescriptor = () => {
+    if (!existsSync8(endpointFile)) return null;
+    try {
+      const raw = JSON.parse(readFileSync3(endpointFile, "utf8"));
+      return HubEndpointDescriptorSchema.parse(raw);
+    } catch {
+      return null;
+    }
+  };
+  const resolveDescriptorAndDial = async () => {
+    if (!autoStartHub) {
+      if (!existsSync8(endpointFile)) {
+        throw makeHubUnavailableError(
           `Local Hub Daemon endpoint file not found (${endpointFile}). Start the Local Hub Daemon first.`
         );
       }
-      const raw = JSON.parse(readFileSync2(endpointFile, "utf8"));
-      const descriptor = HubEndpointDescriptorSchema.parse(raw);
-      const connected = await connectLocalIpcClient({
+      const raw = JSON.parse(readFileSync3(endpointFile, "utf8"));
+      const descriptor2 = HubEndpointDescriptorSchema.parse(raw);
+      if (!isProcessAlive(descriptor2.pid)) {
+        throw makeHubUnavailableError(
+          `Local Hub Daemon is not running (stale PID ${descriptor2.pid} for ${descriptor2.pipeOrSocket}).`
+        );
+      }
+      return connectLocalIpcClient({
+        endpointPath: descriptor2.pipeOrSocket,
+        bootToken: descriptor2.bootToken,
+        clientKind: "sidecar_ui",
+        timeoutMs
+      });
+    }
+    const ensureDescriptor = async () => {
+      const existing = readEndpointDescriptor();
+      const inCooldown = spawnCooldownMs > 0 && lastAutoStartFailureAt > 0 && Date.now() - lastAutoStartFailureAt < spawnCooldownMs;
+      if (inCooldown && (!existing || !isProcessAlive(existing.pid))) {
+        throw lastAutoStartError instanceof Error ? lastAutoStartError : makeHubUnavailableError("Local Hub Daemon is unavailable (waiting before respawn retry).");
+      }
+      try {
+        const descriptor2 = await ensureHub({
+          configDir,
+          hubScriptPath: opts.hubScriptPath,
+          nodeExecPath: opts.nodeExecPath,
+          timeoutMs,
+          expectedVersion: opts.expectedVersion,
+          restartOnVersionMismatch: opts.restartOnVersionMismatch
+        });
+        lastAutoStartFailureAt = 0;
+        lastAutoStartError = null;
+        return descriptor2;
+      } catch (err) {
+        lastAutoStartFailureAt = Date.now();
+        lastAutoStartError = err;
+        throw err;
+      }
+    };
+    const descriptor = await ensureDescriptor();
+    try {
+      return await connectLocalIpcClient({
         endpointPath: descriptor.pipeOrSocket,
         bootToken: descriptor.bootToken,
         clientKind: "sidecar_ui",
         timeoutMs
       });
+    } catch (err) {
+      if (isPreTransmissionIpcError(err) && !closedBridge) {
+        const nextDescriptor = await ensureDescriptor();
+        return connectLocalIpcClient({
+          endpointPath: nextDescriptor.pipeOrSocket,
+          bootToken: nextDescriptor.bootToken,
+          clientKind: "sidecar_ui",
+          timeoutMs
+        });
+      }
+      throw err;
+    }
+  };
+  const ensureClient = async () => {
+    if (client && client.isConnected?.() === false) {
+      resetClient();
+    }
+    if (client) return client;
+    if (connecting) return connecting;
+    if (closedBridge) {
+      throw makeHubUnavailableError("Local Hub Daemon bridge is closed.");
+    }
+    connecting = (async () => {
+      let connected;
+      try {
+        connected = await resolveDescriptorAndDial();
+      } catch (err) {
+        if (isHubUnavailableError(err)) {
+          emitHubStatus(false, "Hub disconnected \u2014 reconnecting...");
+        }
+        throw err;
+      }
+      if (closedBridge) {
+        try {
+          connected.close();
+        } catch {
+        }
+        throw makeHubUnavailableError("Local Hub Daemon bridge is closed.");
+      }
       notificationUnsub?.();
       notificationUnsub = connected.onNotification((method, params) => {
         if (method !== "ipc/event") return;
@@ -23382,7 +24726,17 @@ function createLocalIpcHubBridge(opts = {}) {
           }
         }
       });
+      closeUnsub?.();
+      closeUnsub = connected.onClose?.(() => {
+        if (client === connected) {
+          resetClient();
+          if (!closedBridge) {
+            emitHubStatus(false, "Hub disconnected \u2014 reconnecting...");
+          }
+        }
+      }) ?? null;
       client = connected;
+      emitHubStatus(true, "Live");
       if (eventListeners.size > 0) {
         await subscribeClientToPush(connected);
       }
@@ -23392,39 +24746,32 @@ function createLocalIpcHubBridge(opts = {}) {
     });
     return connecting;
   };
-  const isIpcTransportError = (err) => {
-    const msg = (err instanceof Error ? err.message : String(err ?? "")).trim();
-    return /^(?:IPC socket is closed\.|IPC connection closed\.|IPC error:|IPC framing error|IPC request .+ timed out|Local IPC|read E|write E|connect E|EPIPE|ECONNRESET|ENOENT)/i.test(
-      msg
-    );
-  };
-  const resetClient = () => {
-    notificationUnsub?.();
-    notificationUnsub = null;
-    pushSubscribed = false;
-    if (client) {
-      try {
-        client.close();
-      } catch {
-      }
-      client = null;
-    }
-  };
   const callHub = async (method, params = {}, callTimeoutMs = timeoutMs) => {
-    try {
-      const ipc = await ensureClient();
-      return await ipc.request(method, params, callTimeoutMs);
-    } catch (err) {
-      if (isIpcTransportError(err)) {
-        const msg = err instanceof Error ? err.message : String(err ?? "");
-        resetClient();
-        if (msg === "IPC socket is closed." && !closedBridge) {
-          const reconnected = await ensureClient();
-          return await reconnected.request(method, params, callTimeoutMs);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let gotClient = false;
+      try {
+        const ipc = await ensureClient();
+        gotClient = true;
+        const result = await ipc.request(method, params, callTimeoutMs);
+        if (hubConnected !== true) {
+          emitHubStatus(true, "Live");
         }
+        return result;
+      } catch (err) {
+        if (isHubUnavailableError(err)) {
+          resetClient();
+          if (!closedBridge) {
+            emitHubStatus(false, "Hub disconnected \u2014 reconnecting...");
+          }
+          const canRetry = gotClient && attempt === 0 && !closedBridge && (isPreTransmissionIpcError(err) || isReadOnlyHubMethod(method));
+          if (canRetry) {
+            continue;
+          }
+        }
+        throw err;
       }
-      throw err;
     }
+    throw makeHubUnavailableError("Local Hub Daemon is unavailable.");
   };
   return {
     getOverview(o) {
@@ -23621,21 +24968,25 @@ function createLocalIpcHubBridge(opts = {}) {
       };
     },
     isPushSubscribed() {
-      return pushSubscribed && client !== null;
+      return pushSubscribed && client !== null && client.isConnected?.() !== false;
+    },
+    getHubStatus() {
+      return {
+        connected: hubConnected !== false,
+        ...hubDetail !== void 0 ? { detail: hubDetail } : {}
+      };
+    },
+    subscribeHubStatus(listener) {
+      statusListeners.add(listener);
+      return () => {
+        statusListeners.delete(listener);
+      };
     },
     close() {
       closedBridge = true;
       eventListeners.clear();
-      notificationUnsub?.();
-      notificationUnsub = null;
-      pushSubscribed = false;
-      if (client) {
-        try {
-          client.close();
-        } catch {
-        }
-        client = null;
-      }
+      statusListeners.clear();
+      resetClient();
     }
   };
 }
@@ -24235,6 +25586,10 @@ function inferSidecarErrorDetails(err) {
   if (err?.name === "ZodError" || /\b(?:confirmHostId|confirmDirectSend|confirmTurbo|Invalid |Validation|requires )\b/i.test(message)) {
     return { status: 400, message, ...code ? { code } : {} };
   }
+  if (isHubUnavailableError(err)) {
+    const clean = message.startsWith("Local Hub Daemon") ? message : `Local Hub Daemon is unavailable (${message}).`;
+    return { status: 503, message: clean, code: "HUB_UNAVAILABLE" };
+  }
   if (/Unknown hostId|Unknown session|not found/i.test(message)) {
     return { status: 404, message, ...code ? { code } : {} };
   }
@@ -24285,8 +25640,8 @@ async function createStandaloneSidecarServer(opts) {
   const keepaliveMs = opts.keepaliveMs ?? DEFAULT_KEEPALIVE_MS;
   const pollIntervalMs = opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   const staticDir = opts.staticDir ?? __dirname;
-  const sidecarConfigDir = opts.configDir ?? join6(homedir4(), ".gemini", "config", "antigravity-remote");
-  const bookmarksPath = join6(sidecarConfigDir, "desktop-bookmarks.json");
+  const sidecarConfigDir = opts.configDir ?? join8(homedir5(), ".gemini", "config", "antigravity-remote");
+  const bookmarksPath = join8(sidecarConfigDir, "desktop-bookmarks.json");
   const preload = resolvePreloadJs(opts.preloadOptions);
   let cachedMirrorMode = "off";
   let cachedMirrorModeAt = 0;
@@ -24310,9 +25665,9 @@ async function createStandaloneSidecarServer(opts) {
     return cachedMirrorMode;
   };
   const loadDesktopBookmarks = () => {
-    if (!existsSync6(bookmarksPath)) return {};
+    if (!existsSync8(bookmarksPath)) return {};
     try {
-      const raw = JSON.parse(readFileSync2(bookmarksPath, "utf8"));
+      const raw = JSON.parse(readFileSync3(bookmarksPath, "utf8"));
       if (raw && typeof raw === "object" && raw.bookmarks && typeof raw.bookmarks === "object") {
         return raw.bookmarks;
       }
@@ -24322,7 +25677,7 @@ async function createStandaloneSidecarServer(opts) {
     }
   };
   const saveDesktopBookmark = (key, record2) => {
-    mkdirSync3(dirname6(bookmarksPath), { recursive: true, mode: 448 });
+    mkdirSync4(dirname7(bookmarksPath), { recursive: true, mode: 448 });
     const next = { ...loadDesktopBookmarks(), [key]: record2 };
     writeFileAtomic(
       bookmarksPath,
@@ -24409,6 +25764,23 @@ async function createStandaloneSidecarServer(opts) {
     }
     handleBookmarkMirrorEvent(event);
   };
+  let lastHubStatus = null;
+  const broadcastHubStatus = (status) => {
+    if (closed) return;
+    if (lastHubStatus && lastHubStatus.connected === status.connected && lastHubStatus.detail === status.detail) {
+      return;
+    }
+    lastHubStatus = status;
+    const frame = formatHubStatusFrame(status);
+    for (const sseClient of sseClients) {
+      if (!sseClient.writableEnded && !sseClient.destroyed) {
+        sseClient.write(frame);
+      }
+    }
+  };
+  const unsubscribeHubStatus = opts.bridge.subscribeHubStatus?.((st) => {
+    broadcastHubStatus(st);
+  });
   const unsubscribeBridge = opts.bridge.subscribeEvents?.((ev) => {
     pushEvent(ev);
   });
@@ -24426,6 +25798,9 @@ async function createStandaloneSidecarServer(opts) {
       pollInFlight = true;
       void opts.bridge.pollEvents({ ...cursors }, 100).then((res) => {
         if (closed) return;
+        if (lastHubStatus?.connected === false) {
+          broadcastHubStatus({ connected: true, detail: "Live" });
+        }
         for (const ev of res.events ?? []) {
           pushEvent(ev);
         }
@@ -24434,7 +25809,10 @@ async function createStandaloneSidecarServer(opts) {
             cursors[h] = Math.max(cursors[h] ?? 0, seq);
           }
         }
-      }).catch(() => {
+      }).catch((err) => {
+        if (!closed && isHubUnavailableError(err)) {
+          broadcastHubStatus({ connected: false, detail: "Hub disconnected \u2014 reconnecting..." });
+        }
       }).finally(() => {
         pollInFlight = false;
       });
@@ -24442,9 +25820,9 @@ async function createStandaloneSidecarServer(opts) {
     pollTimer.unref();
   }
   const readStaticAsset = (filename, fallback) => {
-    const filePath = join6(staticDir, filename);
-    if (existsSync6(filePath)) {
-      return readFileSync2(filePath, "utf8");
+    const filePath = join8(staticDir, filename);
+    if (existsSync8(filePath)) {
+      return readFileSync3(filePath, "utf8");
     }
     return fallback;
   };
@@ -24731,6 +26109,10 @@ async function createStandaloneSidecarServer(opts) {
           });
           res.flushHeaders?.();
           res.write("retry: 3000\n: connected\n\n");
+          const initialHubStatus = lastHubStatus ?? opts.bridge.getHubStatus?.() ?? null;
+          if (initialHubStatus && initialHubStatus.connected === false) {
+            res.write(formatHubStatusFrame(initialHubStatus));
+          }
           const lastEventId = getHeaderString(req, "last-event-id")?.trim() || url2.searchParams.get("lastEventId")?.trim() || "";
           if (lastEventId) {
             const replayed = await getReplayEvents(lastEventId);
@@ -26250,6 +27632,7 @@ async function createStandaloneSidecarServer(opts) {
       closed = true;
       if (pollTimer !== null) clearInterval(pollTimer);
       unsubscribeBridge?.();
+      unsubscribeHubStatus?.();
       for (const client of sseClients) {
         try {
           client.end();
@@ -26276,7 +27659,11 @@ async function startSidecarFromEnv() {
       "Missing or invalid ANTIGRAVITY_SIDECAR_UI_TOKEN environment variable."
     );
   }
-  const bridge = createLocalIpcHubBridge();
+  const bridge = createLocalIpcHubBridge({
+    autoStartHub: true,
+    expectedVersion: DEFAULT_LOCAL_HUB_VERSION,
+    restartOnVersionMismatch: true
+  });
   const handle = await createStandaloneSidecarServer({
     port,
     uiToken,

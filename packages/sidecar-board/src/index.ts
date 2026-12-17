@@ -13,6 +13,7 @@ export {
   type ResolvePreloadOptions,
   type SidecarAg2PlatformHooks,
   type SidecarHubBridge,
+  type SidecarHubStatus,
   type StandaloneSidecarServerHandle,
   type StandaloneSidecarServerOptions,
 } from './main.js';

@@ -22922,7 +22922,12 @@ async function createLocalIpcServer(opts) {
     let closedNotified = false;
     const sendResponse = (resp) => {
       if (socket.destroyed || !socket.writable) return;
-      socket.write(encodeNdjsonLine(resp));
+      const line = encodeNdjsonLine(resp);
+      try {
+        socket.write(line);
+      } catch {
+        if (!socket.destroyed) socket.destroy();
+      }
     };
     const pushNotification = (method, params) => {
       if (socket.destroyed || !socket.writable || socket.writableEnded || socket.writableLength > 2 * 1024 * 1024) {
@@ -22944,6 +22949,11 @@ async function createLocalIpcServer(opts) {
       sendResponse({ jsonrpc: "2.0", id, error: { code, message } });
       socket.end();
     };
+    socket.on("error", () => {
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+    });
     socket.on("close", () => {
       activeSockets.delete(socket);
       disconnectController.abort();
@@ -23009,20 +23019,30 @@ async function createLocalIpcServer(opts) {
         void Promise.resolve().then(() => opts.onRequest(method, params, ctx)).then((result) => {
           sendResponse({ jsonrpc: "2.0", id, result });
         }).catch((err) => {
-          const message = err instanceof Error ? err.message : String(err);
-          sendResponse({ jsonrpc: "2.0", id, error: { code: -32e3, message } });
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const message = rawMsg.length > 4096 ? `${rawMsg.slice(0, 4096)}...` : rawMsg;
+          try {
+            sendResponse({ jsonrpc: "2.0", id, error: { code: -32e3, message } });
+          } catch {
+            if (!socket.destroyed) socket.destroy();
+          }
         });
       }
     });
   });
+  const onServerError = (err) => {
+    opts.onError?.(err);
+  };
   await new Promise((resolvePromise, rejectPromise) => {
     server.once("error", rejectPromise);
     server.listen(opts.endpointPath, () => {
       server.removeListener("error", rejectPromise);
+      server.on("error", onServerError);
       if (!isPipe && existsSync4(opts.endpointPath)) {
         try {
           hardenOwnerOnlyAcl(opts.endpointPath, false);
         } catch (err) {
+          server.removeListener("error", onServerError);
           server.close();
           rejectPromise(err);
           return;
@@ -23035,6 +23055,7 @@ async function createLocalIpcServer(opts) {
     endpointPath: opts.endpointPath,
     server,
     async close() {
+      server.removeListener("error", onServerError);
       for (const s of activeSockets) {
         s.destroy();
       }
@@ -37958,7 +37979,7 @@ var LocalHubService = class {
   }
   getSwarmWorkstreams(params = {}) {
     const { hostDisplayNames, activeTransports } = this.#collectHostMetadataMaps();
-    const swarms = this.#swarmCorrelator.correlateWorkstreams({
+    const rawSwarms = this.#swarmCorrelator.correlateWorkstreams({
       sessions: [...this.#sessions.values()],
       hostDisplayNames,
       activeTransports,
@@ -37967,6 +37988,7 @@ var LocalHubService = class {
       swarmId: params.swarmId,
       includeDisposed: params.includeDisposed
     });
+    const swarms = fitSwarmWorkstreamsToIpcBudget(rawSwarms);
     return {
       swarms,
       updatedAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -41111,6 +41133,74 @@ var LocalHubService = class {
     };
   }
 };
+var DEFAULT_SWARM_WORKSTREAMS_IPC_BUDGET_BYTES = 25e5;
+function trimPostText(text, maxChars) {
+  return text.length <= maxChars ? text : `${text.slice(0, maxChars)}\u2026`;
+}
+function compactSwarmSnapshot(sw, maxLocalPosts, maxRemotePosts, maxTextChars) {
+  let nextLocal = sw.localBoardPosts;
+  if (nextLocal) {
+    if (maxLocalPosts <= 0) {
+      nextLocal = void 0;
+    } else {
+      nextLocal = nextLocal.slice(-maxLocalPosts).map(
+        (p) => p.text.length <= maxTextChars ? p : { ...p, text: trimPostText(p.text, maxTextChars) }
+      );
+    }
+  }
+  let nextDist = sw.distributedBoard;
+  if (nextDist && nextDist.posts.length > 0) {
+    const trimmed = maxRemotePosts <= 0 ? [] : nextDist.posts.slice(-maxRemotePosts).map(
+      (p) => p.text.length <= maxTextChars ? p : { ...p, text: trimPostText(p.text, maxTextChars) }
+    );
+    nextDist = { ...nextDist, posts: trimmed };
+  }
+  const { localBoardPosts: _omitLocal, distributedBoard: _omitDist, ...rest } = sw;
+  return {
+    ...rest,
+    ...nextDist !== void 0 ? { distributedBoard: nextDist } : {},
+    ...nextLocal !== void 0 && nextLocal.length > 0 ? { localBoardPosts: nextLocal } : {}
+  };
+}
+function fitSwarmWorkstreamsToIpcBudget(swarms, maxBytes = DEFAULT_SWARM_WORKSTREAMS_IPC_BUDGET_BYTES) {
+  const list = [...swarms];
+  const measure = (items) => Buffer.byteLength(JSON.stringify(items), "utf8");
+  if (list.length === 0 || measure(list) <= maxBytes) {
+    return list;
+  }
+  const pass1 = list.map((sw) => compactSwarmSnapshot(sw, 40, 40, 2e3));
+  if (measure(pass1) <= maxBytes) return pass1;
+  const recentInactiveIds = new Set(
+    [...list].filter((sw) => sw.activeWorkerCount === 0).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 15).map((sw) => sw.swarmId)
+  );
+  const pass2 = list.map((sw) => {
+    if (sw.activeWorkerCount > 0) return compactSwarmSnapshot(sw, 20, 20, 512);
+    if (recentInactiveIds.has(sw.swarmId)) return compactSwarmSnapshot(sw, 10, 10, 512);
+    return compactSwarmSnapshot(sw, 0, 0, 256);
+  });
+  if (measure(pass2) <= maxBytes) return pass2;
+  const pass3 = list.map(
+    (sw) => sw.activeWorkerCount > 0 ? compactSwarmSnapshot(sw, 5, 5, 256) : compactSwarmSnapshot(sw, 0, 0, 128)
+  );
+  if (measure(pass3) <= maxBytes) return pass3;
+  const pass4 = list.map((sw) => compactSwarmSnapshot(sw, 0, 0, 128));
+  if (measure(pass4) <= maxBytes) return pass4;
+  const prioritized = [...pass4].sort((a, b) => {
+    if (a.activeWorkerCount > 0 !== b.activeWorkerCount > 0) {
+      return a.activeWorkerCount > 0 ? -1 : 1;
+    }
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
+  const kept = [];
+  let runningBytes = 2;
+  for (const sw of prioritized) {
+    const swBytes = Buffer.byteLength(JSON.stringify(sw), "utf8") + (kept.length > 0 ? 1 : 0);
+    if (runningBytes + swBytes > maxBytes) break;
+    kept.push(sw);
+    runningBytes += swBytes;
+  }
+  return kept;
+}
 
 // packages/local-hub/src/ipc-server.ts
 import { randomBytes as randomBytes6 } from "node:crypto";
@@ -41221,6 +41311,13 @@ async function startHubIpcServer(opts) {
       hubVersion: service.hubVersion,
       onSocketClosed(socketId) {
         eventSubscriptions.delete(socketId);
+      },
+      onError(err) {
+        try {
+          process.stderr.write(`[local-hub] ${(/* @__PURE__ */ new Date()).toISOString()} IPC server error: ${err.message}
+`);
+        } catch {
+        }
       },
       async onRequest(method, params, ctx) {
         if (ctx.clientKind === "mcp_agent") {
@@ -41552,10 +41649,20 @@ async function startHubIpcServer(opts) {
 
 // packages/local-hub/src/launcher.ts
 import { spawn as spawn3 } from "node:child_process";
-import { existsSync as existsSync16 } from "node:fs";
+import {
+  accessSync,
+  closeSync as closeSync3,
+  constants as constants2,
+  existsSync as existsSync16,
+  openSync as openSync3,
+  renameSync as renameSync2,
+  statSync as statSync4,
+  unlinkSync as unlinkSync7
+} from "node:fs";
 import { homedir as homedir6 } from "node:os";
-import { dirname as dirname8, join as join16, resolve as resolve10 } from "node:path";
+import { dirname as dirname8, join as join16, posix, resolve as resolve10, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
+var MAX_LOCAL_HUB_LOG_BYTES = 256 * 1024;
 
 // packages/local-hub/src/index.ts
 async function startLocalHubDaemon(argv = process.argv.slice(2)) {
@@ -41564,22 +41671,42 @@ async function startLocalHubDaemon(argv = process.argv.slice(2)) {
   const service = new LocalHubService({ store });
   const running = await startHubIpcServer({ service });
   const shutdown = () => {
-    void running.close().finally(() => process.exit(0));
+    void running.close().catch(() => {
+    }).finally(() => process.exit(0));
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
   process.stderr.write(
-    `[local-hub] listening on ${running.descriptor.pipeOrSocket} (hostId=${running.descriptor.hostId})
+    `[local-hub] listening on ${running.descriptor.pipeOrSocket} (pid=${process.pid}, hostId=${running.descriptor.hostId}, startedAt=${(/* @__PURE__ */ new Date()).toISOString()})
 `
   );
   return running;
 }
 
 // packages/local-hub/src/bin.ts
-startLocalHubDaemon().catch((err) => {
-  process.stderr.write(
-    `[local-hub] fatal error: ${err instanceof Error ? err.message : String(err)}
-`
-  );
+var MAX_FATAL_LOG_CHARS = 4096;
+var fatalExitStarted = false;
+function handleFatal(label, err) {
+  if (fatalExitStarted) return;
+  fatalExitStarted = true;
+  const raw = err instanceof Error ? err.stack ?? err.message : String(err);
+  const bounded = raw.length > MAX_FATAL_LOG_CHARS ? `${raw.slice(0, MAX_FATAL_LOG_CHARS)}...` : raw;
+  try {
+    process.stderr.write(`[local-hub] ${(/* @__PURE__ */ new Date()).toISOString()} ${label}: ${bounded}
+`);
+  } catch {
+  }
+  try {
+    const { configDir } = resolveCanonicalConfigDir({ argv: process.argv.slice(2) });
+    const store = new LocalHubStore(configDir);
+    const current = store.readEndpointDescriptor();
+    if (current && current.pid === process.pid) {
+      store.removeEndpointDescriptor();
+    }
+  } catch {
+  }
   process.exit(1);
-});
+}
+process.on("uncaughtException", (err) => handleFatal("uncaughtException", err));
+process.on("unhandledRejection", (reason) => handleFatal("unhandledRejection", reason));
+startLocalHubDaemon().catch((err) => handleFatal("fatal startup error", err));
