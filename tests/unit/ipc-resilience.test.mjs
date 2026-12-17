@@ -44,6 +44,7 @@ import {
   createLocalIpcHubBridge,
   createStandaloneSidecarServer,
 } from '../../packages/sidecar-board/dist/index.js';
+import { buildTransportRpcParams } from '../../packages/transport/dist/index.js';
 
 const tempDirs = [];
 const cleanups = [];
@@ -568,6 +569,29 @@ describe('Local IPC, Launcher, Sidecar & MCP Server Resilience', () => {
     assert.ok(fittedBytes <= 2_000_000, `expected <=2MiB fitted, got ${fittedBytes}`);
     assert.equal(fitted.length, input.length);
     assert.ok(fitted[0].localBoardPosts && fitted[0].localBoardPosts.length > 0);
+  });
+
+  it('buildTransportRpcParams omits envelope requestId/lease for strict host admin RPCs while preserving them for session RPCs', () => {
+    const fakeLease = { leaseId: 'lease-1' };
+    for (const method of [
+      'host/applyUpdate',
+      'host/setUpdateConfig',
+      'host/updatePolicy',
+      'host/updateDaemonConfig',
+      'host/reloadOrRestart',
+      'session/updateControl',
+    ]) {
+      const params = buildTransportRpcParams(
+        { method, params: { version: '4.0.0-canary.5' }, lease: fakeLease },
+        'req-123',
+      );
+      assert.deepEqual(params, { version: '4.0.0-canary.5' }, `unexpected envelope keys for ${method}`);
+    }
+    const createParams = buildTransportRpcParams(
+      { method: 'session/create', params: { workspaceId: 'w1' }, lease: fakeLease },
+      'req-456',
+    );
+    assert.deepEqual(createParams, { workspaceId: 'w1', lease: fakeLease, requestId: 'req-456' });
   });
 
   it('createMcpSession clears cached hubFactory promises on rejection, onClose, and transport errors', async () => {

@@ -27,6 +27,7 @@ import {
   type TunnelInnerMessage,
 } from '@ag-remote/protocol';
 import {
+  buildTransportRpcParams,
   QuotaExhaustedTransportError,
   RemoteRpcError,
   type HostConnectionConfig,
@@ -816,10 +817,7 @@ export class RelayWssTransportAdapter implements TransportAdapter {
           t: 'rpc_req',
           id,
           method: req.method,
-          params: {
-            ...req.params,
-            requestId: id,
-          },
+          params: buildTransportRpcParams(req, id, { includeLease: false }),
           ...(req.lease !== undefined ? { lease: req.lease } : {}),
         });
       } catch (err) {

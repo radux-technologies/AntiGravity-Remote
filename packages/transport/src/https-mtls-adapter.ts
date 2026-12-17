@@ -18,6 +18,7 @@ import {
   type HttpsTlsMode,
 } from '@ag-remote/protocol';
 import {
+  buildTransportRpcParams,
   computeBackoffDelay,
   RemoteRpcError,
   type HostConnectionConfig,
@@ -236,11 +237,7 @@ export class HttpsMtlsTransportAdapter implements TransportAdapter {
       jsonrpc: '2.0',
       id,
       method: req.method,
-      params: {
-        ...req.params,
-        ...(req.lease ? { lease: req.lease } : {}),
-        requestId: id,
-      },
+      params: buildTransportRpcParams(req, id),
     });
 
     const pathAndQuery = `${rpcUrl.pathname}${rpcUrl.search}`;

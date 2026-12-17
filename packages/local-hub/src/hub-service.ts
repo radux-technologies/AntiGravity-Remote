@@ -134,6 +134,7 @@ import {
   type X25519KeyPair,
 } from '@ag-remote/protocol';
 import {
+  buildTransportRpcParams,
   createTransportAdapter,
   discoverOverlayHosts as discoverOverlayHostsTransport,
   type DiscoveredOverlayHost,
@@ -1051,15 +1052,7 @@ export class LocalHubService {
             throw new Error(`Local host daemon (${this.identity.hostId}) is not attached.`);
           }
         }
-        const mergedParams = {
-          ...req.params,
-          ...(req.requestId !== undefined && req.params['requestId'] === undefined
-            ? { requestId: req.requestId }
-            : {}),
-          ...(req.lease !== undefined && req.params['lease'] === undefined
-            ? { lease: req.lease }
-            : {}),
-        };
+        const mergedParams = buildTransportRpcParams(req, req.requestId);
         return this.#localAttachClient!.invoke(
           req.method as keyof RemoteRpcMethods,
           mergedParams as never,

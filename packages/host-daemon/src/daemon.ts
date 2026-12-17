@@ -4552,13 +4552,19 @@ export class HostDaemon {
     };
   }
 
+  #stripTransportEnvelopeKeys<T>(raw: T): T {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+    const { requestId: _requestId, lease: _lease, ...rest } = raw as Record<string, unknown>;
+    return rest as T;
+  }
+
   #rpcHostUpdatePolicy(
     rawParams: RemoteRpcMethods['host/updatePolicy']['params'],
     ctx?: HandleRpcContext,
   ): RemoteRpcMethods['host/updatePolicy']['result'] {
     const isRemote = ctx?.isRemote === true;
     const callerPeer = this.#assertRemoteTurboAdminGate(ctx, { requireRemoteAdminEnabled: false });
-    const parsed = HostPolicyUpdateParamsSchema.parse(rawParams);
+    const parsed = HostPolicyUpdateParamsSchema.parse(this.#stripTransportEnvelopeKeys(rawParams));
 
     const currentPolicy = this.policyEngine.getPolicy();
     const currentDaemonCfg = this.#readCurrentDaemonConfig();
@@ -4648,7 +4654,7 @@ export class HostDaemon {
     const rawRecord = asRecord(rawParams);
     assertNoForbiddenDaemonConfigSecrets(rawRecord['patch'], 'patch');
 
-    const parsed = DaemonConfigUpdateParamsSchema.parse(rawParams);
+    const parsed = DaemonConfigUpdateParamsSchema.parse(this.#stripTransportEnvelopeKeys(rawParams));
     if (parsed.confirmHostId !== undefined && parsed.confirmHostId !== this.identity.hostId) {
       throw new Error(
         `confirmHostId "${parsed.confirmHostId}" does not match target host "${this.identity.hostId}".`,
@@ -4727,7 +4733,7 @@ export class HostDaemon {
     ctx?: HandleRpcContext,
   ): Promise<RemoteRpcMethods['host/reloadOrRestart']['result']> {
     const callerPeer = this.#assertRemoteTurboAdminGate(ctx);
-    const parsed = HostReloadOrRestartParamsSchema.parse(rawParams);
+    const parsed = HostReloadOrRestartParamsSchema.parse(this.#stripTransportEnvelopeKeys(rawParams));
     if (parsed.confirmHostId !== this.identity.hostId) {
       throw new Error(
         `confirmHostId "${parsed.confirmHostId}" does not match host "${this.identity.hostId}".`,
@@ -4890,7 +4896,7 @@ export class HostDaemon {
     ctx?: HandleRpcContext,
   ): RemoteRpcMethods['host/setUpdateConfig']['result'] {
     const callerPeer = this.#assertRemoteTurboAdminGate(ctx);
-    const parsed = HostSetUpdateConfigParamsSchema.parse(rawParams);
+    const parsed = HostSetUpdateConfigParamsSchema.parse(this.#stripTransportEnvelopeKeys(rawParams));
     const snap = this.selfUpdater.setConfig(parsed.patch);
     this.auditLog.append({
       event: 'host.update_config_changed',
@@ -4913,7 +4919,7 @@ export class HostDaemon {
     ctx?: HandleRpcContext,
   ): Promise<RemoteRpcMethods['host/applyUpdate']['result']> {
     const callerPeer = this.#assertRemoteTurboAdminGate(ctx);
-    const parsed = HostApplyUpdateParamsSchema.parse(rawParams);
+    const parsed = HostApplyUpdateParamsSchema.parse(this.#stripTransportEnvelopeKeys(rawParams));
     const actorLabel = callerPeer
       ? `${parsed.actor ?? 'human_cli'}:${callerPeer.peerHostId}`
       : (parsed.actor ?? 'human_cli');
@@ -4954,7 +4960,7 @@ export class HostDaemon {
     ctx?: HandleRpcContext,
   ): Promise<SessionControlResult> {
     const callerPeer = this.#assertRemoteAuthenticatedPeer(ctx);
-    const parsed = SessionControlUpdateSchema.parse(rawParams);
+    const parsed = SessionControlUpdateSchema.parse(this.#stripTransportEnvelopeKeys(rawParams));
     const record = this.#requireSession(parsed.sessionId);
     this.#assertSessionOwnership(record, ctx);
     if (record.lifecycle === 'disposed') {

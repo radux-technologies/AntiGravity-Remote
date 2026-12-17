@@ -26212,6 +26212,24 @@ import {
 } from "node:tls";
 
 // packages/transport/src/adapter.ts
+var STRICT_NO_ENVELOPE_PARAM_METHODS = /* @__PURE__ */ new Set([
+  "host/updatePolicy",
+  "host/updateDaemonConfig",
+  "host/reloadOrRestart",
+  "host/setUpdateConfig",
+  "host/applyUpdate",
+  "session/updateControl"
+]);
+function buildTransportRpcParams(req, requestId, opts) {
+  if (STRICT_NO_ENVELOPE_PARAM_METHODS.has(req.method)) {
+    return { ...req.params };
+  }
+  return {
+    ...req.params,
+    ...opts?.includeLease !== false && req.lease !== void 0 && req.params["lease"] === void 0 ? { lease: req.lease } : {},
+    ...requestId !== void 0 && req.params["requestId"] === void 0 ? { requestId } : {}
+  };
+}
 var RemoteRpcError = class extends Error {
   isRemoteRpcError = true;
   code;
@@ -26430,11 +26448,7 @@ var HttpsMtlsTransportAdapter = class {
       jsonrpc: "2.0",
       id,
       method: req.method,
-      params: {
-        ...req.params,
-        ...req.lease ? { lease: req.lease } : {},
-        requestId: id
-      }
+      params: buildTransportRpcParams(req, id)
     });
     const pathAndQuery = `${rpcUrl.pathname}${rpcUrl.search}`;
     const popHeaders = this.#buildPopHeaders("POST", pathAndQuery, body);
@@ -28694,10 +28708,7 @@ var RelayWssTransportAdapter = class {
           t: "rpc_req",
           id,
           method: req.method,
-          params: {
-            ...req.params,
-            requestId: id
-          },
+          params: buildTransportRpcParams(req, id, { includeLease: false }),
           ...req.lease !== void 0 ? { lease: req.lease } : {}
         });
       } catch (err) {
@@ -28973,11 +28984,7 @@ var SshStdioTransportAdapter = class {
         reject: rejectPromise,
         timer
       });
-      const payload = {
-        ...req.params,
-        ...req.lease ? { lease: req.lease } : {},
-        requestId: id
-      };
+      const payload = buildTransportRpcParams(req, id);
       const line = encodeNdjsonLine({
         jsonrpc: "2.0",
         id,
@@ -36399,11 +36406,7 @@ var LocalHubService = class {
             throw new Error(`Local host daemon (${this.identity.hostId}) is not attached.`);
           }
         }
-        const mergedParams = {
-          ...req.params,
-          ...req.requestId !== void 0 && req.params["requestId"] === void 0 ? { requestId: req.requestId } : {},
-          ...req.lease !== void 0 && req.params["lease"] === void 0 ? { lease: req.lease } : {}
-        };
+        const mergedParams = buildTransportRpcParams(req, req.requestId);
         return this.#localAttachClient.invoke(
           req.method,
           mergedParams,

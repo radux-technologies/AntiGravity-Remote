@@ -16,6 +16,37 @@ export interface TransportRequest {
   readonly timeoutMs?: number | undefined;
 }
 
+/**
+ * RPC methods whose HostDaemon parameter schemas are `.strict()` without `requestId` / `lease`.
+ * Keeping those envelope keys out of `params` (while still sending JSON-RPC `id`, `X-Request-Id`,
+ * and `X-AG-Lease` headers) preserves compatibility with older daemons (e.g. v4.0.0-canary.3).
+ */
+const STRICT_NO_ENVELOPE_PARAM_METHODS = new Set<string>([
+  'host/updatePolicy',
+  'host/updateDaemonConfig',
+  'host/reloadOrRestart',
+  'host/setUpdateConfig',
+  'host/applyUpdate',
+  'session/updateControl',
+]);
+
+export function buildTransportRpcParams(
+  req: Pick<TransportRequest, 'method' | 'params' | 'lease'>,
+  requestId: string | undefined,
+  opts?: { readonly includeLease?: boolean | undefined },
+): Record<string, unknown> {
+  if (STRICT_NO_ENVELOPE_PARAM_METHODS.has(req.method)) {
+    return { ...req.params };
+  }
+  return {
+    ...req.params,
+    ...(opts?.includeLease !== false && req.lease !== undefined && req.params['lease'] === undefined
+      ? { lease: req.lease }
+      : {}),
+    ...(requestId !== undefined && req.params['requestId'] === undefined ? { requestId } : {}),
+  };
+}
+
 export class RemoteRpcError extends Error {
   readonly isRemoteRpcError = true as const;
   readonly code?: number | undefined;

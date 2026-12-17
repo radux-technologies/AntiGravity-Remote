@@ -9,6 +9,7 @@ import {
   type HostCard,
 } from '@ag-remote/protocol';
 import {
+  buildTransportRpcParams,
   computeBackoffDelay,
   RemoteRpcError,
   type HostConnectionConfig,
@@ -339,11 +340,7 @@ export class SshStdioTransportAdapter implements TransportAdapter {
         timer,
       });
 
-      const payload: Record<string, unknown> = {
-        ...req.params,
-        ...(req.lease ? { lease: req.lease } : {}),
-        requestId: id,
-      };
+      const payload = buildTransportRpcParams(req, id);
       const line = encodeNdjsonLine({
         jsonrpc: '2.0',
         id,
