@@ -23651,7 +23651,7 @@ var LocalHubStore = class {
 };
 
 // packages/local-hub/src/launcher.ts
-var DEFAULT_LOCAL_HUB_VERSION = "4.0.0-canary.5";
+var DEFAULT_LOCAL_HUB_VERSION = "4.0.0-canary.6";
 var LOCAL_HUB_LOG_FILENAME = "local-hub.log";
 var LOCAL_HUB_PREV_LOG_FILENAME = "local-hub.prev.log";
 var MAX_LOCAL_HUB_LOG_BYTES = 256 * 1024;
@@ -23816,6 +23816,9 @@ async function ensureLocalHubRunning(opts = {}) {
   }
   const nodeExec = resolveNodeExecutable({ nodeExecPath: opts.nodeExecPath });
   const logFd = prepareLocalHubLogFd(configDir);
+  const spawnEnv = { ...nodeExec.env ?? process.env };
+  delete spawnEnv["ANTIGRAVITY_SIDECAR_UI_TOKEN"];
+  delete spawnEnv["ANTIGRAVITY_SIDECAR_WEB_PORT"];
   let spawnError = null;
   try {
     const child = spawn(nodeExec.command, [scriptPath, `--config_dir=${configDir}`], {
@@ -23823,7 +23826,7 @@ async function ensureLocalHubRunning(opts = {}) {
       stdio: logFd !== null ? ["ignore", "ignore", logFd] : "ignore",
       windowsHide: true,
       shell: false,
-      ...nodeExec.env !== void 0 ? { env: nodeExec.env } : {}
+      env: spawnEnv
     });
     child.once("error", (err) => {
       spawnError = err;

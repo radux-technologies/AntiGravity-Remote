@@ -7,7 +7,7 @@ var __export = (target, all) => {
 // packages/mcp-server/src/index.ts
 import { randomBytes as randomBytes7 } from "node:crypto";
 import { existsSync as existsSync17, lstatSync as lstatSync6, readFileSync as readFileSync10 } from "node:fs";
-import { dirname as dirname9, join as join17, resolve as resolve11 } from "node:path";
+import { dirname as dirname10, join as join17, resolve as resolve11 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // packages/protocol/src/types.ts
@@ -24043,7 +24043,7 @@ import { randomUUID as randomUUID10 } from "node:crypto";
 import { existsSync as existsSync15, mkdirSync as mkdirSync8, readFileSync as readFileSync9, statSync as statSync3 } from "node:fs";
 import { createConnection as createConnection4 } from "node:net";
 import { arch as osArch2, cpus as osCpus, freemem as osFreemem, platform as osPlatform, totalmem as osTotalmem } from "node:os";
-import { dirname as dirname7, join as join15 } from "node:path";
+import { dirname as dirname8, join as join15 } from "node:path";
 
 // packages/transport/src/https-mtls-adapter.ts
 import { createHash as createHash6, randomUUID as randomUUID4 } from "node:crypto";
@@ -27038,7 +27038,7 @@ import {
   watch
 } from "node:fs";
 import { homedir as homedir5, hostname as hostname5 } from "node:os";
-import { isAbsolute as isAbsolute3, join as join14, relative as relative2, resolve as resolve9, sep as sep4 } from "node:path";
+import { basename as basename5, dirname as dirname7, isAbsolute as isAbsolute3, join as join14, relative as relative2, resolve as resolve9, sep as sep4 } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 var MAX_SWARM_JSON_BYTES = 64 * 1024;
 var MAX_SWARM_BOARD_TAIL_BYTES = 64 * 1024;
@@ -27065,9 +27065,9 @@ import {
   unlinkSync as unlinkSync7
 } from "node:fs";
 import { homedir as homedir6 } from "node:os";
-import { dirname as dirname8, join as join16, posix, resolve as resolve10, win32 } from "node:path";
+import { dirname as dirname9, join as join16, posix, resolve as resolve10, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-var DEFAULT_LOCAL_HUB_VERSION = "4.0.0-canary.5";
+var DEFAULT_LOCAL_HUB_VERSION = "4.0.0-canary.6";
 var LOCAL_HUB_LOG_FILENAME = "local-hub.log";
 var LOCAL_HUB_PREV_LOG_FILENAME = "local-hub.prev.log";
 var MAX_LOCAL_HUB_LOG_BYTES = 256 * 1024;
@@ -27140,7 +27140,7 @@ function resolveNodeExecutable(opts = {}) {
 function resolveDefaultHubScript(hereOverride) {
   const envOverride = process.env["ANTIGRAVITY_REMOTE_HUB_SCRIPT"]?.trim();
   if (envOverride && existsSync16(envOverride)) return resolve10(envOverride);
-  const here = hereOverride ? resolve10(hereOverride) : dirname8(fileURLToPath(import.meta.url));
+  const here = hereOverride ? resolve10(hereOverride) : dirname9(fileURLToPath(import.meta.url));
   const candidates = [
     join16(here, "local-hub.mjs"),
     resolve10(here, "..", "..", "mcp", "remote_hub", "local-hub.mjs"),
@@ -27232,6 +27232,9 @@ async function ensureLocalHubRunning(opts = {}) {
   }
   const nodeExec = resolveNodeExecutable({ nodeExecPath: opts.nodeExecPath });
   const logFd = prepareLocalHubLogFd(configDir);
+  const spawnEnv = { ...nodeExec.env ?? process.env };
+  delete spawnEnv["ANTIGRAVITY_SIDECAR_UI_TOKEN"];
+  delete spawnEnv["ANTIGRAVITY_SIDECAR_WEB_PORT"];
   let spawnError = null;
   try {
     const child = spawn3(nodeExec.command, [scriptPath, `--config_dir=${configDir}`], {
@@ -27239,7 +27242,7 @@ async function ensureLocalHubRunning(opts = {}) {
       stdio: logFd !== null ? ["ignore", "ignore", logFd] : "ignore",
       windowsHide: true,
       shell: false,
-      ...nodeExec.env !== void 0 ? { env: nodeExec.env } : {}
+      env: spawnEnv
     });
     child.once("error", (err) => {
       spawnError = err;
@@ -28793,7 +28796,7 @@ async function handleAppToolCall(name, rawArgs, hub) {
 // packages/mcp-server/src/tool-registry.ts
 var MCP_SERVER_INFO = {
   name: "antigravity-remote-hub",
-  version: "4.0.0-canary.5"
+  version: "4.0.0-canary.6"
 };
 var DEFAULT_MCP_PROTOCOL_VERSION = "2025-03-26";
 var UI_EXTENSION_ID = "io.modelcontextprotocol/ui";
@@ -30183,7 +30186,7 @@ function getVisibleResources(supportsUiExtension) {
 
 // packages/mcp-server/src/index.ts
 var __filename = fileURLToPath2(import.meta.url);
-var __dirname = dirname9(__filename);
+var __dirname = dirname10(__filename);
 function readAgentControlPolicyFromConfigDir(configDir) {
   const hubConfigPath = join17(resolve11(configDir), "hub-config.json");
   if (!existsSync17(hubConfigPath)) return "standard";

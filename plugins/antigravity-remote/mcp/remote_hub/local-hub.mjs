@@ -26199,7 +26199,7 @@ import { randomUUID as randomUUID10 } from "node:crypto";
 import { existsSync as existsSync15, mkdirSync as mkdirSync8, readFileSync as readFileSync9, statSync as statSync3 } from "node:fs";
 import { createConnection as createConnection4 } from "node:net";
 import { arch as osArch2, cpus as osCpus, freemem as osFreemem, platform as osPlatform, totalmem as osTotalmem } from "node:os";
-import { dirname as dirname7, join as join15 } from "node:path";
+import { dirname as dirname8, join as join15 } from "node:path";
 
 // packages/transport/src/https-mtls-adapter.ts
 import { createHash as createHash6, randomUUID as randomUUID4 } from "node:crypto";
@@ -34162,7 +34162,7 @@ import {
   watch
 } from "node:fs";
 import { homedir as homedir5, hostname as hostname5 } from "node:os";
-import { isAbsolute as isAbsolute3, join as join14, relative as relative2, resolve as resolve9, sep as sep4 } from "node:path";
+import { basename as basename5, dirname as dirname7, isAbsolute as isAbsolute3, join as join14, relative as relative2, resolve as resolve9, sep as sep4 } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 var MAX_SWARM_JSON_BYTES = 64 * 1024;
 var MAX_SWARM_BOARD_TAIL_BYTES = 64 * 1024;
@@ -34264,7 +34264,16 @@ function resolveBrainDirs(opts = {}) {
   }
   const execDataDir = env["ANTIGRAVITY_EXECUTABLE_DATA_DIR"]?.trim();
   if (execDataDir) {
-    candidates.push(join14(resolve9(execDataDir), "brain"));
+    const resolvedExec = resolve9(execDataDir);
+    let appDataRoot = null;
+    for (let d = resolvedExec; d !== dirname7(d); d = dirname7(d)) {
+      const leaf = process.platform === "win32" ? basename5(d).toLowerCase() : basename5(d);
+      if (leaf === "sidecar_data") {
+        appDataRoot = dirname7(d);
+        break;
+      }
+    }
+    candidates.push(join14(appDataRoot ?? resolvedExec, "brain"));
   }
   if (candidates.length === 0) {
     candidates.push(join14(resolve9(home), ".gemini", "antigravity", "brain"));
@@ -36197,7 +36206,7 @@ var LocalHubService = class {
     this.store = opts.store ?? new LocalHubStore();
     this.identity = this.store.loadOrCreateIdentity();
     this.x25519Identity = this.store.loadOrCreateX25519KeyPair();
-    this.hubVersion = opts.hubVersion ?? "4.0.0-canary.5";
+    this.hubVersion = opts.hubVersion ?? "4.0.0-canary.6";
     this.#transportFactory = opts.transportFactory ?? createTransportAdapter;
     this.#fetchImpl = opts.fetchImpl;
     this.#trustedDelegationSignerPublicKeys = [...opts.trustedDelegationSignerPublicKeys ?? []];
@@ -40535,7 +40544,7 @@ var LocalHubService = class {
         }
       }
       const policyPath = join15(this.store.configDir, "host-policy.json");
-      mkdirSync8(dirname7(policyPath), { recursive: true });
+      mkdirSync8(dirname8(policyPath), { recursive: true });
       writeFileAtomic(policyPath, JSON.stringify(nextPolicy, null, 2) + "\n", { ownerOnly: true });
       const configHash = computeLocalConfigHash(nextPolicy, currentDaemon);
       result = {
@@ -40606,7 +40615,7 @@ var LocalHubService = class {
         diffSummary
       );
       const cfgPath = join15(this.store.configDir, "daemon-config.json");
-      mkdirSync8(dirname7(cfgPath), { recursive: true });
+      mkdirSync8(dirname8(cfgPath), { recursive: true });
       writeFileAtomic(cfgPath, JSON.stringify(nextRaw, null, 2) + "\n", { ownerOnly: true });
       const redacted = redactLocalDaemonConfig(nextRaw);
       const configHash = computeLocalConfigHash(currentPolicy, redacted);
@@ -41663,7 +41672,7 @@ import {
   unlinkSync as unlinkSync7
 } from "node:fs";
 import { homedir as homedir6 } from "node:os";
-import { dirname as dirname8, join as join16, posix, resolve as resolve10, win32 } from "node:path";
+import { dirname as dirname9, join as join16, posix, resolve as resolve10, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 var MAX_LOCAL_HUB_LOG_BYTES = 256 * 1024;
 
