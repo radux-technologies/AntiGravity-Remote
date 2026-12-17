@@ -27056,7 +27056,7 @@ import {
 import { homedir as homedir6 } from "node:os";
 import { dirname as dirname9, join as join16, posix, resolve as resolve10, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-var DEFAULT_LOCAL_HUB_VERSION = "4.0.0-canary.6";
+var DEFAULT_LOCAL_HUB_VERSION = "4.0.0";
 var LOCAL_HUB_LOG_FILENAME = "local-hub.log";
 var LOCAL_HUB_PREV_LOG_FILENAME = "local-hub.prev.log";
 var MAX_LOCAL_HUB_LOG_BYTES = 256 * 1024;
@@ -28799,7 +28799,7 @@ async function handleAppToolCall(name, rawArgs, hub) {
 // packages/mcp-server/src/tool-registry.ts
 var MCP_SERVER_INFO = {
   name: "antigravity-remote-hub",
-  version: "4.0.0-canary.6"
+  version: "4.0.0"
 };
 var DEFAULT_MCP_PROTOCOL_VERSION = "2025-03-26";
 var UI_EXTENSION_ID = "io.modelcontextprotocol/ui";
