@@ -86,7 +86,7 @@ describe('Ed25519 identity, canonical JSON, HostCard & PairingToken', () => {
             capabilities: ['fork', 'steer', 'cancel', 'diffs', 'subagent_approvals', 'sandbox'],
           },
         ],
-        transports: [{ kind: 'ssh-stdio', endpoint: 'build-box-01' }],
+        transports: [{ kind: 'https-mtls', endpoint: 'https://build-box-01.local:8443' }],
         workspaces: [],
         maxAllowedMode: 'sandbox_auto',
         activeSessions: 0,
@@ -96,12 +96,121 @@ describe('Ed25519 identity, canonical JSON, HostCard & PairingToken', () => {
       kp.privateKeyPem,
     );
 
-    assert.equal(verifyHostCard(card).valid, true);
+    const okRes = verifyHostCard(card);
+    assert.equal(okRes.valid, true);
+    assert.equal(okRes.strippedSshStdio, undefined);
     assert.equal(verifyHostCard(card, kp.publicKeyPem).valid, true);
     assert.equal(verifyHostCard(card, other.publicKeyPem).valid, false);
 
     const tampered = { ...card, displayName: 'evil-box' };
     assert.equal(verifyHostCard(tampered).valid, false);
+  });
+
+  it('verifyHostCard R1 verify-then-strip tolerates signed legacy ssh-stdio entries and rejects tampered, wrong-key, malformed, or unknown transports', () => {
+    const kp = generateEd25519KeyPair();
+    const other = generateEd25519KeyPair();
+    const nowIso = new Date().toISOString();
+    const baseCard = {
+      schemaVersion: 1,
+      hostId: kp.hostId,
+      displayName: 'legacy-peer-01',
+      publicKeyPem: kp.publicKeyPem,
+      daemonVersion: '4.9.0',
+      resources: {
+        platform: 'linux',
+        arch: 'x64',
+        cpuCount: 8,
+        memoryBytes: 16 * 1024 ** 3,
+        freeMemoryBytes: 8 * 1024 ** 3,
+      },
+      drivers: [],
+      workspaces: [],
+      maxAllowedMode: 'sandbox_auto',
+      activeSessions: 0,
+      pendingCreations: 0,
+      issuedAt: nowIso,
+    };
+
+    // 1. Valid legacy card with ssh-stdio in transports[] and transportDiagnostics[]
+    const legacyCard = signHostCard(
+      {
+        ...baseCard,
+        transports: [
+          { kind: 'https-mtls', endpoint: 'https://legacy-peer-01.local:8443' },
+          { kind: 'ssh-stdio', endpoint: 'ops@legacy-peer-01.local' },
+        ],
+        transportDiagnostics: [
+          { transport: 'https-mtls', healthy: true, rttMs: 12 },
+          { transport: 'ssh-stdio', healthy: false, lastError: 'deprecated' },
+        ],
+      },
+      kp.privateKeyPem,
+    );
+    const verified = verifyHostCard(legacyCard, kp.publicKeyPem);
+    assert.equal(verified.valid, true);
+    assert.equal(verified.strippedSshStdio, true);
+    assert.deepEqual(verified.card?.transports, [
+      { kind: 'https-mtls', endpoint: 'https://legacy-peer-01.local:8443' },
+    ]);
+    assert.deepEqual(verified.card?.transportDiagnostics, [
+      { transport: 'https-mtls', healthy: true, rttMs: 12 },
+    ]);
+
+    // Wrong pinned key fails
+    assert.equal(verifyHostCard(legacyCard, other.publicKeyPem).valid, false);
+
+    // 2. Tampered legacy card fails (both non-transport field and ssh-stdio endpoint covered by original signature)
+    assert.equal(verifyHostCard({ ...legacyCard, displayName: 'spoofed' }, kp.publicKeyPem).valid, false);
+    assert.equal(
+      verifyHostCard(
+        {
+          ...legacyCard,
+          transports: [
+            { kind: 'https-mtls', endpoint: 'https://legacy-peer-01.local:8443' },
+            { kind: 'ssh-stdio', endpoint: 'attacker@evil.local' },
+          ],
+        },
+        kp.publicKeyPem,
+      ).valid,
+      false,
+    );
+
+    // 3. Malformed ssh-stdio entries fail even when validly signed
+    for (const badEntry of [
+      { kind: 'ssh-stdio', endpoint: '' },
+      { kind: 'ssh-stdio' },
+      { kind: 'ssh-stdio', endpoint: 12345 },
+      { kind: 'ssh-stdio', endpoint: null },
+    ]) {
+      const malformedCard = signHostCard(
+        { ...baseCard, transports: [badEntry] },
+        kp.privateKeyPem,
+      );
+      const res = verifyHostCard(malformedCard, kp.publicKeyPem);
+      assert.equal(res.valid, false, `Expected malformed entry ${JSON.stringify(badEntry)} to fail`);
+    }
+
+    // 4. Unknown transport kind fails even when validly signed (alone or alongside ssh-stdio)
+    const unknownCard = signHostCard(
+      {
+        ...baseCard,
+        transports: [{ kind: 'telnet-raw', endpoint: 'legacy-peer-01:23' }],
+      },
+      kp.privateKeyPem,
+    );
+    assert.equal(verifyHostCard(unknownCard, kp.publicKeyPem).valid, false);
+
+    const mixedUnknownCard = signHostCard(
+      {
+        ...baseCard,
+        transports: [
+          { kind: 'ssh-stdio', endpoint: 'legacy-peer-01' },
+          { kind: 'ftp-legacy', endpoint: 'ftp://legacy-peer-01' },
+        ],
+      },
+      kp.privateKeyPem,
+    );
+    assert.equal(verifyHostCard(mixedUnknownCard, kp.publicKeyPem).valid, false);
   });
 
   it('creates, encodes, decodes, verifies PairingToken and rejects expiry/tampering', () => {
@@ -561,7 +670,7 @@ describe('CapabilityLease verification & strict attenuation', () => {
       displayName: 'turbo-node',
       publicKeyPem: kp.publicKeyPem,
       transport: { kind: 'https-mtls', endpoint: 'https://10.0.0.5:8443' },
-      fallbackTransports: [{ kind: 'ssh-stdio', endpoint: 'turbo-node', sshAlias: 'turbo-node' }],
+      fallbackTransports: [{ kind: 'relay-wss-e2ee', endpoint: 'wss://broker.example/v1/relay/ws' }],
       defaultMode: 'turbo',
       pairedAt: new Date().toISOString(),
     });

@@ -273,7 +273,7 @@ describe('Stage 1: Cross-Session Discovery, Swarm Wait Filtering & Subagent Attr
             capabilities: ['fork', 'steer', 'cancel', 'diffs', 'subagent_approvals', 'sandbox'],
           },
         ],
-        transports: [{ kind: 'ssh-stdio', endpoint: 'linux-stage1' }],
+        transports: [{ kind: 'relay-wss-e2ee', endpoint: 'wss://broker.example/v1/relay/ws' }],
         workspaces: [
           {
             id: 'repo-1',
@@ -300,7 +300,7 @@ describe('Stage 1: Cross-Session Discovery, Swarm Wait Filtering & Subagent Attr
     const hub = new LocalHubService({
       store,
       transportFactory: () => ({
-        kind: 'ssh-stdio',
+        kind: 'relay-wss-e2ee',
         hostId: remoteKp.hostId,
         async connect() {
           return card;
@@ -366,7 +366,7 @@ describe('Stage 1: Cross-Session Discovery, Swarm Wait Filtering & Subagent Attr
         hostId: remoteKp.hostId,
         displayName: 'linux-stage1',
         publicKeyPem: remoteKp.publicKeyPem,
-        transport: { kind: 'ssh-stdio', endpoint: 'linux-stage1' },
+        transport: { kind: 'relay-wss-e2ee', endpoint: 'wss://broker.example/v1/relay/ws' },
         pairedAt: new Date().toISOString(),
         cachedCard: card,
       });
@@ -533,7 +533,7 @@ describe('Stage 1: Cross-Session Discovery, Swarm Wait Filtering & Subagent Attr
             capabilities: ['fork', 'steer', 'cancel', 'diffs', 'subagent_approvals', 'sandbox'],
           },
         ],
-        transports: [{ kind: 'ssh-stdio', endpoint: 'trust-target' }],
+        transports: [{ kind: 'https-mtls', endpoint: 'https://trust-target.local:8443' }],
         workspaces: [
           {
             id: 'ws-1',
@@ -559,7 +559,7 @@ describe('Stage 1: Cross-Session Discovery, Swarm Wait Filtering & Subagent Attr
     const hub = new LocalHubService({
       store,
       transportFactory: () => ({
-        kind: 'ssh-stdio',
+        kind: 'https-mtls',
         hostId: remoteKp.hostId,
         async connect() {
           return card;
@@ -621,7 +621,7 @@ describe('Stage 1: Cross-Session Discovery, Swarm Wait Filtering & Subagent Attr
         hostId: remoteKp.hostId,
         displayName: 'trust-target',
         publicKeyPem: remoteKp.publicKeyPem,
-        transport: { kind: 'ssh-stdio', endpoint: 'trust-target' },
+        transport: { kind: 'https-mtls', endpoint: 'https://trust-target.local:8443' },
         pairedAt: new Date().toISOString(),
         cachedCard: card,
       });

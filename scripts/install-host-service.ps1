@@ -538,7 +538,6 @@ if ($HttpsPort -gt 0) {
         tlsCert            = (Join-Path $certsDir 'host.crt')
         tlsKey             = (Join-Path $certsDir 'host.key')
         tlsCa              = (Join-Path $certsDir 'ca.crt')
-        sshEndpoint        = $DisplayName
     }
     if ($PSCmdlet.ShouldProcess($daemonConfigPath, "Write HTTPS mTLS daemon-config.json on port $HttpsPort")) {
         $json = ($cfgObj | ConvertTo-Json -Depth 4) + "`n"
@@ -576,4 +575,4 @@ if ($UnrestrictedTurbo) {
 } else {
     Write-Host "[next] Edit '$resolvedDataDir\host-policy.json' to allowlist workspaces, then run:" -ForegroundColor DarkCyan
 }
-Write-Host "       node `"$destScript`" pair-token --data-dir `"$resolvedDataDir`" --endpoint <https-url-or-ssh-alias>" -ForegroundColor DarkCyan
+Write-Host "       node `"$destScript`" pair-token --data-dir `"$resolvedDataDir`" --endpoint <https-url>" -ForegroundColor DarkCyan

@@ -16,7 +16,7 @@ Before fanning out workers, call `list_hosts` to inspect:
 - **Transport & identity posture:** `transportSummaryByHostId` (`activeTransport`, `availableTransports`, `relayQuotaExhausted`, `identityProvider`, `stepUpRequiredForTurbo`).
 - **Proactive `healthAlerts[]` (read-only):**
   - `attestation_expiring` (`<= 7d` remaining on the 30-day broker attestation) or `attestation_expired`: surface concisely to the human operator and recommend renewing via `antigravity-remote login` or **Renew Sign-In** in the **Remote Fleet** MCP App.
-  - `relay_quota_exhausted` or `transport_degraded`: note automatic failover across `overlay-https -> relay-wss-e2ee -> https-mtls -> ssh-stdio` as non-fatal telemetry rather than a fatal outage.
+  - `relay_quota_exhausted` or `transport_degraded`: note automatic failover across `overlay-https -> relay-wss-e2ee -> https-mtls` as non-fatal telemetry rather than a fatal outage.
 
 ## 2. Multi-Host `/swarm` Fan-Out Pattern
 
@@ -128,10 +128,10 @@ antigravity-remote sessions list [--host <id>] [--local] [--history] [--json]
 
 ### Rolling Fleet Upgrade CLI & `agentControlPolicy`
 
-Fleet-wide daemon and CLI rolling upgrades execute **Remote -> Local** natively over `host/applyUpdate` RPC across all 4 transports (with POSIX + Windows PowerShell SSH fallback for legacy pre-`v4.0.0` hosts):
+Fleet-wide daemon and CLI rolling upgrades execute **Remote -> Local** natively over `host/applyUpdate` RPC across all 3 transports:
 
 ```text
-antigravity-remote hosts upgrade [--hosts <h1,h2|all>] [--source-host <path>] [--source-cli <path>] [--dry-run] [--skip-local] [--json]
+antigravity-remote hosts upgrade [--hosts <h1,h2|all>] [--version <ver>] [--dry-run] [--skip-local] [--json]
 ```
 
 - Verifies `SHA256SUMS.txt` before stopping services, preserves host policy/certificates, probes post-upgrade `host/card` health, and rolls back automatically on failure.

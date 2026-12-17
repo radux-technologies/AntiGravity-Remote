@@ -23,15 +23,15 @@
   },
   "acls": [
     // Operator workstations (untagged user-owned) can reach tagged headless hosts
-    // and peer workstations on 8443 (overlay-https) and 22 (ssh-stdio rescue).
+    // and peer workstations on 8443 (overlay-https).
     {
       "action": "accept",
       "src": [
         "group:ag-operators"
       ],
       "dst": [
-        "tag:ag-host:8443,22",
-        "group:ag-operators:8443,22"
+        "tag:ag-host:8443",
+        "group:ag-operators:8443"
       ]
     },
     // Optional: allow tagged headless hosts to delegate peer-to-peer over overlay-https (8443).

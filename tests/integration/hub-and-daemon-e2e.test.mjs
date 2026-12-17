@@ -2,7 +2,7 @@ import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomBytes, sign as cryptoSign, X509Certificate } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpsRequest } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -30,7 +30,6 @@ import {
 import {
   FallbackTransportAdapter,
   HttpsMtlsTransportAdapter,
-  SshStdioTransportAdapter,
 } from '../../packages/transport/dist/index.js';
 import {
   LocalHubService,
@@ -44,7 +43,6 @@ import {
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const REPO_ROOT = resolve(__dirname, '..', '..');
-const DIST_HOST_DAEMON = join(REPO_ROOT, 'dist', 'antigravity-remote-host.mjs');
 const BUILT_MCP_SERVER = join(REPO_ROOT, 'plugins', 'antigravity-remote', 'mcp', 'remote_hub', 'server.mjs');
 const BUILT_LOCAL_HUB = join(REPO_ROOT, 'plugins', 'antigravity-remote', 'mcp', 'remote_hub', 'local-hub.mjs');
 
@@ -326,18 +324,32 @@ function makeGitRepo(prefix) {
   return dir;
 }
 
+function withTransportKind(adapter, kind) {
+  return {
+    kind,
+    hostId: adapter.hostId,
+    connect: () => adapter.connect(),
+    disconnect: () => adapter.disconnect(),
+    isConnected: () => adapter.isConnected(),
+    getLastEventSeq: () => adapter.getLastEventSeq(),
+    subscribeEvents: (afterEventSeq, onEvent, onGap) => adapter.subscribeEvents(afterEventSeq, onEvent, onGap),
+    invoke: (req) => adapter.invoke(req),
+  };
+}
+
 describe('Cross-Stack E2E: LocalHub + HostDaemon + Sidecar + Transports + Compiled Bundles', () => {
-  it('runs full ssh-stdio (--attach-stdio) flow: pair -> worktree -> bridged approval via live Sidecar -> patch/artifact/stage -> drop & eventSeq replay -> dispose', async () => {
+  it('runs full https-mtls flow: pair -> worktree -> bridged approval via live Sidecar -> patch/artifact/stage -> drop & eventSeq replay -> dispose', async () => {
     const repoDir = makeGitRepo('ag-e2e-repo-');
     const hostDataDir = makeTmpDir('ag-e2e-host-');
     const hubDataDir = makeTmpDir('ag-e2e-hub-');
     const mockAcpPath = join(hostDataDir, 'mock-acp.mjs');
     writeFileSync(mockAcpPath, MOCK_E2E_ACP_SCRIPT, 'utf8');
 
+    const serverCert = createCert({ cn: 'localhost', serial: 100, isCa: false, sanLoopback: true });
     const hubStore = new LocalHubStore(hubDataDir);
     const hubIdentity = hubStore.loadOrCreateIdentity();
 
-    const { identity: hostIdentity } = initHostDataDir(hostDataDir, { displayName: 'e2e-ssh-host' });
+    const { identity: hostIdentity } = initHostDataDir(hostDataDir, { displayName: 'e2e-https-host' });
     const policy = {
       ...createDefaultHostPolicy(hostIdentity.hostId),
       maxAllowedMode: 'sandbox_auto',
@@ -375,18 +387,38 @@ describe('Cross-Stack E2E: LocalHub + HostDaemon + Sidecar + Transports + Compil
       identity: hostIdentity,
       policy,
       driver,
-      transports: [{ kind: 'ssh-stdio', endpoint: 'e2e-ssh-host' }],
-      ipcUserSeed: `host-e2e-${randomBytes(6).toString('hex')}`,
+      enableLocalAttachIpc: false,
     });
     await daemon.start();
+
+    const httpsServer = createHostHttpsServer({
+      daemon,
+      host: '127.0.0.1',
+      port: 0,
+      cert: serverCert.certPem,
+      key: serverCert.keyPem,
+    });
+    await httpsServer.start();
+    const endpointUrl = httpsServer.url;
+    daemon.addTransportDescriptor({
+      kind: 'https-mtls',
+      endpoint: endpointUrl,
+      certFingerprintSha256: serverCert.fp256,
+      tlsMode: 'pinned-pop',
+    });
 
     let createdTransport = null;
     const hubService = new LocalHubService({
       store: hubStore,
+      enableAutoUpdateTimer: false,
       transportFactory: (cfg) => {
-        createdTransport = new SshStdioTransportAdapter({
+        createdTransport = new HttpsMtlsTransportAdapter({
           ...cfg,
-          customCommand: [process.execPath, DIST_HOST_DAEMON, '--attach-stdio', '--data-dir', hostDataDir],
+          localIdentity: hubIdentity,
+          kind: 'https-mtls',
+          endpoint: endpointUrl,
+          tlsMode: 'pinned-pop',
+          certFingerprintSha256: serverCert.fp256,
         });
         return createdTransport;
       },
@@ -415,7 +447,14 @@ describe('Cross-Stack E2E: LocalHub + HostDaemon + Sidecar + Transports + Compil
           displayName: hostIdentity.displayName,
           publicKeyPem: hostIdentity.publicKeyPem,
           privateKeyPem: hostIdentity.privateKeyPem,
-          endpoints: [{ kind: 'ssh-stdio', endpoint: 'e2e-ssh-host' }],
+          endpoints: [
+            {
+              kind: 'https-mtls',
+              endpoint: endpointUrl,
+              certFingerprintSha256: serverCert.fp256,
+              tlsMode: 'pinned-pop',
+            },
+          ],
         }),
       );
       const paired = hubService.pairHost({ pairingToken });
@@ -514,7 +553,7 @@ describe('Cross-Stack E2E: LocalHub + HostDaemon + Sidecar + Transports + Compil
       assert.equal(artifact.content, 'hello from');
       assert.equal(artifact.eof, false);
 
-      // 7. Mid-turn SSH attach drop survivability + eventSeq replay
+      // 7. Mid-turn transport drop survivability + eventSeq replay
       const cursorBeforeSlow = hubService.getCursorsRecord()[hostIdentity.hostId] ?? 0;
       await hubService.sendMessage({
         hostId: hostIdentity.hostId,
@@ -522,7 +561,7 @@ describe('Cross-Stack E2E: LocalHub + HostDaemon + Sidecar + Transports + Compil
         requestId: 'req-e2e-slow',
         message: 'SLOW_TURN',
       });
-      // Disconnect attach process mid-turn while remote HostDaemon keeps running!
+      // Disconnect client transport mid-turn while remote HostDaemon keeps running!
       await createdTransport.disconnect();
       await new Promise((r) => setTimeout(r, 850));
       // Reconnect and verify missed turn.completed event replays cleanly from HostDaemon ring buffer!
@@ -533,7 +572,7 @@ describe('Cross-Stack E2E: LocalHub + HostDaemon + Sidecar + Transports + Compil
       unsub();
       assert.ok(
         replayed.some((e) => e.type === 'turn.completed' && e.sessionId === created.sessionId),
-        `Expected replayed turn.completed after SSH drop; got ${replayed.map((e) => e.type).join(',')}`,
+        `Expected replayed turn.completed after transport drop; got ${replayed.map((e) => e.type).join(',')}`,
       );
 
       // 8. Clean disposal & worktree removal
@@ -548,6 +587,8 @@ describe('Cross-Stack E2E: LocalHub + HostDaemon + Sidecar + Transports + Compil
       await sidecar.close();
       sidecarBridge.close?.();
       await hubIpc.close();
+      await hubService.stop();
+      await httpsServer.stop();
       await daemon.stop();
     }
   });
@@ -832,22 +873,43 @@ describe('Cross-Stack E2E: LocalHub + HostDaemon + Sidecar + Transports + Compil
       extraArgs: [mockAcpPath],
       acpSubcommand: [],
     });
+    const serverCert = createCert({ cn: 'localhost', serial: 200, isCa: false, sanLoopback: true });
     const daemon = new HostDaemon({
       dataDir: hostDataDir,
       identity: hostIdentity,
       policy,
       driver,
-      transports: [{ kind: 'ssh-stdio', endpoint: 'e2e-turbo-host' }],
-      ipcUserSeed: `host-turbo-e2e-${randomBytes(6).toString('hex')}`,
+      enableLocalAttachIpc: false,
     });
     await daemon.start();
 
+    const httpsServer = createHostHttpsServer({
+      daemon,
+      host: '127.0.0.1',
+      port: 0,
+      cert: serverCert.certPem,
+      key: serverCert.keyPem,
+    });
+    await httpsServer.start();
+    const endpointUrl = httpsServer.url;
+    daemon.addTransportDescriptor({
+      kind: 'https-mtls',
+      endpoint: endpointUrl,
+      certFingerprintSha256: serverCert.fp256,
+      tlsMode: 'pinned-pop',
+    });
+
     const hubService = new LocalHubService({
       store: hubStore,
+      enableAutoUpdateTimer: false,
       transportFactory: (cfg) =>
-        new SshStdioTransportAdapter({
+        new HttpsMtlsTransportAdapter({
           ...cfg,
-          customCommand: [process.execPath, DIST_HOST_DAEMON, '--attach-stdio', '--data-dir', hostDataDir],
+          localIdentity: hubIdentity,
+          kind: 'https-mtls',
+          endpoint: endpointUrl,
+          tlsMode: 'pinned-pop',
+          certFingerprintSha256: serverCert.fp256,
         }),
     });
 
@@ -857,7 +919,14 @@ describe('Cross-Stack E2E: LocalHub + HostDaemon + Sidecar + Transports + Compil
           displayName: hostIdentity.displayName,
           publicKeyPem: hostIdentity.publicKeyPem,
           privateKeyPem: hostIdentity.privateKeyPem,
-          endpoints: [{ kind: 'ssh-stdio', endpoint: 'e2e-turbo-host' }],
+          endpoints: [
+            {
+              kind: 'https-mtls',
+              endpoint: endpointUrl,
+              certFingerprintSha256: serverCert.fp256,
+              tlsMode: 'pinned-pop',
+            },
+          ],
         }),
       );
       hubService.pairHost({ pairingToken, defaultMode: 'turbo' });
@@ -883,7 +952,7 @@ describe('Cross-Stack E2E: LocalHub + HostDaemon + Sidecar + Transports + Compil
       assert.equal(hostInfo.hosts[0].unrestrictedTurbo, true);
       assert.equal(hostInfo.hosts[0].allowArbitraryCwd, true);
       assert.equal(hostInfo.hosts[0].defaultMode, 'turbo');
-      assert.equal(hostInfo.transportStatus[hostIdentity.hostId].activeKind, 'ssh-stdio');
+      assert.equal(hostInfo.transportStatus[hostIdentity.hostId].activeKind, 'https-mtls');
 
       // 1. Start session with arbitrary cwd, omitting workspaceId, isolationMode & requestedMode
       const created = await hubService.createSession({
@@ -955,33 +1024,18 @@ describe('Cross-Stack E2E: LocalHub + HostDaemon + Sidecar + Transports + Compil
       });
     } finally {
       await hubService.stop();
+      await httpsServer.stop();
       await daemon.stop();
     }
   });
 
-  it('FallbackTransportAdapter fails over seamlessly from unreachable/dropped https-mtls to live ssh-stdio (--attach-stdio) preserving eventSeq cursors and tolerating benign stderr', async () => {
+  it('FallbackTransportAdapter fails over seamlessly from unreachable/dropped primary overlay-https to live https-mtls preserving eventSeq cursors', async () => {
     const repoDir = makeGitRepo('ag-e2e-fb-repo-');
     const hostDataDir = makeTmpDir('ag-e2e-fb-host-');
     const hubDataDir = makeTmpDir('ag-e2e-fb-hub-');
     const pkiDir = makeTmpDir('ag-e2e-fb-pki-');
     const mockAcpPath = join(hostDataDir, 'mock-acp.mjs');
     writeFileSync(mockAcpPath, MOCK_E2E_ACP_SCRIPT, 'utf8');
-
-    // Wrapper simulating SERVER-01's PowerShell profile writing benign Set-PSReadLineOption errors to stderr
-    const noisyAttachWrapper = join(hostDataDir, 'noisy-attach.mjs');
-    writeFileSync(
-      noisyAttachWrapper,
-      `
-import { spawn } from 'node:child_process';
-process.stderr.write("Set-PSReadLineOption : The handle is invalid.\\nAt C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\profile.ps1:39 char:1\\n");
-const child = spawn(process.execPath, process.argv.slice(2), { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-process.stdin.pipe(child.stdin);
-child.stdout.pipe(process.stdout);
-child.stderr.pipe(process.stderr);
-child.once('exit', (code) => process.exit(code ?? 0));
-`,
-      'utf8',
-    );
 
     const ca = createCert({ cn: 'AG-FB-CA', serial: 1, isCa: true, sanLoopback: false });
     const serverCert = createCert({
@@ -1043,8 +1097,7 @@ child.once('exit', (code) => process.exit(code ?? 0));
       identity: hostIdentity,
       policy,
       driver: new AgyAcpDriver({ agyBinary: process.execPath, extraArgs: [mockAcpPath], acpSubcommand: [] }),
-      transports: [{ kind: 'ssh-stdio', endpoint: 'e2e-fb-host' }],
-      ipcUserSeed: `host-fb-e2e-${randomBytes(6).toString('hex')}`,
+      enableLocalAttachIpc: false,
     });
     await daemon.start();
 
@@ -1059,85 +1112,108 @@ child.once('exit', (code) => process.exit(code ?? 0));
       requireLeaseHeader: false,
     });
     await httpsServer.start();
-    const liveHttpsUrl = httpsServer.url;
+    const livePrimaryUrl = httpsServer.url;
+
+    const backupHttpsServer = createHostHttpsServer({
+      daemon,
+      host: '127.0.0.1',
+      port: 0,
+      cert: serverCert.certPem,
+      key: serverCert.keyPem,
+      ca: ca.certPem,
+      allowedClientCertFingerprints: [clientCert.fp256],
+      requireLeaseHeader: false,
+    });
+    await backupHttpsServer.start();
+    const liveBackupUrl = backupHttpsServer.url;
+
+    daemon.addTransportDescriptor({
+      kind: 'overlay-https',
+      endpoint: livePrimaryUrl,
+      certFingerprintSha256: serverCert.fp256,
+    });
     daemon.addTransportDescriptor({
       kind: 'https-mtls',
-      endpoint: liveHttpsUrl,
+      endpoint: liveBackupUrl,
       certFingerprintSha256: serverCert.fp256,
     });
 
     try {
-      // Part A: Initial connect failover from unreachable https-mtls -> live noisy ssh-stdio
-      const deadHttpsAdapter = new HttpsMtlsTransportAdapter({
-        hostId: hostIdentity.hostId,
-        publicKeyPem: hostIdentity.publicKeyPem,
-        kind: 'https-mtls',
-        endpoint: 'https://127.0.0.1:1',
-        connectTimeoutMs: 1500,
-      });
-      const noisySshAdapter = new SshStdioTransportAdapter({
-        hostId: hostIdentity.hostId,
-        publicKeyPem: hostIdentity.publicKeyPem,
-        kind: 'ssh-stdio',
-        endpoint: 'e2e-fb-host',
-        customCommand: [
-          process.execPath,
-          noisyAttachWrapper,
-          DIST_HOST_DAEMON,
-          '--attach-stdio',
-          '--data-dir',
-          hostDataDir,
-        ],
-      });
-      const initFailovers = [];
-      const initFallback = new FallbackTransportAdapter([deadHttpsAdapter, noisySshAdapter], {
-        retryThreshold: 1,
-        onFailover: (ev) => initFailovers.push(ev),
-      });
-      const cardA = await initFallback.connect();
-      assert.equal(cardA.hostId, hostIdentity.hostId);
-      assert.equal(initFallback.getActiveTransportKind(), 'ssh-stdio');
-      assert.equal(initFailovers.length, 1);
-      assert.equal(initFailovers[0].fromKind, 'https-mtls');
-      assert.equal(initFailovers[0].toKind, 'ssh-stdio');
-      assert.ok(noisySshAdapter.getRecentStderr().includes('Set-PSReadLineOption'));
-      await initFallback.disconnect();
-
-      // Part B: Live https-mtls primary drops mid-session -> seamless failover to ssh-stdio preserving eventSeq cursors
-      const liveHttpsAdapter = new HttpsMtlsTransportAdapter({
+      // Part A: Initial connect failover from unreachable primary overlay-https -> live backup https-mtls
+      const deadPrimaryAdapter = withTransportKind(
+        new HttpsMtlsTransportAdapter({
+          hostId: hostIdentity.hostId,
+          publicKeyPem: hostIdentity.publicKeyPem,
+          kind: 'https-mtls',
+          endpoint: 'https://127.0.0.1:1',
+          connectTimeoutMs: 1500,
+        }),
+        'overlay-https',
+      );
+      const initBackupAdapter = new HttpsMtlsTransportAdapter({
         hostId: hostIdentity.hostId,
         publicKeyPem: hostIdentity.publicKeyPem,
         localIdentity: hubIdentity,
         kind: 'https-mtls',
-        endpoint: liveHttpsUrl,
+        endpoint: liveBackupUrl,
         certFingerprintSha256: serverCert.fp256,
         clientCertPath: cliCertPath,
         clientKeyPath: cliKeyPath,
         caCertPath: caPath,
         connectTimeoutMs: 2000,
       });
-      const backupSshAdapter = new SshStdioTransportAdapter({
+      const initFailovers = [];
+      const initFallback = new FallbackTransportAdapter([deadPrimaryAdapter, initBackupAdapter], {
+        retryThreshold: 1,
+        failbackProbeIntervalMs: 0,
+        onFailover: (ev) => initFailovers.push(ev),
+      });
+      const cardA = await initFallback.connect();
+      assert.equal(cardA.hostId, hostIdentity.hostId);
+      assert.equal(initFallback.getActiveTransportKind(), 'https-mtls');
+      assert.equal(initFailovers.length, 1);
+      assert.equal(initFailovers[0].fromKind, 'overlay-https');
+      assert.equal(initFailovers[0].toKind, 'https-mtls');
+      await initFallback.disconnect();
+
+      // Part B: Live primary overlay-https drops mid-session -> seamless failover to backup https-mtls preserving eventSeq cursors
+      const livePrimaryAdapter = withTransportKind(
+        new HttpsMtlsTransportAdapter({
+          hostId: hostIdentity.hostId,
+          publicKeyPem: hostIdentity.publicKeyPem,
+          localIdentity: hubIdentity,
+          kind: 'https-mtls',
+          endpoint: livePrimaryUrl,
+          certFingerprintSha256: serverCert.fp256,
+          clientCertPath: cliCertPath,
+          clientKeyPath: cliKeyPath,
+          caCertPath: caPath,
+          connectTimeoutMs: 2000,
+        }),
+        'overlay-https',
+      );
+      const backupHttpsAdapter = new HttpsMtlsTransportAdapter({
         hostId: hostIdentity.hostId,
         publicKeyPem: hostIdentity.publicKeyPem,
-        kind: 'ssh-stdio',
-        endpoint: 'e2e-fb-host',
-        customCommand: [
-          process.execPath,
-          noisyAttachWrapper,
-          DIST_HOST_DAEMON,
-          '--attach-stdio',
-          '--data-dir',
-          hostDataDir,
-        ],
+        localIdentity: hubIdentity,
+        kind: 'https-mtls',
+        endpoint: liveBackupUrl,
+        certFingerprintSha256: serverCert.fp256,
+        clientCertPath: cliCertPath,
+        clientKeyPath: cliKeyPath,
+        caCertPath: caPath,
+        connectTimeoutMs: 2000,
       });
       const midFailovers = [];
-      const liveFallback = new FallbackTransportAdapter([liveHttpsAdapter, backupSshAdapter], {
+      const liveFallback = new FallbackTransportAdapter([livePrimaryAdapter, backupHttpsAdapter], {
         retryThreshold: 1,
+        failbackProbeIntervalMs: 0,
         onFailover: (ev) => midFailovers.push(ev),
       });
 
       const hubService = new LocalHubService({
         store: hubStore,
+        enableAutoUpdateTimer: false,
         transportFactory: () => liveFallback,
       });
 
@@ -1148,16 +1224,16 @@ child.once('exit', (code) => process.exit(code ?? 0));
             publicKeyPem: hostIdentity.publicKeyPem,
             privateKeyPem: hostIdentity.privateKeyPem,
             endpoints: [
-              { kind: 'https-mtls', endpoint: liveHttpsUrl, certFingerprintSha256: serverCert.fp256 },
-              { kind: 'ssh-stdio', endpoint: 'e2e-fb-host' },
+              { kind: 'overlay-https', endpoint: livePrimaryUrl, certFingerprintSha256: serverCert.fp256 },
+              { kind: 'https-mtls', endpoint: liveBackupUrl, certFingerprintSha256: serverCert.fp256 },
             ],
           }),
         );
-        hubService.pairHost({ pairingToken, transportKind: 'https-mtls' });
+        hubService.pairHost({ pairingToken, transportKind: 'overlay-https' });
 
-        // Primary https-mtls is active initially
+        // Primary overlay-https is active initially
         const hostsBefore = await hubService.listHosts();
-        assert.equal(hostsBefore.transportStatus[hostIdentity.hostId].activeKind, 'https-mtls');
+        assert.equal(hostsBefore.transportStatus[hostIdentity.hostId].activeKind, 'overlay-https');
 
         const seenSeqs = [];
         const unsubSeq = await liveFallback.subscribeEvents(0, (ev) => seenSeqs.push(ev.eventSeq));
@@ -1180,20 +1256,20 @@ child.once('exit', (code) => process.exit(code ?? 0));
         const seqAfterTurn1 = hubService.getCursorsRecord()[hostIdentity.hostId] ?? 0;
         assert.ok(seqAfterTurn1 > 0);
 
-        // Simulate primary https-mtls outage
+        // Simulate primary outage
         await httpsServer.stop();
 
-        // Turn 2 automatically fails over to ssh-stdio and preserves eventSeq without duplicates!
+        // Turn 2 automatically fails over to backup https-mtls and preserves eventSeq without duplicates!
         await hubService.sendMessage({
           hostId: hostIdentity.hostId,
           sessionId: created.sessionId,
           requestId: 'req-fb-2',
           message: 'TURN_TWO_AFTER_FAILOVER',
         });
-        assert.equal(liveFallback.getActiveTransportKind(), 'ssh-stdio');
+        assert.equal(liveFallback.getActiveTransportKind(), 'https-mtls');
         assert.equal(midFailovers.length, 1);
-        assert.equal(midFailovers[0].fromKind, 'https-mtls');
-        assert.equal(midFailovers[0].toKind, 'ssh-stdio');
+        assert.equal(midFailovers[0].fromKind, 'overlay-https');
+        assert.equal(midFailovers[0].toKind, 'https-mtls');
 
         const done2 = await hubService.waitEvent({
           hostId: hostIdentity.hostId,
@@ -1214,7 +1290,7 @@ child.once('exit', (code) => process.exit(code ?? 0));
         }
 
         const hostsAfter = await hubService.listHosts();
-        assert.equal(hostsAfter.transportStatus[hostIdentity.hostId].activeKind, 'ssh-stdio');
+        assert.equal(hostsAfter.transportStatus[hostIdentity.hostId].activeKind, 'https-mtls');
 
         await hubService.disposeSession({
           hostId: hostIdentity.hostId,
@@ -1226,6 +1302,7 @@ child.once('exit', (code) => process.exit(code ?? 0));
       }
     } finally {
       await httpsServer.stop().catch(() => {});
+      await backupHttpsServer.stop().catch(() => {});
       await daemon.stop();
     }
   });
@@ -1784,7 +1861,7 @@ child.once('exit', (code) => process.exit(code ?? 0));
     }
   });
 
-  it('normalizes legacy v1 known-hosts.json non-destructively into v2 while preserving legacy fields and creating known-hosts.v1.bak.json', () => {
+  it('normalizes legacy v1 known-hosts.json non-destructively into v2, strips removed ssh-stdio fallback, and preserves backups', () => {
     const cfgDir = makeTmpDir('ag-v1-compat-');
     const store = new LocalHubStore(cfgDir);
     store.ensureDirs();
@@ -1817,24 +1894,29 @@ child.once('exit', (code) => process.exit(code ?? 0));
     };
     writeFileSync(store.knownHostsPath, JSON.stringify(v1Doc, null, 2) + '\n', 'utf8');
 
-    // Reading v1 populates normalized transports[] while keeping legacy fields intact
+    // Reading v1 strips legacy ssh-stdio fallback under R1 migration while keeping non-SSH fields intact
     const loaded = store.loadKnownHosts();
     assert.equal(loaded.length, 1);
     assert.equal(loaded[0].hostId, remoteKp.hostId);
     assert.equal(loaded[0].transport.kind, 'https-mtls');
-    assert.equal(loaded[0].fallbackTransports?.length, 1);
-    assert.equal(loaded[0].transports?.length, 2);
+    assert.equal(loaded[0].fallbackTransports, undefined);
+    assert.equal(loaded[0].transports?.length, 1);
     assert.equal(loaded[0].defaultMode, 'turbo');
 
-    // Saving upgrades to schemaVersion 2 and creates an exact known-hosts.v1.bak.json backup
+    // Saving upgrades to schemaVersion 2 and creates exact v1 + pre-SSH-removal backups
     store.saveKnownHosts(loaded);
     assert.equal(existsSync(store.knownHostsBackupPath), true);
+    assert.equal(
+      readdirSync(cfgDir).some((n) => n.startsWith('known-hosts.pre-ssh-removal.') && n.endsWith('.bak.json')),
+      true,
+    );
     const backup = JSON.parse(readFileSync(store.knownHostsBackupPath, 'utf8'));
     assert.equal(backup.schemaVersion, 1);
+    assert.equal(backup.hosts[0].fallbackTransports[0].kind, 'ssh-stdio');
     const upgraded = JSON.parse(readFileSync(store.knownHostsPath, 'utf8'));
     assert.equal(upgraded.schemaVersion, 2);
     assert.equal(upgraded.hosts[0].transport.kind, 'https-mtls');
-    assert.equal(upgraded.hosts[0].fallbackTransports[0].sshAlias, 'SERVER-01');
-    assert.equal(upgraded.hosts[0].transports.length, 2);
+    assert.equal(upgraded.hosts[0].fallbackTransports, undefined);
+    assert.equal(upgraded.hosts[0].transports.length, 1);
   });
 });

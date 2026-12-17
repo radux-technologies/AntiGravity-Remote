@@ -11,7 +11,6 @@ import {
   OverlayWhoisAttestationSchema,
 } from '../../packages/protocol/dist/index.js';
 import {
-  buildSshAttachArgs,
   clearOverlayProbeCache,
   isOverlayUnavailableError,
   isTailnetIp,
@@ -22,7 +21,6 @@ import {
   probeWindowsOverlayStatus,
   queryTailscaleCli,
   resolveWindowsTailscaleCliPath as resolveTransportWindowsTailscaleCliPath,
-  SshStdioTransportAdapter,
   WINDOWS_TAILSCALE_CLI as TRANSPORT_WINDOWS_TAILSCALE_CLI,
 } from '../../packages/transport/dist/index.js';
 import {
@@ -172,52 +170,6 @@ describe('Plan 3 Unit: Overlay Fast-Probe, Discovery, CIDR Validation & Brokerle
         assert.equal(err.reason, 'socket_absent');
         return true;
       },
-    );
-
-    // Overlay-aware SshStdioTransportAdapter fast-skips when overlayOnly or Tailnet IP without tailscaled
-    const sshOverlayOnly = new SshStdioTransportAdapter(
-      {
-        hostId: hostKp.hostId,
-        publicKeyPem: hostKp.publicKeyPem,
-        kind: 'ssh-stdio',
-        endpoint: '',
-        overlayDnsName: 'server-01.tailnet.example.internal',
-        overlayOnly: true,
-      },
-      { socketPath: nonexistent, timeoutMs: 50 },
-    );
-    assert.equal(await sshOverlayOnly.isAvailable(), false);
-    await assert.rejects(() => sshOverlayOnly.connect(), OverlayUnavailableError);
-
-    const sshTailnetIp = new SshStdioTransportAdapter(
-      {
-        hostId: hostKp.hostId,
-        publicKeyPem: hostKp.publicKeyPem,
-        kind: 'ssh-stdio',
-        endpoint: 'ops@100.64.0.22',
-      },
-      { socketPath: nonexistent, timeoutMs: 50 },
-    );
-    assert.equal(await sshTailnetIp.isAvailable(), false);
-    await assert.rejects(() => sshTailnetIp.connect(), OverlayUnavailableError);
-
-    // Verify buildSshAttachArgs uses overlayDnsName fallback and NEVER passes ControlMaster
-    const built = buildSshAttachArgs({
-      hostId: hostKp.hostId,
-      publicKeyPem: hostKp.publicKeyPem,
-      kind: 'ssh-stdio',
-      endpoint: '',
-      overlayDnsName: 'server-01.tailnet.example.internal',
-      remoteShell: 'win-pwsh',
-    });
-    assert.equal(built.binary, 'ssh');
-    assert.ok(built.args.includes('-T'));
-    assert.ok(built.args.includes('BatchMode=yes'));
-    assert.ok(built.args.includes('server-01.tailnet.example.internal'));
-    assert.equal(
-      built.args.some((a) => /ControlMaster/i.test(a)),
-      false,
-      'Must NEVER include ControlMaster (breaks OpenSSH_for_Windows)',
     );
   });
 

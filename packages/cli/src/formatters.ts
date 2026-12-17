@@ -28,8 +28,6 @@ function formatTransportBadge(kind: TransportKind): string {
       return 'E2EE Relay';
     case 'https-mtls':
       return 'LAN mTLS';
-    case 'ssh-stdio':
-      return 'SSH';
   }
 }
 
@@ -334,41 +332,53 @@ export function formatFleetUpgradeReport(report: FleetUpgradeReport): string {
 
   const lines: string[] = [
     `Fleet Rolling Upgrade: ${statusTag}`,
-    `Host Bundle:  ${report.hostBundle.path} (sha256=${report.hostBundle.sha256.slice(0, 16)}..., node --check=ok)`,
+    `Job ID:   ${report.jobId}`,
+    `Source:   GitHub Releases (via Local Hub RPC)`,
   ];
-  if (report.cliBundle) {
+  if (report.targetVersion) {
+    lines.push(`Version:  ${report.targetVersion}`);
+  }
+  if (report.results.length === 0) {
+    lines.push('', 'No eligible upgrade targets matched.');
+  } else {
     lines.push(
-      `CLI Bundle:   ${report.cliBundle.path} (sha256=${report.cliBundle.sha256.slice(0, 16)}..., node --check=ok)`,
+      '',
+      '#   ROLE    HOST ID           NAME                 PLATFORM  STATUS           SHA-256  PROBE    ROLLBACK          DETAIL',
+      '--  ------  ----------------  -------------------  --------  ---------------  -------  -------  ----------------  ------------------------------',
     );
-  }
-  lines.push(
-    '',
-    '#   ROLE    HOST ID           NAME                 PLATFORM  STATUS           SHA-256  PROBE    ROLLBACK          DETAIL',
-    '--  ------  ----------------  -------------------  --------  ---------------  -------  -------  ----------------  ------------------------------',
-  );
 
-  for (const r of report.results) {
-    const idx = String(r.orderIndex + 1).padEnd(2);
-    const role = r.role.toUpperCase().padEnd(6);
-    const hid = r.hostId.slice(0, 16).padEnd(16);
-    const name = r.displayName.slice(0, 19).padEnd(19);
-    const plat = r.platform.padEnd(8);
-    const st = r.status.padEnd(15);
-    const sha = (r.status === 'skipped' ? '-' : r.sha256Verified ? 'ok' : 'FAIL').padEnd(7);
-    const probe = (
-      r.probeHealthy === undefined ? '-' : r.probeHealthy ? 'ok' : 'FAIL'
-    ).padEnd(7);
-    const rb = (
-      !r.rollbackAttempted
-        ? '-'
-        : r.rollbackSucceeded
-          ? 'restored .prev'
-          : 'ROLLBACK FAILED'
-    ).padEnd(16);
-    const detail = r.error ?? r.detail ?? '-';
-    lines.push(`${idx}  ${role}  ${hid}  ${name}  ${plat}  ${st}  ${sha}  ${probe}  ${rb}  ${detail}`);
+    for (const r of report.results) {
+      const idx = String(r.orderIndex + 1).padEnd(2);
+      const role = r.role.toUpperCase().padEnd(6);
+      const hid = r.hostId.slice(0, 16).padEnd(16);
+      const name = r.displayName.slice(0, 19).padEnd(19);
+      const plat = r.platform.padEnd(8);
+      const st = r.status.padEnd(15);
+      const sha = (
+        r.sha256Verified === undefined || r.status === 'skipped' || r.status === 'planned'
+          ? '-'
+          : r.sha256Verified
+            ? 'ok'
+            : 'FAIL'
+      ).padEnd(7);
+      const probe = (
+        r.probeHealthy === undefined ? '-' : r.probeHealthy ? 'ok' : 'FAIL'
+      ).padEnd(7);
+      const rb = (
+        !r.rollbackAttempted
+          ? '-'
+          : r.rollbackSucceeded
+            ? 'restored .prev'
+            : 'ROLLBACK FAILED'
+      ).padEnd(16);
+      const detail = r.error ?? r.detail ?? '-';
+      lines.push(`${idx}  ${role}  ${hid}  ${name}  ${plat}  ${st}  ${sha}  ${probe}  ${rb}  ${detail}`);
+    }
   }
 
+  if (report.error) {
+    lines.push('', `Error: ${report.error}`);
+  }
   if (report.aborted) {
     lines.push(
       '',

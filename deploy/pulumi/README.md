@@ -1,13 +1,13 @@
 # AntiGravity-Remote — Pure-GCP Declarative Pulumi Infrastructure (`deploy/pulumi/`)
 
-100% **Google Cloud Platform (`@pulumi/gcp`)** declarative TypeScript Infrastructure-as-Code provisioning both remote connectivity tracks for `antigravity-remote` `v4.0.0`—with zero Cloudflare Workers, zero Wrangler CLI, and zero `@pulumi/command` side effects.
+100% **Google Cloud Platform (`@pulumi/gcp`)** declarative TypeScript Infrastructure-as-Code provisioning both remote connectivity tracks for `antigravity-remote` `v5.0.0`—with zero Cloudflare Workers, zero Wrangler CLI, and zero `@pulumi/command` side effects.
 
 ## Modular `ComponentResource` Architecture
 
 - **`AgRemoteFoundation` (`src/components/foundation.ts`):** Enables required GCP APIs, creates the isolated VPC & subnet (preserving existing resources via `aliases: [{ parent: pulumi.rootStackResource }]`), provisions the Artifact Registry Docker repository (`ag-remote-images`), creates least-privilege Service Accounts (`broker`, `relay`), and reserves deterministic static external (`STANDARD` network tier) and internal VPC IPs for the Relay Gateway before Cloud Run starts (eliminating circular dependencies).
 - **`AgRemoteAuthBroker` (`src/components/auth-broker.ts`):** Provisions the Track A Control Plane—serverless **Cloud Run v2** (`*.run.app`) with **Direct VPC Egress** (`PRIVATE_RANGES_ONLY`, `$0` fixed connector fee), **Firestore (Native Mode)** in `europe-west2` (`(default)`) with 8 native server-side TTL `gcp.firestore.Field` policies + 2 composite `gcp.firestore.Index` definitions, **Cloud KMS** (`EC_SIGN_ED25519`, `ASYMMETRIC_SIGN`, `SOFTWARE`, `deletionPolicy: "PREVENT"` + `protect: true`), and GCP Secret Manager for the Google OAuth client secret.
 - **`AgRemoteRelayGateway` (`src/components/relay-gateway.ts`):** Provisions the Track A Data Plane—an auto-healed **Container-Optimized OS (`cos-cloud/cos-stable`)** Stateful Managed Instance Group (`gcp.compute.PerInstanceConfig` preserving both static `STANDARD`-tier external IP and static internal VPC IP `10.240.2.10`, default `e2-small`) running Caddy Auto-TLS (`relay-<ip-dashed>.sslip.io`) in front of the pinned `relay-gateway` container (`:8080` public, `:8089` private VPC OIDC-authenticated `/internal/disconnect`).
-- **`AgRemoteHeadscale` (`src/components/headscale.ts` & `src/headscale-cloud-init.ts`):** Provisions Track B (enabled by default; set `deployHeadscale: false` to omit)—self-hosted Headscale `v0.25.1` + Caddy auto-TLS (`hs-<ip-dashed>.sslip.io`) + Hybrid DERP on a GCP `e2-micro` VM (`europe-west2-b`, `pd-standard` 20 GB, regional `STANDARD` static IPv4, IAP-only SSH `35.235.240.0/20`), plus **Litestream** continuous SQLite WAL replication to a private versioned GCS bucket (`<projectId>-ag-headscale-backup`).
+- **`AgRemoteHeadscale` (`src/components/headscale.ts` & `src/headscale-cloud-init.ts`):** Provisions Track B (enabled by default; set `deployHeadscale: false` to omit)—self-hosted Headscale `v0.25.1` + Caddy auto-TLS (`hs-<ip-dashed>.sslip.io`) + Hybrid DERP on a GCP `e2-micro` VM (`europe-west2-b`, `pd-standard` 20 GB, regional `STANDARD` static IPv4, public TCP 22 explicitly denied and `block-project-ssh-keys: true`), plus **Litestream** continuous SQLite WAL replication to a private versioned GCS bucket (`<projectId>-ag-headscale-backup`).
 - **`AgRemoteGithubCi` (`src/components/github-ci.ts`):** Provisions 100% keyless GitHub Actions **Workload Identity Federation (WIF)** (`ag-remote-github-pool`, OIDC provider locked strictly to `radux-technologies/AntiGravity-Remote`, and `ag-remote-ci` SA) on `stable`—zero long-lived GCP JSON keys.
 - **`AgRemoteDns` (`src/components/dns.ts`):** Optional 100% **Google Cloud DNS** (`gcp.dns.RecordSet`) + `gcp.cloudrun.DomainMapping` for custom hostnames alongside zero-domain defaults (`*.run.app` and `*.sslip.io`).
 
@@ -39,7 +39,7 @@
 
 ## Live Upgrade Runbook: Preserving Existing `homelab` Headscale VM (`homelab` -> `stable`)
 
-If you already deployed the live Track B Headscale VM under `radux-technologies/antigravity-remote-infra/homelab`, all 14 existing GCP resources (`ag-remote-compute-api`, `ag-remote-secretmanager-api`, VPC, subnet, Headscale SA, static IP, 4 firewalls, 3 OIDC Secret Manager resources, and `ag-remote-headscale-vm`) carry explicit `aliases: [{ parent: pulumi.rootStackResource }]` on `stable` and retain the root provider logical name `ag-remote-gcp-provider`.
+If you already deployed the live Track B Headscale VM under `radux-technologies/antigravity-remote-infra/homelab`, all existing GCP resources (`ag-remote-compute-api`, `ag-remote-secretmanager-api`, VPC, subnet, Headscale SA, static IP, 3 firewalls, 3 OIDC Secret Manager resources, and `ag-remote-headscale-vm`) carry explicit `aliases: [{ parent: pulumi.rootStackResource }]` on `stable` and retain the root provider logical name `ag-remote-gcp-provider`.
 
 1. **Rename the live stack in-place (preserves Pulumi state & zero VM recreation):**
    ```pwsh
@@ -142,7 +142,7 @@ Zero-domain defaults (`*.run.app` and `*.sslip.io`) work automatically out of th
 
 ---
 
-## Testing & Rescue Administration via IAP SSH
+## Testing & Rescue Administration
 
 Run pure-GCP Pulumi unit tests (mocked providers, zero cloud credentials required):
 
@@ -152,18 +152,9 @@ npm run typecheck
 npm test
 ```
 
-Public TCP 22 is blocked across all VMs. Connect strictly through GCP Identity-Aware Proxy (IAP):
+SSH ingress (including IAP TCP 22) is disabled across all VMs (`deny-public-ssh` firewall rules and `block-project-ssh-keys: "true"` metadata remain enforced). For VM rescue or troubleshooting, use **GCP Serial Console** or **Managed Instance Group (MIG) instance replacement** (`ag-remote-relay-mig`).
 
-```pwsh
-# Track B Headscale VM (stable)
-gcloud compute ssh ag-remote-headscale --project <YOUR_GCP_PROJECT_ID> --zone europe-west2-b --tunnel-through-iap
-
-# Track A COS Relay Gateway (find MIG instance name first)
-gcloud compute instances list --project <YOUR_GCP_PROJECT_ID> --filter="name~ag-remote-relay"
-gcloud compute ssh <RELAY_INSTANCE_NAME> --project <YOUR_GCP_PROJECT_ID> --zone europe-west2-b --tunnel-through-iap
-```
-
-Useful commands on the Headscale VM:
+Useful diagnostic commands (run via GCP Serial Console on the Headscale VM):
 
 ```bash
 sudo systemctl status headscale caddy litestream ag-headscale-config-watch

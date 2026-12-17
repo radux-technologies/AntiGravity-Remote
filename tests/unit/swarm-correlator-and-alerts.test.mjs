@@ -977,7 +977,7 @@ describe('SessionStreamRingBuffer Bounding, Live Ingestion & Pruning', () => {
           freeMemoryBytes: 4 * 1024 ** 3,
         },
         drivers: [],
-        transports: [{ kind: 'ssh-stdio', endpoint: 'stream-host' }],
+        transports: [{ kind: 'https-mtls', endpoint: 'https://stream-host.test:8443' }],
         workspaces: [],
         maxAllowedMode: 'bridged',
         activeSessions: 0,
@@ -1020,7 +1020,7 @@ describe('SessionStreamRingBuffer Bounding, Live Ingestion & Pruning', () => {
       displayName: card.displayName,
       publicKeyPem: remoteKp.publicKeyPem,
       privateKeyPem: remoteKp.privateKeyPem,
-      endpoints: [{ kind: 'ssh-stdio', endpoint: 'stream-host' }],
+      endpoints: [{ kind: 'https-mtls', endpoint: 'https://stream-host.test:8443' }],
     });
     service.pairHost({ pairingToken: encodePairingToken(token) });
 
@@ -1135,7 +1135,7 @@ describe('LocalHubService.computeHealthAlerts() Proactive Health & Redaction', (
         transports: [
           { kind: 'overlay-https', endpoint: 'https://server-01.ts.net:8443' },
           { kind: 'relay-wss-e2ee', endpoint: 'wss://broker.example.workers.dev/relay' },
-          { kind: 'ssh-stdio', endpoint: 'server-01' },
+          { kind: 'https-mtls', endpoint: 'https://server-01.test:8443' },
         ],
         workspaces: [],
         maxAllowedMode: 'turbo',
@@ -1169,7 +1169,7 @@ describe('LocalHubService.computeHealthAlerts() Proactive Health & Redaction', (
           return mockActiveKind;
         },
         getActiveTransportKinds() {
-          return ['overlay-https', 'relay-wss-e2ee', 'ssh-stdio'];
+          return ['overlay-https', 'relay-wss-e2ee', 'https-mtls'];
         },
         isRelayQuotaExhausted() {
           return mockRelayQuotaExhausted;
@@ -1190,7 +1190,7 @@ describe('LocalHubService.computeHealthAlerts() Proactive Health & Redaction', (
       endpoints: [
         { kind: 'overlay-https', endpoint: 'https://server-01.ts.net:8443' },
         { kind: 'relay-wss-e2ee', endpoint: 'wss://broker.example.workers.dev/relay' },
-        { kind: 'ssh-stdio', endpoint: 'server-01' },
+        { kind: 'https-mtls', endpoint: 'https://server-01.test:8443' },
       ],
     });
     service.pairHost({ pairingToken: encodePairingToken(token) });
@@ -1248,7 +1248,7 @@ describe('LocalHubService.computeHealthAlerts() Proactive Health & Redaction', (
 
     // 5. relay_quota_exhausted + transport_degraded failover alerts surfaced in listHosts & getFleetState
     mockRelayQuotaExhausted = true;
-    mockActiveKind = 'ssh-stdio';
+    mockActiveKind = 'https-mtls';
     const listed = await service.listHosts({ includeOffline: true });
     assert.ok(Array.isArray(listed.healthAlerts));
     assert.ok(

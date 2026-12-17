@@ -528,11 +528,11 @@ describe('HostPolicySchema & Stage 4.5 protocol schemas', () => {
     const khPatch = KnownHostPatchSchema.parse({
       displayName: 'renamed-workstation',
       defaultMode: 'bridged',
-      sshAlias: 'ws-dev',
-      remoteShell: 'win-pwsh',
       overlayOnly: true,
     });
-    assert.equal(khPatch.remoteShell, 'win-pwsh');
+    assert.equal(khPatch.overlayOnly, true);
+    assert.equal(KnownHostPatchSchema.safeParse({ sshAlias: 'ws-dev' }).success, false);
+    assert.equal(KnownHostPatchSchema.safeParse({ remoteShell: 'win-pwsh' }).success, false);
 
     const policyPatch = HostPolicyPatchSchema.parse({
       allowRemoteAdmin: true,
@@ -646,7 +646,7 @@ function makeMockHubServiceForPhase2B(options = {}) {
     displayName: 'Remote Alpha',
     publicKeyPem: remoteKp.publicKeyPem,
     transport: { kind: 'https-mtls', endpoint: 'https://remote-alpha.local:8443', tlsMode: 'mtls' },
-    fallbackTransports: [{ kind: 'ssh-stdio', endpoint: 'ops@remote-alpha.local', sshAlias: 'alpha', remoteShell: 'posix' }],
+    fallbackTransports: [{ kind: 'relay-wss-e2ee', endpoint: 'wss://broker.example/v1/relay/ws' }],
     pairedAt: nowIso,
     cachedCard: card,
   });
@@ -664,13 +664,13 @@ function makeMockHubServiceForPhase2B(options = {}) {
     brainDirs: options.brainDirs,
     enableAutoUpdateTimer: false,
     enableSwarmWatch: options.enableSwarmWatch ?? false,
-    fleetUpgradeExec: options.fleetUpgradeExec,
+    fleetUpgradeRpc: options.fleetUpgradeRpc,
     fleetUpgradeProbe: options.fleetUpgradeProbe,
     transportFactory: () => ({
       kind: 'https-mtls',
       hostId: remoteKp.hostId,
       getActiveTransportKind: () => 'https-mtls',
-      getActiveTransportKinds: () => ['https-mtls', 'ssh-stdio'],
+      getActiveTransportKinds: () => ['https-mtls', 'relay-wss-e2ee'],
       isConnected: () => connected,
       async connect() {
         connected = true;
@@ -1003,37 +1003,33 @@ describe('LocalHubStore HubConfig/KnownHost patches, live IPC push, actor proven
       displayName: 'Old Name',
       publicKeyPem: kp.publicKeyPem,
       transport: { kind: 'https-mtls', endpoint: 'https://old.local:8443', tlsMode: 'mtls' },
-      fallbackTransports: [{ kind: 'ssh-stdio', endpoint: 'dev@old.local', sshAlias: 'old-box', remoteShell: 'posix' }],
+      fallbackTransports: [{ kind: 'relay-wss-e2ee', endpoint: 'wss://broker.example/v1/relay/ws' }],
       pairedAt: new Date().toISOString(),
     });
 
     const hubRes = store.updateHubConfig({
       defaultMode: 'sandbox_auto',
       failbackProbeIntervalMs: 25_000,
-      defaultTransportOrder: ['https-mtls', 'ssh-stdio', 'https-mtls'],
+      defaultTransportOrder: ['https-mtls', 'relay-wss-e2ee', 'https-mtls'],
     });
-    assert.deepEqual(hubRes.config.defaultTransportOrder, ['https-mtls', 'ssh-stdio']);
+    assert.deepEqual(hubRes.config.defaultTransportOrder, ['https-mtls', 'relay-wss-e2ee']);
     assert.equal(store.loadHubConfig().failbackProbeIntervalMs, 25_000);
     assert.throws(() => store.updateHubConfig({ failbackProbeIntervalMs: -5 }));
+    assert.throws(() => store.updateHubConfig({ defaultTransportOrder: ['ssh-stdio'] }));
 
     const khRes = store.updateKnownHost(kp.hostId, {
       displayName: 'Renamed Box',
       defaultMode: 'bridged',
-      sshAlias: 'new-alias',
-      remoteShell: 'win-pwsh',
       overlayOnly: true,
       fallbackTransports: [],
-      transportOrder: ['ssh-stdio', 'https-mtls'],
+      transportOrder: ['overlay-https', 'https-mtls'],
     });
     assert.equal(khRes.host.displayName, 'Renamed Box');
     assert.equal(khRes.host.defaultMode, 'bridged');
     assert.equal(khRes.host.transport.overlayOnly, true);
-    assert.deepEqual(khRes.host.transportOrder, ['ssh-stdio', 'https-mtls']);
-    // Replacing fallbackTransports with [] removed stale ssh-stdio unless synthesized by sshAlias; since sshAlias was passed, check only new-alias remains
-    const sshTransports = (khRes.host.transports ?? []).filter((t) => t.kind === 'ssh-stdio');
-    assert.equal(sshTransports.length, 1);
-    assert.equal(sshTransports[0].sshAlias, 'new-alias');
-    assert.equal(sshTransports[0].remoteShell, 'win-pwsh');
+    assert.deepEqual(khRes.host.transportOrder, ['overlay-https', 'https-mtls']);
+    assert.equal(khRes.host.fallbackTransports, undefined);
+    assert.equal(khRes.host.transports?.length, 1);
   });
 
   it('pushes live ipc/event notifications on hub/subscribeEvents, cleans up closed sockets, enforces actor anti-spoofing, tracks transport RTT & runs Stage 4.5 HubService RPCs + fleet upgrade', async () => {
@@ -1043,13 +1039,13 @@ describe('LocalHubStore HubConfig/KnownHost patches, live IPC push, actor proven
     mkdirSync(swarmDir, { recursive: true });
     writeFileSync(join(swarmDir, 'board.jsonl'), JSON.stringify({ seq: 1, agent: 'coordinator', text: 'start', time: '2026-01-01T00:00:00Z' }) + '\n');
 
-    const upgradeExecCalls = [];
+    const upgradeRpcCalls = [];
     const { dir, remoteKp, service } = makeMockHubServiceForPhase2B({
       brainDirs: [brainDir],
       enableSwarmWatch: true,
-      fleetUpgradeExec: async (file, args) => {
-        upgradeExecCalls.push({ file, args });
-        return { stdout: '', stderr: '', exitCode: 0 };
+      fleetUpgradeRpc: async (target, version) => {
+        upgradeRpcCalls.push({ hostId: target.hostId, version });
+        return { ok: true, status: 'applied' };
       },
       fleetUpgradeProbe: async (target) => ({ ok: true, daemonVersion: target.isLocal ? '2.1.0' : '2.2.0' }),
     });
@@ -1263,7 +1259,7 @@ describe('LocalHubStore HubConfig/KnownHost patches, live IPC push, actor proven
       await new Promise((r) => setTimeout(r, 80));
       assert.ok(receivedApp.length > appCountAfterUnsub);
       assert.ok(receivedApp.some((e) => e.type === 'upgrade.progress'));
-      assert.equal(upgradeExecCalls.length, 0);
+      assert.equal(upgradeRpcCalls.length, 0);
 
       // Verify helper target ordering directly
       const targets = buildFleetUpgradeTargetsFromHosts({
@@ -1274,34 +1270,20 @@ describe('LocalHubStore HubConfig/KnownHost patches, live IPC push, actor proven
       assert.equal(ordered[0].role, 'remote');
       assert.equal(ordered[ordered.length - 1].isLocal, true);
 
-      // Verify async non-dryRun fleet upgrade + automatic rollback when post-upgrade probe fails
-      const bundleFile = join(dir, 'mock-host-bundle.mjs');
-      const bundleBytes = Buffer.from('// mock remote host bundle\nexport const version = "2.2.0";\n', 'utf8');
-      writeFileSync(bundleFile, bundleBytes);
-      const { createHash } = await import('node:crypto');
-      const bundleSha = createHash('sha256').update(bundleBytes).digest('hex');
-
-      const rollbackExecCalls = [];
-      let probeShouldFail = true;
+      // Verify async non-dryRun fleet upgrade via native fleetUpgradeRpc aborts cleanly on post-upgrade probe failure (no SSH/SCP fallback)
+      const asyncRpcCalls = [];
       const asyncService = new LocalHubService({
         store: service.store,
         enableAutoUpdateTimer: false,
         enableSwarmWatch: false,
-        fleetUpgradeExec: async (file, args) => {
-          rollbackExecCalls.push({ file, args });
-          const cmd = args[args.length - 1] ?? '';
-          if (file === 'ssh' && cmd.includes('sha256sum')) {
-            return { stdout: `${bundleSha}  remote\n`, stderr: '', exitCode: 0 };
-          }
-          return { stdout: '', stderr: '', exitCode: 0 };
+        fleetUpgradeRpc: async (target, version) => {
+          asyncRpcCalls.push({ hostId: target.hostId, version });
+          return { ok: true, status: 'applied' };
         },
-        fleetUpgradeProbe: async () => {
-          if (probeShouldFail) {
-            probeShouldFail = false;
-            return { ok: false, error: 'Simulated post-upgrade probe failure' };
-          }
-          return { ok: true, daemonVersion: '2.1.0' };
-        },
+        fleetUpgradeProbe: async () => ({
+          ok: false,
+          error: 'Simulated post-upgrade probe failure',
+        }),
       });
       try {
         const upgradeEvents = [];
@@ -1309,11 +1291,10 @@ describe('LocalHubStore HubConfig/KnownHost patches, live IPC push, actor proven
           if (ev.type === 'upgrade.progress') upgradeEvents.push(ev);
         });
         const asyncJob = await asyncService.runFleetUpgrade({
-          sourceHostPath: bundleFile,
-          expectedVersion: '2.2.0',
+          expectedVersion: '5.0.0',
         });
         assert.equal(asyncJob.status, 'running');
-        // Wait for async rollout + rollback to complete
+        // Wait for async rollout to finish
         let finalJob = asyncJob;
         for (let attempt = 0; attempt < 30; attempt += 1) {
           finalJob = asyncService.getFleetUpgradeStatus({ jobId: asyncJob.jobId }).job;
@@ -1322,12 +1303,17 @@ describe('LocalHubStore HubConfig/KnownHost patches, live IPC push, actor proven
         }
         assert.equal(finalJob.status, 'aborted');
         assert.equal(finalJob.aborted, true);
-        assert.equal(finalJob.hosts[0].status, 'rolled_back');
-        assert.equal(finalJob.hosts[0].rollbackSucceeded, true);
+        assert.equal(finalJob.abortedAtHostId, remoteKp.hostId);
+        assert.equal(finalJob.hosts[0].status, 'failed');
+        assert.equal(finalJob.hosts[0].sha256Verified, true);
+        assert.equal(finalJob.hosts[0].probeHealthy, false);
+        assert.match(finalJob.hosts[0].error ?? '', /Simulated post-upgrade probe failure/);
         assert.equal(finalJob.hosts[1].status, 'skipped');
-        assert.ok(rollbackExecCalls.length >= 4);
-        assert.ok(upgradeEvents.some((ev) => ev.payload.hostStatus === 'rolling_back'));
-        assert.ok(upgradeEvents.some((ev) => ev.payload.hostStatus === 'rolled_back'));
+        assert.deepEqual(asyncRpcCalls, [{ hostId: remoteKp.hostId, version: '5.0.0' }]);
+        assert.ok(upgradeEvents.some((ev) => ev.payload.hostStatus === 'upgrading'));
+        assert.ok(upgradeEvents.some((ev) => ev.payload.hostStatus === 'probing'));
+        assert.ok(upgradeEvents.some((ev) => ev.payload.hostStatus === 'failed'));
+        assert.ok(upgradeEvents.some((ev) => ev.payload.hostStatus === 'skipped'));
       } finally {
         await asyncService.stop();
       }

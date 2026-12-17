@@ -10,8 +10,7 @@ var DEFAULT_ALLOWED_DRIVERS = ["agy-acp"];
 var DEFAULT_TRANSPORT_ORDER = [
   "overlay-https",
   "relay-wss-e2ee",
-  "https-mtls",
-  "ssh-stdio"
+  "https-mtls"
 ];
 var DEFAULT_AUTO_ENROLL_LEASE_TTL_SEC = 31536e3;
 var MAX_FINITE_LEASE_TTL_SEC = 31536e3;
@@ -20421,20 +20420,98 @@ function stripSignature(obj) {
   const { signature: _sig, ...rest } = obj;
   return rest;
 }
-function verifyHostCard(card, expectedPublicKeyPem) {
-  const parsed = HostCardSchema.safeParse(card);
-  if (!parsed.success) {
-    return { valid: false, reason: `Invalid HostCard schema: ${parsed.error.message}` };
+var WARNED_SSH_STDIO_HOST_IDS = /* @__PURE__ */ new Set();
+function isPlainObject2(value) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+function verifyHostCardSignature(rawCard, meta3, expectedPublicKeyPem) {
+  const pubKey = expectedPublicKeyPem ?? meta3.publicKeyPem;
+  let derivedCardHostId;
+  let derivedPubKeyHostId;
+  try {
+    derivedCardHostId = deriveHostId(meta3.publicKeyPem);
+    derivedPubKeyHostId = expectedPublicKeyPem ? deriveHostId(expectedPublicKeyPem) : derivedCardHostId;
+  } catch {
+    return { valid: false, reason: "HostCard publicKeyPem is invalid." };
   }
-  const pubKey = expectedPublicKeyPem ?? card.publicKeyPem;
-  if (expectedPublicKeyPem && deriveHostId(expectedPublicKeyPem) !== deriveHostId(card.publicKeyPem)) {
+  if (expectedPublicKeyPem && derivedPubKeyHostId !== derivedCardHostId) {
     return { valid: false, reason: "HostCard publicKeyPem does not match pinned host key." };
   }
-  if (deriveHostId(pubKey) !== card.hostId) {
+  if (derivedPubKeyHostId !== meta3.hostId) {
     return { valid: false, reason: "HostCard hostId does not match derived public key hash." };
   }
-  const ok = verifyCanonicalPayload(stripSignature(card), card.signature, pubKey);
+  const ok = verifyCanonicalPayload(
+    stripSignature(rawCard),
+    meta3.signature,
+    pubKey
+  );
   return ok ? { valid: true } : { valid: false, reason: "HostCard Ed25519 signature invalid." };
+}
+function verifyHostCard(card, expectedPublicKeyPem) {
+  const parsed = HostCardSchema.safeParse(card);
+  if (parsed.success) {
+    const sigCheck2 = verifyHostCardSignature(
+      card,
+      parsed.data,
+      expectedPublicKeyPem
+    );
+    if (!sigCheck2.valid) return sigCheck2;
+    return { valid: true, card: parsed.data };
+  }
+  if (!isPlainObject2(card)) {
+    return { valid: false, reason: `Invalid HostCard schema: ${parsed.error.message}` };
+  }
+  const sanitized = { ...card };
+  let stripped = false;
+  const rawTransports = card["transports"];
+  if (Array.isArray(rawTransports)) {
+    let strippedTransport = false;
+    const filtered = rawTransports.filter((entry) => {
+      if (isPlainObject2(entry) && entry["kind"] === "ssh-stdio" && typeof entry["endpoint"] === "string" && entry["endpoint"].length > 0) {
+        strippedTransport = true;
+        return false;
+      }
+      return true;
+    });
+    if (strippedTransport) {
+      stripped = true;
+      sanitized["transports"] = filtered;
+    }
+  }
+  const rawDiagnostics = card["transportDiagnostics"];
+  if (Array.isArray(rawDiagnostics)) {
+    let strippedDiag = false;
+    const filtered = rawDiagnostics.filter((entry) => {
+      if (isPlainObject2(entry) && entry["transport"] === "ssh-stdio") {
+        strippedDiag = true;
+        return false;
+      }
+      return true;
+    });
+    if (strippedDiag) {
+      stripped = true;
+      sanitized["transportDiagnostics"] = filtered;
+    }
+  }
+  if (!stripped) {
+    return { valid: false, reason: `Invalid HostCard schema: ${parsed.error.message}` };
+  }
+  const sanitizedParsed = HostCardSchema.safeParse(sanitized);
+  if (!sanitizedParsed.success) {
+    return { valid: false, reason: `Invalid HostCard schema: ${parsed.error.message}` };
+  }
+  const sigCheck = verifyHostCardSignature(card, sanitizedParsed.data, expectedPublicKeyPem);
+  if (!sigCheck.valid) return sigCheck;
+  const verifiedCard = sanitizedParsed.data;
+  if (!WARNED_SSH_STDIO_HOST_IDS.has(verifiedCard.hostId)) {
+    WARNED_SSH_STDIO_HOST_IDS.add(verifiedCard.hostId);
+    console.warn(
+      `[ag-remote/protocol] Stripped deprecated "ssh-stdio" entry from verified HostCard for host ${verifiedCard.hostId} (R1 transitional shim; upgrade peer to v5.0.0+ before v5.1.0).`
+    );
+  }
+  return { valid: true, card: verifiedCard, strippedSshStdio: true };
 }
 function decodePairingToken(encoded) {
   const trimmed = encoded.trim();
@@ -21205,8 +21282,7 @@ var DriverProfileIdSchema = external_exports.string().min(1).max(64).regex(/^[a-
 var TransportKindSchema = external_exports.enum([
   "overlay-https",
   "relay-wss-e2ee",
-  "https-mtls",
-  "ssh-stdio"
+  "https-mtls"
 ]);
 var HttpsTlsModeSchema = external_exports.enum(["mtls", "system-ca-pop", "pinned-pop"]);
 var LandingModeSchema = external_exports.enum(["patch", "ephemeral_branch"]);
@@ -21290,15 +21366,14 @@ var EventTypeSchema = external_exports.enum([
   "host.config_updated",
   "session.queue_updated"
 ]);
-var SetupCardModeSchema = external_exports.enum(["core", "relay", "lan_mtls", "ssh", "overlay"]);
-var SetupModeSchema = external_exports.enum(["core", "relay", "lan_mtls", "ssh", "overlay", "all"]);
+var SetupCardModeSchema = external_exports.enum(["core", "relay", "lan_mtls", "overlay"]);
+var SetupModeSchema = external_exports.enum(["core", "relay", "lan_mtls", "overlay", "all"]);
 var AgentControlPolicySchema = external_exports.enum(["standard", "updates", "admin", "unrestricted"]);
 var UpdateChannelSchema = external_exports.enum(["stable", "canary", "prerelease"]).transform((v) => normalizeUpdateChannel(v));
 var SetupPlanOptionsSchema = external_exports.object({
   brokerUrl: external_exports.string().min(1).max(512).optional(),
   headscaleUrl: external_exports.string().min(1).max(512).optional(),
   httpsPort: external_exports.number().int().min(1).max(65535).optional(),
-  sshPort: external_exports.number().int().min(1).max(65535).optional(),
   tlsMode: HttpsTlsModeSchema.optional(),
   sanDnsNames: external_exports.array(external_exports.string().min(1).max(255)).max(32).optional(),
   sanIpAddresses: external_exports.array(external_exports.string().min(3).max(64)).max(32).optional(),
@@ -21597,7 +21672,6 @@ var HostDriversConfigSchema = external_exports.object({
   agySdk: AgySdkDriverConfigSchema.optional(),
   ahp: AhpDriverConfigSchema.optional()
 }).strict();
-var SAFE_SSH_TARGET_RE = /^[A-Za-z0-9[][A-Za-z0-9._:@[\]-]{0,254}$/;
 var HostTransportDescriptorSchema = external_exports.object({
   kind: TransportKindSchema,
   endpoint: external_exports.string().min(1).max(512),
@@ -21606,15 +21680,7 @@ var HostTransportDescriptorSchema = external_exports.object({
   brokerUrl: external_exports.string().min(1).max(512).optional(),
   overlayNodeStableId: external_exports.string().min(1).max(128).optional(),
   overlayDnsName: external_exports.string().min(1).max(255).optional()
-}).strict().superRefine((val, ctx) => {
-  if (val.kind === "ssh-stdio" && !SAFE_SSH_TARGET_RE.test(val.endpoint.trim())) {
-    ctx.addIssue({
-      code: "custom",
-      path: ["endpoint"],
-      message: "ssh-stdio endpoint must be a safe SSH host/target identifier."
-    });
-  }
-});
+}).strict();
 var IdentityPrincipalSchema = external_exports.object({
   iss: external_exports.string().min(1).max(256),
   sub: external_exports.string().min(1).max(256),
@@ -21973,10 +22039,6 @@ var EventEnvelopeSchema = external_exports.object({
 var KnownHostTransportSchema = external_exports.object({
   kind: TransportKindSchema,
   endpoint: external_exports.string().min(1).max(512),
-  sshAlias: external_exports.string().min(1).max(128).optional(),
-  remoteShell: external_exports.enum(["posix", "win-cmd", "win-pwsh"]).optional(),
-  remoteNodePath: external_exports.string().min(1).max(512).optional(),
-  remoteHostScript: external_exports.string().min(1).max(1024).optional(),
   certFingerprintSha256: external_exports.string().regex(/^[a-fA-F0-9]{64}$/).optional(),
   tlsMode: HttpsTlsModeSchema.optional(),
   brokerUrl: external_exports.string().min(1).max(512).optional(),
@@ -21986,24 +22048,7 @@ var KnownHostTransportSchema = external_exports.object({
   clientKeyPath: external_exports.string().min(1).max(1024).optional(),
   caCertPath: external_exports.string().min(1).max(1024).optional(),
   overlayOnly: external_exports.boolean().optional()
-}).strict().superRefine((val, ctx) => {
-  if (val.kind === "ssh-stdio") {
-    if (!SAFE_SSH_TARGET_RE.test(val.endpoint.trim())) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["endpoint"],
-        message: "ssh-stdio endpoint must be a safe SSH host/target identifier."
-      });
-    }
-    if (val.sshAlias !== void 0 && !SAFE_SSH_TARGET_RE.test(val.sshAlias.trim())) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["sshAlias"],
-        message: "sshAlias must be a safe SSH host alias."
-      });
-    }
-  }
-});
+}).strict();
 var KnownHostEntrySchema = external_exports.object({
   hostId: external_exports.string().regex(/^[a-f0-9]{16,64}$/),
   displayName: external_exports.string().min(1).max(128),
@@ -22228,8 +22273,6 @@ var HubConfigPatchSchema = HubConfigSchema;
 var KnownHostPatchSchema = external_exports.object({
   displayName: external_exports.string().min(1).max(128).optional(),
   defaultMode: PermissionModeSchema.optional(),
-  sshAlias: external_exports.string().min(1).max(128).optional(),
-  remoteShell: external_exports.enum(["posix", "win-cmd", "win-pwsh"]).optional(),
   fallbackTransports: external_exports.array(KnownHostTransportSchema).optional(),
   overlayOnly: external_exports.boolean().optional(),
   transportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional(),
@@ -22288,7 +22331,6 @@ var DaemonConfigPatchSchema = external_exports.object({
   allowedClientCertFingerprints: external_exports.array(external_exports.string().regex(/^[a-fA-F0-9]{64}$/)).optional(),
   requireLeaseHeader: external_exports.boolean().optional(),
   requirePopOnMtls: external_exports.boolean().optional(),
-  sshEndpoint: external_exports.string().min(1).max(512).optional(),
   transports: external_exports.array(HostTransportDescriptorSchema).optional(),
   overlayEnabled: external_exports.boolean().optional(),
   overlayBindIp: external_exports.string().min(3).max(64).optional(),
@@ -22392,8 +22434,6 @@ var UiToolInputSchemas = {
   app_pair_host: external_exports.object({
     pairingToken: external_exports.string().min(16).max(16384),
     transportKind: TransportKindSchema.optional(),
-    sshAlias: external_exports.string().min(1).max(128).optional(),
-    remoteShell: external_exports.enum(["posix", "win-cmd", "win-pwsh"]).optional(),
     fallbackTransports: external_exports.array(KnownHostTransportSchema).optional(),
     defaultMode: PermissionModeSchema.optional(),
     permanent: external_exports.boolean().optional(),
@@ -22483,10 +22523,10 @@ var UiToolInputSchemas = {
     limit: external_exports.number().int().min(1).max(500).optional()
   }).strict(),
   app_get_setup_status: external_exports.object({
-    modes: external_exports.array(SetupModeSchema).max(6).optional()
+    modes: external_exports.array(SetupModeSchema).max(5).optional()
   }).strict(),
   app_plan_setup: external_exports.object({
-    modes: external_exports.array(SetupModeSchema).min(1).max(6),
+    modes: external_exports.array(SetupModeSchema).min(1).max(5),
     options: SetupPlanOptionsSchema.optional()
   }).strict(),
   app_apply_setup: external_exports.object({
@@ -26185,11 +26225,11 @@ var SwarmBoardClient = class {
 };
 
 // packages/local-hub/src/hub-service.ts
-import { randomUUID as randomUUID10 } from "node:crypto";
-import { existsSync as existsSync15, mkdirSync as mkdirSync8, readFileSync as readFileSync9, statSync as statSync3 } from "node:fs";
+import { randomUUID as randomUUID9 } from "node:crypto";
+import { existsSync as existsSync15, mkdirSync as mkdirSync7, readFileSync as readFileSync9, statSync as statSync3 } from "node:fs";
 import { createConnection as createConnection4 } from "node:net";
 import { arch as osArch2, cpus as osCpus, freemem as osFreemem, platform as osPlatform, totalmem as osTotalmem } from "node:os";
-import { dirname as dirname8, join as join15 } from "node:path";
+import { dirname as dirname9, join as join14 } from "node:path";
 
 // packages/transport/src/https-mtls-adapter.ts
 import { createHash as createHash6, randomUUID as randomUUID4 } from "node:crypto";
@@ -26408,12 +26448,13 @@ var HttpsMtlsTransportAdapter = class {
     if (!verified.valid) {
       throw new Error(`Remote HostCard verification failed for ${this.hostId}: ${verified.reason}`);
     }
+    const verifiedCard = verified.card ?? card;
     this.#connected = true;
-    this.#lastCard = card;
+    this.#lastCard = verifiedCard;
     if (this.#subs.size > 0 && !this.#sseReq) {
       this.#openSseStream();
     }
-    return card;
+    return verifiedCard;
   }
   async disconnect() {
     this.#closed = true;
@@ -27762,7 +27803,8 @@ async function probeSingleOverlayHostCard(opts) {
             });
             return;
           }
-          const advertisedFingerprints = parsed.result.transports.filter(
+          const verifiedCard = check2.card ?? parsed.result;
+          const advertisedFingerprints = verifiedCard.transports.filter(
             (t) => (t.kind === "overlay-https" || t.kind === "https-mtls") && typeof t.certFingerprintSha256 === "string"
           ).map((t) => t.certFingerprintSha256.replace(/:/g, "").trim().toLowerCase()).filter((fp) => /^[a-f0-9]{64}$/.test(fp));
           if (opts.tlsMode === "pinned-pop" && advertisedFingerprints.length === 0) {
@@ -27783,7 +27825,7 @@ async function probeSingleOverlayHostCard(opts) {
             }
           }
           finish({
-            card: parsed.result,
+            card: verifiedCard,
             ...presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}
           });
         } catch (err) {
@@ -27865,7 +27907,6 @@ async function discoverOverlayHosts(opts) {
       const peer = candidates[idx];
       const host = choosePeerAddress(peer);
       const endpoint = `https://${formatHostForUrl(host)}:${port}`;
-      const sshEndpoint = peer.dnsName || peer.tailscaleIps[0];
       const knownTargetId = opts.knownTargetHostIds?.get(peer.overlayNodeStableId) ?? opts.knownTargetHostIds?.get(peer.dnsName) ?? "";
       const probed = await probeSingleOverlayHostCard({
         endpoint,
@@ -27880,7 +27921,6 @@ async function discoverOverlayHosts(opts) {
       results[idx] = {
         peer,
         endpoint,
-        ...sshEndpoint ? { sshEndpoint } : {},
         tlsMode: effectiveTlsMode,
         ...probed.certFingerprintSha256 ? { certFingerprintSha256: probed.certFingerprintSha256 } : {},
         ...probed.card ? { card: probed.card } : {},
@@ -28398,11 +28438,12 @@ var RelayWssTransportAdapter = class {
             );
             return;
           }
+          const verifiedCard = verified.card ?? inner.card;
           ws.removeEventListener("open", onOpen);
           ws.removeEventListener("message", onMessage);
           ws.removeEventListener("close", onClose);
           ws.removeEventListener("error", onError);
-          finishResolve(inner.card);
+          finishResolve(verifiedCard);
         } catch (err) {
           finishReject(err instanceof Error ? err : new Error(String(err)));
         }
@@ -28724,416 +28765,6 @@ var RelayWssTransportAdapter = class {
   }
 };
 
-// packages/transport/src/ssh-stdio-adapter.ts
-import { spawn } from "node:child_process";
-import { randomUUID as randomUUID7 } from "node:crypto";
-var MAX_STDERR_TAIL_CHARS = 2048;
-var SAFE_SSH_TARGET_RE2 = /^[A-Za-z0-9[][A-Za-z0-9._:@[\]-]{0,254}$/;
-function quoteRemoteArg(arg, shell) {
-  if (/[\0\r\n]/.test(arg)) {
-    throw new Error("Remote SSH argument contains forbidden control characters.");
-  }
-  if (shell === "posix") {
-    if (arg.startsWith("~/")) {
-      const rest = arg.slice(2).replace(/(["\\$`])/g, "\\$1");
-      return `"$HOME/${rest}"`;
-    }
-    return `'${arg.replace(/'/g, `'\\''`)}'`;
-  }
-  if (shell === "win-pwsh") {
-    if (/[\u0085\u2013-\u2015\u2018-\u201f\u2028\u2029]/.test(arg)) {
-      throw new Error("PowerShell argument contains forbidden Unicode quote/dash/newline character.");
-    }
-    return `'${arg.replace(/'/g, "''")}'`;
-  }
-  if (/["%!&|<>^]/.test(arg) || arg.endsWith("\\")) {
-    throw new Error("Windows cmd.exe argument contains forbidden metacharacters.");
-  }
-  return `"${arg}"`;
-}
-function extractSshTargetHost(rawTarget) {
-  const trimmed = rawTarget.trim();
-  if (!trimmed) return "";
-  const atIdx = trimmed.lastIndexOf("@");
-  const hostPart = atIdx >= 0 ? trimmed.slice(atIdx + 1) : trimmed;
-  if (hostPart.startsWith("[")) {
-    const closeIdx = hostPart.indexOf("]");
-    if (closeIdx > 1) return hostPart.slice(1, closeIdx);
-  }
-  const firstColon = hostPart.indexOf(":");
-  const lastColon = hostPart.lastIndexOf(":");
-  if (firstColon > 0 && firstColon === lastColon) {
-    return hostPart.slice(0, firstColon);
-  }
-  return hostPart;
-}
-function buildSshAttachArgs(config2) {
-  if (config2.customCommand && config2.customCommand.length > 0) {
-    const [binary2, ...rest] = config2.customCommand;
-    return { binary: binary2, args: rest };
-  }
-  const binary = config2.sshBinary || "ssh";
-  const target = (config2.sshAlias || config2.endpoint || config2.overlayDnsName || "").trim();
-  if (!SAFE_SSH_TARGET_RE2.test(target)) {
-    throw new Error(`Invalid or unsafe SSH target "${target.slice(0, 64)}".`);
-  }
-  const remoteShell = config2.remoteShell ?? "posix";
-  const remoteNode = config2.remoteNodePath || "node";
-  let quotedScript;
-  if (config2.remoteHostScript) {
-    quotedScript = quoteRemoteArg(config2.remoteHostScript, remoteShell);
-  } else if (remoteShell === "win-pwsh") {
-    quotedScript = '"$HOME\\.gemini\\config\\antigravity-remote\\bin\\antigravity-remote-host.mjs"';
-  } else if (remoteShell === "win-cmd") {
-    quotedScript = '"%USERPROFILE%\\.gemini\\config\\antigravity-remote\\bin\\antigravity-remote-host.mjs"';
-  } else {
-    quotedScript = quoteRemoteArg(
-      "~/.gemini/config/antigravity-remote/antigravity-remote-host.mjs",
-      remoteShell
-    );
-  }
-  const quotedNode = quoteRemoteArg(remoteNode, remoteShell);
-  const cmdParts = [quotedNode, quotedScript, "--attach-stdio"];
-  const remoteCmd = remoteShell === "win-pwsh" ? `& ${cmdParts.join(" ")}` : cmdParts.join(" ");
-  const args = [
-    "-T",
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    "ClearAllForwardings=yes",
-    "-o",
-    "ForwardAgent=no",
-    "-o",
-    "ServerAliveInterval=15",
-    "-o",
-    "ServerAliveCountMax=3",
-    "-o",
-    "ConnectTimeout=15",
-    "--",
-    target,
-    remoteCmd
-  ];
-  return { binary, args };
-}
-var SshStdioTransportAdapter = class {
-  kind = "ssh-stdio";
-  hostId;
-  #config;
-  #overlayProbeOpts;
-  #pending = /* @__PURE__ */ new Map();
-  #subs = /* @__PURE__ */ new Set();
-  #child = null;
-  #framer = new NdjsonFramer();
-  #connected = false;
-  #closed = false;
-  #reconnectAttempt = 0;
-  #reconnectTimer = null;
-  #heartbeatTimer = null;
-  #lastEventSeq = 0;
-  #lastCard = null;
-  #stderrTail = "";
-  constructor(config2, overlayProbeOpts = {}) {
-    this.#config = config2;
-    this.#overlayProbeOpts = overlayProbeOpts;
-    this.hostId = config2.hostId;
-  }
-  #requiresOverlayProbe() {
-    if (this.#config.customCommand && this.#config.customCommand.length > 0) {
-      return this.#config.overlayOnly === true;
-    }
-    if (this.#config.overlayOnly === true) {
-      return true;
-    }
-    const target = this.#config.sshAlias || this.#config.endpoint || this.#config.overlayDnsName || "";
-    const host = extractSshTargetHost(target);
-    return host.length > 0 && isTailnetIp(host);
-  }
-  async #checkOverlayForSsh() {
-    if (!this.#requiresOverlayProbe()) {
-      return { ok: true, probeMs: 0 };
-    }
-    const probe = await probeOverlayAvailability({
-      ...this.#overlayProbeOpts,
-      timeoutMs: this.#overlayProbeOpts.timeoutMs ?? this.#config.fastSkipProbeMs ?? 50
-    });
-    if (!probe.available) {
-      return {
-        ok: false,
-        reason: probe.reason ?? "unavailable",
-        probeMs: probe.probeDurationMs
-      };
-    }
-    const rawTarget = this.#config.sshAlias || this.#config.endpoint || this.#config.overlayDnsName || "";
-    const host = normalizeOverlayIp(extractSshTargetHost(rawTarget));
-    const normOverlayDns = this.#config.overlayDnsName ? this.#config.overlayDnsName.trim().replace(/\.+$/, "").toLowerCase() : void 0;
-    const matchedPeer = probe.peers.find(
-      (p) => this.#config.overlayNodeStableId !== void 0 && p.overlayNodeStableId === this.#config.overlayNodeStableId || p.dnsName.length > 0 && p.dnsName === host || normOverlayDns !== void 0 && p.dnsName.length > 0 && p.dnsName === normOverlayDns || p.tailscaleIps.some((ip) => normalizeOverlayIp(ip) === host)
-    );
-    if (matchedPeer && !matchedPeer.online) {
-      return {
-        ok: false,
-        reason: `peer_offline:${matchedPeer.hostName || matchedPeer.overlayNodeStableId}`,
-        probeMs: probe.probeDurationMs
-      };
-    }
-    return { ok: true, probeMs: probe.probeDurationMs };
-  }
-  get availabilityProbeTimeoutMs() {
-    if (this.#requiresOverlayProbe() && this.#overlayProbeOpts.socketPath === void 0 && (process.platform === "win32" || process.platform === "darwin" || this.#overlayProbeOpts.cliBinaryPath !== void 0)) {
-      return 2500;
-    }
-    return void 0;
-  }
-  async isAvailable() {
-    const check2 = await this.#checkOverlayForSsh();
-    return check2.ok;
-  }
-  getActiveTransportKind() {
-    return this.kind;
-  }
-  getRecentStderr() {
-    return this.#stderrTail;
-  }
-  isConnected() {
-    return this.#connected;
-  }
-  getLastEventSeq() {
-    return this.#lastEventSeq;
-  }
-  async connect() {
-    this.#closed = false;
-    if (this.#connected && this.#lastCard) {
-      return this.#lastCard;
-    }
-    const overlayCheck = await this.#checkOverlayForSsh();
-    if (!overlayCheck.ok) {
-      throw new OverlayUnavailableError(this.hostId, overlayCheck.reason, overlayCheck.probeMs);
-    }
-    this.#spawnChild();
-    const card = await this.invoke({
-      method: "host/card",
-      params: {},
-      requestId: randomUUID7(),
-      timeoutMs: this.#config.connectTimeoutMs ?? 15e3
-    });
-    const verified = verifyHostCard(card, this.#config.publicKeyPem);
-    if (!verified.valid) {
-      await this.disconnect();
-      throw new Error(`Remote HostCard verification failed for ${this.hostId}: ${verified.reason}`);
-    }
-    this.#connected = true;
-    this.#reconnectAttempt = 0;
-    this.#lastCard = card;
-    this.#startHeartbeat();
-    await this.#resubscribeAll();
-    return card;
-  }
-  async disconnect() {
-    this.#closed = true;
-    this.#connected = false;
-    if (this.#reconnectTimer) {
-      clearTimeout(this.#reconnectTimer);
-      this.#reconnectTimer = null;
-    }
-    if (this.#heartbeatTimer) {
-      clearInterval(this.#heartbeatTimer);
-      this.#heartbeatTimer = null;
-    }
-    this.#failPending("SSH transport disconnected.");
-    if (this.#child) {
-      const proc = this.#child;
-      this.#child = null;
-      try {
-        proc.stdin.end();
-      } catch {
-      }
-      proc.kill();
-    }
-  }
-  async invoke(req) {
-    if (this.#closed) {
-      throw new Error(`Transport for ${this.hostId} is closed.`);
-    }
-    if (!this.#child) {
-      this.#spawnChild();
-    }
-    const child = this.#child;
-    if (!child || child.killed || !child.stdin.writable) {
-      throw new Error(`SSH stdio process is not writable for host ${this.hostId}.`);
-    }
-    const id = req.requestId || randomUUID7();
-    const timeoutMs = req.timeoutMs ?? 3e4;
-    return new Promise((resolvePromise, rejectPromise) => {
-      const timer = setTimeout(() => {
-        this.#pending.delete(id);
-        rejectPromise(new Error(`RPC "${req.method}" timed out after ${timeoutMs}ms on ${this.hostId}`));
-      }, timeoutMs);
-      timer.unref();
-      this.#pending.set(id, {
-        resolve: resolvePromise,
-        reject: rejectPromise,
-        timer
-      });
-      const payload = buildTransportRpcParams(req, id);
-      const line = encodeNdjsonLine({
-        jsonrpc: "2.0",
-        id,
-        method: req.method,
-        params: payload
-      });
-      child.stdin.write(line);
-    });
-  }
-  async subscribeEvents(afterEventSeq, onEvent, onGap) {
-    const sub = {
-      afterEventSeq: Math.max(0, afterEventSeq),
-      onEvent,
-      onGap
-    };
-    this.#subs.add(sub);
-    if (this.#connected) {
-      await this.#activateSub(sub);
-    }
-    return () => {
-      this.#subs.delete(sub);
-    };
-  }
-  #spawnChild() {
-    if (this.#child && !this.#child.killed) return;
-    this.#framer.reset();
-    const { binary, args } = buildSshAttachArgs(this.#config);
-    const proc = spawn(binary, args, {
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true
-    });
-    this.#child = proc;
-    proc.stdout.on("data", (chunk) => {
-      let messages;
-      try {
-        messages = this.#framer.push(chunk);
-      } catch (err) {
-        this.#failPending(err instanceof Error ? err.message : "NDJSON frame error");
-        proc.kill();
-        return;
-      }
-      for (const raw of messages) {
-        this.#handleIncoming(raw);
-      }
-    });
-    proc.stderr.on("data", (chunk) => {
-      const text = chunk.toString("utf8");
-      this.#stderrTail = (this.#stderrTail + text).slice(-MAX_STDERR_TAIL_CHARS);
-    });
-    const onDrop = (reason) => {
-      if (this.#child === proc) {
-        this.#child = null;
-      }
-      this.#connected = false;
-      this.#failPending(reason);
-      if (!this.#closed) {
-        this.#config.onTransportDrop?.(reason);
-        this.#scheduleReconnect();
-      }
-    };
-    proc.once("error", (err) => onDrop(`SSH process error: ${err.message}`));
-    proc.once("exit", (code, signal) => onDrop(`SSH process exited (code=${code}, signal=${signal})`));
-  }
-  #handleIncoming(raw) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
-    const msg = raw;
-    if (typeof msg["method"] === "string" && msg["id"] === void 0) {
-      const method = msg["method"];
-      const params = msg["params"] ?? {};
-      if (method === "events/push") {
-        const parsed = EventEnvelopeSchema.safeParse(params);
-        if (!parsed.success) return;
-        const ev = parsed.data;
-        if (ev.eventSeq > this.#lastEventSeq) {
-          this.#lastEventSeq = ev.eventSeq;
-        }
-        for (const sub of this.#subs) {
-          if (ev.eventSeq > sub.afterEventSeq) {
-            sub.afterEventSeq = ev.eventSeq;
-            sub.onEvent(ev);
-          }
-        }
-      } else if (method === "events/gap") {
-        const oldest = typeof params["oldestAvailableSeq"] === "number" ? params["oldestAvailableSeq"] : 0;
-        for (const sub of this.#subs) {
-          sub.onGap?.(oldest);
-        }
-      }
-      return;
-    }
-    const id = typeof msg["id"] === "string" ? msg["id"] : null;
-    if (!id) return;
-    const pending = this.#pending.get(id);
-    if (!pending) return;
-    clearTimeout(pending.timer);
-    this.#pending.delete(id);
-    const errObj = msg["error"];
-    if (errObj) {
-      pending.reject(new RemoteRpcError(errObj.message || "Remote RPC error", errObj.code));
-    } else {
-      pending.resolve(msg["result"]);
-    }
-  }
-  async #activateSub(sub) {
-    const res = await this.invoke({
-      method: "events/subscribe",
-      params: { afterEventSeq: sub.afterEventSeq },
-      requestId: randomUUID7(),
-      timeoutMs: 1e4
-    });
-    if (res.oldestAvailableSeq > 0 && sub.afterEventSeq > 0 && sub.afterEventSeq < res.oldestAvailableSeq - 1) {
-      sub.onGap?.(res.oldestAvailableSeq);
-    }
-  }
-  async #resubscribeAll() {
-    for (const sub of this.#subs) {
-      try {
-        await this.#activateSub(sub);
-      } catch {
-      }
-    }
-  }
-  #startHeartbeat() {
-    if (this.#heartbeatTimer) clearInterval(this.#heartbeatTimer);
-    this.#heartbeatTimer = setInterval(() => {
-      if (!this.#connected || this.#closed) return;
-      void this.invoke({
-        method: "host/card",
-        params: {},
-        requestId: randomUUID7(),
-        timeoutMs: 1e4
-      }).catch(() => {
-        if (this.#child) this.#child.kill();
-      });
-    }, 3e4);
-    this.#heartbeatTimer.unref();
-  }
-  #scheduleReconnect() {
-    if (this.#reconnectTimer || this.#closed) return;
-    const delay = computeBackoffDelay(this.#reconnectAttempt);
-    this.#reconnectAttempt += 1;
-    this.#reconnectTimer = setTimeout(() => {
-      this.#reconnectTimer = null;
-      if (this.#closed) return;
-      void this.connect().catch(() => {
-        if (!this.#closed) this.#scheduleReconnect();
-      });
-    }, delay);
-    this.#reconnectTimer.unref();
-  }
-  #failPending(reason) {
-    for (const [id, entry] of this.#pending.entries()) {
-      clearTimeout(entry.timer);
-      this.#pending.delete(id);
-      entry.reject(new Error(reason));
-    }
-  }
-};
-
 // packages/transport/src/index.ts
 var TransportUnavailableError = class extends Error {
   fastSkip = true;
@@ -29178,8 +28809,7 @@ var UnavailableTransportAdapter = class {
   }
 };
 var TRANSPORT_FACTORY_REGISTRY = /* @__PURE__ */ new Map([
-  ["https-mtls", (config2) => new HttpsMtlsTransportAdapter(config2)],
-  ["ssh-stdio", (config2) => new SshStdioTransportAdapter(config2)]
+  ["https-mtls", (config2) => new HttpsMtlsTransportAdapter(config2)]
 ]);
 function registerTransportAdapterFactory(kind, factory) {
   TRANSPORT_FACTORY_REGISTRY.set(kind, factory);
@@ -29269,11 +28899,12 @@ import {
   fstatSync,
   mkdirSync as mkdirSync3,
   openSync,
+  readdirSync,
   readFileSync as readFileSync3,
   readSync,
   unlinkSync as unlinkSync3
 } from "node:fs";
-import { join as join8, resolve as resolve4 } from "node:path";
+import { dirname as dirname5, join as join8, resolve as resolve4 } from "node:path";
 function resolveDefaultBrokerUrl(hubConfig) {
   return hubConfig.defaultBrokerUrl?.trim() || void 0;
 }
@@ -29296,12 +28927,131 @@ function normalizeKnownHostEntry(entry) {
   }
   const primary = transports[0] ?? entry.transport;
   const fallbacks = transports.slice(1);
+  const { fallbackTransports: _prevFallbacks, ...rest } = entry;
   return {
-    ...entry,
+    ...rest,
     transport: primary,
     transports,
     ...fallbacks.length > 0 ? { fallbackTransports: fallbacks } : {}
   };
+}
+var LEGACY_SSH_TRANSPORT_KEYS = [
+  "sshAlias",
+  "remoteShell",
+  "remoteNodePath",
+  "remoteHostScript"
+];
+function isPlainRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function isSshStdioDescriptor(value) {
+  return isPlainRecord(value) && value["kind"] === "ssh-stdio";
+}
+function hasLegacySshKeys(value) {
+  if (!isPlainRecord(value)) return false;
+  return LEGACY_SSH_TRANSPORT_KEYS.some((key) => key in value);
+}
+function stripLegacySshKeys(obj) {
+  const next = { ...obj };
+  for (const key of LEGACY_SSH_TRANSPORT_KEYS) {
+    delete next[key];
+  }
+  return next;
+}
+function cachedCardContainsSshStdio(cachedCard) {
+  if (!isPlainRecord(cachedCard)) return false;
+  if (Array.isArray(cachedCard["transports"]) && cachedCard["transports"].some((t) => isSshStdioDescriptor(t))) {
+    return true;
+  }
+  if (Array.isArray(cachedCard["transportDiagnostics"]) && cachedCard["transportDiagnostics"].some(
+    (d) => isPlainRecord(d) && (d["transport"] === "ssh-stdio" || d["kind"] === "ssh-stdio")
+  )) {
+    return true;
+  }
+  return false;
+}
+function rawHostNeedsSshRemovalMigration(entry) {
+  if (!isPlainRecord(entry)) return false;
+  if (hasLegacySshKeys(entry)) return true;
+  if (isSshStdioDescriptor(entry["transport"]) || hasLegacySshKeys(entry["transport"])) {
+    return true;
+  }
+  for (const field of ["transports", "fallbackTransports"]) {
+    const list = entry[field];
+    if (Array.isArray(list) && list.some((t) => isSshStdioDescriptor(t) || hasLegacySshKeys(t))) {
+      return true;
+    }
+  }
+  if (Array.isArray(entry["transportOrder"]) && entry["transportOrder"].some((k) => k === "ssh-stdio")) {
+    return true;
+  }
+  return cachedCardContainsSshStdio(entry["cachedCard"]);
+}
+function sameRawTransport(a, b) {
+  if (a === b) return true;
+  if (!isPlainRecord(a) || !isPlainRecord(b)) return false;
+  return typeof a["kind"] === "string" && typeof b["kind"] === "string" && a["kind"] === b["kind"] && typeof a["endpoint"] === "string" && typeof b["endpoint"] === "string" && a["endpoint"] === b["endpoint"];
+}
+function migrateRawHostEntryForSshRemoval(rawEntry) {
+  if (!isPlainRecord(rawEntry)) {
+    return { kept: rawEntry };
+  }
+  const next = stripLegacySshKeys(rawEntry);
+  const cleanTransportList = (rawList) => {
+    if (!Array.isArray(rawList)) return void 0;
+    const out = [];
+    for (const item of rawList) {
+      if (isSshStdioDescriptor(item)) continue;
+      out.push(isPlainRecord(item) ? stripLegacySshKeys(item) : item);
+    }
+    return out;
+  };
+  let cleanedTransports = cleanTransportList(rawEntry["transports"]);
+  let cleanedFallbacks = cleanTransportList(rawEntry["fallbackTransports"]);
+  const rawPrimary = rawEntry["transport"];
+  if (isSshStdioDescriptor(rawPrimary)) {
+    const remaining = [...cleanedTransports ?? [], ...cleanedFallbacks ?? []];
+    const promoted = remaining[0];
+    if (promoted === void 0) {
+      return { quarantined: rawEntry };
+    }
+    next["transport"] = promoted;
+    if (cleanedFallbacks !== void 0) {
+      cleanedFallbacks = cleanedFallbacks.filter((t) => !sameRawTransport(t, promoted));
+    }
+    if (cleanedTransports !== void 0) {
+      cleanedTransports = [
+        promoted,
+        ...cleanedTransports.filter((t) => !sameRawTransport(t, promoted))
+      ];
+    }
+  } else if (rawPrimary !== void 0) {
+    next["transport"] = isPlainRecord(rawPrimary) ? stripLegacySshKeys(rawPrimary) : rawPrimary;
+  } else {
+    const hadSshInLists = Array.isArray(rawEntry["transports"]) && rawEntry["transports"].some((t) => isSshStdioDescriptor(t)) || Array.isArray(rawEntry["fallbackTransports"]) && rawEntry["fallbackTransports"].some((t) => isSshStdioDescriptor(t));
+    const remaining = [...cleanedTransports ?? [], ...cleanedFallbacks ?? []];
+    if (hadSshInLists && remaining.length === 0) {
+      return { quarantined: rawEntry };
+    }
+  }
+  if (cleanedTransports !== void 0) {
+    next["transports"] = cleanedTransports;
+  }
+  if (cleanedFallbacks !== void 0) {
+    if (cleanedFallbacks.length > 0) {
+      next["fallbackTransports"] = cleanedFallbacks;
+    } else {
+      delete next["fallbackTransports"];
+    }
+  }
+  if (Array.isArray(rawEntry["transportOrder"])) {
+    const filteredOrder = rawEntry["transportOrder"].filter((k) => k !== "ssh-stdio");
+    next["transportOrder"] = filteredOrder.length > 0 ? filteredOrder : [...DEFAULT_TRANSPORT_ORDER];
+  }
+  if (cachedCardContainsSshStdio(rawEntry["cachedCard"])) {
+    delete next["cachedCard"];
+  }
+  return { kept: next };
 }
 var MAX_AUDIT_TAIL_READ_BYTES = 512 * 1024;
 function readTailLinesFromFile(filePath, maxBytes) {
@@ -29665,7 +29415,62 @@ var LocalHubStore = class {
     try {
       const rawText = readFileSync3(this.knownHostsPath, "utf8");
       const rawJson = JSON.parse(rawText);
-      const wholeParsed = KnownHostsFileSchema.safeParse(rawJson);
+      const rawIsObj = isPlainRecord(rawJson);
+      const isV1 = rawIsObj && rawJson["schemaVersion"] === 1;
+      const rawHosts = rawIsObj && Array.isArray(rawJson["hosts"]) ? rawJson["hosts"] : null;
+      const needsSshMigration = rawHosts !== null && rawHosts.some((entry) => rawHostNeedsSshRemovalMigration(entry));
+      let candidateJson = rawJson;
+      if (needsSshMigration && rawIsObj && rawHosts !== null) {
+        this.ensureDirs();
+        if (isV1 && !existsSync8(this.knownHostsBackupPath)) {
+          writeFileAtomic(this.knownHostsBackupPath, rawText, { ownerOnly: true });
+        }
+        const ts = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
+        const knownHostsDir = dirname5(this.knownHostsPath);
+        const hasPreSshBackup = readdirSync(knownHostsDir).some(
+          (name) => name.startsWith("known-hosts.pre-ssh-removal.") && name.endsWith(".bak.json")
+        );
+        if (!hasPreSshBackup) {
+          writeFileAtomic(
+            join8(knownHostsDir, `known-hosts.pre-ssh-removal.${ts}.bak.json`),
+            rawText,
+            { ownerOnly: true }
+          );
+        }
+        const cleanedHosts = [];
+        const quarantined = [];
+        for (const rawEntry of rawHosts) {
+          const outcome = migrateRawHostEntryForSshRemoval(rawEntry);
+          if ("quarantined" in outcome) {
+            quarantined.push(outcome.quarantined);
+            const label = isPlainRecord(rawEntry) && typeof rawEntry["displayName"] === "string" ? rawEntry["displayName"] : "unknown";
+            const id = isPlainRecord(rawEntry) && typeof rawEntry["hostId"] === "string" ? rawEntry["hostId"] : "unknown";
+            console.warn(
+              `[local-hub] Quarantined SSH-only known host "${label}" (${id}) during v5.0.0 migration (no non-SSH transport remaining).`
+            );
+          } else {
+            cleanedHosts.push(outcome.kept);
+          }
+        }
+        if (quarantined.length > 0) {
+          writeFileAtomic(
+            join8(knownHostsDir, `known-hosts.ssh-only-quarantine.${ts}.json`),
+            JSON.stringify(
+              {
+                schemaVersion: 1,
+                quarantinedAt: (/* @__PURE__ */ new Date()).toISOString(),
+                reason: "ssh-stdio transport removed in v5.0.0",
+                hosts: quarantined
+              },
+              null,
+              2
+            ) + "\n",
+            { ownerOnly: true }
+          );
+        }
+        candidateJson = { ...rawJson, hosts: cleanedHosts };
+      }
+      const wholeParsed = KnownHostsFileSchema.safeParse(candidateJson);
       if (wholeParsed.success) {
         const parsed = wholeParsed.data;
         if (parsed.schemaVersion === 1) {
@@ -29674,10 +29479,10 @@ var LocalHubStore = class {
             writeFileAtomic(this.knownHostsBackupPath, rawText, { ownerOnly: true });
           }
           const migrated = parsed.hosts.map((entry) => {
-            const normalized = normalizeKnownHostEntry(entry);
+            const normalized2 = normalizeKnownHostEntry(entry);
             return {
-              ...normalized,
-              transportOrder: normalized.transportOrder && normalized.transportOrder.length > 0 ? [...normalized.transportOrder] : [...DEFAULT_TRANSPORT_ORDER]
+              ...normalized2,
+              transportOrder: normalized2.transportOrder && normalized2.transportOrder.length > 0 ? [...normalized2.transportOrder] : [...DEFAULT_TRANSPORT_ORDER]
             };
           });
           const doc = { schemaVersion: 2, hosts: migrated };
@@ -29686,23 +29491,41 @@ var LocalHubStore = class {
           });
           return migrated;
         }
-        return parsed.hosts.map((entry) => normalizeKnownHostEntry(entry));
+        const normalized = parsed.hosts.map((entry) => normalizeKnownHostEntry(entry));
+        if (needsSshMigration) {
+          const doc = { schemaVersion: 2, hosts: normalized };
+          writeFileAtomic(this.knownHostsPath, JSON.stringify(doc, null, 2) + "\n", {
+            ownerOnly: true
+          });
+        }
+        return normalized;
       }
-      if (rawJson && typeof rawJson === "object" && !Array.isArray(rawJson) && Array.isArray(rawJson.hosts)) {
+      if (isPlainRecord(candidateJson) && Array.isArray(candidateJson.hosts)) {
         const recovered = [];
-        for (const item of rawJson.hosts) {
+        for (const item of candidateJson.hosts) {
           const itemRes = KnownHostEntrySchema.safeParse(item);
           if (itemRes.success) {
             recovered.push(normalizeKnownHostEntry(itemRes.data));
             continue;
           }
-          if (item && typeof item === "object" && !Array.isArray(item) && "cachedCard" in item) {
+          if (isPlainRecord(item) && "cachedCard" in item) {
             const { cachedCard: _omit, ...withoutCachedCard } = item;
             const strippedRes = KnownHostEntrySchema.safeParse(withoutCachedCard);
             if (strippedRes.success) {
               recovered.push(normalizeKnownHostEntry(strippedRes.data));
             }
           }
+        }
+        if (needsSshMigration) {
+          const persisted = isV1 ? recovered.map((entry) => ({
+            ...entry,
+            transportOrder: entry.transportOrder && entry.transportOrder.length > 0 ? [...entry.transportOrder] : [...DEFAULT_TRANSPORT_ORDER]
+          })) : recovered;
+          const doc = { schemaVersion: 2, hosts: persisted };
+          writeFileAtomic(this.knownHostsPath, JSON.stringify(doc, null, 2) + "\n", {
+            ownerOnly: true
+          });
+          return persisted;
         }
         return recovered;
       }
@@ -29777,43 +29600,13 @@ var LocalHubStore = class {
     }
     const hasHttpsTransport = basePrimary.kind === "https-mtls" || nextFallbacks.some((t) => t.kind === "https-mtls");
     const applyTransportPatch = (t, isPrimary) => {
-      let next = { ...t };
-      if (t.kind === "ssh-stdio") {
-        if (validated.sshAlias !== void 0) {
-          next = { ...next, sshAlias: validated.sshAlias };
-        }
-        if (validated.remoteShell !== void 0) {
-          next = { ...next, remoteShell: validated.remoteShell };
-        }
-      }
       if (validated.overlayOnly !== void 0 && (t.kind === "https-mtls" || !hasHttpsTransport && isPrimary)) {
-        next = { ...next, overlayOnly: validated.overlayOnly };
+        return { ...t, overlayOnly: validated.overlayOnly };
       }
-      return next;
+      return { ...t };
     };
     const nextPrimary = applyTransportPatch(basePrimary, true);
     nextFallbacks = nextFallbacks.map((t) => applyTransportPatch(t, false));
-    if ((validated.sshAlias !== void 0 || validated.remoteShell !== void 0) && nextPrimary.kind !== "ssh-stdio" && !nextFallbacks.some((t) => t.kind === "ssh-stdio")) {
-      const sshEndpoint = validated.sshAlias ?? existing.displayName;
-      nextFallbacks.push({
-        kind: "ssh-stdio",
-        endpoint: sshEndpoint,
-        ...validated.sshAlias !== void 0 ? { sshAlias: validated.sshAlias } : {},
-        ...validated.remoteShell !== void 0 ? { remoteShell: validated.remoteShell } : {}
-      });
-    }
-    if (validated.sshAlias !== void 0) {
-      const prevAliases = [existing.transport, ...existing.transports ?? []].filter((t) => t.kind === "ssh-stdio").map((t) => t.sshAlias);
-      if (!prevAliases.includes(validated.sshAlias)) {
-        updatedFields.push("sshAlias");
-      }
-    }
-    if (validated.remoteShell !== void 0) {
-      const prevShells = [existing.transport, ...existing.transports ?? []].filter((t) => t.kind === "ssh-stdio").map((t) => t.remoteShell);
-      if (!prevShells.includes(validated.remoteShell)) {
-        updatedFields.push("remoteShell");
-      }
-    }
     if (validated.overlayOnly !== void 0) {
       const prevOverlays = [existing.transport, ...existing.transports ?? []].filter((t) => t.kind === "https-mtls" || !hasHttpsTransport).map((t) => t.overlayOnly);
       if (!prevOverlays.every((v) => v === validated.overlayOnly)) {
@@ -29990,7 +29783,7 @@ var LocalHubStore = class {
 };
 
 // packages/local-hub/src/local-attach-client.ts
-import { randomUUID as randomUUID8 } from "node:crypto";
+import { randomUUID as randomUUID7 } from "node:crypto";
 import { existsSync as existsSync9, readFileSync as readFileSync4 } from "node:fs";
 import { createConnection as createConnection2 } from "node:net";
 import { join as join9 } from "node:path";
@@ -30046,8 +29839,8 @@ var LocalHostAttachClient = class {
       let authenticated = false;
       const framer = new NdjsonFramer();
       const socket = createConnection2(endpoint);
-      const helloId = randomUUID8();
-      const subId = randomUUID8();
+      const helloId = randomUUID7();
+      const subId = randomUUID7();
       const cleanupPending = (reason) => {
         for (const [id, entry] of this.#pending.entries()) {
           clearTimeout(entry.timer);
@@ -30183,7 +29976,7 @@ var LocalHostAttachClient = class {
       err.code = "LOCAL_HOST_UNAVAILABLE";
       throw err;
     }
-    const reqId = randomUUID8();
+    const reqId = randomUUID7();
     return new Promise((resolvePromise, rejectPromise) => {
       const timer = setTimeout(() => {
         if (this.#pending.delete(reqId)) {
@@ -30226,106 +30019,17 @@ var LocalHostAttachClient = class {
 };
 
 // packages/local-hub/src/fleet-upgrade.ts
-import { execFile as execFile2 } from "node:child_process";
 import { createHash as createHash8 } from "node:crypto";
 import { copyFileSync, existsSync as existsSync10, mkdirSync as mkdirSync4, readFileSync as readFileSync5 } from "node:fs";
-import { dirname as dirname5, resolve as resolve5 } from "node:path";
-var SAFE_SSH_TARGET_RE3 = /^[A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9][A-Za-z0-9._:-]*)?$/;
-var UNSAFE_UNICODE_CONFUSABLE_RE = /[\u2018-\u201F\u2013-\u2015]/;
-var UNSAFE_REMOTE_PATH_RE = /[\0\r\n;|&$`<>(){}\[\]!~"'\\]/;
-var POSIX_SAFE_REMOTE_PATH_RE = /^[A-Za-z0-9._/@:-]+$/;
-var WIN_SAFE_REMOTE_PATH_RE = /^[A-Za-z0-9._/@:\\ -]+$/;
-function validateSafeSshTarget(raw) {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.startsWith("-") || UNSAFE_UNICODE_CONFUSABLE_RE.test(trimmed) || !SAFE_SSH_TARGET_RE3.test(trimmed)) {
-    throw new Error(`Unsafe or invalid SSH target rejected: "${raw}"`);
-  }
-  return trimmed;
-}
-function validateSafeRemotePath(raw, platform = "linux") {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    throw new Error("Remote path must not be empty.");
-  }
-  if (UNSAFE_UNICODE_CONFUSABLE_RE.test(trimmed)) {
-    throw new Error(`Unsafe Unicode quote/dash in remote path rejected: "${raw}"`);
-  }
-  if (platform === "win32") {
-    if (/[\0\r\n;|&$`<>(){}\[\]!~"']/.test(trimmed) || !WIN_SAFE_REMOTE_PATH_RE.test(trimmed)) {
-      throw new Error(`Unsafe Windows remote path rejected: "${raw}"`);
-    }
-    return trimmed;
-  }
-  if (UNSAFE_REMOTE_PATH_RE.test(trimmed) || !POSIX_SAFE_REMOTE_PATH_RE.test(trimmed)) {
-    throw new Error(`Unsafe POSIX remote path rejected: "${raw}"`);
-  }
-  return trimmed;
-}
-function posixSingleQuote(value) {
-  return `'${value.replace(/'/g, `'"'"'`)}'`;
-}
-function pwshSingleQuote(value) {
-  return `'${value.replace(/'/g, "''")}'`;
-}
-function isWindowsRemoteTarget(target) {
-  return target.platform === "win32" || target.remoteShell === "win-pwsh" || target.remoteShell === "win-cmd";
-}
-function resolveDefaultHostScript(target) {
-  if (target.remoteHostScript?.trim()) {
-    return validateSafeRemotePath(target.remoteHostScript, target.platform);
-  }
-  return isWindowsRemoteTarget(target) ? "$HOME/.gemini/config/antigravity-remote/bin/antigravity-remote-host.mjs" : "~/.gemini/config/antigravity-remote/bin/antigravity-remote-host.mjs";
-}
-function buildWindowsPwshCommand(script) {
-  const encoded = Buffer.from(script, "utf16le").toString("base64");
-  return `powershell -NoProfile -NonInteractive -EncodedCommand ${encoded}`;
-}
-function isMethodNotFoundRpcError(err) {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /method not found|unknown method|not implemented|-32601/i.test(msg);
-}
+import { dirname as dirname6, resolve as resolve5 } from "node:path";
 function sha256FileHex(filePath) {
   const bytes = readFileSync5(filePath);
   return createHash8("sha256").update(bytes).digest("hex");
-}
-function defaultExecCommand(file2, args, options) {
-  return new Promise((resolvePromise) => {
-    execFile2(
-      file2,
-      [...args],
-      {
-        timeout: options?.timeoutMs ?? 6e4,
-        maxBuffer: 4 * 1024 * 1024,
-        windowsHide: true
-      },
-      (err, stdout, stderr) => {
-        if (!err) {
-          resolvePromise({ stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), exitCode: 0 });
-          return;
-        }
-        const code = typeof err.code === "number" ? err.code : 1;
-        resolvePromise({
-          stdout: String(stdout ?? ""),
-          stderr: String(stderr ?? err.message),
-          exitCode: code
-        });
-      }
-    );
-  });
 }
 function inferPlatformFromKnownHost(host) {
   const cached2 = host.cachedCard?.resources?.platform;
   if (cached2 === "linux" || cached2 === "darwin" || cached2 === "win32") {
     return cached2;
-  }
-  const transports = [
-    host.transport,
-    ...host.transports ?? [],
-    ...host.fallbackTransports ?? []
-  ];
-  const ssh = transports.find((t) => t.kind === "ssh-stdio");
-  if (ssh?.remoteShell === "win-cmd" || ssh?.remoteShell === "win-pwsh") {
-    return "win32";
   }
   return "linux";
 }
@@ -30343,20 +30047,13 @@ function buildFleetUpgradeTargetsFromHosts(opts) {
       ...host.transports ?? [],
       ...host.fallbackTransports ?? []
     ];
-    const ssh = allTransports.find((t) => t.kind === "ssh-stdio");
-    const https2 = allTransports.find((t) => t.kind === "https-mtls");
+    const https2 = allTransports.find((t) => t.kind === "https-mtls") ?? allTransports.find((t) => t.kind === "overlay-https");
     targets.push({
       hostId: host.hostId,
       displayName: host.displayName,
       platform: inferPlatformFromKnownHost(host),
       role: "remote",
       isLocal: false,
-      ...ssh ? {
-        sshTarget: ssh.sshAlias ?? ssh.endpoint,
-        ...ssh.remoteShell !== void 0 ? { remoteShell: ssh.remoteShell } : {},
-        ...ssh.remoteNodePath !== void 0 ? { remoteNodePath: ssh.remoteNodePath } : {},
-        ...ssh.remoteHostScript !== void 0 ? { remoteHostScript: ssh.remoteHostScript } : {}
-      } : {},
       ...https2 ? { httpsEndpoint: https2.endpoint } : {},
       ...host.cachedCard?.daemonVersion !== void 0 ? { previousVersion: host.cachedCard.daemonVersion } : {}
     });
@@ -30387,15 +30084,10 @@ function orderFleetUpgradeTargets(targets, skipLocal = false) {
   const locals = deduped.filter((t) => t.isLocal).map((t) => ({ ...t, role: "local" }));
   return [...remotes, ...locals];
 }
-function buildRemoteShaCommand(pathExpr) {
-  const quoted = posixSingleQuote(pathExpr);
-  return `if command -v sha256sum >/dev/null 2>&1; then sha256sum ${quoted} | awk '{print $1}'; elif command -v shasum >/dev/null 2>&1; then shasum -a 256 ${quoted} | awk '{print $1}'; else node -e 'const fs=require("fs"),c=require("crypto");process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' ${quoted}; fi`;
-}
 async function runFleetUpgrade(opts) {
   const ordered = orderFleetUpgradeTargets(opts.targets, opts.skipLocal ?? false);
   const logs = [];
   const results = [];
-  const execFn = opts.execCommand ?? defaultExecCommand;
   const probeTimeoutMs = opts.probeTimeoutMs ?? 15e3;
   const log = (msg) => {
     logs.push(`[${(/* @__PURE__ */ new Date()).toISOString()}] ${msg}`);
@@ -30425,7 +30117,7 @@ async function runFleetUpgrade(opts) {
   if (opts.dryRun) {
     for (let i = 0; i < ordered.length; i++) {
       const host = ordered[i];
-      const detail = host.isLocal ? `Dry-run: would upgrade local host ${host.displayName} last.` : `Dry-run: would upgrade ${host.role} host ${host.displayName} (${host.sshTarget ?? "unconfigured ssh"}).`;
+      const detail = host.isLocal ? `Dry-run: would upgrade local host ${host.displayName} last.` : `Dry-run: would upgrade ${host.role} host ${host.displayName} via host/applyUpdate RPC${host.httpsEndpoint ? ` (${host.httpsEndpoint})` : ""}.`;
       log(detail);
       emitProgress(host, i, "planned", { detail });
       results.push({
@@ -30485,7 +30177,7 @@ async function runFleetUpgrade(opts) {
           }
           if (opts.localTargetHostPath) {
             const targetPath = resolve5(opts.localTargetHostPath);
-            mkdirSync4(dirname5(targetPath), { recursive: true });
+            mkdirSync4(dirname6(targetPath), { recursive: true });
             copyFileSync(resolvedSourceHost, targetPath);
             stagedShaVerified = sha256FileHex(targetPath) === localBundleSha256;
             if (!stagedShaVerified) {
@@ -30554,181 +30246,24 @@ async function runFleetUpgrade(opts) {
       continue;
     }
     let sha256Verified = false;
-    let swappedOnRemote = false;
-    let handledViaRpc = false;
     try {
-      if (opts.applyRemoteUpdateRpc) {
-        emitProgress(host, i, "upgrading", {
-          detail: `Requesting native host/applyUpdate RPC on ${host.displayName}.`
-        });
-        try {
-          const rpcRes = await opts.applyRemoteUpdateRpc(host, opts.expectedVersion);
-          if (!rpcRes.ok) {
-            throw new Error(rpcRes.error ?? rpcRes.message ?? `Remote host/applyUpdate failed on ${host.displayName}.`);
-          }
-          handledViaRpc = true;
-          sha256Verified = true;
-          if (rpcRes.status === "scheduled_restart") {
-            await new Promise((r) => setTimeout(r, Math.min(1500, Math.max(100, probeTimeoutMs / 5))));
-          }
-        } catch (rpcErr) {
-          if (!isMethodNotFoundRpcError(rpcErr) || !host.sshTarget || !resolvedSourceHost) {
-            throw rpcErr;
-          }
-          log(`RPC host/applyUpdate unavailable on ${host.displayName} (legacy daemon); falling back to SSH/SCP.`);
-        }
+      if (!opts.applyRemoteUpdateRpc) {
+        throw new Error(
+          `Remote fleet upgrade for "${host.displayName}" (${host.hostId}) requires native host/applyUpdate RPC.`
+        );
       }
-      if (!handledViaRpc) {
-        emitProgress(host, i, "staging", { detail: `Staging upgrade bundle on ${host.displayName}.` });
-        if (!host.sshTarget) {
-          throw new Error(`Host "${host.displayName}" (${host.hostId}) has no SSH target configured.`);
-        }
-        const sshTarget = validateSafeSshTarget(host.sshTarget);
-        if (!resolvedSourceHost || !existsSync10(resolvedSourceHost)) {
-          throw new Error(
-            resolvedSourceHost ? `Host upgrade bundle does not exist: ${resolvedSourceHost}` : "sourceHostPath is required to execute a non-dry-run remote fleet upgrade."
-          );
-        }
-        const expectedSha = localBundleSha256 ?? sha256FileHex(resolvedSourceHost);
-        const remoteTarget = resolveDefaultHostScript(host);
-        const remoteStage = `${remoteTarget}.staging.mjs`;
-        const remoteBackup = `${remoteTarget}.prev.mjs`;
-        const winRemote = isWindowsRemoteTarget(host);
-        if (winRemote) {
-          const psPrep = buildWindowsPwshCommand(
-            `$t = ${pwshSingleQuote(remoteTarget)}; $d = Split-Path -Parent $t; if ($d) { New-Item -ItemType Directory -Force -Path $d | Out-Null }`
-          );
-          const mkdirRes = await execFn("ssh", [
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ClearAllForwardings=yes",
-            "-o",
-            "ForwardAgent=no",
-            "--",
-            sshTarget,
-            psPrep
-          ], { timeoutMs: probeTimeoutMs });
-          if (mkdirRes.exitCode !== 0) {
-            throw new Error(`Failed preparing Windows remote directory: ${mkdirRes.stderr || mkdirRes.stdout}`);
-          }
-          const scpRes = await execFn(
-            "scp",
-            ["-o", "BatchMode=yes", "--", resolvedSourceHost, `${sshTarget}:${remoteStage}`],
-            { timeoutMs: Math.max(probeTimeoutMs, 6e4) }
-          );
-          if (scpRes.exitCode !== 0) {
-            throw new Error(`SCP staging transfer failed: ${scpRes.stderr || scpRes.stdout}`);
-          }
-          const psSha = buildWindowsPwshCommand(
-            `(Get-FileHash -Algorithm SHA256 -LiteralPath ${pwshSingleQuote(remoteStage)}).Hash.ToLowerInvariant()`
-          );
-          const shaRes = await execFn("ssh", [
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ClearAllForwardings=yes",
-            "-o",
-            "ForwardAgent=no",
-            "--",
-            sshTarget,
-            psSha
-          ], { timeoutMs: probeTimeoutMs });
-          const actualSha = shaRes.stdout.trim().toLowerCase().split(/\s+/)[0] ?? "";
-          if (shaRes.exitCode !== 0 || actualSha !== expectedSha.toLowerCase()) {
-            throw new Error(
-              `Remote SHA-256 mismatch for ${host.displayName}: expected ${expectedSha}, got ${actualSha || "<empty>"}.`
-            );
-          }
-          sha256Verified = true;
-          emitProgress(host, i, "upgrading", {
-            sha256Verified: true,
-            detail: `Applying verified bundle and restarting ${host.displayName} (Windows PowerShell).`
-          });
-          const psSwap = buildWindowsPwshCommand(
-            `$t = ${pwshSingleQuote(remoteTarget)}; $s = ${pwshSingleQuote(remoteStage)}; $b = ${pwshSingleQuote(remoteBackup)}; if (Test-Path -LiteralPath $t) { Copy-Item -Force -LiteralPath $t -Destination $b }; Move-Item -Force -LiteralPath $s -Destination $t`
-          );
-          const swapRes = await execFn("ssh", [
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ClearAllForwardings=yes",
-            "-o",
-            "ForwardAgent=no",
-            "--",
-            sshTarget,
-            psSwap
-          ], { timeoutMs: probeTimeoutMs });
-          if (swapRes.exitCode !== 0) {
-            throw new Error(`Windows remote binary swap failed: ${swapRes.stderr || swapRes.stdout}`);
-          }
-          swappedOnRemote = true;
-        } else {
-          const remoteDir = remoteTarget.includes("/") ? remoteTarget.slice(0, remoteTarget.lastIndexOf("/")) || "." : ".";
-          const mkdirRes = await execFn("ssh", [
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ClearAllForwardings=yes",
-            "-o",
-            "ForwardAgent=no",
-            "--",
-            sshTarget,
-            `mkdir -p ${posixSingleQuote(remoteDir)}`
-          ], { timeoutMs: probeTimeoutMs });
-          if (mkdirRes.exitCode !== 0) {
-            throw new Error(`Failed preparing remote directory: ${mkdirRes.stderr || mkdirRes.stdout}`);
-          }
-          const scpRes = await execFn("scp", ["-o", "BatchMode=yes", "--", resolvedSourceHost, `${sshTarget}:${remoteStage}`], {
-            timeoutMs: Math.max(probeTimeoutMs, 6e4)
-          });
-          if (scpRes.exitCode !== 0) {
-            throw new Error(`SCP staging transfer failed: ${scpRes.stderr || scpRes.stdout}`);
-          }
-          const shaRes = await execFn("ssh", [
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ClearAllForwardings=yes",
-            "-o",
-            "ForwardAgent=no",
-            "--",
-            sshTarget,
-            buildRemoteShaCommand(remoteStage)
-          ], { timeoutMs: probeTimeoutMs });
-          const actualSha = shaRes.stdout.trim().toLowerCase().split(/\s+/)[0] ?? "";
-          if (shaRes.exitCode !== 0 || actualSha !== expectedSha.toLowerCase()) {
-            throw new Error(
-              `Remote SHA-256 mismatch for ${host.displayName}: expected ${expectedSha}, got ${actualSha || "<empty>"}.`
-            );
-          }
-          sha256Verified = true;
-          emitProgress(host, i, "upgrading", {
-            sha256Verified: true,
-            detail: `Applying verified bundle and restarting ${host.displayName}.`
-          });
-          const swapScript = [
-            `if [ -f ${posixSingleQuote(remoteTarget)} ]; then cp ${posixSingleQuote(remoteTarget)} ${posixSingleQuote(remoteBackup)}; fi`,
-            `mv -f ${posixSingleQuote(remoteStage)} ${posixSingleQuote(remoteTarget)}`
-          ].join(" && ");
-          const swapRes = await execFn("ssh", [
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ClearAllForwardings=yes",
-            "-o",
-            "ForwardAgent=no",
-            "--",
-            sshTarget,
-            swapScript
-          ], {
-            timeoutMs: probeTimeoutMs
-          });
-          if (swapRes.exitCode !== 0) {
-            throw new Error(`Remote binary swap failed: ${swapRes.stderr || swapRes.stdout}`);
-          }
-          swappedOnRemote = true;
-        }
+      emitProgress(host, i, "upgrading", {
+        detail: `Requesting native host/applyUpdate RPC on ${host.displayName}.`
+      });
+      const rpcRes = await opts.applyRemoteUpdateRpc(host, opts.expectedVersion);
+      if (!rpcRes.ok) {
+        throw new Error(
+          rpcRes.error ?? rpcRes.message ?? `Remote host/applyUpdate failed on ${host.displayName}.`
+        );
+      }
+      sha256Verified = true;
+      if (rpcRes.status === "scheduled_restart") {
+        await new Promise((r) => setTimeout(r, Math.min(1500, Math.max(100, probeTimeoutMs / 5))));
       }
       emitProgress(host, i, "probing", {
         sha256Verified: true,
@@ -30766,89 +30301,25 @@ async function runFleetUpgrade(opts) {
       const message = err instanceof Error ? err.message : String(err);
       aborted2 = true;
       abortedAtHostId = host.hostId;
-      if (swappedOnRemote && host.sshTarget) {
-        emitProgress(host, i, "rolling_back", {
-          sha256Verified,
-          probeHealthy: false,
-          rollbackAttempted: true,
-          error: message,
-          detail: `Rolling back ${host.displayName} to previous bundle.`
-        });
-        let rollbackOk = false;
-        try {
-          const sshTarget = validateSafeSshTarget(host.sshTarget);
-          const remoteTarget = resolveDefaultHostScript(host);
-          const remoteBackup = `${remoteTarget}.prev.mjs`;
-          const rbCmd = isWindowsRemoteTarget(host) ? buildWindowsPwshCommand(
-            `$t = ${pwshSingleQuote(remoteTarget)}; $b = ${pwshSingleQuote(remoteBackup)}; if (Test-Path -LiteralPath $b) { Move-Item -Force -LiteralPath $b -Destination $t }`
-          ) : `if [ -f ${posixSingleQuote(remoteBackup)} ]; then mv -f ${posixSingleQuote(remoteBackup)} ${posixSingleQuote(remoteTarget)}; fi`;
-          const rbRes = await execFn(
-            "ssh",
-            [
-              "-o",
-              "BatchMode=yes",
-              "-o",
-              "ClearAllForwardings=yes",
-              "-o",
-              "ForwardAgent=no",
-              "--",
-              sshTarget,
-              rbCmd
-            ],
-            { timeoutMs: probeTimeoutMs }
-          );
-          if (rbRes.exitCode === 0) {
-            const reProbe = opts.probeHost ? await opts.probeHost(host) : { ok: true };
-            rollbackOk = reProbe.ok;
-          }
-        } catch {
-          rollbackOk = false;
-        }
-        const finalStatus = rollbackOk ? "rolled_back" : "rollback_failed";
-        log(`${finalStatus.toUpperCase()} ${host.displayName}: ${message}`);
-        emitProgress(host, i, finalStatus, {
-          sha256Verified,
-          probeHealthy: false,
-          rollbackAttempted: true,
-          rollbackSucceeded: rollbackOk,
-          error: message
-        });
-        results.push({
-          orderIndex: i,
-          hostId: host.hostId,
-          displayName: host.displayName,
-          platform: host.platform,
-          role: host.role,
-          isLocal: false,
-          status: finalStatus,
-          previousVersion: host.previousVersion,
-          sha256Verified,
-          probeHealthy: false,
-          rollbackAttempted: true,
-          rollbackSucceeded: rollbackOk,
-          error: message
-        });
-      } else {
-        log(`FAIL ${host.displayName}: ${message}`);
-        emitProgress(host, i, "failed", {
-          sha256Verified,
-          probeHealthy: false,
-          error: message
-        });
-        results.push({
-          orderIndex: i,
-          hostId: host.hostId,
-          displayName: host.displayName,
-          platform: host.platform,
-          role: host.role,
-          isLocal: false,
-          status: "failed",
-          previousVersion: host.previousVersion,
-          sha256Verified,
-          probeHealthy: false,
-          error: message
-        });
-      }
+      log(`FAIL ${host.displayName}: ${message}`);
+      emitProgress(host, i, "failed", {
+        sha256Verified,
+        probeHealthy: false,
+        error: message
+      });
+      results.push({
+        orderIndex: i,
+        hostId: host.hostId,
+        displayName: host.displayName,
+        platform: host.platform,
+        role: host.role,
+        isLocal: false,
+        status: "failed",
+        previousVersion: host.previousVersion,
+        sha256Verified,
+        probeHealthy: false,
+        error: message
+      });
     }
   }
   return {
@@ -30863,24 +30334,22 @@ async function runFleetUpgrade(opts) {
 }
 
 // packages/local-hub/src/setup-engine.ts
-import { execFile as execFile3 } from "node:child_process";
-import { randomUUID as randomUUID9 } from "node:crypto";
+import { execFile as execFile2 } from "node:child_process";
+import { randomUUID as randomUUID8 } from "node:crypto";
 import {
   existsSync as existsSync11,
   lstatSync as lstatSync3,
-  mkdirSync as mkdirSync5,
   readFileSync as readFileSync6,
   unlinkSync as unlinkSync4,
   writeFileSync as writeFileSync2
 } from "node:fs";
 import { createConnection as createConnection3, isIPv4 as isIPv43 } from "node:net";
-import { arch as osArch, homedir as homedir3, hostname as hostname4, networkInterfaces } from "node:os";
-import { join as join11, resolve as resolve6 } from "node:path";
+import { arch as osArch, hostname as hostname4, networkInterfaces } from "node:os";
+import { join as join10, resolve as resolve6 } from "node:path";
 var ALL_SETUP_CARD_MODES = [
   "core",
   "relay",
   "lan_mtls",
-  "ssh",
   "overlay"
 ];
 var PLAN_TTL_MS = 5 * 6e4;
@@ -30916,7 +30385,7 @@ function expandSetupModes(modes) {
 }
 function defaultExecFile(file2, args, opts = {}) {
   return new Promise((resolvePromise) => {
-    execFile3(
+    execFile2(
       file2,
       [...args],
       {
@@ -31036,7 +30505,6 @@ var SetupEngine = class {
   #platform;
   #arch;
   #hostname;
-  #homeDir;
   #nodeVersion;
   #nowMs;
   #execFile;
@@ -31054,7 +30522,6 @@ var SetupEngine = class {
     this.#platform = deps.platform ?? normalizePlatform(process.platform);
     this.#arch = deps.arch ?? normalizeArch(osArch());
     this.#hostname = deps.hostName ?? (hostname4() || "antigravity-host");
-    this.#homeDir = deps.homeDir ?? homedir3();
     this.#nodeVersion = deps.nodeVersion ?? process.version;
     this.#nowMs = deps.nowMs ?? (() => Date.now());
     this.#execFile = deps.execFileImpl ?? defaultExecFile;
@@ -31132,7 +30599,7 @@ var SetupEngine = class {
     return { ok: true, detail: `macOS firewall detected; ensure incoming TCP ${port} is permitted.` };
   }
   #readDaemonConfig() {
-    const p = join11(this.#store.configDir, "daemon-config.json");
+    const p = join10(this.#store.configDir, "daemon-config.json");
     return safeReadJson(p) ?? {};
   }
   #resolveBrokerUrl(override) {
@@ -31153,7 +30620,6 @@ var SetupEngine = class {
     const requestedModes = expandSetupModes(opts.modes);
     const daemonCfg = this.#readDaemonConfig();
     const httpsPort = sanitizeSafePort(daemonCfg.httpsPort, 8443);
-    const sshPort = 22;
     const brokerUrl = this.#resolveBrokerUrl();
     const lanIps = [...this.#lanIps()];
     const [isElevated, overlayProbe] = await Promise.all([
@@ -31179,8 +30645,6 @@ var SetupEngine = class {
           return this.#probeRelayCard(brokerUrl, daemonCfg);
         case "lan_mtls":
           return this.#probeLanMtlsCard(httpsPort, lanIps, daemonCfg);
-        case "ssh":
-          return this.#probeSshCard(sshPort);
         case "overlay":
           return this.#probeOverlayCard(httpsPort, overlayProbe, daemonCfg);
       }
@@ -31204,7 +30668,6 @@ var SetupEngine = class {
         ...brokerUrl ? { brokerUrl } : {},
         lanIps,
         httpsPort,
-        sshPort,
         ...overlayProbe.self?.tailscaleIps[0] ? { overlayIp: overlayProbe.self.tailscaleIps[0] } : {},
         ...overlayProbe.self?.dnsName ? { overlayDnsName: overlayProbe.self.dnsName } : {}
       }
@@ -31273,7 +30736,7 @@ var SetupEngine = class {
         fixable: false
       });
     }
-    const hostIdentityPath = join11(this.#store.configDir, "host-identity.json");
+    const hostIdentityPath = join10(this.#store.configDir, "host-identity.json");
     const hostIdentity = safeReadJson(hostIdentityPath);
     if (hostIdentity?.hostId === this.#identity.hostId) {
       checks.push({
@@ -31300,9 +30763,9 @@ var SetupEngine = class {
         fixable: true
       });
     }
-    const policyPath = join11(this.#store.configDir, "host-policy.json");
+    const policyPath = join10(this.#store.configDir, "host-policy.json");
     const hostEndpoint = safeReadJson(
-      join11(this.#store.configDir, "host-endpoint.json")
+      join10(this.#store.configDir, "host-endpoint.json")
     );
     const daemonRunning = Boolean(hostEndpoint?.pid && isProcessAlive(hostEndpoint.pid));
     const hasPolicy = existsSync11(policyPath);
@@ -31421,7 +30884,7 @@ var SetupEngine = class {
         fixable: false
       });
     }
-    const hostAttPath = join11(this.#store.keysDir, "host-attestation.json");
+    const hostAttPath = join10(this.#store.keysDir, "host-attestation.json");
     const hostAtt = safeReadJson(hostAttPath);
     if (hostAtt?.expiresAt && Date.parse(hostAtt.expiresAt) > now) {
       checks.push({
@@ -31441,7 +30904,7 @@ var SetupEngine = class {
       });
     }
     const policy = safeReadJson(
-      join11(this.#store.configDir, "host-policy.json")
+      join10(this.#store.configDir, "host-policy.json")
     );
     const relayEnabled = daemonCfg.relay?.enabled === true;
     const enrollmentEnabled = policy?.enrollment?.enabled === true;
@@ -31479,10 +30942,10 @@ var SetupEngine = class {
   async #probeLanMtlsCard(httpsPort, lanIps, daemonCfg) {
     const checks = [];
     const missingPrereqs = [];
-    const caCertPath = daemonCfg.tlsCa || daemonCfg.tlsCaPath || join11(this.#store.certsDir, "ca.crt");
-    const caKeyPath = join11(this.#store.certsDir, "ca.key");
-    const hostCertPath = daemonCfg.tlsCert || daemonCfg.tlsCertPath || join11(this.#store.certsDir, "host.crt");
-    const hostKeyPath = daemonCfg.tlsKey || daemonCfg.tlsKeyPath || join11(this.#store.certsDir, "host.key");
+    const caCertPath = daemonCfg.tlsCa || daemonCfg.tlsCaPath || join10(this.#store.certsDir, "ca.crt");
+    const caKeyPath = join10(this.#store.certsDir, "ca.key");
+    const hostCertPath = daemonCfg.tlsCert || daemonCfg.tlsCertPath || join10(this.#store.certsDir, "host.crt");
+    const hostKeyPath = daemonCfg.tlsKey || daemonCfg.tlsKeyPath || join10(this.#store.certsDir, "host.key");
     let caPem;
     if (existsSync11(caCertPath)) {
       try {
@@ -31597,76 +31060,6 @@ var SetupEngine = class {
       requiresAdminForFullSetup: checks.some((c) => c.status !== "pass" && c.requiresAdmin)
     };
   }
-  async #probeSshCard(sshPort) {
-    const [sshClient, portListening, fw] = await Promise.all([
-      this.#execFile("ssh", ["-V"]),
-      this.#probePort("127.0.0.1", sshPort),
-      this.#probeFirewallPort(sshPort, "OpenSSH")
-    ]);
-    const checks = [];
-    const missingPrereqs = [];
-    if (sshClient.ok) {
-      checks.push({
-        id: "ssh.client",
-        label: "OpenSSH Client",
-        status: "pass",
-        detail: (sshClient.stderr || sshClient.stdout).trim() || "OpenSSH client detected.",
-        fixable: false
-      });
-    } else {
-      checks.push({
-        id: "ssh.client",
-        label: "OpenSSH Client",
-        status: "fail",
-        detail: "ssh binary not found on PATH.",
-        fixable: true,
-        requiresAdmin: true
-      });
-      missingPrereqs.push("OpenSSH Client");
-    }
-    checks.push({
-      id: "ssh.sshd_service",
-      label: `OpenSSH Server (TCP ${sshPort})`,
-      status: portListening ? "pass" : "warn",
-      detail: portListening ? `sshd listening on TCP ${sshPort}.` : `No SSH server listening on 127.0.0.1:${sshPort}.`,
-      fixable: true,
-      requiresAdmin: true
-    });
-    if (!portListening) missingPrereqs.push("OpenSSH Server (sshd)");
-    checks.push({
-      id: "ssh.firewall",
-      label: `SSH Firewall (TCP ${sshPort})`,
-      status: fw.ok ? "pass" : "warn",
-      detail: fw.detail,
-      fixable: true,
-      requiresAdmin: true
-    });
-    const sshDir = join11(this.#homeDir, ".ssh");
-    const hasKey = existsSync11(join11(sshDir, "id_ed25519")) || existsSync11(join11(sshDir, "id_rsa"));
-    const hasConfig = existsSync11(join11(sshDir, "config"));
-    const authKeysPath = this.#platform === "win32" ? "C:\\ProgramData\\ssh\\administrators_authorized_keys" : join11(sshDir, "authorized_keys");
-    const hasAuthKeys = existsSync11(authKeysPath);
-    checks.push({
-      id: "ssh.keys_and_config",
-      label: "SSH Keys & Config",
-      status: hasKey && hasConfig ? "pass" : "warn",
-      detail: `key=${hasKey ? "present" : "missing"}, ~/.ssh/config=${hasConfig ? "present" : "missing"}, authorized_keys=${hasAuthKeys ? "present" : "not created"}.`,
-      fixable: true
-    });
-    const status = cardStatusFromChecks(checks);
-    return {
-      mode: "ssh",
-      title: "OpenSSH (ssh-stdio)",
-      description: "Agentless fallback transport over standard SSH stdio tunneling.",
-      status,
-      ready: status === "ready",
-      summary: status === "ready" ? `OpenSSH client, sshd (TCP ${sshPort}), and SSH keys ready.` : "Install/enable sshd, ensure user SSH keypair, and permit TCP 22.",
-      checks,
-      missingPrereqs,
-      canAutoConfigure: checks.some((c) => c.status !== "pass" && c.fixable),
-      requiresAdminForFullSetup: checks.some((c) => c.status !== "pass" && c.requiresAdmin)
-    };
-  }
   async #probeOverlayCard(httpsPort, overlayProbe, daemonCfg) {
     const [tsBin, fw] = await Promise.all([
       this.#execFile("tailscale", ["--version"]),
@@ -31711,8 +31104,8 @@ var SetupEngine = class {
         fixable: false
       });
     }
-    const overlayCertPath = join11(this.#store.certsDir, "overlay-self.crt");
-    const hostCertPath = join11(this.#store.certsDir, "host.crt");
+    const overlayCertPath = join10(this.#store.certsDir, "overlay-self.crt");
+    const hostCertPath = join10(this.#store.certsDir, "host.crt");
     const hasOverlayCert = existsSync11(overlayCertPath) || existsSync11(hostCertPath);
     if (daemonCfg.overlayEnabled === true && hasOverlayCert) {
       checks.push({
@@ -31764,7 +31157,6 @@ var SetupEngine = class {
     const cardByMode = new Map(status.cards.map((c) => [c.mode, c]));
     const checkPassed = (mode, id) => cardByMode.get(mode)?.checks.find((c) => c.id === id)?.status === "pass";
     const httpsPort = sanitizeSafePort(options.httpsPort, status.detectedEndpoints.httpsPort);
-    const sshPort = sanitizeSafePort(options.sshPort, status.detectedEndpoints.sshPort);
     const tlsMode = options.tlsMode ?? "mtls";
     const brokerUrl = this.#resolveBrokerUrl(options.brokerUrl);
     const steps = [];
@@ -31799,8 +31191,8 @@ var SetupEngine = class {
         adminCommands.push(depsCmd);
       }
       const identityOk = checkPassed("core", "core.identity");
-      const policyExists = existsSync11(join11(this.#store.configDir, "host-policy.json"));
-      const daemonCfgExists = existsSync11(join11(this.#store.configDir, "daemon-config.json"));
+      const policyExists = existsSync11(join10(this.#store.configDir, "host-policy.json"));
+      const daemonCfgExists = existsSync11(join10(this.#store.configDir, "daemon-config.json"));
       const initSatisfied = identityOk && policyExists && daemonCfgExists;
       steps.push({
         stepId: "core.init_host_data",
@@ -31810,10 +31202,10 @@ var SetupEngine = class {
         scope: "user",
         alreadySatisfied: initSatisfied,
         filesTouched: [
-          join11(this.#store.configDir, "host-identity.json"),
-          join11(this.#store.keysDir, "host.key"),
-          join11(this.#store.configDir, "host-policy.json"),
-          join11(this.#store.configDir, "daemon-config.json")
+          join10(this.#store.configDir, "host-identity.json"),
+          join10(this.#store.keysDir, "host.key"),
+          join10(this.#store.configDir, "host-policy.json"),
+          join10(this.#store.configDir, "daemon-config.json")
         ],
         requiresRestart: false
       });
@@ -31832,8 +31224,8 @@ var SetupEngine = class {
         alreadySatisfied: brokerCfgOk,
         filesTouched: [
           this.#store.hubConfigPath,
-          join11(this.#store.configDir, "daemon-config.json"),
-          join11(this.#store.configDir, "host-policy.json")
+          join10(this.#store.configDir, "daemon-config.json"),
+          join10(this.#store.configDir, "host-policy.json")
         ],
         requiresRestart: true
       });
@@ -31847,8 +31239,8 @@ var SetupEngine = class {
         scope: "user",
         alreadySatisfied: attOk || !activeAuth,
         filesTouched: [
-          join11(this.#store.keysDir, "host-attestation.json"),
-          join11(this.#store.configDir, "host-policy.json")
+          join10(this.#store.keysDir, "host-attestation.json"),
+          join10(this.#store.configDir, "host-policy.json")
         ],
         requiresRestart: true
       });
@@ -31864,8 +31256,8 @@ var SetupEngine = class {
           scope: "user",
           alreadySatisfied: caOk,
           filesTouched: [
-            join11(this.#store.certsDir, "ca.crt"),
-            join11(this.#store.certsDir, "ca.key")
+            join10(this.#store.certsDir, "ca.crt"),
+            join10(this.#store.certsDir, "ca.key")
           ],
           requiresRestart: false
         });
@@ -31879,8 +31271,8 @@ var SetupEngine = class {
         scope: "user",
         alreadySatisfied: hostCertOk,
         filesTouched: [
-          join11(this.#store.certsDir, "host.crt"),
-          join11(this.#store.certsDir, "host.key")
+          join10(this.#store.certsDir, "host.crt"),
+          join10(this.#store.certsDir, "host.key")
         ],
         requiresRestart: true
       });
@@ -31895,7 +31287,7 @@ var SetupEngine = class {
         scope: "user",
         alreadySatisfied: tlsConfigured,
         filesTouched: [
-          join11(this.#store.configDir, "daemon-config.json"),
+          join10(this.#store.configDir, "daemon-config.json"),
           this.#store.hubConfigPath
         ],
         requiresRestart: true
@@ -31916,39 +31308,6 @@ var SetupEngine = class {
       if (!fwOk) {
         adminCommands.push(fwCmd);
         firewallPortAdded = true;
-      }
-    }
-    if (modes.includes("ssh")) {
-      const keysOk = checkPassed("ssh", "ssh.keys_and_config");
-      steps.push({
-        stepId: "ssh.ensure_user_keys",
-        mode: "ssh",
-        title: "Ensure User Ed25519 SSH Key & ~/.ssh/config",
-        description: "Generate ~/.ssh/id_ed25519 (if missing) and ensure ~/.ssh/config exists with owner-only permissions.",
-        scope: "user",
-        alreadySatisfied: keysOk,
-        commandPreview: 'ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519',
-        filesTouched: [
-          join11(this.#homeDir, ".ssh", "id_ed25519"),
-          join11(this.#homeDir, ".ssh", "config")
-        ],
-        requiresRestart: false
-      });
-      const sshdOk = checkPassed("ssh", "ssh.sshd_service") && checkPassed("ssh", "ssh.firewall");
-      const sshAdminCmd = this.#buildSshAdminCmd(sshPort);
-      steps.push({
-        stepId: "ssh.install_and_start_sshd",
-        mode: "ssh",
-        title: `Enable OpenSSH Server & Firewall (TCP ${sshPort})`,
-        description: "Install/enable OpenSSH Server (sshd), start service, and allow inbound TCP 22 in firewall.",
-        scope: "admin",
-        alreadySatisfied: sshdOk,
-        commandPreview: sshAdminCmd,
-        filesTouched: this.#platform === "win32" ? ["C:\\ProgramData\\ssh\\administrators_authorized_keys"] : [],
-        requiresRestart: false
-      });
-      if (!sshdOk) {
-        adminCommands.push(sshAdminCmd);
       }
     }
     if (modes.includes("overlay")) {
@@ -31977,9 +31336,9 @@ var SetupEngine = class {
         scope: "user",
         alreadySatisfied: overlayCfgOk,
         filesTouched: [
-          join11(this.#store.configDir, "daemon-config.json"),
-          join11(this.#store.certsDir, "overlay-self.crt"),
-          join11(this.#store.certsDir, "overlay-self.key")
+          join10(this.#store.configDir, "daemon-config.json"),
+          join10(this.#store.certsDir, "overlay-self.crt"),
+          join10(this.#store.certsDir, "overlay-self.key")
         ],
         requiresRestart: true
       });
@@ -32006,7 +31365,7 @@ var SetupEngine = class {
     const adminScriptShell = this.#platform === "win32" ? "pwsh" : "bash";
     const adminScript = hasAdminSteps ? this.#composeAdminScript(adminScriptShell, adminCommands) : void 0;
     const now = this.#nowMs();
-    const planId = randomUUID9();
+    const planId = randomUUID8();
     const planHash = sha256Hex(
       canonicalJson({
         modes,
@@ -32054,20 +31413,6 @@ var SetupEngine = class {
     }
     const pkgs = [needNode ? "nodejs" : null, needGit ? "git" : null].filter(Boolean).join(" ");
     return `apt-get update && apt-get install -y ${pkgs}`;
-  }
-  #buildSshAdminCmd(sshPort) {
-    if (this.#platform === "win32") {
-      return [
-        "Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction SilentlyContinue | Out-Null",
-        "Set-Service -Name sshd -StartupType Automatic",
-        "Start-Service sshd",
-        `if (-not (Get-NetFirewallRule -DisplayName 'OpenSSH Server (sshd)' -ErrorAction SilentlyContinue)) { New-NetFirewallRule -DisplayName 'OpenSSH Server (sshd)' -Direction Inbound -Action Allow -Protocol TCP -LocalPort ${sshPort} | Out-Null }`
-      ].join("\n");
-    }
-    if (this.#platform === "darwin") {
-      return "systemsetup -setremotelogin on";
-    }
-    return `apt-get update && apt-get install -y openssh-server && systemctl enable --now ssh && (ufw allow ${sshPort}/tcp || true)`;
   }
   #buildTailscaleInstallCmd() {
     if (this.#platform === "win32") {
@@ -32133,7 +31478,7 @@ var SetupEngine = class {
     }
     this.#plans.delete(requestedHash);
     const includeAdminElevation = input2.includeAdminElevation === true;
-    const jobId = randomUUID9();
+    const jobId = randomUUID8();
     const startedAt = new Date(this.#nowMs()).toISOString();
     const stepResults = plan.steps.map((s) => ({
       stepId: s.stepId,
@@ -32346,14 +31691,14 @@ var SetupEngine = class {
   async #executeUserStep(stepId, options, addLog) {
     this.#store.ensureDirs();
     const configDir = this.#store.configDir;
-    const daemonCfgPath = join11(configDir, "daemon-config.json");
-    const policyPath = join11(configDir, "host-policy.json");
+    const daemonCfgPath = join10(configDir, "daemon-config.json");
+    const policyPath = join10(configDir, "host-policy.json");
     switch (stepId) {
       case "core.init_host_data": {
         ensureOwnerOnlyDir(this.#store.keysDir);
-        const hostIdPath = join11(configDir, "host-identity.json");
-        const hostKeyPath = join11(this.#store.keysDir, "host.key");
-        const hostPubPath = join11(this.#store.keysDir, "host.pub");
+        const hostIdPath = join10(configDir, "host-identity.json");
+        const hostKeyPath = join10(this.#store.keysDir, "host.key");
+        const hostPubPath = join10(this.#store.keysDir, "host.pub");
         if (!existsSync11(hostIdPath) || !existsSync11(hostKeyPath)) {
           writeFileAtomic(hostKeyPath, this.#identity.privateKeyPem, { ownerOnly: true });
           writeFileAtomic(hostPubPath, this.#identity.publicKeyPem, { ownerOnly: false });
@@ -32392,7 +31737,7 @@ var SetupEngine = class {
             maxSnapshotBytes: 16384,
             maxPatchBytes: 2 * 1024 * 1024,
             maxStageBytes: 1024 * 1024,
-            hardDenyPathGlobs: ["**/.env", "**/.ssh/**", "**/id_rsa*", "**/id_ed25519*"],
+            hardDenyPathGlobs: ["**/.env"],
             hardDenyCommandRegexes: ["rm\\s+-rf\\s+/($|\\s)"],
             sandboxAutoEscalateRegexes: ["git\\s+push", "npm\\s+publish"],
             workspaces: [],
@@ -32448,7 +31793,7 @@ var SetupEngine = class {
         if (!authSession) {
           return "Skipped host attestation sync (not signed in with Google yet).";
         }
-        const hostAttPath = join11(this.#store.keysDir, "host-attestation.json");
+        const hostAttPath = join10(this.#store.keysDir, "host-attestation.json");
         writeFileAtomic(hostAttPath, JSON.stringify(authSession.attestation, null, 2) + "\n", {
           ownerOnly: true
         });
@@ -32482,8 +31827,8 @@ var SetupEngine = class {
           validDays: 3650,
           nowMs: this.#nowMs()
         });
-        writeFileAtomic(join11(this.#store.certsDir, "ca.crt"), ca.certPem, { ownerOnly: false });
-        writeFileAtomic(join11(this.#store.certsDir, "ca.key"), ca.keyPem, { ownerOnly: true });
+        writeFileAtomic(join10(this.#store.certsDir, "ca.crt"), ca.certPem, { ownerOnly: false });
+        writeFileAtomic(join10(this.#store.certsDir, "ca.key"), ca.keyPem, { ownerOnly: true });
         return `Generated 10-year pure-Node Fleet Root CA (fingerprint=${ca.certFingerprintSha256.slice(0, 16)}...).`;
       }
       case "lan_mtls.generate_host_cert": {
@@ -32491,8 +31836,8 @@ var SetupEngine = class {
         const tlsMode = options.tlsMode ?? "mtls";
         const dnsNames = [this.#hostname, "localhost", ...options.sanDnsNames ?? []];
         const ipAddresses = ["127.0.0.1", ...this.#lanIps(), ...options.sanIpAddresses ?? []];
-        const caCertPath = join11(this.#store.certsDir, "ca.crt");
-        const caKeyPath = join11(this.#store.certsDir, "ca.key");
+        const caCertPath = join10(this.#store.certsDir, "ca.crt");
+        const caKeyPath = join10(this.#store.certsDir, "ca.key");
         let generated;
         if (tlsMode === "mtls" && existsSync11(caCertPath) && existsSync11(caKeyPath)) {
           generated = issueCaSignedTlsCert({
@@ -32516,16 +31861,16 @@ var SetupEngine = class {
             nowMs: this.#nowMs()
           });
         }
-        writeFileAtomic(join11(this.#store.certsDir, "host.crt"), generated.certPem, { ownerOnly: false });
-        writeFileAtomic(join11(this.#store.certsDir, "host.key"), generated.keyPem, { ownerOnly: true });
+        writeFileAtomic(join10(this.#store.certsDir, "host.crt"), generated.certPem, { ownerOnly: false });
+        writeFileAtomic(join10(this.#store.certsDir, "host.key"), generated.keyPem, { ownerOnly: true });
         return `Issued host TLS certificate (fingerprint=${generated.certFingerprintSha256.slice(0, 16)}..., validTo=${generated.validTo}).`;
       }
       case "lan_mtls.configure_daemon_tls": {
         const httpsPort = sanitizeSafePort(options.httpsPort, 8443);
         const tlsMode = options.tlsMode ?? "mtls";
-        const caCertPath = join11(this.#store.certsDir, "ca.crt");
-        const hostCertPath = join11(this.#store.certsDir, "host.crt");
-        const hostKeyPath = join11(this.#store.certsDir, "host.key");
+        const caCertPath = join10(this.#store.certsDir, "ca.crt");
+        const hostCertPath = join10(this.#store.certsDir, "host.crt");
+        const hostKeyPath = join10(this.#store.certsDir, "host.key");
         const daemonCfg = this.#readDaemonConfig();
         daemonCfg.httpsHost = daemonCfg.httpsHost || "0.0.0.0";
         daemonCfg.httpsPort = httpsPort;
@@ -32551,38 +31896,6 @@ var SetupEngine = class {
         });
         return `Configured HTTPS (${tlsMode}) on port ${httpsPort} in daemon-config.json and hub-config.json.`;
       }
-      case "ssh.ensure_user_keys": {
-        const sshDir = join11(this.#homeDir, ".ssh");
-        if (!existsSync11(sshDir)) {
-          mkdirSync5(sshDir, { recursive: true, mode: 448 });
-        }
-        const keyPath = join11(sshDir, "id_ed25519");
-        if (!existsSync11(keyPath)) {
-          const gen = await this.#execFile("ssh-keygen", [
-            "-t",
-            "ed25519",
-            "-N",
-            "",
-            "-C",
-            `antigravity-remote@${this.#hostname}`,
-            "-f",
-            keyPath
-          ]);
-          if (!gen.ok) {
-            throw new Error(`ssh-keygen failed: ${gen.stderr || gen.stdout}`);
-          }
-          addLog("info", `Generated user Ed25519 SSH key at ${keyPath}`, stepId);
-        }
-        const sshConfigPath = join11(sshDir, "config");
-        if (!existsSync11(sshConfigPath)) {
-          writeFileAtomic(
-            sshConfigPath,
-            "# Managed user SSH config (AntiGravity Remote)\nHost *\n  ServerAliveInterval 30\n  ServerAliveCountMax 3\n",
-            { ownerOnly: true }
-          );
-        }
-        return "Verified user Ed25519 SSH keypair and ~/.ssh/config.";
-      }
       case "overlay.configure_daemon_overlay": {
         ensureOwnerOnlyDir(this.#store.certsDir);
         const overlayProbe = await this.#probeOverlay().catch(
@@ -32602,8 +31915,8 @@ var SetupEngine = class {
           ...overlayProbe.self?.tailscaleIps ?? [],
           ...options.sanIpAddresses ?? []
         ];
-        const overlayCertPath = join11(this.#store.certsDir, "overlay-self.crt");
-        const overlayKeyPath = join11(this.#store.certsDir, "overlay-self.key");
+        const overlayCertPath = join10(this.#store.certsDir, "overlay-self.crt");
+        const overlayKeyPath = join10(this.#store.certsDir, "overlay-self.key");
         if (!existsSync11(overlayCertPath) || !existsSync11(overlayKeyPath)) {
           const cert = generateSelfSignedTlsCert({
             commonName: overlayProbe.self?.dnsName || this.#hostname,
@@ -32632,7 +31945,7 @@ var SetupEngine = class {
     }
   }
   async #runAdminScriptWithConsent(jobId, adminScript, shell, isAlreadyElevated) {
-    const tmpDir = join11(this.#store.configDir, "tmp");
+    const tmpDir = join10(this.#store.configDir, "tmp");
     ensureOwnerOnlyDir(tmpDir);
     const ext = shell === "pwsh" ? "ps1" : "sh";
     const scriptPath = resolve6(tmpDir, `setup-admin-${jobId}.${ext}`);
@@ -32732,38 +32045,38 @@ var SetupEngine = class {
 };
 
 // packages/local-hub/src/update-engine.ts
-import { execFile as execFile4, spawn as spawn2 } from "node:child_process";
+import { execFile as execFile3, spawn } from "node:child_process";
 import {
   existsSync as existsSync13,
   lstatSync as lstatSync5,
-  mkdirSync as mkdirSync7,
-  readdirSync as readdirSync2,
+  mkdirSync as mkdirSync6,
+  readdirSync as readdirSync3,
   readFileSync as readFileSync8,
   rmSync as rmSync2,
   unlinkSync as unlinkSync6
 } from "node:fs";
-import { homedir as homedir4 } from "node:os";
-import { basename as basename4, join as join13, resolve as resolve8 } from "node:path";
+import { homedir as homedir3 } from "node:os";
+import { basename as basename4, join as join12, resolve as resolve8 } from "node:path";
 
 // packages/local-hub/src/updater-worker.ts
 import {
   existsSync as existsSync12,
   lstatSync as lstatSync4,
-  mkdirSync as mkdirSync6,
-  readdirSync,
+  mkdirSync as mkdirSync5,
+  readdirSync as readdirSync2,
   readFileSync as readFileSync7,
   rmSync,
   unlinkSync as unlinkSync5
 } from "node:fs";
-import { basename as basename3, dirname as dirname6, join as join12, relative, resolve as resolve7, sep as sep3 } from "node:path";
+import { basename as basename3, dirname as dirname7, join as join11, relative, resolve as resolve7, sep as sep3 } from "node:path";
 function walkRegularFilesStrict(rootDir, opts = {}) {
   const root = resolve7(rootDir);
   if (!existsSync12(root)) return [];
   const results = [];
   const visit2 = (dir) => {
-    const entries = readdirSync(dir, { withFileTypes: true });
+    const entries = readdirSync2(dir, { withFileTypes: true });
     for (const entry of entries) {
-      const fullPath = join12(dir, entry.name);
+      const fullPath = join11(dir, entry.name);
       const stat = lstatSync4(fullPath);
       if (stat.isSymbolicLink()) {
         throw new Error(`Security error: symlink detected inside plugin tree: ${fullPath}`);
@@ -32791,12 +32104,12 @@ function syncDirectoryAtomic(sourceDir, destDir) {
   const srcFiles = walkRegularFilesStrict(srcRoot);
   const srcSet = new Set(srcFiles.map((f) => f.replace(/\\/g, "/")));
   if (!existsSync12(dstRoot)) {
-    mkdirSync6(dstRoot, { recursive: true });
+    mkdirSync5(dstRoot, { recursive: true });
   }
   let written = 0;
   for (const rel of srcFiles) {
-    const srcPath = join12(srcRoot, rel);
-    const dstPath = join12(dstRoot, rel);
+    const srcPath = join11(srcRoot, rel);
+    const dstPath = join11(dstRoot, rel);
     const content = readFileSync7(srcPath);
     writeFileAtomic(dstPath, content, { ownerOnly: false });
     written += 1;
@@ -32806,7 +32119,7 @@ function syncDirectoryAtomic(sourceDir, destDir) {
   for (const rel of existingDstFiles) {
     const norm = rel.replace(/\\/g, "/");
     if (!srcSet.has(norm)) {
-      const stalePath = join12(dstRoot, rel);
+      const stalePath = join11(dstRoot, rel);
       try {
         unlinkSync5(stalePath);
         removed += 1;
@@ -32830,12 +32143,12 @@ function snapshotCurrentInstallation(opts) {
     if (existsSync12(opts.rollbackBinDir)) {
       rmSync(opts.rollbackBinDir, { recursive: true, force: true });
     }
-    mkdirSync6(opts.rollbackBinDir, { recursive: true });
+    mkdirSync5(opts.rollbackBinDir, { recursive: true });
     const names = opts.binFileNames ?? ["antigravity-remote-host.mjs", "antigravity-remote-cli.mjs"];
     for (const name of names) {
-      const src = join12(opts.targetBinDir, name);
+      const src = join11(opts.targetBinDir, name);
       if (existsSync12(src)) {
-        writeFileAtomic(join12(opts.rollbackBinDir, name), readFileSync7(src), { ownerOnly: false });
+        writeFileAtomic(join11(opts.rollbackBinDir, name), readFileSync7(src), { ownerOnly: false });
         binFiles += 1;
       }
     }
@@ -32850,11 +32163,11 @@ function restoreRollbackSnapshot(opts) {
   }
   let restoredBinFiles = 0;
   if (opts.targetBinDir && existsSync12(opts.rollbackBinDir)) {
-    mkdirSync6(opts.targetBinDir, { recursive: true });
-    for (const name of readdirSync(opts.rollbackBinDir)) {
-      const src = join12(opts.rollbackBinDir, name);
+    mkdirSync5(opts.targetBinDir, { recursive: true });
+    for (const name of readdirSync2(opts.rollbackBinDir)) {
+      const src = join11(opts.rollbackBinDir, name);
       if (lstatSync4(src).isFile()) {
-        writeFileAtomic(join12(opts.targetBinDir, name), readFileSync7(src), { ownerOnly: false });
+        writeFileAtomic(join11(opts.targetBinDir, name), readFileSync7(src), { ownerOnly: false });
         restoredBinFiles += 1;
       }
     }
@@ -32872,7 +32185,7 @@ async function performAtomicPluginSwap(opts) {
       removedStaleFiles = res.removed;
     }
     if (opts.stagedBinFiles && opts.stagedBinFiles.length > 0 && opts.targetBinDir) {
-      mkdirSync6(opts.targetBinDir, { recursive: true });
+      mkdirSync5(opts.targetBinDir, { recursive: true });
       for (const bf of opts.stagedBinFiles) {
         const safeName = basename3(bf.fileName);
         if (!safeName || safeName !== bf.fileName || bf.fileName.includes("..") || /[\\/]/.test(bf.fileName)) {
@@ -32882,7 +32195,7 @@ async function performAtomicPluginSwap(opts) {
         if (!st.isFile() || st.isSymbolicLink()) {
           throw new Error(`Security error: staged bin file is not a regular non-symlink file: "${bf.sourcePath}"`);
         }
-        const dest = join12(opts.targetBinDir, safeName);
+        const dest = join11(opts.targetBinDir, safeName);
         writeFileAtomic(dest, readFileSync7(bf.sourcePath), { ownerOnly: false });
         swappedBinFiles += 1;
       }
@@ -33094,7 +32407,7 @@ function isValidGitHubRepoSlug(repo) {
 }
 function defaultExecFile2(file2, args, opts = {}) {
   return new Promise((resolvePromise) => {
-    execFile4(
+    execFile3(
       file2,
       [...args],
       {
@@ -33166,9 +32479,9 @@ var UpdateEngine = class {
     this.#currentVersion = deps.currentVersion;
     this.#platform = deps.platform ?? process.platform;
     this.#pluginInstallDir = resolve8(
-      deps.pluginInstallDir ?? join13(homedir4(), ".gemini", "config", "plugins", "antigravity-remote")
+      deps.pluginInstallDir ?? join12(homedir3(), ".gemini", "config", "plugins", "antigravity-remote")
     );
-    this.#binInstallDir = resolve8(deps.binInstallDir ?? join13(this.#store.configDir, "bin"));
+    this.#binInstallDir = resolve8(deps.binInstallDir ?? join12(this.#store.configDir, "bin"));
     this.#env = deps.env ?? process.env;
     this.#nowMs = deps.nowMs ?? (() => Date.now());
     this.#fetchImpl = deps.fetchImpl ?? fetch;
@@ -33177,13 +32490,13 @@ var UpdateEngine = class {
     this.#extractArchiveImpl = deps.extractArchiveImpl;
     this.#spawnRestartWorker = deps.spawnRestartWorker ?? true;
     this.#onAutoRolloutFleet = deps.onAutoRolloutFleet;
-    this.#configPath = join13(this.#store.configDir, "update-config.json");
-    this.#checkCachePath = join13(this.#store.configDir, "update-check.json");
-    this.#statePath = join13(this.#store.configDir, "update-state.json");
-    this.#updatesDir = join13(this.#store.configDir, "updates");
-    this.#stagingRootDir = join13(this.#updatesDir, "staging");
-    this.#rollbackRootDir = join13(this.#updatesDir, "rollback");
-    this.#lockPath = join13(this.#updatesDir, "update.lock");
+    this.#configPath = join12(this.#store.configDir, "update-config.json");
+    this.#checkCachePath = join12(this.#store.configDir, "update-check.json");
+    this.#statePath = join12(this.#store.configDir, "update-state.json");
+    this.#updatesDir = join12(this.#store.configDir, "updates");
+    this.#stagingRootDir = join12(this.#updatesDir, "staging");
+    this.#rollbackRootDir = join12(this.#updatesDir, "rollback");
+    this.#lockPath = join12(this.#updatesDir, "update.lock");
   }
   // -------------------------------------------------------------------------
   // Configuration (Owner-Only Storage; PAT Never Echoed Back)
@@ -33330,7 +32643,7 @@ var UpdateEngine = class {
   #listRollbackVersions() {
     if (!existsSync13(this.#rollbackRootDir)) return [];
     try {
-      return readdirSync2(this.#rollbackRootDir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort((a, b) => compareSemver(b, a));
+      return readdirSync3(this.#rollbackRootDir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort((a, b) => compareSemver(b, a));
     } catch {
       return [];
     }
@@ -33664,8 +32977,8 @@ var UpdateEngine = class {
     const auth = await this.resolveGitHubAuth();
     this.#inProgressState = "downloading";
     this.#emitEvent?.("update.status", { snapshot: this.getUpdateStatus() });
-    const stagingDir = join13(this.#stagingRootDir, release.version);
-    const extractedDir = join13(stagingDir, "plugin-extracted");
+    const stagingDir = join12(this.#stagingRootDir, release.version);
+    const extractedDir = join12(stagingDir, "plugin-extracted");
     try {
       ensureOwnerOnlyDir(this.#updatesDir);
       ensureOwnerOnlyDir(this.#stagingRootDir);
@@ -33673,13 +32986,13 @@ var UpdateEngine = class {
       if (existsSync13(stagingDir)) {
         rmSync2(stagingDir, { recursive: true, force: true });
       }
-      mkdirSync7(stagingDir, { recursive: true });
+      mkdirSync6(stagingDir, { recursive: true });
       const sumsAsset = release.assets.find((a) => a.name === "SHA256SUMS.txt");
       if (!sumsAsset) {
         throw new Error(`Release v${release.version} is missing mandatory SHA256SUMS.txt checksum manifest.`);
       }
       const sumsBytes = await this.#downloadAssetBytes(sumsAsset.downloadUrl, auth.token);
-      writeFileAtomic(join13(stagingDir, "SHA256SUMS.txt"), sumsBytes, { ownerOnly: true });
+      writeFileAtomic(join12(stagingDir, "SHA256SUMS.txt"), sumsBytes, { ownerOnly: true });
       const expectedSums = parseSha256Sums(sumsBytes.toString("utf8"));
       if (expectedSums.size === 0) {
         throw new Error("SHA256SUMS.txt is empty or invalid.");
@@ -33705,9 +33018,9 @@ var UpdateEngine = class {
         const safeAssetName = assertSafeAssetFileName(pluginAsset.name);
         const archiveBytes = await this.#downloadAssetBytes(pluginAsset.downloadUrl, auth.token);
         verifyAssetBytes(safeAssetName, archiveBytes);
-        const archivePath = join13(stagingDir, safeAssetName);
+        const archivePath = join12(stagingDir, safeAssetName);
         writeFileAtomic(archivePath, archiveBytes, { ownerOnly: true });
-        mkdirSync7(extractedDir, { recursive: true });
+        mkdirSync6(extractedDir, { recursive: true });
         await this.#extractAndValidatePluginArchive(archivePath, extractedDir);
         stagedPluginRoot = this.#locateExtractedPluginRoot(extractedDir);
         await this.#validatePluginDirectory(stagedPluginRoot);
@@ -33721,7 +33034,7 @@ var UpdateEngine = class {
           const safeHostName = assertSafeAssetFileName(hostAsset.name);
           const bytes = await this.#downloadAssetBytes(hostAsset.downloadUrl, auth.token);
           verifyAssetBytes(safeHostName, bytes);
-          const dest = join13(stagingDir, safeHostName);
+          const dest = join12(stagingDir, safeHostName);
           writeFileAtomic(dest, bytes, { ownerOnly: true });
           await this.#checkNodeSyntax(dest);
           stagedBinFiles.push({ fileName: safeHostName, sourcePath: dest });
@@ -33734,7 +33047,7 @@ var UpdateEngine = class {
           const safeCliName = assertSafeAssetFileName(cliAsset.name);
           const bytes = await this.#downloadAssetBytes(cliAsset.downloadUrl, auth.token);
           verifyAssetBytes(safeCliName, bytes);
-          const dest = join13(stagingDir, safeCliName);
+          const dest = join12(stagingDir, safeCliName);
           writeFileAtomic(dest, bytes, { ownerOnly: true });
           await this.#checkNodeSyntax(dest);
           stagedBinFiles.push({ fileName: safeCliName, sourcePath: dest });
@@ -33743,9 +33056,9 @@ var UpdateEngine = class {
       }
       this.#inProgressState = "applying";
       this.#emitEvent?.("update.status", { snapshot: this.getUpdateStatus() });
-      const rollbackDir = join13(this.#rollbackRootDir, this.#currentVersion);
-      const rollbackPluginDir = join13(rollbackDir, "plugin");
-      const rollbackBinDir = join13(rollbackDir, "bin");
+      const rollbackDir = join12(this.#rollbackRootDir, this.#currentVersion);
+      const rollbackPluginDir = join12(rollbackDir, "plugin");
+      const rollbackBinDir = join12(rollbackDir, "bin");
       snapshotCurrentInstallation({
         targetPluginDir: updatePlugin ? this.#pluginInstallDir : void 0,
         targetBinDir: stagedBinFiles.length > 0 ? this.#binInstallDir : void 0,
@@ -33753,7 +33066,7 @@ var UpdateEngine = class {
         rollbackBinDir
       });
       writeFileAtomic(
-        join13(rollbackDir, "rollback-meta.json"),
+        join12(rollbackDir, "rollback-meta.json"),
         JSON.stringify(
           {
             schemaVersion: 1,
@@ -33775,12 +33088,12 @@ var UpdateEngine = class {
         rollbackBinDir,
         validateAfterSwap: updatePlugin ? async (targetDir) => this.#validatePluginDirectory(targetDir) : void 0
       });
-      const workerScriptPath = join13(this.#updatesDir, "apply-update.mjs");
+      const workerScriptPath = join12(this.#updatesDir, "apply-update.mjs");
       writeFileAtomic(workerScriptPath, generateDetachedRestartWorkerScript(), { ownerOnly: true });
       if (this.#spawnRestartWorker && updateHostDaemon) {
-        const hostBundlePath = join13(this.#binInstallDir, "antigravity-remote-host.mjs");
+        const hostBundlePath = join12(this.#binInstallDir, "antigravity-remote-host.mjs");
         if (existsSync13(hostBundlePath)) {
-          const child = spawn2(
+          const child = spawn(
             process.execPath,
             [
               workerScriptPath,
@@ -33860,9 +33173,9 @@ var UpdateEngine = class {
         error: "Rollback snapshot not found."
       };
     }
-    const rollbackDir = join13(this.#rollbackRootDir, targetVer);
-    const rollbackPluginDir = join13(rollbackDir, "plugin");
-    const rollbackBinDir = join13(rollbackDir, "bin");
+    const rollbackDir = join12(this.#rollbackRootDir, targetVer);
+    const rollbackPluginDir = join12(rollbackDir, "plugin");
+    const rollbackBinDir = join12(rollbackDir, "bin");
     try {
       restoreRollbackSnapshot({
         rollbackPluginDir,
@@ -34018,20 +33331,20 @@ var UpdateEngine = class {
     throw new Error(`Unable to extract archive "${archivePath}" (tar unavailable).`);
   }
   #locateExtractedPluginRoot(extractedDir) {
-    const directManifest = join13(extractedDir, "plugin.json");
+    const directManifest = join12(extractedDir, "plugin.json");
     if (existsSync13(directManifest)) {
       if (lstatSync5(directManifest).isSymbolicLink()) {
         throw new Error("Security error: extracted plugin.json is a symlink.");
       }
       return extractedDir;
     }
-    const entries = readdirSync2(extractedDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+    const entries = readdirSync3(extractedDir, { withFileTypes: true }).filter((d) => d.isDirectory());
     if (entries.length === 1) {
-      const nested = join13(extractedDir, entries[0].name);
+      const nested = join12(extractedDir, entries[0].name);
       if (lstatSync5(nested).isSymbolicLink()) {
         throw new Error(`Security error: extracted plugin root directory is a symlink: ${nested}`);
       }
-      const nestedManifest = join13(nested, "plugin.json");
+      const nestedManifest = join12(nested, "plugin.json");
       if (existsSync13(nestedManifest)) {
         if (lstatSync5(nestedManifest).isSymbolicLink()) {
           throw new Error("Security error: extracted plugin.json is a symlink.");
@@ -34049,7 +33362,7 @@ var UpdateEngine = class {
   }
   async #validatePluginDirectory(pluginDir) {
     const files = walkRegularFilesStrict(pluginDir);
-    const manifestPath = join13(pluginDir, "plugin.json");
+    const manifestPath = join12(pluginDir, "plugin.json");
     if (!existsSync13(manifestPath)) {
       throw new Error("Staged plugin directory is missing plugin.json.");
     }
@@ -34061,7 +33374,7 @@ var UpdateEngine = class {
     }
     for (const rel of files) {
       if (rel.endsWith(".mjs")) {
-        await this.#checkNodeSyntax(join13(pluginDir, rel));
+        await this.#checkNodeSyntax(join12(pluginDir, rel));
       }
     }
     const agyRes = await this.#execFile("agy", ["plugin", "validate", "--strict", pluginDir], {
@@ -34118,14 +33431,14 @@ import {
   existsSync as existsSync14,
   fstatSync as fstatSync2,
   openSync as openSync2,
-  readdirSync as readdirSync3,
+  readdirSync as readdirSync4,
   readSync as readSync2,
   realpathSync as realpathSync3,
   statSync as statSync2,
   watch
 } from "node:fs";
-import { homedir as homedir5, hostname as hostname5 } from "node:os";
-import { basename as basename5, dirname as dirname7, isAbsolute as isAbsolute3, join as join14, relative as relative2, resolve as resolve9, sep as sep4 } from "node:path";
+import { homedir as homedir4, hostname as hostname5 } from "node:os";
+import { basename as basename5, dirname as dirname8, isAbsolute as isAbsolute3, join as join13, relative as relative2, resolve as resolve9, sep as sep4 } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 var MAX_SWARM_JSON_BYTES = 64 * 1024;
 var MAX_SWARM_BOARD_TAIL_BYTES = 64 * 1024;
@@ -34219,27 +33532,27 @@ function resolveBrainDirs(opts = {}) {
     return out;
   }
   const env = opts.env ?? process.env;
-  const home = opts.homeDir ?? homedir5();
+  const home = opts.homeDir ?? homedir4();
   const candidates = [];
   const sidecarAppData = env["ANTIGRAVITY_SIDECAR_APP_DATA_DIR"]?.trim();
   if (sidecarAppData) {
-    candidates.push(join14(resolve9(sidecarAppData), "brain"));
+    candidates.push(join13(resolve9(sidecarAppData), "brain"));
   }
   const execDataDir = env["ANTIGRAVITY_EXECUTABLE_DATA_DIR"]?.trim();
   if (execDataDir) {
     const resolvedExec = resolve9(execDataDir);
     let appDataRoot = null;
-    for (let d = resolvedExec; d !== dirname7(d); d = dirname7(d)) {
+    for (let d = resolvedExec; d !== dirname8(d); d = dirname8(d)) {
       const leaf = process.platform === "win32" ? basename5(d).toLowerCase() : basename5(d);
       if (leaf === "sidecar_data") {
-        appDataRoot = dirname7(d);
+        appDataRoot = dirname8(d);
         break;
       }
     }
-    candidates.push(join14(appDataRoot ?? resolvedExec, "brain"));
+    candidates.push(join13(appDataRoot ?? resolvedExec, "brain"));
   }
   if (candidates.length === 0) {
-    candidates.push(join14(resolve9(home), ".gemini", "antigravity", "brain"));
+    candidates.push(join13(resolve9(home), ".gemini", "antigravity", "brain"));
   }
   const deduped = [];
   const seen = /* @__PURE__ */ new Set();
@@ -34307,7 +33620,7 @@ function resolveContainedSwarmSubdir(brainDir, swarmId) {
   const segments = swarmId.split("/");
   let cursor = brainReal;
   for (const segment of segments) {
-    cursor = join14(cursor, segment);
+    cursor = join13(cursor, segment);
     if (!existsSync14(cursor)) return null;
     const cursorReal = realpathSync3(cursor);
     if (!isPathStrictlyInside(brainReal, cursorReal)) {
@@ -34318,7 +33631,7 @@ function resolveContainedSwarmSubdir(brainDir, swarmId) {
     }
     cursor = cursorReal;
   }
-  const swarmDir = join14(cursor, ".system_generated", "swarm");
+  const swarmDir = join13(cursor, ".system_generated", "swarm");
   if (!existsSync14(swarmDir)) return null;
   const swarmDirReal = realpathSync3(swarmDir);
   if (!isPathStrictlyInside(brainReal, swarmDirReal)) {
@@ -34333,7 +33646,7 @@ function readContainedSwarmJson(brainDir, swarmId, fileName, maxBytes = MAX_SWAR
   const contained = resolveContainedSwarmSubdir(brainDir, swarmId);
   if (!contained) return null;
   const { brainReal, swarmDirReal } = contained;
-  const targetPath = join14(swarmDirReal, fileName);
+  const targetPath = join13(swarmDirReal, fileName);
   if (!existsSync14(targetPath)) return null;
   const targetReal = realpathSync3(targetPath);
   if (!isPathStrictlyInside(brainReal, targetReal) || !isPathStrictlyInside(swarmDirReal, targetReal)) {
@@ -34566,11 +33879,11 @@ function discoverLocalSwarmIds(opts = {}) {
   const brainDirs = resolveBrainDirs(opts);
   const found = /* @__PURE__ */ new Set();
   const hasValidSwarmDir = (brainReal, candidateReal) => {
-    const swarmDir = join14(candidateReal, ".system_generated", "swarm");
+    const swarmDir = join13(candidateReal, ".system_generated", "swarm");
     if (!existsSync14(swarmDir)) return false;
     const swarmDirReal = realpathSync3(swarmDir);
     if (!isPathStrictlyInside(brainReal, swarmDirReal)) return false;
-    return existsSync14(join14(swarmDirReal, "members.json")) || existsSync14(join14(swarmDirReal, "plan.json")) || existsSync14(join14(swarmDirReal, "board.jsonl"));
+    return existsSync14(join13(swarmDirReal, "members.json")) || existsSync14(join13(swarmDirReal, "plan.json")) || existsSync14(join13(swarmDirReal, "board.jsonl"));
   };
   for (const brainDir of brainDirs) {
     if (!existsSync14(brainDir)) continue;
@@ -34582,7 +33895,7 @@ function discoverLocalSwarmIds(opts = {}) {
     }
     let entries;
     try {
-      entries = readdirSync3(brainReal, { withFileTypes: true });
+      entries = readdirSync4(brainReal, { withFileTypes: true });
     } catch {
       continue;
     }
@@ -34590,29 +33903,29 @@ function discoverLocalSwarmIds(opts = {}) {
       if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
       if (ent.name === "v1") {
         try {
-          const v1Real = realpathSync3(join14(brainReal, "v1"));
+          const v1Real = realpathSync3(join13(brainReal, "v1"));
           if (!isPathStrictlyInside(brainReal, v1Real)) continue;
-          const realms = readdirSync3(v1Real, { withFileTypes: true });
+          const realms = readdirSync4(v1Real, { withFileTypes: true });
           for (const realmEnt of realms) {
             if (!realmEnt.isDirectory() && !realmEnt.isSymbolicLink()) continue;
             if (!V1_REALM_RE.test(realmEnt.name)) continue;
             try {
-              const realmReal = realpathSync3(join14(v1Real, realmEnt.name));
+              const realmReal = realpathSync3(join13(v1Real, realmEnt.name));
               if (!isPathStrictlyInside(brainReal, realmReal)) continue;
-              const actors = readdirSync3(realmReal, { withFileTypes: true });
+              const actors = readdirSync4(realmReal, { withFileTypes: true });
               for (const actorEnt of actors) {
                 if (!actorEnt.isDirectory() && !actorEnt.isSymbolicLink()) continue;
                 if (!V1_ACTOR_RE.test(actorEnt.name)) continue;
                 try {
-                  const actorReal = realpathSync3(join14(realmReal, actorEnt.name));
+                  const actorReal = realpathSync3(join13(realmReal, actorEnt.name));
                   if (!isPathStrictlyInside(brainReal, actorReal)) continue;
-                  const leaves = readdirSync3(actorReal, { withFileTypes: true });
+                  const leaves = readdirSync4(actorReal, { withFileTypes: true });
                   for (const leafEnt of leaves) {
                     if (!leafEnt.isDirectory() && !leafEnt.isSymbolicLink()) continue;
                     const fullId = `v1/${realmEnt.name}/${actorEnt.name}/${leafEnt.name}`;
                     if (!validateSwarmId(fullId)) continue;
                     try {
-                      const leafReal = realpathSync3(join14(actorReal, leafEnt.name));
+                      const leafReal = realpathSync3(join13(actorReal, leafEnt.name));
                       if (!isPathStrictlyInside(brainReal, leafReal)) continue;
                       if (hasValidSwarmDir(brainReal, leafReal)) {
                         found.add(fullId);
@@ -34632,7 +33945,7 @@ function discoverLocalSwarmIds(opts = {}) {
       }
       if (!validateSwarmId(ent.name)) continue;
       try {
-        const candidateReal = realpathSync3(join14(brainReal, ent.name));
+        const candidateReal = realpathSync3(join13(brainReal, ent.name));
         if (!isPathStrictlyInside(brainReal, candidateReal)) continue;
         if (hasValidSwarmDir(brainReal, candidateReal)) {
           found.add(ent.name);
@@ -35094,7 +34407,7 @@ var SwarmCorrelator = class {
         const contained = resolveContainedSwarmSubdir(brainDir, swarmId);
         if (!contained) continue;
         const statTag = (name) => {
-          const p = join14(contained.swarmDirReal, name);
+          const p = join13(contained.swarmDirReal, name);
           if (!existsSync14(p)) return "0:0";
           const realP = realpathSync3(p);
           if (!isPathStrictlyInside(contained.swarmDirReal, realP)) return "escaped";
@@ -35154,7 +34467,7 @@ var SwarmCorrelator = class {
       };
     }
     const { brainReal, swarmDirReal } = contained;
-    const boardPath = join14(swarmDirReal, "board.jsonl");
+    const boardPath = join13(swarmDirReal, "board.jsonl");
     if (!existsSync14(boardPath)) {
       return {
         messages: [],
@@ -35811,7 +35124,7 @@ function defaultLocalHostPolicy(hostId) {
   });
 }
 function readLocalHostPolicyFile(configDir, hostId) {
-  const p = join15(configDir, "host-policy.json");
+  const p = join14(configDir, "host-policy.json");
   if (!existsSync15(p)) return defaultLocalHostPolicy(hostId);
   try {
     return HostPolicySchema.parse(JSON.parse(readFileSync9(p, "utf8")));
@@ -35820,7 +35133,7 @@ function readLocalHostPolicyFile(configDir, hostId) {
   }
 }
 function readLocalDaemonConfigRaw(configDir) {
-  const p = join15(configDir, "daemon-config.json");
+  const p = join14(configDir, "daemon-config.json");
   if (!existsSync15(p)) return {};
   try {
     const parsed = JSON.parse(readFileSync9(p, "utf8"));
@@ -35829,7 +35142,7 @@ function readLocalDaemonConfigRaw(configDir) {
     return {};
   }
 }
-function isPlainRecord(val) {
+function isPlainRecord2(val) {
   return Boolean(val) && typeof val === "object" && !Array.isArray(val);
 }
 function mergeNestedDaemonConfigPatch(base, patch, diffOut, prefix = "") {
@@ -35839,7 +35152,7 @@ function mergeNestedDaemonConfigPatch(base, patch, diffOut, prefix = "") {
     if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
     const pathKey = prefix ? `${prefix}.${key}` : key;
     const prev = next[key];
-    if (isPlainRecord(value) && isPlainRecord(prev) && (key === "relay" || key === "drivers" || key === "inboundA2a" || key === "a2a" || key === "agySdk" || key === "ahp")) {
+    if (isPlainRecord2(value) && isPlainRecord2(prev) && (key === "relay" || key === "drivers" || key === "inboundA2a" || key === "a2a" || key === "agySdk" || key === "ahp")) {
       next[key] = mergeNestedDaemonConfigPatch(prev, value, diffOut, pathKey);
     } else {
       if (canonicalJson(prev ?? null) !== canonicalJson(value ?? null)) {
@@ -35851,7 +35164,7 @@ function mergeNestedDaemonConfigPatch(base, patch, diffOut, prefix = "") {
   return next;
 }
 async function tryInvokeLocalHostAttachRpc(configDir, method, params) {
-  const descPath = join15(configDir, "host-endpoint.json");
+  const descPath = join14(configDir, "host-endpoint.json");
   if (!existsSync15(descPath)) return { handled: false };
   let rawJson;
   try {
@@ -35869,8 +35182,8 @@ async function tryInvokeLocalHostAttachRpc(configDir, method, params) {
     const framer = new NdjsonFramer();
     let authenticated = false;
     let settled = false;
-    const helloId = randomUUID10();
-    const rpcId = randomUUID10();
+    const helloId = randomUUID9();
+    const rpcId = randomUUID9();
     const cleanup = () => {
       try {
         socket.end();
@@ -36066,7 +35379,7 @@ function sessionKey(hostId, sessionId) {
   return `${hostId}:${sessionId}`;
 }
 function readLocalHostDaemonId(configDir) {
-  const identityPath = join15(configDir, "host-identity.json");
+  const identityPath = join14(configDir, "host-identity.json");
   if (!existsSync15(identityPath)) return void 0;
   try {
     const st = statSync3(identityPath);
@@ -36152,7 +35465,6 @@ var LocalHubService = class {
   #fleetUpgradeJobs = /* @__PURE__ */ new Map();
   #fleetUpgradeOrder = [];
   #activeFleetUpgradeJobId = null;
-  #fleetUpgradeExec;
   #fleetUpgradeRpc;
   #fleetUpgradeProbe;
   #autoUpdateTimerEnabled;
@@ -36181,7 +35493,6 @@ var LocalHubService = class {
         this.#emitLocalEvent("swarm.local_updated", { swarmId });
       } : void 0
     });
-    this.#fleetUpgradeExec = opts.fleetUpgradeExec;
     this.#fleetUpgradeRpc = opts.fleetUpgradeRpc;
     this.#fleetUpgradeProbe = opts.fleetUpgradeProbe;
     this.#autoUpdateTimerEnabled = opts.enableAutoUpdateTimer !== false && !isAutoUpdateDisabledByEnv();
@@ -36299,7 +35610,7 @@ var LocalHubService = class {
   }
   #transportToConfig(entry, transport, hubConfig, identityAttestation, authSession) {
     const inheritMtlsCerts = transport.tlsMode === void 0 || transport.tlsMode === "mtls";
-    const entryOverlayDns = transport.overlayDnsName ?? (transport.kind === "ssh-stdio" && transport.overlayOnly ? entry.transports?.find((t) => t.overlayDnsName)?.overlayDnsName : void 0);
+    const entryOverlayDns = transport.overlayDnsName;
     const resolvedBrokerUrl = transport.brokerUrl ?? (transport.kind === "relay-wss-e2ee" ? authSession?.brokerUrl : void 0) ?? hubConfig.defaultBrokerUrl;
     return {
       hostId: entry.hostId,
@@ -36315,10 +35626,6 @@ var LocalHubService = class {
       ...transport.overlayNodeStableId !== void 0 ? { overlayNodeStableId: transport.overlayNodeStableId } : entry.overlayNodeStableId !== void 0 ? { overlayNodeStableId: entry.overlayNodeStableId } : {},
       ...entryOverlayDns !== void 0 ? { overlayDnsName: entryOverlayDns } : {},
       ...transport.overlayOnly !== void 0 ? { overlayOnly: transport.overlayOnly } : {},
-      sshAlias: transport.sshAlias,
-      remoteShell: transport.remoteShell,
-      remoteNodePath: transport.remoteNodePath,
-      remoteHostScript: transport.remoteHostScript,
       certFingerprintSha256: transport.certFingerprintSha256,
       clientCertPath: inheritMtlsCerts ? transport.clientCertPath ?? hubConfig.tlsCertPath : transport.clientCertPath,
       clientKeyPath: inheritMtlsCerts ? transport.clientKeyPath ?? hubConfig.tlsKeyPath : transport.clientKeyPath,
@@ -36518,13 +35825,13 @@ var LocalHubService = class {
         res = await adapter.invoke({
           method: "session/list",
           params: { includeDisposed: true, includeHistory: true },
-          requestId: randomUUID10()
+          requestId: randomUUID9()
         });
       } catch {
         res = await adapter.invoke({
           method: "session/list",
           params: { includeDisposed: false },
-          requestId: randomUUID10()
+          requestId: randomUUID9()
         });
       }
       for (const s of res.sessions) {
@@ -36548,7 +35855,7 @@ var LocalHubService = class {
     const nextSeq = (this.#cursors.get(this.identity.hostId) ?? 0) + 1;
     this.ingestEvent({
       eventSeq: nextSeq,
-      eventId: randomUUID10(),
+      eventId: randomUUID9(),
       hostId: this.identity.hostId,
       type,
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
@@ -36741,7 +36048,7 @@ var LocalHubService = class {
     this.#lastObservedActiveTransport.set(hostId, toKind);
   }
   #resolvePreferredTransportKind(entry, card, adapter, hubConfig) {
-    const activeKind = adapter?.getActiveTransportKind?.() ?? adapter?.kind ?? entry?.transport.kind ?? card?.transports[0]?.kind ?? "ssh-stdio";
+    const activeKind = adapter?.getActiveTransportKind?.() ?? adapter?.kind ?? entry?.transport.kind ?? card?.transports[0]?.kind ?? "https-mtls";
     const entryTransports = entry?.transports && entry.transports.length > 0 ? entry.transports : entry ? [entry.transport, ...entry.fallbackTransports ?? []] : [];
     const configuredKinds = [
       ...new Set(
@@ -37112,15 +36419,6 @@ var LocalHubService = class {
             addIfNew(prev);
           }
         }
-        if (item.sshEndpoint && !mergedList.some((t) => t.kind === "ssh-stdio")) {
-          addIfNew({
-            kind: "ssh-stdio",
-            endpoint: item.sshEndpoint,
-            ...item.peer.dnsName ? { overlayDnsName: item.peer.dnsName } : {},
-            ...item.peer.overlayNodeStableId ? { overlayNodeStableId: item.peer.overlayNodeStableId } : {},
-            overlayOnly: true
-          });
-        }
         const primary = mergedList[0] ?? overlayTransport;
         const fallbacks = mergedList.slice(1);
         const autoMode = card.maxAllowedMode === "bridged" ? "bridged" : "sandbox_auto";
@@ -37225,7 +36523,7 @@ var LocalHubService = class {
     for (const card of filtered) {
       const entry = entryById.get(card.hostId);
       const adapter = this.#adapters.get(card.hostId);
-      const activeKind = adapter?.getActiveTransportKind?.() ?? adapter?.kind ?? entry?.transport.kind ?? card.transports[0]?.kind ?? "ssh-stdio";
+      const activeKind = adapter?.getActiveTransportKind?.() ?? adapter?.kind ?? entry?.transport.kind ?? card.transports[0]?.kind ?? "https-mtls";
       const primaryKind = entry?.transport.kind ?? activeKind;
       const entryTransports = entry?.transports && entry.transports.length > 0 ? entry.transports : entry ? [entry.transport, ...entry.fallbackTransports ?? []] : [];
       const fallbackKinds = (entry?.fallbackTransports ?? []).map((fb) => fb.kind);
@@ -37372,7 +36670,7 @@ var LocalHubService = class {
       const earliestExpiresAt = Number.isFinite(attExpMs) && Number.isFinite(sessExpMs) ? attExpMs <= sessExpMs ? authSession.attestation.expiresAt : authSession.expiresAt : Number.isFinite(attExpMs) ? authSession.attestation.expiresAt : authSession.expiresAt;
       checkExpiry(earliestExpiresAt, "local", authSession.hostId);
     }
-    const hostAttestationPath = join15(this.store.keysDir, "host-attestation.json");
+    const hostAttestationPath = join14(this.store.keysDir, "host-attestation.json");
     if (existsSync15(hostAttestationPath)) {
       try {
         const st = statSync3(hostAttestationPath);
@@ -37762,7 +37060,7 @@ var LocalHubService = class {
       tasks.push(
         adapter.invoke({
           method: "swarm/announce",
-          requestId: randomUUID10(),
+          requestId: randomUUID9(),
           params: { entry: merged }
         }).catch(() => {
         })
@@ -37836,7 +37134,7 @@ var LocalHubService = class {
             if (!conn) return;
             const res = await conn.adapter.invoke({
               method: "swarm/list",
-              requestId: randomUUID10(),
+              requestId: randomUUID9(),
               params: {},
               timeoutMs: probeBudgetMs
             });
@@ -38039,7 +37337,7 @@ var LocalHubService = class {
     const { adapter } = await this.ensureConnected(params.hostId);
     const pushed = await adapter.invoke({
       method: "session/pushEphemeralBranch",
-      requestId: randomUUID10(),
+      requestId: randomUUID9(),
       params: {
         sessionId: params.sessionId,
         ...params.remoteName !== void 0 ? { remoteName: params.remoteName } : {},
@@ -38119,7 +37417,7 @@ var LocalHubService = class {
     try {
       const remote = await adapter.invoke({
         method: "host/drivers",
-        requestId: randomUUID10(),
+        requestId: randomUUID9(),
         params: {
           ...params.refresh !== void 0 ? { refresh: params.refresh } : {}
         }
@@ -38153,16 +37451,16 @@ var LocalHubService = class {
       }
     }
     const candidateIdentityPaths = [
-      join15(this.store.configDir, "host-identity.json"),
-      join15(this.store.configDir, "keys", "identity.json")
+      join14(this.store.configDir, "host-identity.json"),
+      join14(this.store.configDir, "keys", "identity.json")
     ];
     for (const envDir of [
       process.env["ANTIGRAVITY_REMOTE_DATA_DIR"]?.trim(),
       process.env["AG_REMOTE_HOST_DATA_DIR"]?.trim()
     ]) {
       if (envDir) {
-        candidateIdentityPaths.push(join15(envDir, "host-identity.json"));
-        candidateIdentityPaths.push(join15(envDir, "keys", "identity.json"));
+        candidateIdentityPaths.push(join14(envDir, "host-identity.json"));
+        candidateIdentityPaths.push(join14(envDir, "keys", "identity.json"));
       }
     }
     for (const candidatePath of new Set(candidateIdentityPaths)) {
@@ -38489,7 +37787,7 @@ var LocalHubService = class {
     const { adapter } = await this.ensureConnected(params.hostId);
     const remote = await adapter.invoke({
       method: "session/get",
-      requestId: randomUUID10(),
+      requestId: randomUUID9(),
       params: {
         sessionId: params.sessionId,
         includePendingApprovals: params.includePendingApprovals ?? true
@@ -38613,7 +37911,7 @@ var LocalHubService = class {
     const { adapter } = await this.ensureConnected(params.hostId);
     return adapter.invoke({
       method: "session/cancel",
-      requestId: randomUUID10(),
+      requestId: randomUUID9(),
       params: { sessionId: params.sessionId, reason: params.reason }
     });
   }
@@ -38621,7 +37919,7 @@ var LocalHubService = class {
     const { adapter } = await this.ensureConnected(params.hostId);
     const res = await adapter.invoke({
       method: "session/dispose",
-      requestId: randomUUID10(),
+      requestId: randomUUID9(),
       params: { sessionId: params.sessionId, removeWorktree: params.removeWorktree ?? true }
     });
     const sKey = sessionKey(params.hostId, params.sessionId);
@@ -38641,7 +37939,7 @@ var LocalHubService = class {
     const { adapter } = await this.ensureConnected(params.hostId);
     return adapter.invoke({
       method: "artifact/exportPatch",
-      requestId: randomUUID10(),
+      requestId: randomUUID9(),
       params: {
         sessionId: params.sessionId,
         baseRef: params.baseRef,
@@ -38653,7 +37951,7 @@ var LocalHubService = class {
     const { adapter } = await this.ensureConnected(params.hostId);
     return adapter.invoke({
       method: "artifact/fetch",
-      requestId: randomUUID10(),
+      requestId: randomUUID9(),
       params: {
         sessionId: params.sessionId,
         relativePath: params.relativePath,
@@ -38666,7 +37964,7 @@ var LocalHubService = class {
     const { adapter } = await this.ensureConnected(params.hostId);
     return adapter.invoke({
       method: "artifact/stage",
-      requestId: randomUUID10(),
+      requestId: randomUUID9(),
       params: {
         sessionId: params.sessionId,
         files: params.files
@@ -38709,7 +38007,7 @@ var LocalHubService = class {
     const { adapter } = await this.ensureConnected(params.hostId);
     const res = await adapter.invoke({
       method: "approval/resolve",
-      requestId: randomUUID10(),
+      requestId: randomUUID9(),
       params: { decision }
     });
     this.#pendingApprovals.delete(params.approvalId);
@@ -38733,24 +38031,14 @@ var LocalHubService = class {
     if (params.transportKind) {
       const matched = token.endpoints.find((e) => e.kind === params.transportKind);
       if (matched) {
-        const primaryKind = matched.kind;
         primaryTransport = {
-          kind: primaryKind,
-          endpoint: primaryKind === "ssh-stdio" && params.sshAlias?.trim() ? params.sshAlias.trim() : matched.endpoint,
-          ...primaryKind === "ssh-stdio" && params.sshAlias !== void 0 ? { sshAlias: params.sshAlias } : {},
-          ...primaryKind === "ssh-stdio" && params.remoteShell !== void 0 ? { remoteShell: params.remoteShell } : {},
+          kind: matched.kind,
+          endpoint: matched.endpoint,
           ...matched.certFingerprintSha256 !== void 0 ? { certFingerprintSha256: matched.certFingerprintSha256 } : {},
           ...matched.tlsMode !== void 0 ? { tlsMode: matched.tlsMode } : {},
           ...matched.brokerUrl !== void 0 ? { brokerUrl: matched.brokerUrl } : {},
           ...matched.overlayNodeStableId !== void 0 ? { overlayNodeStableId: matched.overlayNodeStableId } : {},
           ...matched.overlayDnsName !== void 0 ? { overlayDnsName: matched.overlayDnsName } : {}
-        };
-      } else if (params.transportKind === "ssh-stdio" && params.sshAlias?.trim()) {
-        primaryTransport = {
-          kind: "ssh-stdio",
-          endpoint: params.sshAlias.trim(),
-          sshAlias: params.sshAlias.trim(),
-          ...params.remoteShell !== void 0 ? { remoteShell: params.remoteShell } : {}
         };
       } else {
         throw new Error(
@@ -38759,12 +38047,9 @@ var LocalHubService = class {
       }
     } else {
       const chosenEndpoint = token.endpoints[0];
-      const primaryKind = chosenEndpoint.kind;
       primaryTransport = {
-        kind: primaryKind,
+        kind: chosenEndpoint.kind,
         endpoint: chosenEndpoint.endpoint,
-        ...primaryKind === "ssh-stdio" && params.sshAlias !== void 0 ? { sshAlias: params.sshAlias } : {},
-        ...primaryKind === "ssh-stdio" && params.remoteShell !== void 0 ? { remoteShell: params.remoteShell } : {},
         ...chosenEndpoint.certFingerprintSha256 !== void 0 ? { certFingerprintSha256: chosenEndpoint.certFingerprintSha256 } : {},
         ...chosenEndpoint.tlsMode !== void 0 ? { tlsMode: chosenEndpoint.tlsMode } : {},
         ...chosenEndpoint.brokerUrl !== void 0 ? { brokerUrl: chosenEndpoint.brokerUrl } : {},
@@ -38783,8 +38068,6 @@ var LocalHubService = class {
         fallbackTransports = remaining.map((ep) => ({
           kind: ep.kind,
           endpoint: ep.endpoint,
-          ...ep.kind === "ssh-stdio" && params.sshAlias !== void 0 ? { sshAlias: params.sshAlias } : {},
-          ...ep.kind === "ssh-stdio" && params.remoteShell !== void 0 ? { remoteShell: params.remoteShell } : {},
           ...ep.certFingerprintSha256 !== void 0 ? { certFingerprintSha256: ep.certFingerprintSha256 } : {},
           ...ep.tlsMode !== void 0 ? { tlsMode: ep.tlsMode } : {},
           ...ep.brokerUrl !== void 0 ? { brokerUrl: ep.brokerUrl } : {},
@@ -38963,7 +38246,7 @@ var LocalHubService = class {
         const { adapter } = await this.ensureConnected(params.hostId);
         return await adapter.invoke({
           method: "audit/tail",
-          requestId: randomUUID10(),
+          requestId: randomUUID9(),
           params: { limit }
         });
       } catch {
@@ -39035,9 +38318,12 @@ var LocalHubService = class {
           endpoint: item.relayEndpoint,
           brokerUrl: brokerOrigin
         };
+        const brokerTransports = item.transports.filter(
+          (t) => t.kind !== "ssh-stdio"
+        );
         const rawTransports = [
           ...existing ? existing.transports && existing.transports.length > 0 ? existing.transports : [existing.transport, ...existing.fallbackTransports ?? []] : [],
-          ...item.transports.map((t) => ({
+          ...brokerTransports.map((t) => ({
             ...t,
             ...t.kind === "relay-wss-e2ee" && !t.brokerUrl ? { brokerUrl: brokerOrigin } : {}
           })),
@@ -39739,7 +39025,7 @@ var LocalHubService = class {
         const { adapter } = await this.ensureConnected(params.hostId);
         const enrollRes = await adapter.invoke({
           method: "peer/enroll",
-          requestId: randomUUID10(),
+          requestId: randomUUID9(),
           params: {
             attestation: authSession.attestation,
             peerLabel: authSession.principal.email ?? this.identity.hostId
@@ -39805,7 +39091,7 @@ var LocalHubService = class {
       const { adapter: adapter2 } = await this.ensureConnected(params.hostId);
       const challenge = await adapter2.invoke({
         method: "host/beginTurboStepUp",
-        requestId: randomUUID10(),
+        requestId: randomUUID9(),
         params: {
           peerHostId,
           ...params.ttlSec !== void 0 ? { requestedTtlSec: params.ttlSec } : {},
@@ -39868,7 +39154,7 @@ var LocalHubService = class {
     const { adapter } = await this.ensureConnected(params.hostId);
     const confirmRes = await adapter.invoke({
       method: "host/confirmTurboStepUp",
-      requestId: randomUUID10(),
+      requestId: randomUUID9(),
       params: {
         challengeId,
         peerHostId,
@@ -39958,7 +39244,7 @@ var LocalHubService = class {
         ]
       });
     }
-    const localPolicyPath = join15(this.store.configDir, "host-policy.json");
+    const localPolicyPath = join14(this.store.configDir, "host-policy.json");
     if (existsSync15(localPolicyPath)) {
       try {
         const parsedPolicy = HostPolicySchema.parse(
@@ -40111,7 +39397,7 @@ var LocalHubService = class {
   updateAllowedIdentities(params = {}) {
     const warnings = [];
     const targetKey = params.hostId?.trim() || "__default__";
-    const localPolicyPath = join15(this.store.configDir, "host-policy.json");
+    const localPolicyPath = join14(this.store.configDir, "host-policy.json");
     let localPolicy = null;
     if (existsSync15(localPolicyPath)) {
       try {
@@ -40324,7 +39610,7 @@ var LocalHubService = class {
     try {
       const result = await adapter.invoke({
         method,
-        requestId: randomUUID10(),
+        requestId: randomUUID9(),
         params
       });
       this.#recordTransportOutcome(
@@ -40388,7 +39674,7 @@ var LocalHubService = class {
     const actor = params.actor ?? "human_cli";
     const res = this.store.updateKnownHost(params.hostId, params.patch);
     const transportChanged = res.updatedFields.some(
-      (f) => ["sshAlias", "remoteShell", "fallbackTransports", "overlayOnly", "transportOrder"].includes(f)
+      (f) => ["fallbackTransports", "overlayOnly", "transportOrder"].includes(f)
     );
     if (transportChanged) {
       await this.#invalidateAdapters([params.hostId]);
@@ -40502,8 +39788,8 @@ var LocalHubService = class {
           diffSummary.push(key);
         }
       }
-      const policyPath = join15(this.store.configDir, "host-policy.json");
-      mkdirSync8(dirname8(policyPath), { recursive: true });
+      const policyPath = join14(this.store.configDir, "host-policy.json");
+      mkdirSync7(dirname9(policyPath), { recursive: true });
       writeFileAtomic(policyPath, JSON.stringify(nextPolicy, null, 2) + "\n", { ownerOnly: true });
       const configHash = computeLocalConfigHash(nextPolicy, currentDaemon);
       result = {
@@ -40573,8 +39859,8 @@ var LocalHubService = class {
         validatedPatch,
         diffSummary
       );
-      const cfgPath = join15(this.store.configDir, "daemon-config.json");
-      mkdirSync8(dirname8(cfgPath), { recursive: true });
+      const cfgPath = join14(this.store.configDir, "daemon-config.json");
+      mkdirSync7(dirname9(cfgPath), { recursive: true });
       writeFileAtomic(cfgPath, JSON.stringify(nextRaw, null, 2) + "\n", { ownerOnly: true });
       const redacted = redactLocalDaemonConfig(nextRaw);
       const configHash = computeLocalConfigHash(currentPolicy, redacted);
@@ -40712,7 +39998,7 @@ var LocalHubService = class {
       return rpc.result;
     }
     const limit = Math.max(1, Math.min(500, params.limit ?? 100));
-    const logPath = join15(this.store.configDir, "daemon.log");
+    const logPath = join14(this.store.configDir, "daemon.log");
     if (!existsSync15(logPath)) {
       return { entries: [] };
     }
@@ -40877,7 +40163,7 @@ var LocalHubService = class {
       filterHostIds: params.hostIds
     });
     const orderedTargets = orderFleetUpgradeTargets(rawTargets, params.skipLocal ?? false);
-    const jobId = randomUUID10();
+    const jobId = randomUUID9();
     const startedAt = (/* @__PURE__ */ new Date()).toISOString();
     const dryRun = params.dryRun === true;
     const initialStatus = dryRun ? "planned" : "pending";
@@ -40951,7 +40237,7 @@ var LocalHubService = class {
         };
       }
     });
-    const applyRemoteUpdateRpc = this.#fleetUpgradeRpc ?? (this.#fleetUpgradeExec && params.sourceHostPath ? void 0 : async (target, version2) => {
+    const applyRemoteUpdateRpc = this.#fleetUpgradeRpc ?? (async (target, version2) => {
       const rpc = await this.#invokeHostAdminRpc(target.hostId, "host/applyUpdate", {
         ...version2 !== void 0 ? { version: version2 } : {},
         actor
@@ -40971,7 +40257,6 @@ var LocalHubService = class {
           sourceHostPath: params.sourceHostPath,
           sourceCliPath: params.sourceCliPath,
           sourceInstallerPath: params.sourceInstallerPath,
-          execCommand: this.#fleetUpgradeExec,
           applyRemoteUpdateRpc,
           probeHost,
           onProgress: (ev) => {
@@ -41613,7 +40898,7 @@ async function startHubIpcServer(opts) {
 }
 
 // packages/local-hub/src/launcher.ts
-import { spawn as spawn3 } from "node:child_process";
+import { spawn as spawn2 } from "node:child_process";
 import {
   accessSync,
   closeSync as closeSync3,
@@ -41624,8 +40909,8 @@ import {
   statSync as statSync4,
   unlinkSync as unlinkSync7
 } from "node:fs";
-import { homedir as homedir6 } from "node:os";
-import { dirname as dirname9, join as join16, posix, resolve as resolve10, win32 } from "node:path";
+import { homedir as homedir5 } from "node:os";
+import { dirname as dirname10, join as join15, posix, resolve as resolve10, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 var MAX_LOCAL_HUB_LOG_BYTES = 256 * 1024;
 

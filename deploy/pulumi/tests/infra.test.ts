@@ -70,7 +70,7 @@ function toPromise<T>(out: pulumi.Output<T>): Promise<T> {
   return new Promise((resolve) => out.apply((v) => resolve(v)));
 }
 
-describe("Pure-GCP v4.0.0 London (europe-west2) Pulumi ComponentResources", () => {
+describe("Pure-GCP v5.0.0 London (europe-west2) Pulumi ComponentResources", () => {
   it("provisions 100% @pulumi/gcp stable stack in europe-west2 (KMS Ed25519, Firestore TTL + composite indexes, Stateful MIG PerInstanceConfig, Headscale + Litestream, GitHub WIF)", async () => {
     recordedResources.length = 0;
 
@@ -272,6 +272,19 @@ describe("Pure-GCP v4.0.0 London (europe-west2) Pulumi ComponentResources", () =
     const lsYaml = renderLitestreamConfigYaml({ gcsBucketName: "test-project-ag-headscale-backup" });
     assert.ok(lsYaml.includes("type: gcs"));
     assert.ok(lsYaml.includes("test-project-ag-headscale-backup"));
+
+    // 8. No IAP SSH allow firewall rules; deny-public-ssh & block-project-ssh-keys remain enforced
+    const firewalls = recordedResources.filter((r) => r.type === "gcp:compute/firewall:Firewall");
+    assert.equal(
+      firewalls.some((fw) => fw.name.includes("ssh-iap")),
+      false,
+      "IAP SSH allow firewall rules must not be provisioned",
+    );
+    assert.ok(firewalls.some((fw) => fw.name === "ag-remote-headscale-deny-public-ssh"));
+    assert.ok(firewalls.some((fw) => fw.name === "ag-remote-relay-deny-public-ssh"));
+    assert.equal((relayTpl.inputs["metadata"] as Record<string, unknown>)["block-project-ssh-keys"], "true");
+    const hsMetadata = await toPromise(headscale.instance.metadata);
+    assert.equal(hsMetadata?.["block-project-ssh-keys"], "true");
   });
 
   it("defaults loadInfraConfig to stable and rejects unsupported channels", () => {

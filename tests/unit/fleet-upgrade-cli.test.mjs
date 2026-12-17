@@ -1,7 +1,7 @@
 import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import {
   appendFileSync,
   mkdirSync,
@@ -25,23 +25,19 @@ import { LocalHubStore } from '../../packages/local-hub/dist/index.js';
 import {
   AGENT_ENV_MARKERS,
   assertHumanCliPrivilege,
-  buildFleetUpgradeTargetsFromHosts,
-  encodePowerShellCommand,
-  expandPosixPathExpr,
-  expandWinPathExpr,
+  assertNoRemovedUpgradeFlags,
   formatFleetUpgradeReport,
   formatHealthAlerts,
   formatHostsTable,
   formatWhoami,
   HumanPrivilegeError,
-  isSafeSshTarget,
-  orderFleetUpgradeTargets,
+  isTerminalFleetUpgradeStatus,
+  parseHostsUpgradeFilter,
   readLocalSwarmBoardDoc,
+  REMOVED_FLEET_UPGRADE_FLAGS,
   runCli,
   runFleetUpgrade,
-  UnsafeSshTargetError,
-  validateSafeRemotePath,
-  validateSshTarget,
+  toFleetUpgradeReport,
   validateSwarmId,
 } from '../../packages/cli/dist/index.js';
 
@@ -58,73 +54,47 @@ after(() => {
   }
 });
 
-function sha256Of(text) {
-  return createHash('sha256').update(text, 'utf8').digest('hex');
-}
-
-function createMockBundles(baseDir) {
-  const hostCode = 'export const daemonVersion = "1.3.0";\n';
-  const cliCode = 'export const cliVersion = "1.3.0";\n';
-  const ps1Code = '# installer ps1 stub\n';
-  const shCode = '#!/usr/bin/env bash\n';
-  const hostPath = join(baseDir, 'antigravity-remote-host.mjs');
-  const cliPath = join(baseDir, 'antigravity-remote-cli.mjs');
-  const scriptsDir = join(baseDir, 'scripts');
-  mkdirSync(scriptsDir, { recursive: true });
-  const ps1Path = join(scriptsDir, 'install-host-service.ps1');
-  const shPath = join(scriptsDir, 'install-host-service.sh');
-  writeFileSync(hostPath, hostCode, 'utf8');
-  writeFileSync(cliPath, cliCode, 'utf8');
-  writeFileSync(ps1Path, ps1Code, 'utf8');
-  writeFileSync(shPath, shCode, 'utf8');
+function makeFleetUpgradeJob(overrides = {}) {
   return {
-    hostPath,
-    cliPath,
-    scriptsDir,
-    ps1Path,
-    shPath,
-    hostSha256: sha256Of(hostCode),
-    cliSha256: sha256Of(cliCode),
-    ps1Sha256: sha256Of(ps1Code),
-    shSha256: sha256Of(shCode),
+    jobId: 'job-upgrade-01',
+    status: 'completed',
+    dryRun: false,
+    aborted: false,
+    startedAt: '2026-12-17T00:00:00.000Z',
+    finishedAt: '2026-12-17T00:01:00.000Z',
+    targetVersion: '5.0.0',
+    hosts: [
+      {
+        orderIndex: 0,
+        hostId: 'bbbb2222bbbb2222',
+        displayName: 'LAPTOP-01',
+        role: 'remote',
+        platform: 'win32',
+        isLocal: false,
+        status: 'upgraded',
+        previousVersion: '4.9.0',
+        daemonVersion: '5.0.0',
+        sha256Verified: true,
+        probeHealthy: true,
+        updatedAt: '2026-12-17T00:00:30.000Z',
+      },
+      {
+        orderIndex: 1,
+        hostId: 'aaaa1111aaaa1111',
+        displayName: 'WORKSTATION-01',
+        role: 'local',
+        platform: 'win32',
+        isLocal: true,
+        status: 'upgraded',
+        previousVersion: '4.9.0',
+        daemonVersion: '5.0.0',
+        sha256Verified: true,
+        probeHealthy: true,
+        updatedAt: '2026-12-17T00:01:00.000Z',
+      },
+    ],
+    ...overrides,
   };
-}
-
-function decodeEncodedPsFromArgs(args) {
-  const joined = args.join(' ');
-  const m = /-EncodedCommand\s+([A-Za-z0-9+/=]+)/.exec(joined);
-  if (!m) return null;
-  return Buffer.from(m[1], 'base64').toString('utf16le');
-}
-
-function makeSampleTargets() {
-  return [
-    {
-      hostId: 'aaaa1111aaaa1111',
-      displayName: 'WORKSTATION-01',
-      platform: 'win32',
-      isLocal: true,
-      currentVersion: '1.2.1',
-    },
-    {
-      hostId: 'bbbb2222bbbb2222',
-      displayName: 'LAPTOP-01',
-      platform: 'win32',
-      isLocal: false,
-      sshTarget: 'laptop-01',
-      remoteShell: 'win-pwsh',
-      currentVersion: '1.2.1',
-    },
-    {
-      hostId: 'cccc3333cccc3333',
-      displayName: 'SERVER-01',
-      platform: 'linux',
-      isLocal: false,
-      sshTarget: 'ops@server-01.local',
-      remoteShell: 'posix',
-      currentVersion: '1.2.1',
-    },
-  ];
 }
 
 function createLocalSwarmFixture(appDataDir, swarmId) {
@@ -221,576 +191,465 @@ describe('Plan C Component 4 — Human Privilege Guard for hosts upgrade', () =>
   });
 });
 
-describe('Plan C Component 4 — Fleet Rolling Upgrade Ordering, SSH Safety, SHA-256 Gate & Rollback', () => {
-  it('rejects unsafe SSH aliases (-oProxyCommand=..., ;calc, shell metacharacters) fail-closed', async () => {
-    const unsafeAliases = [
-      '-oProxyCommand=calc',
-      ';calc',
-      'server-01;calc',
-      'user@-oProxyCommand=evil',
-      'server-01 && whoami',
-      'server-01 | id',
-      'server-01 $(whoami)',
-      'server-01\nProxyCommand=x',
-      '../evil-host',
-      'host with spaces',
-      '',
-    ];
+describe('Plan C Component 4 — Fleet Upgrade CLI Delegation via Local Hub RPC (v5.0.0)', () => {
+  it('rejects removed SSH/SCP push flags (--source-host, --source-cli, --source-installer) before contacting Local Hub', async () => {
+    assert.deepEqual([...REMOVED_FLEET_UPGRADE_FLAGS], [
+      'source-host',
+      'source-cli',
+      'source-installer',
+    ]);
 
-    for (const bad of unsafeAliases) {
-      assert.equal(isSafeSshTarget(bad), false, `Expected "${bad}" to be rejected`);
-      assert.throws(() => validateSshTarget(bad), UnsafeSshTargetError);
-    }
-
-    for (const good of ['laptop-01', 'SERVER-01', 'ops@10.0.0.5', 'admin_1@host.tailnet.ts.net']) {
-      assert.equal(isSafeSshTarget(good), true, `Expected "${good}" to be accepted`);
-      assert.equal(validateSshTarget(good), good);
-    }
-
-    const dir = makeTmpDir('ag-upgrade-ssh-');
-    const bundles = createMockBundles(dir);
-    let commandsCalled = 0;
-
-    for (const badAlias of ['-oProxyCommand=calc', ';calc']) {
-      await assert.rejects(
-        () =>
-          runFleetUpgrade({
-            targets: [
-              {
-                hostId: 'bad0000000000001',
-                displayName: 'EVIL-HOST',
-                platform: 'linux',
-                isLocal: false,
-                sshTarget: badAlias,
-              },
-            ],
-            sourceHostPath: bundles.hostPath,
-            sourceCliPath: bundles.cliPath,
-            sourceInstallerPath: bundles.scriptsDir,
-            dryRun: true,
-            executors: {
-              execCommand: async () => {
-                commandsCalled += 1;
-                return { exitCode: 0, stdout: '', stderr: '' };
-              },
-            },
-          }),
-        UnsafeSshTargetError,
+    assert.doesNotThrow(() => assertNoRemovedUpgradeFlags({}));
+    assert.doesNotThrow(() => assertNoRemovedUpgradeFlags({ 'source-host': false }));
+    for (const flag of REMOVED_FLEET_UPGRADE_FLAGS) {
+      assert.throws(
+        () => assertNoRemovedUpgradeFlags({ [flag]: '/tmp/bundle' }),
+        /Unsupported flag\(s\):.*--source-.*removed in v5\.0\.0/,
       );
     }
-    assert.equal(commandsCalled, 0, 'Unsafe SSH alias must abort before running any command');
+    assert.throws(
+      () =>
+        assertNoRemovedUpgradeFlags({
+          'source-host': '/a',
+          'source-cli': '/b',
+          'source-installer': '/c',
+        }),
+      /--source-host, --source-cli, --source-installer/,
+    );
+
+    const cfgDir = makeTmpDir('ag-upgrade-removed-flags-');
+    let rpcCalls = 0;
+    const mockClient = {
+      async request() {
+        rpcCalls += 1;
+        return makeFleetUpgradeJob();
+      },
+    };
+
+    for (const argv of [
+      ['hosts', 'upgrade', '--source-host', '/tmp/host.mjs'],
+      ['hosts', 'upgrade', '--source-cli', '/tmp/cli.mjs'],
+      ['hosts', 'upgrade', '--source-installer', '/tmp/scripts'],
+    ]) {
+      const res = await runCli(argv, {
+        configDir: cfgDir,
+        env: { ANTIGRAVITY_REMOTE_CONFIG_DIR: cfgDir },
+        isTTY: true,
+        fleetUpgradeClient: mockClient,
+      });
+      assert.equal(res.exitCode, 1);
+      assert.match(res.stderr, /Unsupported flag\(s\):.*removed in v5\.0\.0/);
+    }
+    assert.equal(rpcCalls, 0, 'Removed flags must fail before calling Local Hub IPC');
   });
 
-  it('orders targets strictly Remotes -> Local and supports --skip-local', () => {
-    const targets = makeSampleTargets();
+  it('parses --hosts and --all filters and rejects conflicting --all + --hosts or invalid values', async () => {
+    assert.equal(parseHostsUpgradeFilter(undefined, false), undefined);
+    assert.equal(parseHostsUpgradeFilter(undefined, true), undefined);
+    assert.equal(parseHostsUpgradeFilter('all', false), undefined);
+    assert.equal(parseHostsUpgradeFilter('ALL', true), undefined);
+    assert.deepEqual(parseHostsUpgradeFilter('h1, h2, h1, ', false), ['h1', 'h2']);
 
-    // Default: all non-local remotes first (sorted), WORKSTATION-01 local last
-    const defaultOrder = orderFleetUpgradeTargets(targets);
-    assert.deepEqual(
-      defaultOrder.map((t) => `${t.role}:${t.displayName}`),
-      ['remote:LAPTOP-01', 'remote:SERVER-01', 'local:WORKSTATION-01'],
+    assert.throws(
+      () => parseHostsUpgradeFilter('h1,h2', true),
+      /Cannot combine --all with a specific --hosts filter/,
     );
+    assert.throws(() => parseHostsUpgradeFilter(' , , ', false), /Invalid --hosts value/);
 
-    // --skip-local removes local host
-    const skipLocal = orderFleetUpgradeTargets(targets, { skipLocal: true });
-    assert.deepEqual(
-      skipLocal.map((t) => `${t.role}:${t.displayName}`),
-      ['remote:LAPTOP-01', 'remote:SERVER-01'],
-    );
+    const cfgDir = makeTmpDir('ag-upgrade-filter-');
+    let rpcCalls = 0;
+    const mockClient = {
+      async request() {
+        rpcCalls += 1;
+        return makeFleetUpgradeJob();
+      },
+    };
 
-    // buildFleetUpgradeTargetsFromHosts maps known-hosts + local cleanly
-    const built = buildFleetUpgradeTargetsFromHosts({
-      knownHosts: [
-        {
-          hostId: 'bbbb2222bbbb2222',
-          displayName: 'LAPTOP-01',
-          publicKeyPem: 'pem',
-          transport: {
-            kind: 'ssh-stdio',
-            endpoint: 'laptop-01',
-            sshAlias: 'laptop-01',
-            remoteShell: 'win-pwsh',
-          },
-          pairedAt: '2026-12-01T00:00:00.000Z',
-        },
+    const conflictRes = await runCli(['hosts', 'upgrade', '--all', '--hosts', 'bbbb2222bbbb2222'], {
+      configDir: cfgDir,
+      env: { ANTIGRAVITY_REMOTE_CONFIG_DIR: cfgDir },
+      isTTY: true,
+      fleetUpgradeClient: mockClient,
+    });
+    assert.equal(conflictRes.exitCode, 1);
+    assert.match(conflictRes.stderr, /Cannot combine --all with a specific --hosts filter/);
+
+    const bareHostsRes = await runCli(['hosts', 'upgrade', '--hosts'], {
+      configDir: cfgDir,
+      env: { ANTIGRAVITY_REMOTE_CONFIG_DIR: cfgDir },
+      isTTY: true,
+      fleetUpgradeClient: mockClient,
+    });
+    assert.equal(bareHostsRes.exitCode, 1);
+    assert.match(bareHostsRes.stderr, /Invalid --hosts value/);
+
+    const emptyVerRes = await runCli(['hosts', 'upgrade', '--version'], {
+      configDir: cfgDir,
+      env: { ANTIGRAVITY_REMOTE_CONFIG_DIR: cfgDir },
+      isTTY: true,
+      fleetUpgradeClient: mockClient,
+    });
+    assert.equal(emptyVerRes.exitCode, 1);
+    assert.match(emptyVerRes.stderr, /Invalid --version value/);
+
+    assert.equal(rpcCalls, 0);
+  });
+
+  it('delegates hosts upgrade to hub/runFleetUpgrade with --dry-run, --hosts, --all, --version, --skip-local, and --json', async () => {
+    const cfgDir = makeTmpDir('ag-upgrade-delegate-');
+    const calls = [];
+    const client = {
+      async request(method, params) {
+        calls.push({ method, params });
+        if (method === 'hub/runFleetUpgrade') {
+          if (params.dryRun) {
+            return makeFleetUpgradeJob({
+              jobId: 'job-dry-1',
+              dryRun: true,
+              status: 'completed',
+              hosts: [
+                {
+                  orderIndex: 0,
+                  hostId: 'bbbb2222bbbb2222',
+                  displayName: 'LAPTOP-01',
+                  role: 'remote',
+                  platform: 'win32',
+                  isLocal: false,
+                  status: 'planned',
+                  detail: 'Dry-run: would upgrade remote host LAPTOP-01 via host/applyUpdate RPC.',
+                  updatedAt: '2026-12-17T00:00:00.000Z',
+                },
+              ],
+            });
+          }
+          return makeFleetUpgradeJob({
+            jobId: 'job-live-1',
+            targetVersion: params.expectedVersion,
+            status: 'completed',
+          });
+        }
+        throw new Error(`Unexpected method: ${method}`);
+      },
+    };
+
+    const dryRes = await runCli(['hosts', 'upgrade', '--dry-run', '--json'], {
+      configDir: cfgDir,
+      env: { ANTIGRAVITY_REMOTE_CONFIG_DIR: cfgDir },
+      isTTY: true,
+      fleetUpgradeClient: client,
+      fleetUpgradePollIntervalMs: 0,
+    });
+    assert.equal(dryRes.exitCode, 0, dryRes.stderr);
+    const dryJson = JSON.parse(dryRes.stdout);
+    assert.equal(dryJson.ok, true);
+    assert.equal(dryJson.dryRun, true);
+    assert.equal(dryJson.jobId, 'job-dry-1');
+    assert.equal(dryJson.results[0].status, 'planned');
+    assert.deepEqual(calls[0], {
+      method: 'hub/runFleetUpgrade',
+      params: { dryRun: true, skipLocal: false },
+    });
+
+    const scopedRes = await runCli(
+      [
+        'hosts',
+        'upgrade',
+        '--hosts',
+        'bbbb2222bbbb2222,cccc3333cccc3333',
+        '--version',
+        '5.0.0',
+        '--skip-local',
+        '--json',
       ],
-      localHost: {
-        hostId: 'aaaa1111aaaa1111',
-        displayName: 'WORKSTATION-01',
-        platform: 'win32',
+      {
+        configDir: cfgDir,
+        env: { ANTIGRAVITY_REMOTE_CONFIG_DIR: cfgDir },
+        isTTY: true,
+        fleetUpgradeClient: client,
+        fleetUpgradePollIntervalMs: 0,
+      },
+    );
+    assert.equal(scopedRes.exitCode, 0, scopedRes.stderr);
+    assert.deepEqual(calls[1], {
+      method: 'hub/runFleetUpgrade',
+      params: {
+        hostIds: ['bbbb2222bbbb2222', 'cccc3333cccc3333'],
+        expectedVersion: '5.0.0',
+        dryRun: false,
+        skipLocal: true,
       },
     });
-    assert.equal(built.length, 2);
-    assert.equal(built[0].sshTarget, 'laptop-01');
-    assert.equal(built[0].platform, 'win32');
-    assert.equal(built[1].isLocal, true);
+
+    const allRes = await runCli(['hosts', 'upgrade', '--all', '--version', '5.0.1'], {
+      configDir: cfgDir,
+      env: { ANTIGRAVITY_REMOTE_CONFIG_DIR: cfgDir },
+      isTTY: true,
+      fleetUpgradeClient: client,
+      fleetUpgradePollIntervalMs: 0,
+    });
+    assert.equal(allRes.exitCode, 0, allRes.stderr);
+    assert.match(allRes.stdout, /Fleet Rolling Upgrade: COMPLETED/);
+    assert.match(allRes.stdout, /Version:\s+5\.0\.1/);
+    assert.deepEqual(calls[2], {
+      method: 'hub/runFleetUpgrade',
+      params: {
+        expectedVersion: '5.0.1',
+        dryRun: false,
+        skipLocal: false,
+      },
+    });
   });
 
-  it('pre-validates local bundles with node --check and performs zero mutations in --dry-run', async () => {
-    const dir = makeTmpDir('ag-upgrade-dryrun-');
-    const bundles = createMockBundles(dir);
-    const brokenHost = join(dir, 'broken-host.mjs');
-    writeFileSync(brokenHost, 'export const broken = {{{;\n', 'utf8');
+  it('polls hub/getFleetUpgradeStatus until terminal state, retries transient IPC errors, and fails cleanly on exhausted retries or missing job', async () => {
+    assert.equal(isTerminalFleetUpgradeStatus('queued'), false);
+    assert.equal(isTerminalFleetUpgradeStatus('running'), false);
+    assert.equal(isTerminalFleetUpgradeStatus('completed'), true);
+    assert.equal(isTerminalFleetUpgradeStatus('aborted'), true);
+    assert.equal(isTerminalFleetUpgradeStatus('failed'), true);
 
-    // Syntax error in local bundle must abort BEFORE touching any host
-    let mutations = 0;
+    const cfgDir = makeTmpDir('ag-upgrade-poll-');
+    const progressStatuses = [];
+    const sleeps = [];
+    let pollAttempt = 0;
+
+    const retryClient = {
+      async request(method, params) {
+        if (method === 'hub/runFleetUpgrade') {
+          return makeFleetUpgradeJob({ jobId: 'job-poll-1', status: 'queued', finishedAt: undefined });
+        }
+        if (method === 'hub/getFleetUpgradeStatus') {
+          assert.equal(params.jobId, 'job-poll-1');
+          pollAttempt += 1;
+          if (pollAttempt === 1) {
+            return { job: makeFleetUpgradeJob({ jobId: 'job-poll-1', status: 'running', finishedAt: undefined }) };
+          }
+          // 3 consecutive transient IPC transport errors should be retried and succeed on attempt 5
+          if (pollAttempt >= 2 && pollAttempt <= 4) {
+            throw Object.assign(new Error('IPC connection closed.'), { code: 'ECONNRESET' });
+          }
+          return { job: makeFleetUpgradeJob({ jobId: 'job-poll-1', status: 'completed' }) };
+        }
+        throw new Error(`Unexpected method: ${method}`);
+      },
+    };
+
+    const report = await runFleetUpgrade({
+      client: retryClient,
+      version: '5.0.0',
+      pollIntervalMs: 10,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      onProgress: (job) => progressStatuses.push(job.status),
+    });
+    assert.equal(report.ok, true);
+    assert.equal(report.status, 'completed');
+    assert.equal(pollAttempt, 5);
+    assert.equal(sleeps.length, 5);
+    assert.deepEqual(progressStatuses, ['queued', 'running', 'completed']);
+
+    // 4th consecutive transient IPC error exhausts MAX_TRANSIENT_POLL_ERRORS and throws
+    let alwaysFailPolls = 0;
     await assert.rejects(
       () =>
         runFleetUpgrade({
-          targets: makeSampleTargets(),
-          sourceHostPath: brokenHost,
-          sourceInstallerPath: bundles.scriptsDir,
-          dryRun: false,
-          executors: {
-            copyToRemote: async () => {
-              mutations += 1;
-            },
-            runInstallerUpgrade: async () => {
-              mutations += 1;
-              return { exitCode: 0, stdout: '', stderr: '' };
+          client: {
+            async request(method) {
+              if (method === 'hub/runFleetUpgrade') {
+                return makeFleetUpgradeJob({ jobId: 'job-err-1', status: 'running', finishedAt: undefined });
+              }
+              alwaysFailPolls += 1;
+              throw Object.assign(new Error('IPC connection closed.'), { code: 'ECONNRESET' });
             },
           },
+          pollIntervalMs: 0,
         }),
-      /node --check/,
+      /IPC connection closed/,
     );
-    assert.equal(mutations, 0);
+    assert.equal(alwaysFailPolls, 4);
 
-    // --dry-run validates bundles + hashes + returns Remote -> Local plan with zero mutations
-    const dryRes = await runCli(
-      [
-        'hosts',
-        'upgrade',
-        '--dry-run',
-        '--json',
-        '--source-host',
-        bundles.hostPath,
-        '--source-cli',
-        bundles.cliPath,
-        '--source-installer',
-        bundles.scriptsDir,
-      ],
-      {
-        env: {},
-        isTTY: true,
-        fleetUpgradeTargets: makeSampleTargets(),
-        fleetUpgradeExecutors: {
-          copyToRemote: async () => {
-            mutations += 1;
+    // Non-transport error fails immediately without retrying
+    let nonTransportPolls = 0;
+    await assert.rejects(
+      () =>
+        runFleetUpgrade({
+          client: {
+            async request(method) {
+              if (method === 'hub/runFleetUpgrade') {
+                return makeFleetUpgradeJob({ jobId: 'job-err-2', status: 'running', finishedAt: undefined });
+              }
+              nonTransportPolls += 1;
+              throw new Error('Unauthorized: access denied');
+            },
           },
-          computeRemoteSha256: async () => {
-            mutations += 1;
-            return bundles.hostSha256;
-          },
-          runInstallerUpgrade: async () => {
-            mutations += 1;
-            return { exitCode: 0, stdout: '', stderr: '' };
-          },
-          probeHostHealth: async () => {
-            mutations += 1;
-            return { healthy: true, reachable: true };
-          },
-          rollbackHost: async () => {
-            mutations += 1;
-            return { exitCode: 0, stdout: '', stderr: '' };
-          },
-        },
-      },
+          pollIntervalMs: 0,
+        }),
+      /Unauthorized/,
     );
-    assert.equal(dryRes.exitCode, 0, dryRes.stderr);
-    assert.equal(mutations, 0, '--dry-run must perform zero mutations or remote calls');
-    const parsed = JSON.parse(dryRes.stdout);
-    assert.equal(parsed.ok, true);
-    assert.equal(parsed.dryRun, true);
-    assert.equal(parsed.hostBundle.sha256, bundles.hostSha256);
-    assert.equal(parsed.cliBundle.sha256, bundles.cliSha256);
-    assert.deepEqual(
-      parsed.results.map((r) => `${r.role}:${r.displayName}:${r.status}`),
-      [
-        'remote:LAPTOP-01:planned',
-        'remote:SERVER-01:planned',
-        'local:WORKSTATION-01:planned',
-      ],
-    );
-  });
+    assert.equal(nonTransportPolls, 1);
 
-  it('aborts BEFORE stopping the service when remote SHA-256 mismatches local SHA-256', async () => {
-    const dir = makeTmpDir('ag-upgrade-sha-');
-    const bundles = createMockBundles(dir);
-    let upgradeCalls = 0;
-    let rollbackCalls = 0;
-
-    const cliRes = await runCli(
-      [
-        'hosts',
-        'upgrade',
-        '--json',
-        '--source-host',
-        bundles.hostPath,
-        '--source-cli',
-        bundles.cliPath,
-        '--source-installer',
-        bundles.scriptsDir,
-      ],
-      {
-        env: {},
-        isTTY: true,
-        fleetUpgradeTargets: makeSampleTargets(),
-        fleetUpgradeExecutors: {
-          copyToRemote: async () => {},
-          computeRemoteSha256: async () => 'f'.repeat(64), // corrupted upload hash
-          runInstallerUpgrade: async () => {
-            upgradeCalls += 1;
-            return { exitCode: 0, stdout: '', stderr: '' };
+    // Missing job (Hub restarted) fails clearly
+    await assert.rejects(
+      () =>
+        runFleetUpgrade({
+          client: {
+            async request(method) {
+              if (method === 'hub/runFleetUpgrade') {
+                return makeFleetUpgradeJob({ jobId: 'job-gone-1', status: 'running', finishedAt: undefined });
+              }
+              return { job: null };
+            },
           },
-          probeHostHealth: async () => ({ healthy: true, reachable: true }),
-          rollbackHost: async () => {
-            rollbackCalls += 1;
-            return { exitCode: 0, stdout: '', stderr: '' };
-          },
-        },
-      },
+          pollIntervalMs: 0,
+        }),
+      /no longer tracked by Local Hub/,
     );
 
-    assert.equal(cliRes.exitCode, 1);
-    assert.equal(upgradeCalls, 0, 'Service MUST NOT be stopped or upgraded on SHA-256 mismatch');
-    assert.equal(rollbackCalls, 0, 'Rollback should not run when service was never touched');
-
-    const report = JSON.parse(cliRes.stdout);
-    assert.equal(report.ok, false);
-    assert.equal(report.aborted, true);
-    assert.equal(report.abortedAtHostId, 'bbbb2222bbbb2222');
-    assert.equal(report.results[0].status, 'failed');
-    assert.equal(report.results[0].sha256Verified, false);
-    assert.equal(report.results[0].serviceStopped, false);
-    assert.match(report.results[0].error, /SHA-256 mismatch/i);
-    assert.equal(report.results[1].status, 'skipped');
-    assert.equal(report.results[2].status, 'skipped');
-  });
-
-  it('executes automatic .prev.mjs rollback and aborts remaining hosts on post-upgrade probe failure', async () => {
-    const dir = makeTmpDir('ag-upgrade-rb-');
-    const bundles = createMockBundles(dir);
-    const events = [];
-    const sshCommands = [];
-
-    const report = await runFleetUpgrade({
-      targets: makeSampleTargets(),
-      sourceHostPath: bundles.hostPath,
-      sourceCliPath: bundles.cliPath,
-      sourceInstallerPath: bundles.scriptsDir,
-      probeAttempts: 1,
-      probeRetryDelayMs: 0,
-      expectedVersion: '1.3.0',
-      executors: {
-        // Use default execCommand interceptor to verify exact SSH/SCP/UpgradeOnly/rollback command args!
-        execCommand: async (file, args) => {
-          if (file === process.execPath && args[0] === '--check') {
-            return { exitCode: 0, stdout: '', stderr: '' };
+    // Aborted terminal job returns exitCode 1 via runCli
+    const abortRes = await runCli(['hosts', 'upgrade', '--json'], {
+      configDir: cfgDir,
+      env: { ANTIGRAVITY_REMOTE_CONFIG_DIR: cfgDir },
+      isTTY: true,
+      fleetUpgradePollIntervalMs: 0,
+      fleetUpgradeClient: {
+        async request(method) {
+          if (method === 'hub/runFleetUpgrade') {
+            return makeFleetUpgradeJob({ jobId: 'job-abort-1', status: 'running', finishedAt: undefined });
           }
-          const decodedPs = decodeEncodedPsFromArgs(args);
-          sshCommands.push({ file, args: [...args], decodedPs });
-          const effectiveText = decodedPs ?? args.join(' ');
-          // Return matching local SHA-256 for Get-FileHash / node -e SHA-256 checks
-          if (effectiveText.includes('Get-FileHash') || effectiveText.includes('createHash("sha256")')) {
-            let expectedHex = bundles.hostSha256;
-            if (effectiveText.includes('antigravity-remote-cli.mjs')) {
-              expectedHex = bundles.cliSha256;
-            } else if (effectiveText.includes('install-host-service.ps1')) {
-              expectedHex = bundles.ps1Sha256;
-            } else if (effectiveText.includes('install-host-service.sh')) {
-              expectedHex = bundles.shSha256;
-            }
-            return {
-              exitCode: 0,
-              stdout: expectedHex + '\n',
-              stderr: '',
-            };
-          }
-          if (effectiveText.includes('antigravity-remote-host.prev.mjs')) {
-            events.push(`rollback:${args.find((a) => a === 'ops@server-01.local' || a === 'laptop-01') ?? 'local'}`);
-            return { exitCode: 0, stdout: 'rollback-restored\n', stderr: '' };
-          }
-          if (effectiveText.includes('-UpgradeOnly') || effectiveText.includes('--upgrade-only')) {
-            const who = args.find((a) => a === 'ops@server-01.local' || a === 'laptop-01') ?? 'local';
-            events.push(`upgrade:${who}`);
-            return { exitCode: 0, stdout: '[done] Non-destructive Host Daemon upgrade complete.\n', stderr: '' };
-          }
-          return { exitCode: 0, stdout: '', stderr: '' };
-        },
-        probeHostHealth: async ({ target }) => {
-          events.push(`probe:${target.displayName}`);
-          if (target.displayName === 'LAPTOP-01') {
-            return { healthy: true, reachable: true, daemonVersion: '1.3.0', activeTransport: 'overlay-https' };
-          }
-          // Second host (SERVER-01) fails post-upgrade health probe -> must rollback and abort local!
           return {
-            healthy: false,
-            reachable: false,
-            error: 'host/card probe timed out after upgrade',
+            job: makeFleetUpgradeJob({
+              jobId: 'job-abort-1',
+              status: 'aborted',
+              aborted: true,
+              abortedAtHostId: 'bbbb2222bbbb2222',
+              hosts: [
+                {
+                  orderIndex: 0,
+                  hostId: 'bbbb2222bbbb2222',
+                  displayName: 'LAPTOP-01',
+                  role: 'remote',
+                  platform: 'win32',
+                  isLocal: false,
+                  status: 'failed',
+                  sha256Verified: true,
+                  probeHealthy: false,
+                  error: 'Post-upgrade probe timed out',
+                  updatedAt: '2026-12-17T00:00:30.000Z',
+                },
+                {
+                  orderIndex: 1,
+                  hostId: 'aaaa1111aaaa1111',
+                  displayName: 'WORKSTATION-01',
+                  role: 'local',
+                  platform: 'win32',
+                  isLocal: true,
+                  status: 'skipped',
+                  detail: 'Skipped because rollout aborted.',
+                  updatedAt: '2026-12-17T00:00:30.000Z',
+                },
+              ],
+            }),
           };
         },
       },
     });
-
-    assert.equal(report.ok, false);
-    assert.equal(report.aborted, true);
-    assert.equal(report.abortedAtHostId, 'cccc3333cccc3333');
-    assert.deepEqual(events, [
-      'upgrade:laptop-01',
-      'probe:LAPTOP-01',
-      'upgrade:ops@server-01.local',
-      'probe:SERVER-01',
-      'rollback:ops@server-01.local',
-    ]);
-
-    assert.equal(report.results[0].status, 'upgraded');
-    assert.equal(report.results[0].role, 'remote');
-    assert.equal(report.results[1].status, 'rolled_back');
-    assert.equal(report.results[1].rollbackAttempted, true);
-    assert.equal(report.results[1].rollbackSucceeded, true);
-    assert.equal(report.results[2].status, 'skipped');
-    assert.equal(report.results[2].role, 'local');
-
-    // Verify all ssh/scp invocations used '--' separator, Windows used -EncodedCommand + icacls, and installer SHA-256 was verified
-    const scpInvocations = sshCommands.filter((c) => c.file === 'scp');
-    assert.ok(scpInvocations.length >= 6);
-    for (const c of scpInvocations) {
-      assert.ok(c.args.includes('--'), 'scp must include "--" before file/target operands');
-    }
-    const winSshCmds = sshCommands.filter(
-      (c) => c.file === 'ssh' && c.args.includes('laptop-01'),
-    );
-    assert.ok(winSshCmds.length >= 5, 'Expected staging + 3 SHA-256 checks + upgrade SSH calls on Windows');
-    for (const c of winSshCmds) {
-      const remoteStr = c.args[c.args.length - 1];
-      assert.match(
-        remoteStr,
-        /^powershell -NoProfile -NonInteractive (?:-ExecutionPolicy Bypass )?-EncodedCommand [A-Za-z0-9+/=]+$/,
-        `Windows remote SSH must strictly use -EncodedCommand, got: ${remoteStr}`,
-      );
-      assert.equal(remoteStr.includes(' -Command '), false);
-    }
-    const winStagingCmd = winSshCmds.find((c) => c.decodedPs?.includes('New-Item'));
-    assert.ok(winStagingCmd, 'Windows remote must create staging dir');
-    assert.match(
-      winStagingCmd.decodedPs,
-      /icacls \$s \/inheritance:r \/grant:r "\$\{principal\}:\(OI\)\(CI\)\(F\)"/,
-      'Windows remote staging dir must apply owner-only icacls',
-    );
-    const winInstallerShaCmd = winSshCmds.find(
-      (c) => c.decodedPs?.includes('Get-FileHash') && c.decodedPs?.includes('install-host-service.ps1'),
-    );
-    assert.ok(winInstallerShaCmd, 'Windows remote must verify installer SHA-256 before stopping service');
-    const winUpgradeCmd = winSshCmds.find(
-      (c) => c.decodedPs?.includes('install-host-service.ps1') && c.decodedPs?.includes('-UpgradeOnly'),
-    );
-    assert.ok(winUpgradeCmd, 'Windows remote must invoke install-host-service.ps1 -UpgradeOnly');
-    const posixInstallerShaCmd = sshCommands.find(
-      (c) =>
-        c.file === 'ssh' &&
-        c.args.includes('ops@server-01.local') &&
-        c.args.some((a) => a.includes('createHash("sha256")') && a.includes('install-host-service.sh')),
-    );
-    assert.ok(posixInstallerShaCmd, 'POSIX remote must verify installer SHA-256 before stopping service');
-    const posixUpgradeCmd = sshCommands.find(
-      (c) => c.file === 'ssh' && c.args.some((a) => a.includes('install-host-service.sh') && a.includes('--upgrade-only')),
-    );
-    assert.ok(posixUpgradeCmd, 'POSIX remote must invoke install-host-service.sh --upgrade-only');
-    const posixRollbackCmd = sshCommands.find(
-      (c) => c.file === 'ssh' && c.args.some((a) => a.includes('antigravity-remote-host.prev.mjs')),
-    );
-    assert.ok(posixRollbackCmd, 'Rollback must restore antigravity-remote-host.prev.mjs and restart service');
-
-    const formatted = formatFleetUpgradeReport(report);
-    assert.match(formatted, /ABORTED/);
-    assert.match(formatted, /REMOTE/);
-    assert.match(formatted, /LAPTOP-01/);
-    assert.match(formatted, /restored \.prev/);
-    assert.match(formatted, /skipped/);
+    assert.equal(abortRes.exitCode, 1);
+    const abortJson = JSON.parse(abortRes.stdout);
+    assert.equal(abortJson.ok, false);
+    assert.equal(abortJson.aborted, true);
+    assert.equal(abortJson.abortedAtHostId, 'bbbb2222bbbb2222');
   });
 
-  it('hardens validateSafeRemotePath, expandPosixPathExpr, Windows -EncodedCommand rollback, and installer SHA-256/missing fail-closed gates', async () => {
-    // 1. Tightened validateSafeRemotePath rejects quotes, cmd.exe/PowerShell/POSIX metacharacters, globs, leading -, and control chars
-    const unsafePaths = [
-      '',
-      '-rf',
-      '$HOME/-evil',
-      '~/foo"bar',
-      "~/foo'bar",
-      '$HOME\\dir\\%COMSPEC%',
-      'C:\\dir\\a^b',
-      'C:\\dir\\a!b',
-      'C:\\dir\\(a)',
-      '/tmp/a{b}',
-      '/tmp/a[0]',
-      '/tmp/a*',
-      '/tmp/a?',
-      '/tmp/a#comment',
-      '/tmp/a\x07bell',
-      '/tmp/a\tb',
-      '/tmp/a\nb',
-      '/tmp/../etc',
-    ];
-    for (const bad of unsafePaths) {
-      assert.throws(() => validateSafeRemotePath(bad, 'remote path'), /Unsafe remote path/, `Expected rejection for ${JSON.stringify(bad)}`);
-    }
-    for (const good of [
-      '$HOME\\.gemini\\config\\antigravity-remote',
-      '~/.gemini/config/antigravity-remote',
-      'C:\\Users\\dev\\OneDrive - Example\\data',
-      '/home/ops/.gemini/config/antigravity-remote',
-    ]) {
-      assert.equal(validateSafeRemotePath(good, 'remote path'), good);
-    }
-
-    // 2. expandPosixPathExpr emits "$HOME"/'...' (never interpolates rest inside double quotes)
-    assert.equal(
-      expandPosixPathExpr('$HOME/.gemini/config/antigravity-remote'),
-      '"$HOME"/\'.gemini/config/antigravity-remote\'',
+  it('formats FleetUpgradeReport cleanly for dry-run, aborted/rollback, failed, and empty results', () => {
+    const emptyReport = toFleetUpgradeReport(
+      makeFleetUpgradeJob({ jobId: 'job-empty', dryRun: true, hosts: [] }),
     );
-    assert.equal(
-      expandPosixPathExpr('~/.gemini/config/antigravity-remote'),
-      '"$HOME"/\'.gemini/config/antigravity-remote\'',
-    );
-    assert.equal(expandWinPathExpr('$HOME\\.gemini\\data'), "Join-Path $HOME '.gemini\\data'");
+    const emptyText = formatFleetUpgradeReport(emptyReport);
+    assert.match(emptyText, /DRY RUN \(no changes applied\)/);
+    assert.match(emptyText, /job-empty/);
+    assert.match(emptyText, /GitHub Releases \(via Local Hub RPC\)/);
+    assert.match(emptyText, /No eligible upgrade targets matched\./);
 
-    // 3. encodePowerShellCommand encodes UTF-16LE base64 cleanly
-    const encoded = encodePowerShellCommand("Write-Output 'ok'");
-    assert.match(encoded, /^[A-Za-z0-9+/=]+$/);
-    assert.equal(Buffer.from(encoded, 'base64').toString('utf16le'), "Write-Output 'ok'");
-
-    // 4. Missing platform installer fails closed upfront BEFORE touching any host
-    const emptyScriptsDir = makeTmpDir('ag-upgrade-noinst-');
-    const dir = makeTmpDir('ag-upgrade-instcheck-');
-    const bundles = createMockBundles(dir);
-    let touchedHost = false;
-    await assert.rejects(
-      () =>
-        runFleetUpgrade({
-          targets: [
-            {
-              hostId: 'win0000000000001',
-              displayName: 'WIN-ONLY',
-              platform: 'win32',
-              isLocal: false,
-              sshTarget: 'win-only',
-              remoteShell: 'win-cmd',
-            },
-          ],
-          sourceHostPath: bundles.hostPath,
-          sourceInstallerPath: emptyScriptsDir,
-          dryRun: false,
-          executors: {
-            execCommand: async (file, args) => {
-              if (file === process.execPath && args[0] === '--check') {
-                return { exitCode: 0, stdout: '', stderr: '' };
-              }
-              touchedHost = true;
-              return { exitCode: 0, stdout: '', stderr: '' };
-            },
+    const abortedReport = toFleetUpgradeReport(
+      makeFleetUpgradeJob({
+        jobId: 'job-rb-1',
+        status: 'aborted',
+        aborted: true,
+        abortedAtHostId: 'cccc3333cccc3333',
+        hosts: [
+          {
+            orderIndex: 0,
+            hostId: 'bbbb2222bbbb2222',
+            displayName: 'LAPTOP-01',
+            role: 'remote',
+            platform: 'win32',
+            isLocal: false,
+            status: 'upgraded',
+            sha256Verified: true,
+            probeHealthy: true,
+            updatedAt: '2026-12-17T00:00:10.000Z',
           },
-        }),
-      /Required installer script "install-host-service\.ps1"/,
+          {
+            orderIndex: 1,
+            hostId: 'cccc3333cccc3333',
+            displayName: 'SERVER-01',
+            role: 'remote',
+            platform: 'linux',
+            isLocal: false,
+            status: 'rolled_back',
+            sha256Verified: true,
+            probeHealthy: false,
+            rollbackAttempted: true,
+            rollbackSucceeded: true,
+            error: 'probe failed',
+            updatedAt: '2026-12-17T00:00:20.000Z',
+          },
+          {
+            orderIndex: 2,
+            hostId: 'aaaa1111aaaa1111',
+            displayName: 'WORKSTATION-01',
+            role: 'local',
+            platform: 'win32',
+            isLocal: true,
+            status: 'skipped',
+            detail: 'Skipped after abort',
+            updatedAt: '2026-12-17T00:00:20.000Z',
+          },
+        ],
+      }),
     );
-    assert.equal(touchedHost, false, 'Missing installer must fail closed before touching any host');
+    const abortedText = formatFleetUpgradeReport(abortedReport);
+    assert.match(abortedText, /Fleet Rolling Upgrade: ABORTED/);
+    assert.match(abortedText, /REMOTE/);
+    assert.match(abortedText, /LOCAL/);
+    assert.match(abortedText, /LAPTOP-01/);
+    assert.match(abortedText, /restored \.prev/);
+    assert.match(abortedText, /skipped/);
+    assert.match(abortedText, /ABORTED rollout at host cccc3333cccc3333/);
 
-    // 5. Remote installer SHA-256 mismatch aborts BEFORE stopping service
-    let upgradeCalls = 0;
-    const shaMismatchReport = await runFleetUpgrade({
-      targets: [
-        {
-          hostId: 'win0000000000002',
-          displayName: 'WIN-INST-BAD',
-          platform: 'win32',
-          isLocal: false,
-          sshTarget: 'win-inst-bad',
-          remoteShell: 'win-cmd',
-        },
-      ],
-      sourceHostPath: bundles.hostPath,
-      sourceCliPath: bundles.cliPath,
-      sourceInstallerPath: bundles.scriptsDir,
-      executors: {
-        copyToRemote: async () => {},
-        computeRemoteSha256: async ({ remotePath }) => {
-          if (remotePath.includes('install-host-service.ps1')) return 'e'.repeat(64);
-          if (remotePath.includes('antigravity-remote-cli.mjs')) return bundles.cliSha256;
-          return bundles.hostSha256;
-        },
-        runInstallerUpgrade: async () => {
-          upgradeCalls += 1;
-          return { exitCode: 0, stdout: '', stderr: '' };
-        },
-      },
-    });
-    assert.equal(shaMismatchReport.ok, false);
-    assert.equal(shaMismatchReport.aborted, true);
-    assert.equal(upgradeCalls, 0, 'Service MUST NOT stop when installer SHA-256 mismatches');
-    assert.equal(shaMismatchReport.results[0].serviceStopped, false);
-    assert.equal(shaMismatchReport.results[0].sha256Verified, false);
-    assert.match(shaMismatchReport.results[0].error, /Remote installer script SHA-256 mismatch/i);
-
-    // 6. Windows remote rollback uses -EncodedCommand, expandWinPathExpr for $HOME\..., waits for task stop, and re-applies icacls
-    const winRollbackCmds = [];
-    const winRbReport = await runFleetUpgrade({
-      targets: [
-        {
-          hostId: 'win0000000000003',
-          displayName: 'WIN-CMD-RB',
-          platform: 'win32',
-          isLocal: false,
-          sshTarget: 'win-cmd-rb',
-          remoteShell: 'win-cmd',
-          dataDir: '$HOME\\.gemini\\config\\antigravity-remote',
-        },
-      ],
-      sourceHostPath: bundles.hostPath,
-      sourceCliPath: bundles.cliPath,
-      sourceInstallerPath: bundles.scriptsDir,
-      probeAttempts: 1,
-      probeRetryDelayMs: 0,
-      executors: {
-        execCommand: async (file, args) => {
-          if (file === process.execPath && args[0] === '--check') {
-            return { exitCode: 0, stdout: '', stderr: '' };
-          }
-          const decoded = decodeEncodedPsFromArgs(args);
-          if (decoded?.includes('Get-FileHash')) {
-            const hex = decoded.includes('install-host-service.ps1')
-              ? bundles.ps1Sha256
-              : decoded.includes('antigravity-remote-cli.mjs')
-                ? bundles.cliSha256
-                : bundles.hostSha256;
-            return { exitCode: 0, stdout: hex + '\n', stderr: '' };
-          }
-          if (decoded?.includes('antigravity-remote-host.prev.mjs')) {
-            winRollbackCmds.push({ remoteStr: args[args.length - 1], decoded });
-            return { exitCode: 0, stdout: 'rollback-restored\n', stderr: '' };
-          }
-          return { exitCode: 0, stdout: 'ok\n', stderr: '' };
-        },
-        probeHostHealth: async () => ({ healthy: false, reachable: false, error: 'probe failed' }),
-      },
-    });
-    assert.equal(winRbReport.results[0].status, 'rolled_back');
-    assert.equal(winRollbackCmds.length, 1);
-    assert.match(
-      winRollbackCmds[0].remoteStr,
-      /^powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand [A-Za-z0-9+/=]+$/,
+    const failedReport = toFleetUpgradeReport(
+      makeFleetUpgradeJob({
+        jobId: 'job-fail-1',
+        status: 'failed',
+        aborted: false,
+        error: 'Release fetch failed',
+        hosts: [],
+      }),
     );
-    assert.match(winRollbackCmds[0].decoded, /Join-Path \$HOME '\.gemini\\config\\antigravity-remote'/);
-    assert.match(winRollbackCmds[0].decoded, /\$t\.State -ne 'Running'/);
-    assert.match(winRollbackCmds[0].decoded, /icacls \$cur \/inheritance:r \/grant:r "\$\{principal\}:\(F\)"/);
-    assert.match(winRollbackCmds[0].decoded, /icacls \$cliCur \/inheritance:r \/grant:r "\$\{principal\}:\(F\)"/);
+    const failedText = formatFleetUpgradeReport(failedReport);
+    assert.match(failedText, /Fleet Rolling Upgrade: FAILED/);
+    assert.match(failedText, /Error: Release fetch failed/);
   });
 });
 
 describe('Plan C Component 4 — Read-Only swarm --json Viewer CLI (--roster-only & --watch EOF)', () => {
   it('rejects path traversal in swarmId, symlink escapes on swarm dir/files, and prototype-polluting JSON keys in offline viewer', async () => {
+    const swarmSecCfgDir = makeTmpDir('ag-cli-swarm-sec-cfg-');
     for (const bad of ['../etc/passwd', 'a/b', 'a\\b', '..', '.hidden', 'swarm.lock', 'id:1']) {
       assert.throws(() => validateSwarmId(bad), /Invalid swarmId/);
       const res = await runCli(['swarm', '--json', '--roster-only', bad], {
-        env: {},
+        configDir: swarmSecCfgDir,
+        env: { ANTIGRAVITY_REMOTE_CONFIG_DIR: swarmSecCfgDir },
         isTTY: false,
       });
       assert.equal(res.exitCode, 1);
@@ -1086,7 +945,7 @@ describe('Plan C Component 4 — Health Alert Formatting & Graceful Older-Hub Ha
         kind: 'relay_quota_exhausted',
         severity: 'error',
         hostId: 'bbbb2222bbbb2222',
-        message: 'Relay quota exhausted; failed over to SSH',
+        message: 'Relay quota exhausted; failed over to https-mtls',
       },
     ];
 
@@ -1163,7 +1022,7 @@ describe('Plan C Component 4 — Health Alert Formatting & Graceful Older-Hub Ha
                       kind: 'transport_degraded',
                       severity: 'warn',
                       hostId: 'bbbb2222bbbb2222',
-                      message: 'Transport degraded on overlay-https; using ssh-stdio',
+                      message: 'Transport degraded on overlay-https; using relay-wss-e2ee',
                     },
                   ],
                 }),

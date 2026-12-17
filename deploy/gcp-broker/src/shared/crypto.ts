@@ -34,7 +34,6 @@ import {
 
 const USER_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const VALID_GOOGLE_ISSUERS = new Set(['https://accounts.google.com', 'accounts.google.com']);
-const SAFE_SSH_TARGET_RE = /^[A-Za-z0-9[][A-Za-z0-9._:@[\]-]{0,254}$/;
 const SHA256_HEX_64_RE = /^[a-fA-F0-9]{64}$/;
 const SHA256_FINGERPRINT_RE = /^(?:[a-f0-9]{64}|(?:[a-f0-9]{2}:){31}[a-f0-9]{2})$/i;
 const B64U_TOKEN_40_64_RE = /^[A-Za-z0-9_-]{40,64}$/;
@@ -1030,19 +1029,19 @@ export function validateSwarmRegistryEntry(raw: unknown): SwarmRegistryEntry | n
 export function validateTransports(raw: unknown): readonly HostTransportDescriptor[] | null {
   if (raw === undefined) return [];
   if (!Array.isArray(raw) || raw.length > 16) return null;
-  const validKinds = new Set(['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio']);
+  const validKinds = new Set(['overlay-https', 'relay-wss-e2ee', 'https-mtls']);
   const out: HostTransportDescriptor[] = [];
   for (const item of raw) {
     if (!item || typeof item !== 'object') return null;
     const rec = item as Record<string, unknown>;
+    // TODO(v5.1.0-R2): reject ssh-stdio strictly
+    if (rec['kind'] === 'ssh-stdio') continue;
     if (typeof rec['kind'] !== 'string' || !validKinds.has(rec['kind'])) return null;
     if (typeof rec['endpoint'] !== 'string') return null;
     const endpoint = rec['endpoint'].trim();
     if (!endpoint || endpoint.length > 512) return null;
 
-    if (rec['kind'] === 'ssh-stdio') {
-      if (endpoint.startsWith('-') || !SAFE_SSH_TARGET_RE.test(endpoint)) return null;
-    } else if (rec['kind'] === 'https-mtls' || rec['kind'] === 'overlay-https') {
+    if (rec['kind'] === 'https-mtls' || rec['kind'] === 'overlay-https') {
       try {
         const parsed = new URL(endpoint);
         if (parsed.protocol !== 'https:') return null;
@@ -1082,6 +1081,7 @@ export function validateTransports(raw: unknown): readonly HostTransportDescript
       ...(typeof rec['overlayDnsName'] === 'string' ? { overlayDnsName: rec['overlayDnsName'] } : {}),
     });
   }
+  if (out.length === 0) return null;
   return out;
 }
 

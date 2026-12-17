@@ -32,7 +32,7 @@ export type SelectableDriverKind = 'agy-acp' | 'a2a-v1.0' | 'agy-sdk' | 'ahp-v1.
 export type AgySdkBackendKind = 'local-compat' | 'litert' | 'gemini-api' | 'vertex';
 export const DEFAULT_HOST_DRIVER: DriverKind = 'agy-acp';
 export const DEFAULT_ALLOWED_DRIVERS: readonly DriverKind[] = ['agy-acp'];
-export type TransportKind = 'overlay-https' | 'relay-wss-e2ee' | 'https-mtls' | 'ssh-stdio';
+export type TransportKind = 'overlay-https' | 'relay-wss-e2ee' | 'https-mtls';
 export type HttpsTlsMode = 'mtls' | 'system-ca-pop' | 'pinned-pop';
 export type LandingMode = 'patch' | 'ephemeral_branch';
 export type SwarmCouncilMode = 'orchestrate' | 'council-build' | 'swarm';
@@ -235,7 +235,6 @@ export const DEFAULT_TRANSPORT_ORDER: readonly TransportKind[] = [
   'overlay-https',
   'relay-wss-e2ee',
   'https-mtls',
-  'ssh-stdio',
 ];
 
 export const DEFAULT_AUTO_ENROLL_LEASE_TTL_SEC = 31_536_000; // 365 days (1 year)
@@ -847,10 +846,6 @@ export interface EventEnvelope<TPayload = unknown> {
 export type RemoteEvent<TPayload = unknown> = EventEnvelope<TPayload>;
 
 export interface KnownHostTransport extends HostTransportDescriptor {
-  readonly sshAlias?: string | undefined;
-  readonly remoteShell?: 'posix' | 'win-cmd' | 'win-pwsh' | undefined;
-  readonly remoteNodePath?: string | undefined;
-  readonly remoteHostScript?: string | undefined;
   readonly clientCertPath?: string | undefined;
   readonly clientKeyPath?: string | undefined;
   readonly caCertPath?: string | undefined;
@@ -1018,7 +1013,7 @@ export interface DiscoveredHostSummary {
 // In-Plugin Auto-Configuration & Dependency Installation (SetupEngine)
 // ---------------------------------------------------------------------------
 
-export type SetupCardMode = 'core' | 'relay' | 'lan_mtls' | 'ssh' | 'overlay';
+export type SetupCardMode = 'core' | 'relay' | 'lan_mtls' | 'overlay';
 export type SetupMode = SetupCardMode | 'all';
 export type SetupCheckStatus = 'pass' | 'warn' | 'fail';
 export type SetupCardStatus = 'ready' | 'needs_config' | 'missing_deps' | 'error';
@@ -1063,7 +1058,6 @@ export interface SetupDetectedEndpoints {
   readonly brokerUrl?: string | undefined;
   readonly lanIps: readonly string[];
   readonly httpsPort: number;
-  readonly sshPort: number;
   readonly overlayIp?: string | undefined;
   readonly overlayDnsName?: string | undefined;
 }
@@ -1085,7 +1079,6 @@ export interface SetupPlanOptions {
   readonly brokerUrl?: string | undefined;
   readonly headscaleUrl?: string | undefined;
   readonly httpsPort?: number | undefined;
-  readonly sshPort?: number | undefined;
   readonly tlsMode?: HttpsTlsMode | undefined;
   readonly sanDnsNames?: readonly string[] | undefined;
   readonly sanIpAddresses?: readonly string[] | undefined;
@@ -1528,8 +1521,6 @@ export interface McpToolSchemas {
     input: {
       pairingToken: string;
       transportKind?: TransportKind | undefined;
-      sshAlias?: string | undefined;
-      remoteShell?: 'posix' | 'win-cmd' | 'win-pwsh' | undefined;
       fallbackTransports?: readonly KnownHostTransport[] | undefined;
       defaultMode?: PermissionMode | undefined;
       permanent?: boolean | undefined;
@@ -2023,8 +2014,6 @@ export interface HubConfigPatch {
 export interface KnownHostPatch {
   readonly displayName?: string | undefined;
   readonly defaultMode?: PermissionMode | undefined;
-  readonly sshAlias?: string | undefined;
-  readonly remoteShell?: 'posix' | 'win-cmd' | 'win-pwsh' | undefined;
   readonly fallbackTransports?: readonly KnownHostTransport[] | undefined;
   readonly overlayOnly?: boolean | undefined;
   readonly transportOrder?: readonly TransportKind[] | undefined;
@@ -2088,7 +2077,6 @@ export interface HostDaemonConfig {
   readonly allowedClientCertFingerprints?: readonly string[] | undefined;
   readonly requireLeaseHeader?: boolean | undefined;
   readonly requirePopOnMtls?: boolean | undefined;
-  readonly sshEndpoint?: string | undefined;
   readonly ipcSeed?: string | undefined;
   readonly transports?: readonly HostTransportDescriptor[] | undefined;
   readonly overlayEnabled?: boolean | undefined;
@@ -2118,7 +2106,6 @@ export interface DaemonConfigPatch {
   readonly allowedClientCertFingerprints?: readonly string[] | undefined;
   readonly requireLeaseHeader?: boolean | undefined;
   readonly requirePopOnMtls?: boolean | undefined;
-  readonly sshEndpoint?: string | undefined;
   readonly transports?: readonly HostTransportDescriptor[] | undefined;
   readonly overlayEnabled?: boolean | undefined;
   readonly overlayBindIp?: string | undefined;

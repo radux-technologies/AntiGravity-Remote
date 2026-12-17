@@ -204,12 +204,13 @@ export class HttpsMtlsTransportAdapter implements TransportAdapter {
     if (!verified.valid) {
       throw new Error(`Remote HostCard verification failed for ${this.hostId}: ${verified.reason}`);
     }
+    const verifiedCard = verified.card ?? card;
     this.#connected = true;
-    this.#lastCard = card;
+    this.#lastCard = verifiedCard;
     if (this.#subs.size > 0 && !this.#sseReq) {
       this.#openSseStream();
     }
-    return card;
+    return verifiedCard;
   }
 
   async disconnect(): Promise<void> {

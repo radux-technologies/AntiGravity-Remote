@@ -2,7 +2,7 @@
 
 > **Looking for quick overview, screenshots, or pre-built installation?** See the repository [README.md](../README.md).
 
-Native cross-host agent-to-agent (A2A) orchestration (`v4.0.0`) for **Antigravity 2.0 Desktop App** and **Antigravity CLI (`agy`)** across Windows, Linux, and macOS, built for **Node.js 26 Active LTS (`>=26.0.0`)**.
+Native cross-host agent-to-agent (A2A) orchestration (`v5.0.0`) for **Antigravity 2.0 Desktop App** and **Antigravity CLI (`agy`)** across Windows, Linux, and macOS, built for **Node.js 26 Active LTS (`>=26.0.0`)**.
 
 ## Prerequisites
 
@@ -16,13 +16,12 @@ Native cross-host agent-to-agent (A2A) orchestration (`v4.0.0`) for **Antigravit
 
 ## Architecture Overview
 
-- **Headless Local Hub Daemon & Federated Mesh (`plugins/antigravity-remote/mcp/remote_hub/local-hub.mjs`):** Singleton local daemon over an authenticated Windows named pipe (`\\.\pipe\antigravity-remote-hub-<hash>`) or `0600` POSIX Unix socket rooted in `$HOME/.gemini/config/antigravity-remote` with mandatory `ipc/hello` `bootToken` handshake. Multiplexes Antigravity 2.0 App, the **Remote Fleet** MCP App UI, the Live SSE Aux Pane Sidecar, `agy` CLI, and the `antigravity-remote` human terminal CLI—surviving UI restarts. Supports optional `<configDir>/hub-config.json` (`defaultCallerMode`, `defaultMode`, `mirrorToDesktopConversations`, `tlsCertPath`, `tlsKeyPath`, `tlsCaPath`). In `v4.0.0`, `LocalHubService` automatically attaches to the co-located `HostDaemon` pipe/socket (`This Host` / `localHostCard`) sharing `keys/host-x25519.{key,pub}`, syncs opt-in Antigravity 2.0 `ConversationService` bookmarks (`desktop-bookmarks.json`), and performs dual-path Zero-Knowledge Swarm discovery (`hub/discoverSwarms`). Includes hardened Windows elevation/firewall readiness probing in `SetupEngine` (`8000 ms` timeout with automatic `pwsh -> powershell` fallback).
-- **Global-First 4-Transport `MultiTransportAdapter` (`@ag-remote/transport`):**
-  Automatic ordered failover across up to 4 transports (**default order:** `overlay-https -> relay-wss-e2ee -> https-mtls -> ssh-stdio`, customizable per host via `hosts transport-order`), preserving exact lossless `eventSeq` cursors across failovers:
+- **Headless Local Hub Daemon & Federated Mesh (`plugins/antigravity-remote/mcp/remote_hub/local-hub.mjs`):** Singleton local daemon over an authenticated Windows named pipe (`\\.\pipe\antigravity-remote-hub-<hash>`) or `0600` POSIX Unix socket rooted in `$HOME/.gemini/config/antigravity-remote` with mandatory `ipc/hello` `bootToken` handshake. Multiplexes Antigravity 2.0 App, the **Remote Fleet** MCP App UI, the Live SSE Aux Pane Sidecar, `agy` CLI, and the `antigravity-remote` human terminal CLI—surviving UI restarts. Supports optional `<configDir>/hub-config.json` (`defaultCallerMode`, `defaultMode`, `mirrorToDesktopConversations`, `tlsCertPath`, `tlsKeyPath`, `tlsCaPath`). `LocalHubService` automatically attaches to the co-located `HostDaemon` pipe/socket (`This Host` / `localHostCard`) sharing `keys/host-x25519.{key,pub}`, syncs opt-in Antigravity 2.0 `ConversationService` bookmarks (`desktop-bookmarks.json`), and performs dual-path Zero-Knowledge Swarm discovery (`hub/discoverSwarms`). Includes hardened Windows elevation/firewall readiness probing in `SetupEngine` (`8000 ms` timeout with automatic `pwsh -> powershell` fallback).
+- **Global-First 3-Transport `MultiTransportAdapter` (`@ag-remote/transport`):**
+  Automatic ordered failover across up to 3 transports (**default order:** `overlay-https -> relay-wss-e2ee -> https-mtls`, customizable per host via `hosts transport-order`), preserving exact lossless `eventSeq` cursors across failovers:
   1. **`overlay-https` (Track B — Mesh Overlay):** Direct WireGuard LAN/WAN over self-hosted commercial-safe Headscale (or Tailscale) supporting `mtls`, `pinned-pop`, and `system-ca-pop` TLS modes with local `/localapi/v0/whois` or Ed25519 Proof-of-Possession verification and `<5 ms` fast-skip when no overlay daemon is present. See [deploy/headscale/README.md](../deploy/headscale/README.md).
   2. **`relay-wss-e2ee` (Track A — Zero-Port Split-Origin E2EE Relay & Confidential Google OIDC AuthBroker):** Outbound-only GCP Split-Origin transport pairing a serverless **Cloud Run v2 AuthBroker** (Firestore Native Mode + Cloud KMS `EC_SIGN_ED25519` PureEdDSA) with an auto-healed **Container-Optimized OS (COS) Relay Gateway** (Caddy Auto-TLS `relay-<ip>.sslip.io` or Cloud DNS custom domain, zero DB writes on the binary frame hot path). Every `agrt1.`/`agst1.` ticket cryptographically signs the authorized `relayOrigin` verified by clients before dialing, with forward-secret X25519 + AES-256-GCM end-to-end encryption and automatic single-step failover on `relay_quota_exhausted`. See [deploy/gcp-broker/README.md](../deploy/gcp-broker/README.md).
   3. **`https-mtls` (Direct LAN/Domain mTLS):** Direct TLS 1.3 mutual-auth HTTPS (`POST /rpc` + `GET /events` `text/event-stream` SSE with `Last-Event-ID` replay, CA verification, and SHA-256 certificate fingerprint pinning).
-  4. **`ssh-stdio` (Persistent SSH Fallback):** Zero-setup standalone or automatic fallback attaching to the remote persistent Host Daemon via `--attach-stdio` (SSH drops never kill running remote sessions; reconnect replays missed `eventSeq`; benign remote profile stderr lines are ignored while stdout carries clean NDJSON).
 - **Remote Host Daemon (`dist/antigravity-remote-host.mjs`) & Multi-Driver `DriverRegistry` (`@ag-remote/drivers`):**
   - Hosts run a pluggable `DriverRegistry` supporting concurrent sessions across multiple drivers on a single `HostDaemon` (with `${driverKind}:${driverSessionId}` collision-isolated routing, sovereign per-host and per-workspace `allowedDrivers[]` / `defaultDriver` policy clamping defaulting to `["agy-acp"]`, live `HostCard.drivers[]` health & sanitized `profiles[]`, and read-only `host/drivers` RPC):
     1. **`agy-acp` (default):** Wraps `agy acp --process-per-session` (`--sandbox` by default, or `--dangerously-skip-permissions` exclusively when Full Unrestricted Turbo is enabled) across Windows, Linux, and macOS, reusing cached `agy` auth and preserving native `fork`, `steer`/FIFO queue, `cancel`, diffs, and primary/subagent permission callbacks. Includes async health checks (`15,000 ms` timeout + automatic retry) and background `HostDaemon` driver recovery (`driverRecoveryDelaysMs: [15_000, 60_000]`).
@@ -61,7 +60,7 @@ effectiveMode = min(callerMode, lease.maxMode, hostPolicy.maxAllowedMode, worksp
    - `unrestricted`: unlocks approvals, pairing, leases, SAS step-up, peer revocation, enrollment, and setup with truthful `actor: "mcp_agent"` audit logging.
 10. **Single-Stream SemVer 2.0 Release Pipeline (`stable`) & Autonomous Fleet Self-Updates:**
    - **CI/CD & Pure-GCP Infra Stack:** `.github/workflows/release.yml` runs on push to `main` (and `workflow_dispatch` / tag push), uses `scripts/bump-version.mjs` with Conventional Commits to publish verified `vX.Y.Z` `stable` SemVer 2.0 GitHub Releases, and—when `deploy/` changes—authenticates to GCP via keyless Workload Identity Federation (WIF), builds and pushes immutable pinned `@sha256:...` `auth-broker` and `relay-gateway` Node 26 container images to Artifact Registry, and deploys the pure-GCP Pulumi `stable` stack (Track A + Track B Headscale VM with Litestream GCS WAL backup).
-   - **Autonomous Pull + Native RPC Push Rollout:** `HostDaemon` runs a background `HostSelfUpdateAgent` (ETag `If-None-Match` / `304 Not Modified`, 12h default poll (configurable), shared `updates/update.lock` with `LocalHub`, mandatory `SHA256SUMS.txt` check + `node --check` + rollback snapshot + detached restart). `LocalHub` orchestrates rolling fleet upgrades (`Remote -> Local`) natively over `host/applyUpdate` RPC across all 4 transports, falling back cleanly to Windows PowerShell / POSIX SSH only for legacy pre-`v4.0.0` daemons.
+   - **Autonomous Pull + Native RPC Push Rollout:** `HostDaemon` runs a background `HostSelfUpdateAgent` (ETag `If-None-Match` / `304 Not Modified`, 12h default poll (configurable), shared `updates/update.lock` with `LocalHub`, mandatory `SHA256SUMS.txt` check + `node --check` + rollback snapshot + detached restart). `LocalHub` orchestrates rolling fleet upgrades (`Remote -> Local`) natively over `host/applyUpdate` RPC across all 3 transports.
 
 ## Cross-Host Swarm Orchestration (`fleet-swarm` & `council-swarm`)
 
@@ -80,7 +79,7 @@ sequenceDiagram
     participant Worker as "Remote Worker (agy-acp / sdk / ahp)"
 
     Coord->>Hub: "create_remote_session(hostId, swarmContext, landingMode)"
-    Hub->>Host: "MultiTransportAdapter (overlay -> relay-wss-e2ee -> https-mtls -> ssh)"
+    Hub->>Host: "MultiTransportAdapter (overlay -> relay-wss-e2ee -> https-mtls)"
     Host->>Worker: "Spawn isolated git worktree + sandboxed driver process"
     Coord->>Hub: "wait_remote_event(sessionIds, swarmId)"
 
@@ -104,7 +103,7 @@ sequenceDiagram
 
 ## Build & Install From Source (Node.js 26 Active LTS)
 
-For pre-built GitHub Release binaries and archive installation, see [README.md](../README.md#quick-install-v400). To build, verify, and install from a Git checkout:
+For pre-built GitHub Release binaries and archive installation, see [README.md](../README.md#quick-install-v500). To build, verify, and install from a Git checkout:
 
 ### 1. Build & Verify Locally
 
@@ -144,7 +143,7 @@ pwsh -NoProfile -File scripts/install-host-service.ps1 -UnrestrictedTurbo -Https
 ### 4. Global Sign-In, Explicit Enrollment & Discovery (Track A / Track B)
 
 ```pwsh
-# Sign in via GCP Cloud Run Google OIDC AuthBroker (auto-detects headless SSH sessions -> 8-char short-code flow)
+# Sign in via GCP Cloud Run Google OIDC AuthBroker (pass --headless for the 8-char short-code flow)
 antigravity-remote login --broker https://ag-remote-broker-<hash>-ue.a.run.app
 
 # Explicitly enroll this host for Split-Origin Broker / Overlay discovery
@@ -161,15 +160,15 @@ For offline/LAN-only manual pairing without a broker:
 
 ```pwsh
 # On remote host:
-antigravity-remote host pair-token --endpoint https://remote-host:8443 --ssh remote-host
+antigravity-remote host pair-token --endpoint https://remote-host:8443
 
-# On local workstation (interactive TTY) — primary https-mtls + automatic ssh-stdio fallback + permanent lease:
-antigravity-remote pair <pairing-token> --transport https-mtls --fallback-ssh remote-host --remote-shell win-cmd --mode turbo --permanent
+# On local workstation (interactive TTY) — primary https-mtls + permanent lease:
+antigravity-remote pair <pairing-token> --transport https-mtls --mode turbo --permanent
 ```
 
 ## Zero-Downtime Rolling Fleet Upgrades (`hosts upgrade` & `-UpgradeOnly` / `--upgrade-only`)
 
-Existing hosts running `https-mtls`, `ssh-stdio`, `overlay-https`, or `relay-wss-e2ee` upgrade in place with zero policy, certificate, or lease loss:
+Existing hosts running `overlay-https`, `relay-wss-e2ee`, or `https-mtls` upgrade in place with zero policy, certificate, or lease loss:
 
 ```pwsh
 # Human-only rolling fleet upgrade across paired hosts in strict Remote -> Local order
@@ -195,7 +194,7 @@ Once installed via `install-host-service.{ps1,sh}`, invoke `antigravity-remote` 
 
 | Command | Description |
 | :--- | :--- |
-| `antigravity-remote login [--broker <url>] [--headless] [--no-browser]` | Sign in via Google OIDC Broker (Desktop PKCE or auto-detected headless short-code flow) |
+| `antigravity-remote login [--broker <url>] [--headless] [--no-browser]` | Sign in via Google OIDC Broker (Desktop PKCE or headless short-code flow; pass `--headless` / `--no-browser` when no GUI is available) |
 | `antigravity-remote logout` | Revoke Broker session and remove local auth session |
 | `antigravity-remote whoami [--json]` | Inspect signed-in Google identity, local `hostId`, broker URL, overlay identity, and proactive `healthAlerts[]` |
 | `antigravity-remote hub start\|status\|stop` | Manage the local headless Hub Daemon |
@@ -204,12 +203,12 @@ Once installed via `install-host-service.{ps1,sh}`, invoke `antigravity-remote` 
 | `antigravity-remote hosts list\|probe\|remove <hostId>` | Inspect paired hosts (active/fallback transports, live drivers, `UNRESTRICTED` posture, identity, `healthAlerts[]`) or remove a host |
 | `antigravity-remote hosts drivers <hostId> [--refresh] [--json]` | Inspect live driver availability, capabilities, and sanitized `profiles[]` on a paired remote host (read-only) |
 | `antigravity-remote host a2a-card [--json]` | Inspect the local host's synthesized opt-in Inbound A2A `v1.0` `AgentCard` (read-only, zero secrets) |
-| `antigravity-remote hosts transport-order <hostId> <overlay-https,relay-wss-e2ee,https-mtls,ssh-stdio \| default>` | Customize per-host automatic failover order |
+| `antigravity-remote hosts transport-order <hostId> <overlay-https,relay-wss-e2ee,https-mtls \| default>` | Customize per-host automatic failover order |
 | `antigravity-remote hosts upgrade [--hosts <h1,h2\|all>] [--dry-run] [--skip-local] [--json]` | Rolling Remote -> Local fleet upgrade with SHA-256 verification, health probe, and automatic `.prev.mjs` rollback (TTY-only) |
 | `antigravity-remote swarm list [--refresh] [--json]` | Discover active/historical cross-host E2EE swarms across Broker, Overlay, and the local host with X25519 key unwrapping |
 | `antigravity-remote swarm post\|read [--channel <ch>] [--swarm <swarmId>] [--json]` | Post or read E2EE distributed swarm board messages from inside a remote session or via Local Hub |
 | `antigravity-remote swarm --json [--watch] [--roster-only] [--db <db>] <swarmId>` | Strictly read-only NDJSON viewer emitting correlated local + remote swarm snapshots/deltas compatible with builtin `swarm_board` |
-| `antigravity-remote pair <token> [--transport ...] [--ssh-alias ...] [--fallback-ssh <alias>] [--remote-shell posix\|win-cmd\|win-pwsh] [--mode ...] [--permanent] [--unlimited]` | Verify a 5-minute signed pairing token, pin host + fallback transports, and optionally mint a permanent lease (TTY-only) |
+| `antigravity-remote pair <token> [--transport ...] [--mode ...] [--permanent] [--unlimited]` | Verify a 5-minute signed pairing token, pin host + fallback transports, and optionally mint a permanent lease (TTY-only) |
 | `antigravity-remote host promote-peer <peerHostId> --mode turbo --sas <code6> [--challenge <id>] [--workspaces <w1,w2\|*>] [--unrestricted]` | Complete out-of-band 6-digit + 3-word SAS step-up to promote a peer to `turbo` (TTY-only) |
 | `antigravity-remote host revoke-peer <peerHostId> [--reason <text>]` | Instant local + Broker revocation, lease purge, and live stream disconnect (TTY-only) |
 | `antigravity-remote host allow-identity <add\|remove\|list> [<email\|hd:domain>]` | Manage cross-account identity allowlist entries on the local host |
@@ -224,4 +223,4 @@ Once installed via `install-host-service.{ps1,sh}`, invoke `antigravity-remote` 
 
 - **Opt-In Inbound A2A `v1.0` Server:** Shared `@ag-remote/protocol` A2A `v1.0` AgentCard, Task, JSON-RPC, and SSE schemas power the opt-in inbound A2A endpoint on `HostDaemon` with Ed25519 PoP / capability lease verification and zero-trust framing.
 - **VS Code AHP `v1.1.0` (`ahp-v1.1`):** Supported natively on `HostDaemon` as a read-only/sandboxed inspection driver alongside `agy-acp`, `a2a-v1`, and `agy-sdk`.
-- **Deterministic Documentation Media (`scripts/capture-readme-media.mjs`):** Serves compiled `v4.0.0` Sidecar and MCP App bundles with synthetic zero-PII fixtures to regenerate Dark/Light PNGs and GIF89a walkthroughs cleanly into `docs/media/`.
+- **Deterministic Documentation Media (`scripts/capture-readme-media.mjs`):** Serves compiled `v5.0.0` Sidecar and MCP App bundles with synthetic zero-PII fixtures to regenerate Dark/Light PNGs and GIF89a walkthroughs cleanly into `docs/media/`.

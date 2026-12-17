@@ -32,7 +32,7 @@ export interface MultiTransportOptions {
   readonly retryThreshold?: number | undefined;
   /**
    * Ordered transport priority list. Defaults to `DEFAULT_TRANSPORT_ORDER`
-   * (`['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio']`).
+   * (`['overlay-https', 'relay-wss-e2ee', 'https-mtls']`).
    */
   readonly transportOrder?: readonly TransportKind[] | undefined;
   /**
@@ -88,7 +88,7 @@ function sortAdaptersByOrder(
 }
 
 /**
- * Generalized ordered N-transport orchestrator (`overlay-https` -> `relay-wss-e2ee` -> `https-mtls` -> `ssh-stdio`).
+ * Generalized ordered N-transport orchestrator (`overlay-https` -> `relay-wss-e2ee` -> `https-mtls`).
  *
  * - Dual fast-skip:
  *   1. `<5 ms` pre-probe via `candidate.isAvailable?.()` bounded by `fastSkipProbeMs`.

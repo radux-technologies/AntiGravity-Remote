@@ -14,10 +14,8 @@ import { HttpsMtlsTransportAdapter } from './https-mtls-adapter.js';
 import { MultiTransportAdapter } from './multi-transport-adapter.js';
 import { OverlayHttpsTransportAdapter } from './overlay-https-adapter.js';
 import { RelayWssTransportAdapter } from './relay-wss-adapter.js';
-import { SshStdioTransportAdapter } from './ssh-stdio-adapter.js';
 
 export * from './adapter.js';
-export * from './ssh-stdio-adapter.js';
 export * from './https-mtls-adapter.js';
 export * from './overlay-discovery.js';
 export * from './overlay-https-adapter.js';
@@ -94,7 +92,6 @@ export class UnavailableTransportAdapter implements TransportAdapter {
 
 const TRANSPORT_FACTORY_REGISTRY = new Map<TransportKind, SingleTransportFactory>([
   ['https-mtls', (config) => new HttpsMtlsTransportAdapter(config)],
-  ['ssh-stdio', (config) => new SshStdioTransportAdapter(config)],
 ]);
 
 export function registerTransportAdapterFactory(

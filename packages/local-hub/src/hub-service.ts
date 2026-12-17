@@ -150,7 +150,6 @@ import {
   buildFleetUpgradeTargetsFromHosts,
   orderFleetUpgradeTargets,
   runFleetUpgrade,
-  type FleetUpgradeExecFn,
   type FleetUpgradeProbeResult,
   type FleetUpgradeTarget,
 } from './fleet-upgrade.js';
@@ -203,7 +202,6 @@ export interface LocalHubServiceOptions {
   readonly enableAutoUpdateTimer?: boolean | undefined;
   readonly enableSwarmWatch?: boolean | undefined;
   readonly trustedDelegationSignerPublicKeys?: readonly string[] | undefined;
-  readonly fleetUpgradeExec?: FleetUpgradeExecFn | undefined;
   readonly fleetUpgradeRpc?:
     | ((target: FleetUpgradeTarget, version?: string) => Promise<ApplyUpdateResult>)
     | undefined;
@@ -741,7 +739,6 @@ export class LocalHubService {
   readonly #fleetUpgradeJobs = new Map<string, FleetUpgradeJobState>();
   readonly #fleetUpgradeOrder: string[] = [];
   #activeFleetUpgradeJobId: string | null = null;
-  readonly #fleetUpgradeExec?: FleetUpgradeExecFn | undefined;
   readonly #fleetUpgradeRpc?:
     | ((target: FleetUpgradeTarget, version?: string) => Promise<ApplyUpdateResult>)
     | undefined;
@@ -788,7 +785,6 @@ export class LocalHubService {
             }
           : undefined,
     });
-    this.#fleetUpgradeExec = opts.fleetUpgradeExec;
     this.#fleetUpgradeRpc = opts.fleetUpgradeRpc;
     this.#fleetUpgradeProbe = opts.fleetUpgradeProbe;
     this.#autoUpdateTimerEnabled =
@@ -937,11 +933,7 @@ export class LocalHubService {
   ): HostConnectionConfig {
     const inheritMtlsCerts =
       transport.tlsMode === undefined || transport.tlsMode === 'mtls';
-    const entryOverlayDns =
-      transport.overlayDnsName ??
-      (transport.kind === 'ssh-stdio' && transport.overlayOnly
-        ? entry.transports?.find((t) => t.overlayDnsName)?.overlayDnsName
-        : undefined);
+    const entryOverlayDns = transport.overlayDnsName;
     const resolvedBrokerUrl: string | undefined =
       transport.brokerUrl ??
       (transport.kind === 'relay-wss-e2ee' ? authSession?.brokerUrl : undefined) ??
@@ -967,10 +959,6 @@ export class LocalHubService {
           : {}),
       ...(entryOverlayDns !== undefined ? { overlayDnsName: entryOverlayDns } : {}),
       ...(transport.overlayOnly !== undefined ? { overlayOnly: transport.overlayOnly } : {}),
-      sshAlias: transport.sshAlias,
-      remoteShell: transport.remoteShell,
-      remoteNodePath: transport.remoteNodePath,
-      remoteHostScript: transport.remoteHostScript,
       certFingerprintSha256: transport.certFingerprintSha256,
       clientCertPath: inheritMtlsCerts
         ? (transport.clientCertPath ?? hubConfig.tlsCertPath)
@@ -1530,7 +1518,7 @@ export class LocalHubService {
       adapter?.kind ??
       entry?.transport.kind ??
       card?.transports[0]?.kind ??
-      'ssh-stdio';
+      'https-mtls';
     const entryTransports =
       entry?.transports && entry.transports.length > 0
         ? entry.transports
@@ -2064,17 +2052,6 @@ export class LocalHubService {
             addIfNew(prev);
           }
         }
-        if (item.sshEndpoint && !mergedList.some((t) => t.kind === 'ssh-stdio')) {
-          addIfNew({
-            kind: 'ssh-stdio',
-            endpoint: item.sshEndpoint,
-            ...(item.peer.dnsName ? { overlayDnsName: item.peer.dnsName } : {}),
-            ...(item.peer.overlayNodeStableId
-              ? { overlayNodeStableId: item.peer.overlayNodeStableId }
-              : {}),
-            overlayOnly: true,
-          });
-        }
 
         const primary = mergedList[0] ?? overlayTransport;
         const fallbacks = mergedList.slice(1);
@@ -2220,7 +2197,7 @@ export class LocalHubService {
         adapter?.kind ??
         entry?.transport.kind ??
         card.transports[0]?.kind ??
-        'ssh-stdio';
+        'https-mtls';
       const primaryKind = entry?.transport.kind ?? activeKind;
       const entryTransports =
         entry?.transports && entry.transports.length > 0
@@ -4161,19 +4138,9 @@ export class LocalHubService {
     if (params.transportKind) {
       const matched = token.endpoints.find((e) => e.kind === params.transportKind);
       if (matched) {
-        const primaryKind = matched.kind;
         primaryTransport = {
-          kind: primaryKind,
-          endpoint:
-            primaryKind === 'ssh-stdio' && params.sshAlias?.trim()
-              ? params.sshAlias.trim()
-              : matched.endpoint,
-          ...(primaryKind === 'ssh-stdio' && params.sshAlias !== undefined
-            ? { sshAlias: params.sshAlias }
-            : {}),
-          ...(primaryKind === 'ssh-stdio' && params.remoteShell !== undefined
-            ? { remoteShell: params.remoteShell }
-            : {}),
+          kind: matched.kind,
+          endpoint: matched.endpoint,
           ...(matched.certFingerprintSha256 !== undefined
             ? { certFingerprintSha256: matched.certFingerprintSha256 }
             : {}),
@@ -4186,13 +4153,6 @@ export class LocalHubService {
             ? { overlayDnsName: matched.overlayDnsName }
             : {}),
         };
-      } else if (params.transportKind === 'ssh-stdio' && params.sshAlias?.trim()) {
-        primaryTransport = {
-          kind: 'ssh-stdio',
-          endpoint: params.sshAlias.trim(),
-          sshAlias: params.sshAlias.trim(),
-          ...(params.remoteShell !== undefined ? { remoteShell: params.remoteShell } : {}),
-        };
       } else {
         throw new Error(
           `Requested transportKind "${params.transportKind}" is not advertised in the pairing token (available: ${token.endpoints.map((e) => e.kind).join(', ')}).`,
@@ -4200,16 +4160,9 @@ export class LocalHubService {
       }
     } else {
       const chosenEndpoint = token.endpoints[0]!;
-      const primaryKind = chosenEndpoint.kind;
       primaryTransport = {
-        kind: primaryKind,
+        kind: chosenEndpoint.kind,
         endpoint: chosenEndpoint.endpoint,
-        ...(primaryKind === 'ssh-stdio' && params.sshAlias !== undefined
-          ? { sshAlias: params.sshAlias }
-          : {}),
-        ...(primaryKind === 'ssh-stdio' && params.remoteShell !== undefined
-          ? { remoteShell: params.remoteShell }
-          : {}),
         ...(chosenEndpoint.certFingerprintSha256 !== undefined
           ? { certFingerprintSha256: chosenEndpoint.certFingerprintSha256 }
           : {}),
@@ -4235,12 +4188,6 @@ export class LocalHubService {
         fallbackTransports = remaining.map((ep) => ({
           kind: ep.kind,
           endpoint: ep.endpoint,
-          ...(ep.kind === 'ssh-stdio' && params.sshAlias !== undefined
-            ? { sshAlias: params.sshAlias }
-            : {}),
-          ...(ep.kind === 'ssh-stdio' && params.remoteShell !== undefined
-            ? { remoteShell: params.remoteShell }
-            : {}),
           ...(ep.certFingerprintSha256 !== undefined
             ? { certFingerprintSha256: ep.certFingerprintSha256 }
             : {}),
@@ -4539,13 +4486,17 @@ export class LocalHubService {
           brokerUrl: brokerOrigin,
         };
 
+        // TODO(v5.1.0-R2): remove ssh-stdio filter-on-read
+        const brokerTransports = item.transports.filter(
+          (t) => (t as { kind?: string }).kind !== 'ssh-stdio',
+        );
         const rawTransports: KnownHostTransport[] = [
           ...(existing
             ? existing.transports && existing.transports.length > 0
               ? existing.transports
               : [existing.transport, ...(existing.fallbackTransports ?? [])]
             : []),
-          ...item.transports.map((t) => ({
+          ...brokerTransports.map((t) => ({
             ...t,
             ...(t.kind === 'relay-wss-e2ee' && !t.brokerUrl ? { brokerUrl: brokerOrigin } : {}),
           })),
@@ -6252,7 +6203,7 @@ export class LocalHubService {
     const res = this.store.updateKnownHost(params.hostId, params.patch as KnownHostPatch);
 
     const transportChanged = res.updatedFields.some((f) =>
-      ['sshAlias', 'remoteShell', 'fallbackTransports', 'overlayOnly', 'transportOrder'].includes(f),
+      ['fallbackTransports', 'overlayOnly', 'transportOrder'].includes(f),
     );
     if (transportChanged) {
       await this.#invalidateAdapters([params.hostId]);
@@ -6959,18 +6910,16 @@ export class LocalHubService {
 
     const applyRemoteUpdateRpc =
       this.#fleetUpgradeRpc ??
-      (this.#fleetUpgradeExec && params.sourceHostPath
-        ? undefined
-        : async (target: FleetUpgradeTarget, version?: string): Promise<ApplyUpdateResult> => {
-            const rpc = await this.#invokeHostAdminRpc(target.hostId, 'host/applyUpdate', {
-              ...(version !== undefined ? { version } : {}),
-              actor,
-            });
-            if (!rpc.handled) {
-              throw new Error(`Method not found: host/applyUpdate on host "${target.hostId}".`);
-            }
-            return rpc.result;
-          });
+      (async (target: FleetUpgradeTarget, version?: string): Promise<ApplyUpdateResult> => {
+        const rpc = await this.#invokeHostAdminRpc(target.hostId, 'host/applyUpdate', {
+          ...(version !== undefined ? { version } : {}),
+          actor,
+        });
+        if (!rpc.handled) {
+          throw new Error(`Method not found: host/applyUpdate on host "${target.hostId}".`);
+        }
+        return rpc.result;
+      });
 
     const executeUpgrade = async (): Promise<FleetUpgradeJobState> => {
       try {
@@ -6982,7 +6931,6 @@ export class LocalHubService {
           sourceHostPath: params.sourceHostPath,
           sourceCliPath: params.sourceCliPath,
           sourceInstallerPath: params.sourceInstallerPath,
-          execCommand: this.#fleetUpgradeExec,
           applyRemoteUpdateRpc,
           probeHost,
           onProgress: (ev) => {

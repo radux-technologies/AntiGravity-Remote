@@ -3,7 +3,7 @@
  * Deterministic README media generator for Remote Fleet (`antigravity-remote`).
  *
  * Launches an ephemeral loopback fixture server that serves the real compiled
- * v4.0.0 Sidecar Cockpit (`plugins/antigravity-remote/sidecars/fleet_board`) and
+ * v5.0.0 Sidecar Cockpit (`plugins/antigravity-remote/sidecars/fleet_board`) and
  * MCP App (`plugins/antigravity-remote/mcp/remote_hub/dist/fleet.html`) with
  * curated, zero-PII, 100% model-agnostic fleet fixtures, drives headless
  * Chromium over CDP, and exports adaptive Dark/Light PNGs plus palette-tuned
@@ -192,12 +192,6 @@ function createFixtureStore() {
           rttMs: 2,
           lastSuccessAt: isoMinutesAgo(12),
         },
-        {
-          transport: 'ssh-stdio',
-          healthy: true,
-          rttMs: 14,
-          lastSuccessAt: isoMinutesAgo(30),
-        },
       ],
       issuedAt: isoMinutesAgo(1),
       signature: 'sig-host-win-01',
@@ -247,10 +241,6 @@ function createFixtureStore() {
           endpoint: 'wss://relay-34-73-10-20.sslip.io/v1/relay/connect',
           brokerUrl: 'https://ag-remote-broker-demo-ue.a.run.app',
         },
-        {
-          kind: 'ssh-stdio',
-          endpoint: 'ssh://alex@build-linux-gpu',
-        },
       ],
       workspaces: [
         {
@@ -298,12 +288,6 @@ function createFixtureStore() {
           healthy: true,
           rttMs: 28,
           lastSuccessAt: isoMinutesAgo(1),
-        },
-        {
-          transport: 'ssh-stdio',
-          healthy: true,
-          rttMs: 39,
-          lastSuccessAt: isoMinutesAgo(10),
         },
       ],
       issuedAt: isoMinutesAgo(1),
@@ -401,18 +385,18 @@ function createFixtureStore() {
     'host-win-01': {
       activeKind: 'overlay-https',
       primaryKind: 'overlay-https',
-      fallbackKinds: ['relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
-      availableKinds: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
-      transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+      fallbackKinds: ['relay-wss-e2ee', 'https-mtls'],
+      availableKinds: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
+      transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
       defaultMode: 'turbo',
       connected: true,
     },
     'host-lin-02': {
       activeKind: 'relay-wss-e2ee',
       primaryKind: 'relay-wss-e2ee',
-      fallbackKinds: ['ssh-stdio'],
-      availableKinds: ['relay-wss-e2ee', 'ssh-stdio'],
-      transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+      fallbackKinds: [],
+      availableKinds: ['relay-wss-e2ee'],
+      transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
       defaultMode: 'sandbox_auto',
       connected: true,
     },
@@ -421,7 +405,7 @@ function createFixtureStore() {
       primaryKind: 'https-mtls',
       fallbackKinds: ['overlay-https'],
       availableKinds: ['https-mtls', 'overlay-https'],
-      transportOrder: ['https-mtls', 'overlay-https', 'relay-wss-e2ee', 'ssh-stdio'],
+      transportOrder: ['https-mtls', 'overlay-https', 'relay-wss-e2ee'],
       defaultMode: 'bridged',
       connected: true,
     },
@@ -430,8 +414,8 @@ function createFixtureStore() {
   const transportSummaryByHostId = {
     'host-win-01': {
       activeTransport: 'overlay-https',
-      availableTransports: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
-      transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+      availableTransports: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
+      transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
       identityProvider: 'google-oidc-broker',
       ownerEmail: 'alex.dev@example.com',
       ownerHd: 'example.com',
@@ -440,8 +424,8 @@ function createFixtureStore() {
     },
     'host-lin-02': {
       activeTransport: 'relay-wss-e2ee',
-      availableTransports: ['relay-wss-e2ee', 'ssh-stdio'],
-      transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+      availableTransports: ['relay-wss-e2ee'],
+      transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
       identityProvider: 'google-oidc-broker',
       ownerEmail: 'alex.dev@example.com',
       ownerHd: 'example.com',
@@ -451,7 +435,7 @@ function createFixtureStore() {
     'host-mac-03': {
       activeTransport: 'https-mtls',
       availableTransports: ['https-mtls', 'overlay-https'],
-      transportOrder: ['https-mtls', 'overlay-https', 'relay-wss-e2ee', 'ssh-stdio'],
+      transportOrder: ['https-mtls', 'overlay-https', 'relay-wss-e2ee'],
       identityProvider: 'overlay-whois',
       ownerEmail: 'alex.dev@example.com',
       overlayNodeStableId: 'node-mac-03',
@@ -666,7 +650,7 @@ function createFixtureStore() {
           '@@ -42,8 +42,10 @@ export async function reconnectTransport(',
           '   const nextKind = pickNextHealthyTransport(order, failedSet);',
           '-  const cursor = resetOnSwitch ? 0 : state.lastEventSeq;',
-          '+  // Preserve exact lossless eventSeq cursor across all 4 transport hops',
+          '+  // Preserve exact lossless eventSeq cursor across all 3 transport hops',
           '+  const cursor = Math.max(0, state.lastEventSeq);',
           '   await adapter.subscribe({',
           '     hostId: target.hostId,',
@@ -1112,7 +1096,6 @@ function createFixtureStore() {
       brokerUrl: 'https://ag-remote-broker-demo-ue.a.run.app',
       lanIps: ['10.20.4.10'],
       httpsPort: 8443,
-      sshPort: 22,
       overlayIp: '100.64.0.10',
       overlayDnsName: 'local-workstation.mesh.example',
     },
@@ -1177,20 +1160,6 @@ function createFixtureStore() {
         canAutoConfigure: true,
         requiresAdminForFullSetup: false,
       },
-      {
-        mode: 'ssh',
-        title: 'Persistent SSH Stdio Fallback',
-        description: 'Zero-setup SSH tunnel attaching to the remote persistent Host Daemon.',
-        status: 'ready',
-        ready: true,
-        summary: 'OpenSSH client verified · fallback ready',
-        checks: [
-          { id: 'ssh-bin', label: 'OpenSSH Binary', status: 'pass', detail: 'OpenSSH_9.5', fixable: false },
-        ],
-        missingPrereqs: [],
-        canAutoConfigure: true,
-        requiresAdminForFullSetup: false,
-      },
     ],
   };
 
@@ -1215,7 +1184,7 @@ function createFixtureStore() {
       hasCustomToken: false,
     },
     rollbackAvailable: true,
-    rollbackVersion: '3.0.0',
+    rollbackVersion: '4.0.0',
     reloadRequired: false,
     fleetUpgradeCommand: 'antigravity-remote hosts upgrade',
   };
@@ -1519,7 +1488,7 @@ function createFixtureStore() {
             maxSnapshotBytes: 0,
             maxPatchBytes: 0,
             maxStageBytes: 0,
-            hardDenyPathGlobs: ['**/.env*', '**/*id_ed25519*'],
+            hardDenyPathGlobs: ['**/.env*'],
             hardDenyCommandRegexes: [],
             sandboxAutoEscalateRegexes: ['git\\s+push'],
             workspaces: h.workspaces,
@@ -1536,7 +1505,7 @@ function createFixtureStore() {
       }
       case 'app_run_fleet_upgrade': {
         return {
-          jobId: 'upg-400-rolling',
+          jobId: 'upg-500-rolling',
           status: 'completed',
           dryRun: Boolean(args.dryRun),
           aborted: false,
@@ -1552,7 +1521,7 @@ function createFixtureStore() {
               platform: 'win32',
               isLocal: false,
               status: 'upgraded',
-              previousVersion: '3.0.0',
+              previousVersion: '4.0.0',
               daemonVersion: PLUGIN_VERSION,
               sha256Verified: true,
               probeHealthy: true,
@@ -1566,7 +1535,7 @@ function createFixtureStore() {
               platform: 'linux',
               isLocal: false,
               status: 'upgraded',
-              previousVersion: '3.0.0',
+              previousVersion: '4.0.0',
               daemonVersion: PLUGIN_VERSION,
               sha256Verified: true,
               probeHealthy: true,
@@ -1580,7 +1549,7 @@ function createFixtureStore() {
               platform: 'darwin',
               isLocal: false,
               status: 'upgraded',
-              previousVersion: '3.0.0',
+              previousVersion: '4.0.0',
               daemonVersion: PLUGIN_VERSION,
               sha256Verified: true,
               probeHealthy: true,
@@ -1600,7 +1569,7 @@ function createFixtureStore() {
             defaultMode: 'bridged',
             defaultBrokerUrl: authStatus.brokerUrl,
             failbackProbeIntervalMs: 30_000,
-            defaultTransportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+            defaultTransportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
           },
         };
       default:

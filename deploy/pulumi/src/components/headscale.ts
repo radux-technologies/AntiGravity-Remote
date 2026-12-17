@@ -8,7 +8,6 @@ import {
 } from "../headscale-cloud-init";
 
 export const HEADSCALE_NETWORK_TAG = "ag-remote-headscale";
-export const GCP_IAP_SSH_CIDR = "35.235.240.0/20";
 
 export interface AgRemoteHeadscaleArgs {
   readonly channel: InfraChannel;
@@ -119,22 +118,6 @@ export class AgRemoteHeadscale extends pulumi.ComponentResource {
       { ...childOpts, ...rootAliasOpt, dependsOn: [...args.apiDependencies] },
     );
 
-    const sshIapFirewall = new gcp.compute.Firewall(
-      "ag-remote-headscale-ssh-iap",
-      {
-        name: "ag-remote-headscale-ssh-iap",
-        project: args.gcpProjectId,
-        network: args.vpcId,
-        direction: "INGRESS",
-        priority: 1000,
-        description: "Allow SSH (TCP 22) strictly from GCP Identity-Aware Proxy (zero public SSH)",
-        allows: [{ protocol: "tcp", ports: ["22"] }],
-        sourceRanges: [GCP_IAP_SSH_CIDR],
-        targetTags: [HEADSCALE_NETWORK_TAG],
-      },
-      { ...childOpts, ...rootAliasOpt, dependsOn: [...args.apiDependencies] },
-    );
-
     const denyPublicSshFirewall = new gcp.compute.Firewall(
       "ag-remote-headscale-deny-public-ssh",
       {
@@ -168,7 +151,6 @@ export class AgRemoteHeadscale extends pulumi.ComponentResource {
       this.serviceAccount,
       httpHttpsFirewall,
       derpStunFirewall,
-      sshIapFirewall,
       denyPublicSshFirewall,
     ];
 

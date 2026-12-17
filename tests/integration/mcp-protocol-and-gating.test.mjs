@@ -86,8 +86,8 @@ function createMockHubFixture(extraKeyPairs = [], extraOpts = {}) {
         ],
         transports: [
           {
-            kind: 'ssh-stdio',
-            endpoint: name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-'),
+            kind: 'https-mtls',
+            endpoint: `https://${name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}:8443`,
           },
         ],
         workspaces: [
@@ -123,7 +123,7 @@ function createMockHubFixture(extraKeyPairs = [], extraOpts = {}) {
   const pushedBranches = [];
   const stepUpChallenges = new Map();
 
-  const makeMockAdapter = (hostId, kind = 'ssh-stdio') => {
+  const makeMockAdapter = (hostId, kind = 'https-mtls') => {
     const targetCard = cardsByHostId.get(hostId) ?? card;
     return {
       kind,
@@ -299,7 +299,7 @@ function createMockHubFixture(extraKeyPairs = [], extraOpts = {}) {
     displayName: card.displayName,
     publicKeyPem: remoteKp.publicKeyPem,
     privateKeyPem: remoteKp.privateKeyPem,
-    endpoints: [{ kind: 'ssh-stdio', endpoint: 'linux-worker-1' }],
+    endpoints: [{ kind: 'https-mtls', endpoint: 'https://linux-worker-1:8443' }],
   });
   service.pairHost({ pairingToken: encodePairingToken(token) });
 
@@ -990,14 +990,15 @@ describe('Human CLI Fail-Closed Anti-Self-Approval Guard (#19 Amendment 1)', () 
             [card.hostId]: {
               activeKind: 'https-mtls',
               primaryKind: 'https-mtls',
-              fallbackKinds: ['ssh-stdio'],
+              fallbackKinds: ['relay-wss-e2ee'],
               defaultMode: 'turbo',
               connected: true,
             },
           },
         );
         assert.match(hostsTable, /UNRESTRICTED/);
-        assert.match(hostsTable, /https-mtls\+ssh-stdio/);
+        // TRANSPORT column is fixed at 22 chars in formatHostsTable
+        assert.match(hostsTable, /https-mtls\+relay-wss-e/);
         assert.match(hostsTable, /\*\(any-cwd\)/);
       } finally {
         appClient.close();
@@ -1155,8 +1156,8 @@ describe('Human CLI Fail-Closed Anti-Self-Approval Guard (#19 Amendment 1)', () 
         });
         assert.equal(listHostsRes.result.isError, undefined);
         const summary = listHostsRes.result.structuredContent.transportSummaryByHostId[remoteKp.hostId];
-        assert.equal(summary.activeTransport, 'ssh-stdio');
-        assert.deepEqual(summary.availableTransports, ['ssh-stdio']);
+        assert.equal(summary.activeTransport, 'https-mtls');
+        assert.deepEqual(summary.availableTransports, ['https-mtls']);
         assert.equal(summary.identityProvider, 'pinned-key-only');
         assert.equal(summary.stepUpRequiredForTurbo, false);
 
@@ -1353,7 +1354,7 @@ describe('Human CLI Fail-Closed Anti-Self-Approval Guard (#19 Amendment 1)', () 
             name: 'app_update_host_policy_ui',
             arguments: {
               hostId: remoteKp.hostId,
-              transportOrder: ['https-mtls', 'ssh-stdio'],
+              transportOrder: ['https-mtls', 'relay-wss-e2ee'],
               addAllowedIdentity: 'hd:example.com',
               _uiSessionNonce: mcp.uiSessionNonce,
             },
@@ -1362,7 +1363,7 @@ describe('Human CLI Fail-Closed Anti-Self-Approval Guard (#19 Amendment 1)', () 
         assert.equal(updatePolicyRes.result.isError, undefined);
         assert.deepEqual(updatePolicyRes.result.structuredContent.transportOrder, [
           'https-mtls',
-          'ssh-stdio',
+          'relay-wss-e2ee',
         ]);
         assert.deepEqual(updatePolicyRes.result.structuredContent.allowedIdentities, ['hd:example.com']);
 
@@ -1398,18 +1399,29 @@ describe('Human CLI Fail-Closed Anti-Self-Approval Guard (#19 Amendment 1)', () 
           () => service.pairHost({ pairingToken: lanOnlyToken, transportKind: 'overlay-https' }),
           /not advertised in the pairing token/i,
         );
-        // Explicit ssh-stdio with sshAlias succeeds cleanly and preserves LAN endpoint as fallback
-        const sshOverrideRes = service.pairHost({
-          pairingToken: lanOnlyToken,
-          transportKind: 'ssh-stdio',
-          sshAlias: 'lan-only-ssh',
+        // Selecting an advertised secondary transport keeps LAN endpoint as fallback
+        const dualKp = generateEd25519KeyPair();
+        const dualToken = encodePairingToken(
+          createPairingToken({
+            displayName: 'dual-transport-box',
+            publicKeyPem: dualKp.publicKeyPem,
+            privateKeyPem: dualKp.privateKeyPem,
+            endpoints: [
+              { kind: 'https-mtls', endpoint: 'https://192.0.2.99:8443' },
+              { kind: 'relay-wss-e2ee', endpoint: 'wss://broker.example.workers.dev/relay' },
+            ],
+          }),
+        );
+        const relaySelectRes = service.pairHost({
+          pairingToken: dualToken,
+          transportKind: 'relay-wss-e2ee',
         });
-        assert.equal(sshOverrideRes.paired, true);
-        const savedLanHost = service.store.loadKnownHosts().find((h) => h.hostId === lanOnlyKp.hostId);
-        assert.equal(savedLanHost?.transport.kind, 'ssh-stdio');
-        assert.equal(savedLanHost?.transport.endpoint, 'lan-only-ssh');
-        assert.equal(savedLanHost?.fallbackTransports?.[0]?.kind, 'https-mtls');
-        assert.equal(savedLanHost?.fallbackTransports?.[0]?.endpoint, 'https://192.0.2.99:8443');
+        assert.equal(relaySelectRes.paired, true);
+        const savedDualHost = service.store.loadKnownHosts().find((h) => h.hostId === dualKp.hostId);
+        assert.equal(savedDualHost?.transport.kind, 'relay-wss-e2ee');
+        assert.equal(savedDualHost?.transport.endpoint, 'wss://broker.example.workers.dev/relay');
+        assert.equal(savedDualHost?.fallbackTransports?.[0]?.kind, 'https-mtls');
+        assert.equal(savedDualHost?.fallbackTransports?.[0]?.endpoint, 'https://192.0.2.99:8443');
       } finally {
         agentClient.close();
         sidecarClient.close();
@@ -1540,6 +1552,7 @@ describe('Human CLI Fail-Closed Anti-Self-Approval Guard (#19 Amendment 1)', () 
                 workerName: 'remote-worker-1',
                 role: 'builder',
                 councilMode: 'swarm',
+                distributedBoard: 'off',
               },
               landingMode: 'ephemeral_branch',
             },

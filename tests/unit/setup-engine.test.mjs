@@ -231,7 +231,7 @@ describe('Identity Unification & Desktop PKCE Pending Auth Fix', () => {
 });
 
 describe('SetupEngine Preflight, Dry-Run PlanHash Enforcement, Execution & Hybrid Elevation', () => {
-  it('runs preflight across 5 modes, enforces planHash TTL fail-closed, executes user steps, and handles hybrid elevation', async () => {
+  it('runs preflight across 4 modes, enforces planHash TTL fail-closed, executes user steps, and handles hybrid elevation', async () => {
     const dir = makeTempDir('ag-setup-engine-');
     const fakeHome = makeTempDir('ag-setup-home-');
     const store = new LocalHubStore(dir);
@@ -270,7 +270,6 @@ describe('SetupEngine Preflight, Dry-Run PlanHash Enforcement, Execution & Hybri
         execCalls.push({ file, args: [...args] });
         if (file === 'git') return { ok: true, exitCode: 0, stdout: 'git version 2.48.0', stderr: '' };
         if (file === 'agy') return { ok: true, exitCode: 0, stdout: 'agy 2.0.1', stderr: '' };
-        if (file === 'ssh') return { ok: true, exitCode: 0, stdout: '', stderr: 'OpenSSH_9.5' };
         if (file === 'tailscale') return { ok: false, exitCode: 1, stdout: '', stderr: 'not found', notFound: true };
         if (file === 'pwsh' && args.some((a) => a.includes('Get-NetFirewallRule'))) {
           return { ok: true, exitCode: 0, stdout: '', stderr: '' };
@@ -283,13 +282,14 @@ describe('SetupEngine Preflight, Dry-Run PlanHash Enforcement, Execution & Hybri
       emitEvent: (type, payload) => emittedEvents.push({ type, payload }),
     });
 
-    // 1. Read-only preflight across all 5 modes
+    // 1. Read-only preflight across all 4 modes ('ssh' removed in v5.0.0)
     const status = await engine.getSetupStatus();
-    assert.equal(status.cards.length, 5);
+    assert.equal(status.cards.length, 4);
     assert.deepEqual(
       status.cards.map((c) => c.mode),
-      ['core', 'relay', 'lan_mtls', 'ssh', 'overlay'],
+      ['core', 'relay', 'lan_mtls', 'overlay'],
     );
+    assert.equal(status.cards.some((c) => c.mode === 'ssh'), false);
     assert.deepEqual(status.detectedEndpoints.lanIps, ['192.168.1.50']);
 
     // 2. Plan core + relay + lan_mtls
@@ -321,6 +321,12 @@ describe('SetupEngine Preflight, Dry-Run PlanHash Enforcement, Execution & Hybri
     assert.ok(job1.adminScript?.includes('8443'));
     assert.equal(existsSync(join(dir, 'host-identity.json')), true);
     assert.equal(existsSync(join(dir, 'host-policy.json')), true);
+    const starterPolicy = JSON.parse(readFileSync(join(dir, 'host-policy.json'), 'utf8'));
+    assert.deepEqual(starterPolicy.hardDenyPathGlobs, ['**/.env']);
+    assert.equal(
+      starterPolicy.hardDenyPathGlobs.some((g) => /\.ssh|id_rsa|id_ed25519/.test(g)),
+      false,
+    );
     assert.equal(existsSync(join(dir, 'daemon-config.json')), true);
     assert.equal(existsSync(join(dir, 'certs', 'ca.crt')), true);
     assert.equal(existsSync(join(dir, 'certs', 'ca.key')), true);

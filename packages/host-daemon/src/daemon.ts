@@ -497,7 +497,6 @@ function applyDaemonConfigPatch(
     'allowedClientCertFingerprints',
     'requireLeaseHeader',
     'requirePopOnMtls',
-    'sshEndpoint',
     'transports',
     'overlayEnabled',
     'overlayBindIp',
@@ -3969,7 +3968,7 @@ export class HostDaemon {
   }
 
   // -------------------------------------------------------------------------
-  // Local Attach Pipe/Socket Server (Used by `--attach-stdio` Over SSH)
+  // Local Attach Pipe/Socket Server (Used by `LocalHostAttachClient` / Local CLI)
   // -------------------------------------------------------------------------
 
   async #startAttachIpcServer(): Promise<void> {

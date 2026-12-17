@@ -7,10 +7,9 @@ import {
 } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
-import { createConnection, type AddressInfo, type Socket } from 'node:net';
+import { createConnection, type AddressInfo } from 'node:net';
 import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
-import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   A2aV1Driver,
@@ -299,20 +298,13 @@ function loadOptionalAuthSession(dataDir: string): LocalAuthSession | null {
 }
 
 /**
- * Auto-detects headless SSH or non-GUI Linux/Unix environments so `host enroll`
+ * Auto-detects non-GUI Linux/Unix environments so `host enroll`
  * switches seamlessly to the `cli_device` code flow without requiring `--headless`.
  */
 export function isHeadlessHostEnvironment(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  if (
-    (typeof env['SSH_CONNECTION'] === 'string' && env['SSH_CONNECTION'].trim().length > 0) ||
-    (typeof env['SSH_TTY'] === 'string' && env['SSH_TTY'].trim().length > 0) ||
-    (typeof env['SSH_CLIENT'] === 'string' && env['SSH_CLIENT'].trim().length > 0)
-  ) {
-    return true;
-  }
   if (platform !== 'win32' && platform !== 'darwin') {
     const hasDisplay =
       typeof env['DISPLAY'] === 'string' && env['DISPLAY'].trim().length > 0;
@@ -480,235 +472,6 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
       res();
     }, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
-export interface EnsureDaemonRunningOptions {
-  readonly dataDir: string;
-  readonly daemonScriptPath?: string | undefined;
-  readonly autoSpawn?: boolean | undefined;
-  readonly waitTimeoutMs?: number | undefined;
-}
-
-/**
- * Ensures the persistent local HostDaemon is alive and returns its `HubEndpointDescriptor`.
- * If `autoSpawn !== false` and no live daemon is running, spawns a detached `serve` background
- * process so SSH disconnects NEVER kill running `agy acp` sessions.
- */
-export async function ensureHostDaemonRunning(
-  opts: EnsureDaemonRunningOptions,
-): Promise<HubEndpointDescriptor> {
-  const waitTimeoutMs = opts.waitTimeoutMs ?? 10_000;
-
-  const checkLive = async (): Promise<HubEndpointDescriptor | null> => {
-    const desc = readHostEndpointDescriptor(opts.dataDir);
-    if (!desc) return null;
-    if (!isProcessAlive(desc.pid)) return null;
-    const reachable = await probeIpcEndpoint(desc.pipeOrSocket, 1000);
-    return reachable ? desc : null;
-  };
-
-  const existing = await checkLive();
-  if (existing) return existing;
-
-  if (opts.autoSpawn === false) {
-    throw new Error(
-      `HostDaemon is not running for dataDir "${opts.dataDir}" (autoSpawn disabled).`,
-    );
-  }
-
-  const scriptPath = opts.daemonScriptPath ?? fileURLToPath(import.meta.url);
-  const child = spawn(
-    process.execPath,
-    [scriptPath, 'serve', '--data-dir', resolve(opts.dataDir)],
-    {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-      shell: false,
-    },
-  );
-  child.unref();
-
-  const deadline = Date.now() + waitTimeoutMs;
-  while (Date.now() < deadline) {
-    await sleep(100);
-    const live = await checkLive();
-    if (live) return live;
-  }
-
-  throw new Error(
-    `Timed out after ${waitTimeoutMs}ms waiting for detached HostDaemon to start in "${opts.dataDir}".`,
-  );
-}
-
-export interface AttachStdioOptions {
-  readonly dataDir: string;
-  readonly stdin?: Readable | undefined;
-  readonly stdout?: Writable | undefined;
-  readonly daemonScriptPath?: string | undefined;
-  readonly autoSpawn?: boolean | undefined;
-  readonly connectTimeoutMs?: number | undefined;
-}
-
-/**
- * Connects a stdio NDJSON transport (e.g. OpenSSH `ssh-stdio`) to the persistent local
- * HostDaemon attach pipe/socket. Dropping `stdin` closes ONLY the attach socket, leaving
- * the HostDaemon and all in-flight sessions running undisturbed.
- */
-export async function attachStdioToHostDaemon(opts: AttachStdioOptions): Promise<void> {
-  const stdin = opts.stdin ?? process.stdin;
-  const stdout = opts.stdout ?? process.stdout;
-  const connectTimeoutMs = opts.connectTimeoutMs ?? 10_000;
-
-  const desc = await ensureHostDaemonRunning({
-    dataDir: opts.dataDir,
-    daemonScriptPath: opts.daemonScriptPath,
-    autoSpawn: opts.autoSpawn,
-    waitTimeoutMs: connectTimeoutMs,
-  });
-
-  const socket: Socket = createConnection(desc.pipeOrSocket);
-
-  await new Promise<void>((resolvePromise, rejectPromise) => {
-    const timer = setTimeout(() => {
-      socket.destroy();
-      rejectPromise(new Error(`Timed out connecting to HostDaemon attach endpoint ${desc.pipeOrSocket}`));
-    }, connectTimeoutMs);
-    timer.unref();
-
-    socket.once('connect', () => {
-      clearTimeout(timer);
-      resolvePromise();
-    });
-    socket.once('error', (err) => {
-      clearTimeout(timer);
-      rejectPromise(err);
-    });
-  });
-
-  const helloId = `hello-${randomUUID()}`;
-  const socketFramer = new NdjsonFramer();
-  const stdinFramer = new NdjsonFramer();
-  let handshakeDone = false;
-
-  await new Promise<void>((resolveHello, rejectHello) => {
-    const timer = setTimeout(() => {
-      socket.destroy();
-      rejectHello(new Error('Timed out waiting for HostDaemon attach/hello response.'));
-    }, connectTimeoutMs);
-    timer.unref();
-
-    const onInitialData = (chunk: Buffer) => {
-      let frames: unknown[];
-      try {
-        frames = socketFramer.push(chunk);
-      } catch (err) {
-        clearTimeout(timer);
-        socket.removeListener('data', onInitialData);
-        rejectHello(err instanceof Error ? err : new Error(String(err)));
-        return;
-      }
-
-      for (const frame of frames) {
-        const rec = frame as Record<string, unknown>;
-        if (!handshakeDone && rec['id'] === helloId) {
-          clearTimeout(timer);
-          socket.removeListener('data', onInitialData);
-          if (rec['error']) {
-            const errObj = rec['error'] as Record<string, unknown>;
-            rejectHello(new Error(String(errObj['message'] ?? 'attach/hello failed')));
-            return;
-          }
-          handshakeDone = true;
-          resolveHello();
-        } else if (handshakeDone && !stdout.destroyed && stdout.writable) {
-          stdout.write(encodeNdjsonLine(frame));
-        }
-      }
-    };
-
-    socket.on('data', onInitialData);
-    socket.once('error', (err) => {
-      clearTimeout(timer);
-      rejectHello(err);
-    });
-    socket.write(
-      encodeNdjsonLine({
-        jsonrpc: '2.0',
-        id: helloId,
-        method: 'attach/hello',
-        params: { bootToken: desc.bootToken },
-      }),
-    );
-  });
-
-  // Handshake succeeded -> bridge NDJSON bidirectionally until stdin closes or socket closes
-  await new Promise<void>((resolveBridge) => {
-    let finished = false;
-    const finish = () => {
-      if (finished) return;
-      finished = true;
-      stdin.removeListener('data', onStdinData);
-      stdin.removeListener('end', onStdinEnd);
-      stdin.removeListener('close', onStdinEnd);
-      if (!socket.destroyed) {
-        socket.end();
-        socket.destroy();
-      }
-      resolveBridge();
-    };
-
-    const onSocketData = (chunk: Buffer) => {
-      let frames: unknown[];
-      try {
-        frames = socketFramer.push(chunk);
-      } catch {
-        finish();
-        return;
-      }
-      for (const frame of frames) {
-        if (!stdout.destroyed && stdout.writable) {
-          stdout.write(encodeNdjsonLine(frame));
-        }
-      }
-    };
-
-    const onStdinData = (chunk: Buffer | string) => {
-      let frames: unknown[];
-      try {
-        frames = stdinFramer.push(chunk);
-      } catch (err) {
-        if (!stdout.destroyed && stdout.writable) {
-          stdout.write(
-            encodeNdjsonLine({
-              jsonrpc: '2.0',
-              id: null,
-              error: {
-                code: -32700,
-                message: err instanceof Error ? err.message : 'Invalid NDJSON frame',
-              },
-            }),
-          );
-        }
-        return;
-      }
-      for (const frame of frames) {
-        if (!socket.destroyed && socket.writable) {
-          socket.write(encodeNdjsonLine(frame));
-        }
-      }
-    };
-
-    const onStdinEnd = () => finish();
-
-    socket.on('data', onSocketData);
-    socket.once('close', finish);
-    socket.once('error', finish);
-
-    stdin.on('data', onStdinData);
-    stdin.once('end', onStdinEnd);
-    stdin.once('close', onStdinEnd);
   });
 }
 
@@ -974,13 +737,11 @@ function formatHostDriversTable(result: HostDriversListResult): string {
 }
 
 const BOOLEAN_CLI_FLAGS = new Set([
-  'attach-stdio',
   'force',
   'json',
   'help',
   'unrestricted-turbo',
   'unrestricted',
-  'no-auto-spawn',
   'auto-init',
   'overlay',
   'overlay-enabled',
@@ -1009,10 +770,6 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
-    if (arg === '--attach-stdio') {
-      booleans.add('attach-stdio');
-      continue;
-    }
     if (arg.startsWith('--')) {
       const eqIdx = arg.indexOf('=');
       if (eqIdx > 2) {
@@ -1042,9 +799,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     }
   }
 
-  const command = booleans.has('attach-stdio')
-    ? '--attach-stdio'
-    : positionals[0] ?? 'help';
+  const command = positionals[0] ?? 'help';
   return { command, positionals, flags, booleans };
 }
 
@@ -1111,8 +866,7 @@ export async function runHostDaemonCli(
         '  allow-identity <add|remove|list> [<email|hd:domain|sub:id>] [--data-dir <dir>] [--json]',
         '  trust-peer [--data-dir <dir>] [--peer-id <id>] --label <name> --pubkey-file <path> [--mode bridged|sandbox_auto|turbo] [--workspaces *] [--json]',
         '  serve [--data-dir <dir>] [--https-host <ip>] [--https-port <port>] [--https-advertise-host <host>] [--tls-cert <pem>] [--tls-key <pem>] [--tls-ca <pem>] [--overlay-enabled] [--overlay-bind-ip <ip>] [--overlay-tls-mode mtls|system-ca-pop|pinned-pop] [--overlay-whois-auth] [--overlay-auto-self-signed-cert]',
-        '  --attach-stdio [--data-dir <dir>]',
-        '  pair-token [--data-dir <dir>] [--ssh <user@host>] [--endpoint <url>] [--ttl <sec>]',
+        '  pair-token [--data-dir <dir>] [--endpoint <url>] [--ttl <sec>]',
         '  status [--data-dir <dir>] [--json]',
         '  drivers [--data-dir <dir>] [--json]',
         '  a2a-card [--data-dir <dir>] [--origin <https://host:port>] [--json]',
@@ -1922,10 +1676,6 @@ export async function runHostDaemonCli(
   if (parsed.command === 'pair-token') {
     const identity = loadHostIdentity(dataDir);
     const endpoints: HostTransportDescriptor[] = [];
-    const sshTarget = getFlag(parsed, 'ssh');
-    if (sshTarget) {
-      endpoints.push({ kind: 'ssh-stdio', endpoint: sshTarget });
-    }
     const httpsEndpoint = getFlag(parsed, 'endpoint');
     if (httpsEndpoint) {
       const certFp = getFlag(parsed, 'cert-fingerprint');
@@ -1935,8 +1685,50 @@ export async function runHostDaemonCli(
         ...(certFp ? { certFingerprintSha256: certFp } : {}),
       });
     }
+    const pushSupportedTransport = (transport: unknown): void => {
+      if (!transport || typeof transport !== 'object' || Array.isArray(transport)) return;
+      const rec = transport as { kind?: unknown; endpoint?: unknown };
+      // TODO(v5.1.0-R2): remove ssh-stdio filter-on-read
+      if (rec.kind === 'ssh-stdio') return;
+      if (
+        (rec.kind === 'overlay-https' ||
+          rec.kind === 'https-mtls' ||
+          rec.kind === 'relay-wss-e2ee') &&
+        typeof rec.endpoint === 'string' &&
+        rec.endpoint.trim().length > 0
+      ) {
+        const desc = transport as HostTransportDescriptor;
+        if (!endpoints.some((e) => e.kind === desc.kind && e.endpoint === desc.endpoint)) {
+          endpoints.push(desc);
+        }
+      }
+    };
     if (endpoints.length === 0) {
-      endpoints.push({ kind: 'ssh-stdio', endpoint: identity.displayName });
+      const desc = readHostEndpointDescriptor(dataDir);
+      if (desc && isProcessAlive(desc.pid)) {
+        const running = await probeIpcEndpoint(desc.pipeOrSocket, 1000);
+        if (running) {
+          try {
+            const card = await queryLocalAttachRpc<HostCard>(desc, 'host/card');
+            for (const transport of card.transports) {
+              pushSupportedTransport(transport);
+            }
+          } catch {
+            // fall through to daemon-config.json
+          }
+        }
+      }
+    }
+    if (endpoints.length === 0) {
+      const daemonConfig = loadDaemonConfig(dataDir);
+      for (const transport of daemonConfig?.transports ?? []) {
+        pushSupportedTransport(transport);
+      }
+    }
+    if (endpoints.length === 0) {
+      throw new Error(
+        'No transport endpoints available for pairing token. Start the host daemon, configure transports in daemon-config.json, or pass --endpoint <url>.',
+      );
     }
 
     const ttlRaw = getFlag(parsed, 'ttl');
@@ -2100,15 +1892,6 @@ export async function runHostDaemonCli(
     return 0;
   }
 
-  if (parsed.command === '--attach-stdio') {
-    await attachStdioToHostDaemon({
-      dataDir,
-      daemonScriptPath: getFlag(parsed, 'daemon-script'),
-      autoSpawn: !parsed.booleans.has('no-auto-spawn'),
-    });
-    return 0;
-  }
-
   if (parsed.command === 'serve') {
     const paths = getHostDataPaths(dataDir);
     if (!existsSync(paths.identityPath) || !existsSync(paths.policyPath)) {
@@ -2157,10 +1940,16 @@ export async function runHostDaemonCli(
 
     const initialTransports: HostTransportDescriptor[] = [];
     if (daemonConfig?.transports) {
-      initialTransports.push(...daemonConfig.transports);
-    }
-    if (daemonConfig?.sshEndpoint) {
-      initialTransports.push({ kind: 'ssh-stdio', endpoint: daemonConfig.sshEndpoint });
+      // TODO(v5.1.0-R2): remove ssh-stdio filter-on-read
+      for (const transport of daemonConfig.transports) {
+        if ((transport as { kind?: string }).kind === 'ssh-stdio') {
+          console.warn(
+            `[host-daemon] Ignoring legacy ssh-stdio transport "${transport.endpoint}" in daemon-config.json (removed in v5.0.0).`,
+          );
+          continue;
+        }
+        initialTransports.push(transport);
+      }
     }
 
     const driverRegistry = buildHostDriverRegistry({

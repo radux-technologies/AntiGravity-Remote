@@ -3,7 +3,6 @@ import * as gcp from "@pulumi/gcp";
 import * as pulumi from "@pulumi/pulumi";
 import { buildSslipHostname, type InfraChannel } from "../config";
 
-export const GCP_IAP_SSH_CIDR = "35.235.240.0/20";
 export const GCP_HEALTH_CHECK_CIDRS = ["35.191.0.0/16", "130.211.0.0/22"] as const;
 
 export interface AgRemoteRelayGatewayArgs {
@@ -244,22 +243,6 @@ export class AgRemoteRelayGateway extends pulumi.ComponentResource {
       { ...childOpts, dependsOn: [...args.apiDependencies] },
     );
 
-    const sshIapFw = new gcp.compute.Firewall(
-      `ag-remote-relay-ssh-iap${sfx}`,
-      {
-        name: `ag-remote-relay-ssh-iap${sfx}`,
-        project: args.gcpProjectId,
-        network: args.vpcId,
-        direction: "INGRESS",
-        priority: 1000,
-        description: `Allow SSH (TCP 22) strictly from GCP IAP (${args.channel})`,
-        allows: [{ protocol: "tcp", ports: ["22"] }],
-        sourceRanges: [GCP_IAP_SSH_CIDR],
-        targetTags: [networkTag],
-      },
-      { ...childOpts, dependsOn: [...args.apiDependencies] },
-    );
-
     const denyPublicSshFw = new gcp.compute.Firewall(
       `ag-remote-relay-deny-public-ssh${sfx}`,
       {
@@ -386,7 +369,6 @@ export class AgRemoteRelayGateway extends pulumi.ComponentResource {
           publicHttpsFw,
           internalVpcFw,
           healthCheckFw,
-          sshIapFw,
           denyPublicSshFw,
           args.relayExternalIp,
           args.relayInternalIp,

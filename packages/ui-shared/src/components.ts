@@ -67,7 +67,6 @@ export const GLOBAL_FIRST_TRANSPORT_ORDER: readonly TransportKind[] = [
   'overlay-https',
   'relay-wss-e2ee',
   'https-mtls',
-  'ssh-stdio',
 ];
 
 const LEASE_TTL_PRESETS = [
@@ -256,8 +255,6 @@ export function createInitialFleetState(
     pairDraft: {
       pairingToken: '',
       transportKind: '',
-      sshAlias: '',
-      remoteShell: '',
     },
     leaseDraft: createDefaultLeaseDraft(),
     sasDraft: null,
@@ -275,7 +272,6 @@ export function createInitialFleetState(
       brokerUrl: '',
       headscaleUrl: '',
       httpsPort: '8443',
-      sshPort: '22',
       tlsMode: 'mtls',
       installDeps: true,
       unrestrictedTurbo: false,
@@ -1541,8 +1537,6 @@ export function formatTransportPillMeta(kind: TransportKind): {
       return { label: 'E2EE Relay', className: 'agr-pill agr-tr-relay' };
     case 'https-mtls':
       return { label: 'LAN mTLS', className: 'agr-pill agr-tr-lan' };
-    case 'ssh-stdio':
-      return { label: 'SSH', className: 'agr-pill agr-tr-ssh' };
   }
 }
 
@@ -2183,15 +2177,10 @@ export function createFleetBoardApp(
         ...(state.pairDraft.transportKind
           ? { transportKind: state.pairDraft.transportKind }
           : {}),
-        ...(state.pairDraft.sshAlias.trim()
-          ? { sshAlias: state.pairDraft.sshAlias.trim() }
-          : {}),
-        ...(state.pairDraft.remoteShell ? { remoteShell: state.pairDraft.remoteShell } : {}),
       });
       if (destroyed) return;
       if (res.paired) {
         state.pairDraft.pairingToken = '';
-        state.pairDraft.sshAlias = '';
         state.wizardOpen = 'none';
         showToast(`Paired host "${res.displayName}" (${res.hostId}).`, 'ok');
         await refresh();
@@ -2948,9 +2937,6 @@ export function createFleetBoardApp(
       if (snap.detectedEndpoints?.httpsPort) {
         state.setupOptionsDraft.httpsPort = String(snap.detectedEndpoints.httpsPort);
       }
-      if (snap.detectedEndpoints?.sshPort) {
-        state.setupOptionsDraft.sshPort = String(snap.detectedEndpoints.sshPort);
-      }
     } catch (err) {
       if (!destroyed) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -2969,12 +2955,10 @@ export function createFleetBoardApp(
     const brokerUrl = d.brokerUrl.trim() || state.authBrokerUrlDraft.trim() || state.authStatus?.brokerUrl?.trim();
     const headscaleUrl = d.headscaleUrl.trim();
     const httpsPort = Number.parseInt(d.httpsPort, 10);
-    const sshPort = Number.parseInt(d.sshPort, 10);
     return {
       ...(brokerUrl ? { brokerUrl } : {}),
       ...(headscaleUrl ? { headscaleUrl } : {}),
       ...(Number.isFinite(httpsPort) && httpsPort > 0 ? { httpsPort } : {}),
-      ...(Number.isFinite(sshPort) && sshPort > 0 ? { sshPort } : {}),
       tlsMode: d.tlsMode,
       installDeps: d.installDeps,
       unrestrictedTurbo: d.unrestrictedTurbo,
@@ -3816,41 +3800,6 @@ export function createFleetBoardApp(
     });
     transportWrap.appendChild(transportSel);
     grid.appendChild(transportWrap);
-
-    const aliasWrap = el(doc, 'div');
-    aliasWrap.appendChild(el(doc, 'label', 'agr-field-label', 'SSH Alias (optional)'));
-    const aliasInput = el(doc, 'input', 'agr-input mono');
-    aliasInput.type = 'text';
-    aliasInput.placeholder = 'e.g. linux-build-01';
-    aliasInput.value = state.pairDraft.sshAlias;
-    aliasInput.setAttribute('data-field-id', 'pair-ssh-alias');
-    aliasInput.addEventListener('input', () => {
-      state.pairDraft.sshAlias = aliasInput.value;
-    });
-    aliasWrap.appendChild(aliasInput);
-    grid.appendChild(aliasWrap);
-
-    const shellWrap = el(doc, 'div');
-    shellWrap.appendChild(el(doc, 'label', 'agr-field-label', 'Remote Shell (optional)'));
-    const shellSel = el(doc, 'select', 'agr-select');
-    shellSel.setAttribute('data-field-id', 'pair-shell');
-    const shellOpts: Array<['' | 'posix' | 'win-cmd' | 'win-pwsh', string]> = [
-      ['', 'Auto-detect'],
-      ['posix', 'POSIX (sh/bash/zsh)'],
-      ['win-pwsh', 'Windows PowerShell 7 (pwsh)'],
-      ['win-cmd', 'Windows cmd.exe'],
-    ];
-    for (const [val, lbl] of shellOpts) {
-      const opt = el(doc, 'option', undefined, lbl);
-      opt.value = val;
-      opt.selected = state.pairDraft.remoteShell === val;
-      shellSel.appendChild(opt);
-    }
-    shellSel.addEventListener('change', () => {
-      state.pairDraft.remoteShell = shellSel.value as '' | 'posix' | 'win-cmd' | 'win-pwsh';
-    });
-    shellWrap.appendChild(shellSel);
-    grid.appendChild(shellWrap);
 
     card.appendChild(grid);
 
@@ -7425,7 +7374,7 @@ export function createFleetBoardApp(
           doc,
           'span',
           'agr-muted',
-          'Inspect dependencies and generate dry-run setup plans for Core, Relay, LAN mTLS, SSH, and Overlay.',
+          'Inspect dependencies and generate dry-run setup plans for Core, Relay, LAN mTLS, and Overlay.',
         ),
       );
     }
@@ -7559,7 +7508,7 @@ export function createFleetBoardApp(
         grid.appendChild(tlsWrap);
 
         const portWrap = el(doc, 'div');
-        portWrap.appendChild(el(doc, 'label', 'agr-field-label', 'HTTPS / SSH Ports'));
+        portWrap.appendChild(el(doc, 'label', 'agr-field-label', 'HTTPS Port'));
         const portRow = el(doc, 'div', 'agr-row');
         const httpsIn = el(doc, 'input', 'agr-input mono');
         httpsIn.type = 'number';
@@ -7570,15 +7519,6 @@ export function createFleetBoardApp(
           state.setupOptionsDraft.httpsPort = httpsIn.value;
         });
         portRow.appendChild(httpsIn);
-        const sshIn = el(doc, 'input', 'agr-input mono');
-        sshIn.type = 'number';
-        sshIn.style.width = '76px';
-        sshIn.value = state.setupOptionsDraft.sshPort;
-        sshIn.setAttribute('data-field-id', 'setup-opt-ssh-port');
-        sshIn.addEventListener('input', () => {
-          state.setupOptionsDraft.sshPort = sshIn.value;
-        });
-        portRow.appendChild(sshIn);
         portWrap.appendChild(portRow);
         grid.appendChild(portWrap);
         optCard.appendChild(grid);
@@ -7700,7 +7640,7 @@ export function createFleetBoardApp(
         renderEmptyCanvas(
           doc,
           'Setup probes not loaded yet',
-          'Run Doctor Refresh to inspect local runtime, Broker Relay, LAN mTLS, OpenSSH, and Overlay readiness.',
+          'Run Doctor Refresh to inspect local runtime, Broker Relay, LAN mTLS, and Overlay readiness.',
           client.getSetupStatus
             ? {
                 actionLabel: 'Doctor Refresh',

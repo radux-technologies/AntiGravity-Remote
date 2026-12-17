@@ -193,23 +193,126 @@ export function signHostCard(
   return { ...unsignedCard, signature };
 }
 
-export function verifyHostCard(
-  card: HostCard,
+// TODO(v5.1.0-R2): remove verify-then-strip ssh-stdio shim
+const WARNED_SSH_STDIO_HOST_IDS = new Set<string>();
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function verifyHostCardSignature(
+  rawCard: Record<string, unknown>,
+  meta: { readonly publicKeyPem: string; readonly hostId: string; readonly signature: string },
   expectedPublicKeyPem?: string,
 ): { valid: boolean; reason?: string } {
-  const parsed = HostCardSchema.safeParse(card);
-  if (!parsed.success) {
-    return { valid: false, reason: `Invalid HostCard schema: ${parsed.error.message}` };
+  const pubKey = expectedPublicKeyPem ?? meta.publicKeyPem;
+  let derivedCardHostId: string;
+  let derivedPubKeyHostId: string;
+  try {
+    derivedCardHostId = deriveHostId(meta.publicKeyPem);
+    derivedPubKeyHostId = expectedPublicKeyPem
+      ? deriveHostId(expectedPublicKeyPem)
+      : derivedCardHostId;
+  } catch {
+    return { valid: false, reason: 'HostCard publicKeyPem is invalid.' };
   }
-  const pubKey = expectedPublicKeyPem ?? card.publicKeyPem;
-  if (expectedPublicKeyPem && deriveHostId(expectedPublicKeyPem) !== deriveHostId(card.publicKeyPem)) {
+  if (expectedPublicKeyPem && derivedPubKeyHostId !== derivedCardHostId) {
     return { valid: false, reason: 'HostCard publicKeyPem does not match pinned host key.' };
   }
-  if (deriveHostId(pubKey) !== card.hostId) {
+  if (derivedPubKeyHostId !== meta.hostId) {
     return { valid: false, reason: 'HostCard hostId does not match derived public key hash.' };
   }
-  const ok = verifyCanonicalPayload(stripSignature(card), card.signature, pubKey);
+  const ok = verifyCanonicalPayload(
+    stripSignature(rawCard as Record<string, unknown> & { signature: string }),
+    meta.signature,
+    pubKey,
+  );
   return ok ? { valid: true } : { valid: false, reason: 'HostCard Ed25519 signature invalid.' };
+}
+
+export function verifyHostCard(
+  card: HostCard | unknown,
+  expectedPublicKeyPem?: string,
+): { valid: boolean; reason?: string; card?: HostCard; strippedSshStdio?: boolean } {
+  const parsed = HostCardSchema.safeParse(card);
+  if (parsed.success) {
+    const sigCheck = verifyHostCardSignature(
+      card as Record<string, unknown>,
+      parsed.data,
+      expectedPublicKeyPem,
+    );
+    if (!sigCheck.valid) return sigCheck;
+    return { valid: true, card: parsed.data as HostCard };
+  }
+
+  // TODO(v5.1.0-R2): remove verify-then-strip ssh-stdio shim
+  if (!isPlainObject(card)) {
+    return { valid: false, reason: `Invalid HostCard schema: ${parsed.error.message}` };
+  }
+
+  const sanitized: Record<string, unknown> = { ...card };
+  let stripped = false;
+
+  const rawTransports = card['transports'];
+  if (Array.isArray(rawTransports)) {
+    let strippedTransport = false;
+    const filtered = rawTransports.filter((entry) => {
+      if (
+        isPlainObject(entry) &&
+        entry['kind'] === 'ssh-stdio' &&
+        typeof entry['endpoint'] === 'string' &&
+        entry['endpoint'].length > 0
+      ) {
+        strippedTransport = true;
+        return false;
+      }
+      return true;
+    });
+    if (strippedTransport) {
+      stripped = true;
+      sanitized['transports'] = filtered;
+    }
+  }
+
+  const rawDiagnostics = card['transportDiagnostics'];
+  if (Array.isArray(rawDiagnostics)) {
+    let strippedDiag = false;
+    const filtered = rawDiagnostics.filter((entry) => {
+      if (isPlainObject(entry) && entry['transport'] === 'ssh-stdio') {
+        strippedDiag = true;
+        return false;
+      }
+      return true;
+    });
+    if (strippedDiag) {
+      stripped = true;
+      sanitized['transportDiagnostics'] = filtered;
+    }
+  }
+
+  if (!stripped) {
+    return { valid: false, reason: `Invalid HostCard schema: ${parsed.error.message}` };
+  }
+
+  const sanitizedParsed = HostCardSchema.safeParse(sanitized);
+  if (!sanitizedParsed.success) {
+    return { valid: false, reason: `Invalid HostCard schema: ${parsed.error.message}` };
+  }
+
+  // Verify the Ed25519 signature over the original unmodified raw card before returning stripped data.
+  const sigCheck = verifyHostCardSignature(card, sanitizedParsed.data, expectedPublicKeyPem);
+  if (!sigCheck.valid) return sigCheck;
+
+  const verifiedCard = sanitizedParsed.data as HostCard;
+  if (!WARNED_SSH_STDIO_HOST_IDS.has(verifiedCard.hostId)) {
+    WARNED_SSH_STDIO_HOST_IDS.add(verifiedCard.hostId);
+    console.warn(
+      `[ag-remote/protocol] Stripped deprecated "ssh-stdio" entry from verified HostCard for host ${verifiedCard.hostId} (R1 transitional shim; upgrade peer to v5.0.0+ before v5.1.0).`,
+    );
+  }
+  return { valid: true, card: verifiedCard, strippedSshStdio: true };
 }
 
 // ---------------------------------------------------------------------------

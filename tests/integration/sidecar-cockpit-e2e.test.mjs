@@ -668,8 +668,8 @@ describe('Sidecar Cockpit E2E (Named-Pipe Push, ETag Delta, Sovereign Admin, Ses
     assert.equal(sDelta.json.events.length, 1);
     assert.equal(sDelta.json.events[0].type, 'swarm.local_updated');
 
-    // All 4 transports supported in pair-host
-    for (const kind of ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio']) {
+    // All 3 transports supported in pair-host
+    for (const kind of ['overlay-https', 'relay-wss-e2ee', 'https-mtls']) {
       const pr = await rawHttpRequest({
         port: srv.port,
         method: 'POST',

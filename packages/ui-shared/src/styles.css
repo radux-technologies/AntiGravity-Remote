@@ -83,8 +83,6 @@
   --agr-tr-relay-bg: color-mix(in srgb, #4b5fd6 14%, transparent);
   --agr-tr-lan: var(--agr-ok);
   --agr-tr-lan-bg: var(--agr-ok-bg);
-  --agr-tr-ssh: var(--agr-fg-muted);
-  --agr-tr-ssh-bg: var(--agr-fill);
 
   /* Monochrome Onyx driver pills (Light) */
   --agr-drv-bg: color-mix(in srgb, var(--agr-fg) 5%, transparent);
@@ -1062,8 +1060,7 @@ button {
 /* Monochrome Onyx Transport Chips with Subtle Status Dot */
 .agr-tr-overlay,
 .agr-tr-relay,
-.agr-tr-lan,
-.agr-tr-ssh {
+.agr-tr-lan {
   border: 1px solid var(--agr-line);
   background: var(--agr-fill);
   color: var(--agr-fg-2);
@@ -1072,8 +1069,7 @@ button {
 
 .agr-tr-overlay::before,
 .agr-tr-relay::before,
-.agr-tr-lan::before,
-.agr-tr-ssh::before {
+.agr-tr-lan::before {
   content: "";
   width: 6px;
   height: 6px;
@@ -1091,10 +1087,6 @@ button {
 
 .agr-tr-lan::before {
   background: var(--agr-tr-lan);
-}
-
-.agr-tr-ssh::before {
-  background: var(--agr-fg-faint);
 }
 
 .agr-tr-fallback {

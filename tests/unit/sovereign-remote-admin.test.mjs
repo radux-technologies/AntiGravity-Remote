@@ -362,7 +362,7 @@ describe('Two-Tier Sovereign Policy Engine (classifyAndValidatePolicyPatch)', ()
       maxAllowedMode: 'bridged',
       allowTurbo: false,
       requirePopOnMtls: true,
-      hardDenyPathGlobs: ['**/.ssh/**', '**/.aws/**'],
+      hardDenyPathGlobs: ['**/.env', '**/.aws/**'],
       hardDenyCommandRegexes: ['^mkfs\\b', '^dd\\b'],
       enrollment: {
         enabled: false,
@@ -384,7 +384,7 @@ describe('Two-Tier Sovereign Policy Engine (classifyAndValidatePolicyPatch)', ()
       { allowArbitraryCwd: true },
       { allowEphemeralBranchPush: true },
       { requirePopOnMtls: false },
-      { hardDenyPathGlobs: ['**/.ssh/**'] }, // removed **/.aws/**
+      { hardDenyPathGlobs: ['**/.env'] }, // removed **/.aws/**
       { hardDenyCommandRegexes: ['^mkfs\\b'] }, // removed ^dd\b
       { enrollment: { autoEnrollMaxMode: 'sandbox_auto' } },
       { enrollment: { enabled: true } },

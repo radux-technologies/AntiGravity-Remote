@@ -7,15 +7,14 @@ var __export = (target, all) => {
 // packages/mcp-server/src/index.ts
 import { randomBytes as randomBytes7 } from "node:crypto";
 import { existsSync as existsSync17, lstatSync as lstatSync6, readFileSync as readFileSync10 } from "node:fs";
-import { dirname as dirname10, join as join17, resolve as resolve11 } from "node:path";
+import { dirname as dirname11, join as join16, resolve as resolve11 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // packages/protocol/src/types.ts
 var DEFAULT_TRANSPORT_ORDER = [
   "overlay-https",
   "relay-wss-e2ee",
-  "https-mtls",
-  "ssh-stdio"
+  "https-mtls"
 ];
 var MAX_FINITE_LEASE_TTL_SEC = 31536e3;
 var DELEGATION_ENV_VAR = "AG_REMOTE_DELEGATION_CHAIN";
@@ -20457,20 +20456,98 @@ function stripSignature(obj) {
   const { signature: _sig, ...rest } = obj;
   return rest;
 }
-function verifyHostCard(card, expectedPublicKeyPem) {
-  const parsed = HostCardSchema.safeParse(card);
-  if (!parsed.success) {
-    return { valid: false, reason: `Invalid HostCard schema: ${parsed.error.message}` };
+var WARNED_SSH_STDIO_HOST_IDS = /* @__PURE__ */ new Set();
+function isPlainObject2(value) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+function verifyHostCardSignature(rawCard, meta3, expectedPublicKeyPem) {
+  const pubKey = expectedPublicKeyPem ?? meta3.publicKeyPem;
+  let derivedCardHostId;
+  let derivedPubKeyHostId;
+  try {
+    derivedCardHostId = deriveHostId(meta3.publicKeyPem);
+    derivedPubKeyHostId = expectedPublicKeyPem ? deriveHostId(expectedPublicKeyPem) : derivedCardHostId;
+  } catch {
+    return { valid: false, reason: "HostCard publicKeyPem is invalid." };
   }
-  const pubKey = expectedPublicKeyPem ?? card.publicKeyPem;
-  if (expectedPublicKeyPem && deriveHostId(expectedPublicKeyPem) !== deriveHostId(card.publicKeyPem)) {
+  if (expectedPublicKeyPem && derivedPubKeyHostId !== derivedCardHostId) {
     return { valid: false, reason: "HostCard publicKeyPem does not match pinned host key." };
   }
-  if (deriveHostId(pubKey) !== card.hostId) {
+  if (derivedPubKeyHostId !== meta3.hostId) {
     return { valid: false, reason: "HostCard hostId does not match derived public key hash." };
   }
-  const ok = verifyCanonicalPayload(stripSignature(card), card.signature, pubKey);
+  const ok = verifyCanonicalPayload(
+    stripSignature(rawCard),
+    meta3.signature,
+    pubKey
+  );
   return ok ? { valid: true } : { valid: false, reason: "HostCard Ed25519 signature invalid." };
+}
+function verifyHostCard(card, expectedPublicKeyPem) {
+  const parsed = HostCardSchema.safeParse(card);
+  if (parsed.success) {
+    const sigCheck2 = verifyHostCardSignature(
+      card,
+      parsed.data,
+      expectedPublicKeyPem
+    );
+    if (!sigCheck2.valid) return sigCheck2;
+    return { valid: true, card: parsed.data };
+  }
+  if (!isPlainObject2(card)) {
+    return { valid: false, reason: `Invalid HostCard schema: ${parsed.error.message}` };
+  }
+  const sanitized = { ...card };
+  let stripped = false;
+  const rawTransports = card["transports"];
+  if (Array.isArray(rawTransports)) {
+    let strippedTransport = false;
+    const filtered = rawTransports.filter((entry) => {
+      if (isPlainObject2(entry) && entry["kind"] === "ssh-stdio" && typeof entry["endpoint"] === "string" && entry["endpoint"].length > 0) {
+        strippedTransport = true;
+        return false;
+      }
+      return true;
+    });
+    if (strippedTransport) {
+      stripped = true;
+      sanitized["transports"] = filtered;
+    }
+  }
+  const rawDiagnostics = card["transportDiagnostics"];
+  if (Array.isArray(rawDiagnostics)) {
+    let strippedDiag = false;
+    const filtered = rawDiagnostics.filter((entry) => {
+      if (isPlainObject2(entry) && entry["transport"] === "ssh-stdio") {
+        strippedDiag = true;
+        return false;
+      }
+      return true;
+    });
+    if (strippedDiag) {
+      stripped = true;
+      sanitized["transportDiagnostics"] = filtered;
+    }
+  }
+  if (!stripped) {
+    return { valid: false, reason: `Invalid HostCard schema: ${parsed.error.message}` };
+  }
+  const sanitizedParsed = HostCardSchema.safeParse(sanitized);
+  if (!sanitizedParsed.success) {
+    return { valid: false, reason: `Invalid HostCard schema: ${parsed.error.message}` };
+  }
+  const sigCheck = verifyHostCardSignature(card, sanitizedParsed.data, expectedPublicKeyPem);
+  if (!sigCheck.valid) return sigCheck;
+  const verifiedCard = sanitizedParsed.data;
+  if (!WARNED_SSH_STDIO_HOST_IDS.has(verifiedCard.hostId)) {
+    WARNED_SSH_STDIO_HOST_IDS.add(verifiedCard.hostId);
+    console.warn(
+      `[ag-remote/protocol] Stripped deprecated "ssh-stdio" entry from verified HostCard for host ${verifiedCard.hostId} (R1 transitional shim; upgrade peer to v5.0.0+ before v5.1.0).`
+    );
+  }
+  return { valid: true, card: verifiedCard, strippedSshStdio: true };
 }
 var ENCODED_DELEGATION_BODY_RE = /^[A-Za-z0-9_-]{16,16384}$/;
 var MAX_DELEGATION_TOKEN_TTL_SEC = 7 * 86400;
@@ -20761,8 +20838,7 @@ var DriverProfileIdSchema = external_exports.string().min(1).max(64).regex(/^[a-
 var TransportKindSchema = external_exports.enum([
   "overlay-https",
   "relay-wss-e2ee",
-  "https-mtls",
-  "ssh-stdio"
+  "https-mtls"
 ]);
 var HttpsTlsModeSchema = external_exports.enum(["mtls", "system-ca-pop", "pinned-pop"]);
 var LandingModeSchema = external_exports.enum(["patch", "ephemeral_branch"]);
@@ -20846,15 +20922,14 @@ var EventTypeSchema = external_exports.enum([
   "host.config_updated",
   "session.queue_updated"
 ]);
-var SetupCardModeSchema = external_exports.enum(["core", "relay", "lan_mtls", "ssh", "overlay"]);
-var SetupModeSchema = external_exports.enum(["core", "relay", "lan_mtls", "ssh", "overlay", "all"]);
+var SetupCardModeSchema = external_exports.enum(["core", "relay", "lan_mtls", "overlay"]);
+var SetupModeSchema = external_exports.enum(["core", "relay", "lan_mtls", "overlay", "all"]);
 var AgentControlPolicySchema = external_exports.enum(["standard", "updates", "admin", "unrestricted"]);
 var UpdateChannelSchema = external_exports.enum(["stable", "canary", "prerelease"]).transform((v) => normalizeUpdateChannel(v));
 var SetupPlanOptionsSchema = external_exports.object({
   brokerUrl: external_exports.string().min(1).max(512).optional(),
   headscaleUrl: external_exports.string().min(1).max(512).optional(),
   httpsPort: external_exports.number().int().min(1).max(65535).optional(),
-  sshPort: external_exports.number().int().min(1).max(65535).optional(),
   tlsMode: HttpsTlsModeSchema.optional(),
   sanDnsNames: external_exports.array(external_exports.string().min(1).max(255)).max(32).optional(),
   sanIpAddresses: external_exports.array(external_exports.string().min(3).max(64)).max(32).optional(),
@@ -21153,7 +21228,6 @@ var HostDriversConfigSchema = external_exports.object({
   agySdk: AgySdkDriverConfigSchema.optional(),
   ahp: AhpDriverConfigSchema.optional()
 }).strict();
-var SAFE_SSH_TARGET_RE = /^[A-Za-z0-9[][A-Za-z0-9._:@[\]-]{0,254}$/;
 var HostTransportDescriptorSchema = external_exports.object({
   kind: TransportKindSchema,
   endpoint: external_exports.string().min(1).max(512),
@@ -21162,15 +21236,7 @@ var HostTransportDescriptorSchema = external_exports.object({
   brokerUrl: external_exports.string().min(1).max(512).optional(),
   overlayNodeStableId: external_exports.string().min(1).max(128).optional(),
   overlayDnsName: external_exports.string().min(1).max(255).optional()
-}).strict().superRefine((val, ctx) => {
-  if (val.kind === "ssh-stdio" && !SAFE_SSH_TARGET_RE.test(val.endpoint.trim())) {
-    ctx.addIssue({
-      code: "custom",
-      path: ["endpoint"],
-      message: "ssh-stdio endpoint must be a safe SSH host/target identifier."
-    });
-  }
-});
+}).strict();
 var IdentityPrincipalSchema = external_exports.object({
   iss: external_exports.string().min(1).max(256),
   sub: external_exports.string().min(1).max(256),
@@ -21529,10 +21595,6 @@ var EventEnvelopeSchema = external_exports.object({
 var KnownHostTransportSchema = external_exports.object({
   kind: TransportKindSchema,
   endpoint: external_exports.string().min(1).max(512),
-  sshAlias: external_exports.string().min(1).max(128).optional(),
-  remoteShell: external_exports.enum(["posix", "win-cmd", "win-pwsh"]).optional(),
-  remoteNodePath: external_exports.string().min(1).max(512).optional(),
-  remoteHostScript: external_exports.string().min(1).max(1024).optional(),
   certFingerprintSha256: external_exports.string().regex(/^[a-fA-F0-9]{64}$/).optional(),
   tlsMode: HttpsTlsModeSchema.optional(),
   brokerUrl: external_exports.string().min(1).max(512).optional(),
@@ -21542,24 +21604,7 @@ var KnownHostTransportSchema = external_exports.object({
   clientKeyPath: external_exports.string().min(1).max(1024).optional(),
   caCertPath: external_exports.string().min(1).max(1024).optional(),
   overlayOnly: external_exports.boolean().optional()
-}).strict().superRefine((val, ctx) => {
-  if (val.kind === "ssh-stdio") {
-    if (!SAFE_SSH_TARGET_RE.test(val.endpoint.trim())) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["endpoint"],
-        message: "ssh-stdio endpoint must be a safe SSH host/target identifier."
-      });
-    }
-    if (val.sshAlias !== void 0 && !SAFE_SSH_TARGET_RE.test(val.sshAlias.trim())) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["sshAlias"],
-        message: "sshAlias must be a safe SSH host alias."
-      });
-    }
-  }
-});
+}).strict();
 var KnownHostEntrySchema = external_exports.object({
   hostId: external_exports.string().regex(/^[a-f0-9]{16,64}$/),
   displayName: external_exports.string().min(1).max(128),
@@ -21784,8 +21829,6 @@ var HubConfigPatchSchema = HubConfigSchema;
 var KnownHostPatchSchema = external_exports.object({
   displayName: external_exports.string().min(1).max(128).optional(),
   defaultMode: PermissionModeSchema.optional(),
-  sshAlias: external_exports.string().min(1).max(128).optional(),
-  remoteShell: external_exports.enum(["posix", "win-cmd", "win-pwsh"]).optional(),
   fallbackTransports: external_exports.array(KnownHostTransportSchema).optional(),
   overlayOnly: external_exports.boolean().optional(),
   transportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional(),
@@ -21844,7 +21887,6 @@ var DaemonConfigPatchSchema = external_exports.object({
   allowedClientCertFingerprints: external_exports.array(external_exports.string().regex(/^[a-fA-F0-9]{64}$/)).optional(),
   requireLeaseHeader: external_exports.boolean().optional(),
   requirePopOnMtls: external_exports.boolean().optional(),
-  sshEndpoint: external_exports.string().min(1).max(512).optional(),
   transports: external_exports.array(HostTransportDescriptorSchema).optional(),
   overlayEnabled: external_exports.boolean().optional(),
   overlayBindIp: external_exports.string().min(3).max(64).optional(),
@@ -21948,8 +21990,6 @@ var UiToolInputSchemas = {
   app_pair_host: external_exports.object({
     pairingToken: external_exports.string().min(16).max(16384),
     transportKind: TransportKindSchema.optional(),
-    sshAlias: external_exports.string().min(1).max(128).optional(),
-    remoteShell: external_exports.enum(["posix", "win-cmd", "win-pwsh"]).optional(),
     fallbackTransports: external_exports.array(KnownHostTransportSchema).optional(),
     defaultMode: PermissionModeSchema.optional(),
     permanent: external_exports.boolean().optional(),
@@ -22039,10 +22079,10 @@ var UiToolInputSchemas = {
     limit: external_exports.number().int().min(1).max(500).optional()
   }).strict(),
   app_get_setup_status: external_exports.object({
-    modes: external_exports.array(SetupModeSchema).max(6).optional()
+    modes: external_exports.array(SetupModeSchema).max(5).optional()
   }).strict(),
   app_plan_setup: external_exports.object({
-    modes: external_exports.array(SetupModeSchema).min(1).max(6),
+    modes: external_exports.array(SetupModeSchema).min(1).max(5),
     options: SetupPlanOptionsSchema.optional()
   }).strict(),
   app_apply_setup: external_exports.object({
@@ -24029,11 +24069,11 @@ function buildHandoffConversationPrompt(input2) {
 }
 
 // packages/local-hub/src/hub-service.ts
-import { randomUUID as randomUUID10 } from "node:crypto";
-import { existsSync as existsSync15, mkdirSync as mkdirSync8, readFileSync as readFileSync9, statSync as statSync3 } from "node:fs";
+import { randomUUID as randomUUID9 } from "node:crypto";
+import { existsSync as existsSync15, mkdirSync as mkdirSync7, readFileSync as readFileSync9, statSync as statSync3 } from "node:fs";
 import { createConnection as createConnection4 } from "node:net";
 import { arch as osArch2, cpus as osCpus, freemem as osFreemem, platform as osPlatform, totalmem as osTotalmem } from "node:os";
-import { dirname as dirname8, join as join15 } from "node:path";
+import { dirname as dirname9, join as join14 } from "node:path";
 
 // packages/transport/src/https-mtls-adapter.ts
 import { createHash as createHash6, randomUUID as randomUUID4 } from "node:crypto";
@@ -24246,12 +24286,13 @@ var HttpsMtlsTransportAdapter = class {
     if (!verified.valid) {
       throw new Error(`Remote HostCard verification failed for ${this.hostId}: ${verified.reason}`);
     }
+    const verifiedCard = verified.card ?? card;
     this.#connected = true;
-    this.#lastCard = card;
+    this.#lastCard = verifiedCard;
     if (this.#subs.size > 0 && !this.#sseReq) {
       this.#openSseStream();
     }
-    return card;
+    return verifiedCard;
   }
   async disconnect() {
     this.#closed = true;
@@ -25481,11 +25522,12 @@ var RelayWssTransportAdapter = class {
             );
             return;
           }
+          const verifiedCard = verified.card ?? inner.card;
           ws.removeEventListener("open", onOpen);
           ws.removeEventListener("message", onMessage);
           ws.removeEventListener("close", onClose);
           ws.removeEventListener("error", onError);
-          finishResolve(inner.card);
+          finishResolve(verifiedCard);
         } catch (err) {
           finishReject(err instanceof Error ? err : new Error(String(err)));
         }
@@ -25807,420 +25849,9 @@ var RelayWssTransportAdapter = class {
   }
 };
 
-// packages/transport/src/ssh-stdio-adapter.ts
-import { spawn } from "node:child_process";
-import { randomUUID as randomUUID7 } from "node:crypto";
-var MAX_STDERR_TAIL_CHARS = 2048;
-var SAFE_SSH_TARGET_RE2 = /^[A-Za-z0-9[][A-Za-z0-9._:@[\]-]{0,254}$/;
-function quoteRemoteArg(arg, shell) {
-  if (/[\0\r\n]/.test(arg)) {
-    throw new Error("Remote SSH argument contains forbidden control characters.");
-  }
-  if (shell === "posix") {
-    if (arg.startsWith("~/")) {
-      const rest = arg.slice(2).replace(/(["\\$`])/g, "\\$1");
-      return `"$HOME/${rest}"`;
-    }
-    return `'${arg.replace(/'/g, `'\\''`)}'`;
-  }
-  if (shell === "win-pwsh") {
-    if (/[\u0085\u2013-\u2015\u2018-\u201f\u2028\u2029]/.test(arg)) {
-      throw new Error("PowerShell argument contains forbidden Unicode quote/dash/newline character.");
-    }
-    return `'${arg.replace(/'/g, "''")}'`;
-  }
-  if (/["%!&|<>^]/.test(arg) || arg.endsWith("\\")) {
-    throw new Error("Windows cmd.exe argument contains forbidden metacharacters.");
-  }
-  return `"${arg}"`;
-}
-function extractSshTargetHost(rawTarget) {
-  const trimmed = rawTarget.trim();
-  if (!trimmed) return "";
-  const atIdx = trimmed.lastIndexOf("@");
-  const hostPart = atIdx >= 0 ? trimmed.slice(atIdx + 1) : trimmed;
-  if (hostPart.startsWith("[")) {
-    const closeIdx = hostPart.indexOf("]");
-    if (closeIdx > 1) return hostPart.slice(1, closeIdx);
-  }
-  const firstColon = hostPart.indexOf(":");
-  const lastColon = hostPart.lastIndexOf(":");
-  if (firstColon > 0 && firstColon === lastColon) {
-    return hostPart.slice(0, firstColon);
-  }
-  return hostPart;
-}
-function buildSshAttachArgs(config2) {
-  if (config2.customCommand && config2.customCommand.length > 0) {
-    const [binary2, ...rest] = config2.customCommand;
-    return { binary: binary2, args: rest };
-  }
-  const binary = config2.sshBinary || "ssh";
-  const target = (config2.sshAlias || config2.endpoint || config2.overlayDnsName || "").trim();
-  if (!SAFE_SSH_TARGET_RE2.test(target)) {
-    throw new Error(`Invalid or unsafe SSH target "${target.slice(0, 64)}".`);
-  }
-  const remoteShell = config2.remoteShell ?? "posix";
-  const remoteNode = config2.remoteNodePath || "node";
-  let quotedScript;
-  if (config2.remoteHostScript) {
-    quotedScript = quoteRemoteArg(config2.remoteHostScript, remoteShell);
-  } else if (remoteShell === "win-pwsh") {
-    quotedScript = '"$HOME\\.gemini\\config\\antigravity-remote\\bin\\antigravity-remote-host.mjs"';
-  } else if (remoteShell === "win-cmd") {
-    quotedScript = '"%USERPROFILE%\\.gemini\\config\\antigravity-remote\\bin\\antigravity-remote-host.mjs"';
-  } else {
-    quotedScript = quoteRemoteArg(
-      "~/.gemini/config/antigravity-remote/antigravity-remote-host.mjs",
-      remoteShell
-    );
-  }
-  const quotedNode = quoteRemoteArg(remoteNode, remoteShell);
-  const cmdParts = [quotedNode, quotedScript, "--attach-stdio"];
-  const remoteCmd = remoteShell === "win-pwsh" ? `& ${cmdParts.join(" ")}` : cmdParts.join(" ");
-  const args = [
-    "-T",
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    "ClearAllForwardings=yes",
-    "-o",
-    "ForwardAgent=no",
-    "-o",
-    "ServerAliveInterval=15",
-    "-o",
-    "ServerAliveCountMax=3",
-    "-o",
-    "ConnectTimeout=15",
-    "--",
-    target,
-    remoteCmd
-  ];
-  return { binary, args };
-}
-var SshStdioTransportAdapter = class {
-  kind = "ssh-stdio";
-  hostId;
-  #config;
-  #overlayProbeOpts;
-  #pending = /* @__PURE__ */ new Map();
-  #subs = /* @__PURE__ */ new Set();
-  #child = null;
-  #framer = new NdjsonFramer();
-  #connected = false;
-  #closed = false;
-  #reconnectAttempt = 0;
-  #reconnectTimer = null;
-  #heartbeatTimer = null;
-  #lastEventSeq = 0;
-  #lastCard = null;
-  #stderrTail = "";
-  constructor(config2, overlayProbeOpts = {}) {
-    this.#config = config2;
-    this.#overlayProbeOpts = overlayProbeOpts;
-    this.hostId = config2.hostId;
-  }
-  #requiresOverlayProbe() {
-    if (this.#config.customCommand && this.#config.customCommand.length > 0) {
-      return this.#config.overlayOnly === true;
-    }
-    if (this.#config.overlayOnly === true) {
-      return true;
-    }
-    const target = this.#config.sshAlias || this.#config.endpoint || this.#config.overlayDnsName || "";
-    const host = extractSshTargetHost(target);
-    return host.length > 0 && isTailnetIp(host);
-  }
-  async #checkOverlayForSsh() {
-    if (!this.#requiresOverlayProbe()) {
-      return { ok: true, probeMs: 0 };
-    }
-    const probe = await probeOverlayAvailability({
-      ...this.#overlayProbeOpts,
-      timeoutMs: this.#overlayProbeOpts.timeoutMs ?? this.#config.fastSkipProbeMs ?? 50
-    });
-    if (!probe.available) {
-      return {
-        ok: false,
-        reason: probe.reason ?? "unavailable",
-        probeMs: probe.probeDurationMs
-      };
-    }
-    const rawTarget = this.#config.sshAlias || this.#config.endpoint || this.#config.overlayDnsName || "";
-    const host = normalizeOverlayIp(extractSshTargetHost(rawTarget));
-    const normOverlayDns = this.#config.overlayDnsName ? this.#config.overlayDnsName.trim().replace(/\.+$/, "").toLowerCase() : void 0;
-    const matchedPeer = probe.peers.find(
-      (p) => this.#config.overlayNodeStableId !== void 0 && p.overlayNodeStableId === this.#config.overlayNodeStableId || p.dnsName.length > 0 && p.dnsName === host || normOverlayDns !== void 0 && p.dnsName.length > 0 && p.dnsName === normOverlayDns || p.tailscaleIps.some((ip) => normalizeOverlayIp(ip) === host)
-    );
-    if (matchedPeer && !matchedPeer.online) {
-      return {
-        ok: false,
-        reason: `peer_offline:${matchedPeer.hostName || matchedPeer.overlayNodeStableId}`,
-        probeMs: probe.probeDurationMs
-      };
-    }
-    return { ok: true, probeMs: probe.probeDurationMs };
-  }
-  get availabilityProbeTimeoutMs() {
-    if (this.#requiresOverlayProbe() && this.#overlayProbeOpts.socketPath === void 0 && (process.platform === "win32" || process.platform === "darwin" || this.#overlayProbeOpts.cliBinaryPath !== void 0)) {
-      return 2500;
-    }
-    return void 0;
-  }
-  async isAvailable() {
-    const check2 = await this.#checkOverlayForSsh();
-    return check2.ok;
-  }
-  getActiveTransportKind() {
-    return this.kind;
-  }
-  getRecentStderr() {
-    return this.#stderrTail;
-  }
-  isConnected() {
-    return this.#connected;
-  }
-  getLastEventSeq() {
-    return this.#lastEventSeq;
-  }
-  async connect() {
-    this.#closed = false;
-    if (this.#connected && this.#lastCard) {
-      return this.#lastCard;
-    }
-    const overlayCheck = await this.#checkOverlayForSsh();
-    if (!overlayCheck.ok) {
-      throw new OverlayUnavailableError(this.hostId, overlayCheck.reason, overlayCheck.probeMs);
-    }
-    this.#spawnChild();
-    const card = await this.invoke({
-      method: "host/card",
-      params: {},
-      requestId: randomUUID7(),
-      timeoutMs: this.#config.connectTimeoutMs ?? 15e3
-    });
-    const verified = verifyHostCard(card, this.#config.publicKeyPem);
-    if (!verified.valid) {
-      await this.disconnect();
-      throw new Error(`Remote HostCard verification failed for ${this.hostId}: ${verified.reason}`);
-    }
-    this.#connected = true;
-    this.#reconnectAttempt = 0;
-    this.#lastCard = card;
-    this.#startHeartbeat();
-    await this.#resubscribeAll();
-    return card;
-  }
-  async disconnect() {
-    this.#closed = true;
-    this.#connected = false;
-    if (this.#reconnectTimer) {
-      clearTimeout(this.#reconnectTimer);
-      this.#reconnectTimer = null;
-    }
-    if (this.#heartbeatTimer) {
-      clearInterval(this.#heartbeatTimer);
-      this.#heartbeatTimer = null;
-    }
-    this.#failPending("SSH transport disconnected.");
-    if (this.#child) {
-      const proc = this.#child;
-      this.#child = null;
-      try {
-        proc.stdin.end();
-      } catch {
-      }
-      proc.kill();
-    }
-  }
-  async invoke(req) {
-    if (this.#closed) {
-      throw new Error(`Transport for ${this.hostId} is closed.`);
-    }
-    if (!this.#child) {
-      this.#spawnChild();
-    }
-    const child = this.#child;
-    if (!child || child.killed || !child.stdin.writable) {
-      throw new Error(`SSH stdio process is not writable for host ${this.hostId}.`);
-    }
-    const id = req.requestId || randomUUID7();
-    const timeoutMs = req.timeoutMs ?? 3e4;
-    return new Promise((resolvePromise, rejectPromise) => {
-      const timer = setTimeout(() => {
-        this.#pending.delete(id);
-        rejectPromise(new Error(`RPC "${req.method}" timed out after ${timeoutMs}ms on ${this.hostId}`));
-      }, timeoutMs);
-      timer.unref();
-      this.#pending.set(id, {
-        resolve: resolvePromise,
-        reject: rejectPromise,
-        timer
-      });
-      const payload = buildTransportRpcParams(req, id);
-      const line = encodeNdjsonLine({
-        jsonrpc: "2.0",
-        id,
-        method: req.method,
-        params: payload
-      });
-      child.stdin.write(line);
-    });
-  }
-  async subscribeEvents(afterEventSeq, onEvent, onGap) {
-    const sub = {
-      afterEventSeq: Math.max(0, afterEventSeq),
-      onEvent,
-      onGap
-    };
-    this.#subs.add(sub);
-    if (this.#connected) {
-      await this.#activateSub(sub);
-    }
-    return () => {
-      this.#subs.delete(sub);
-    };
-  }
-  #spawnChild() {
-    if (this.#child && !this.#child.killed) return;
-    this.#framer.reset();
-    const { binary, args } = buildSshAttachArgs(this.#config);
-    const proc = spawn(binary, args, {
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true
-    });
-    this.#child = proc;
-    proc.stdout.on("data", (chunk) => {
-      let messages;
-      try {
-        messages = this.#framer.push(chunk);
-      } catch (err) {
-        this.#failPending(err instanceof Error ? err.message : "NDJSON frame error");
-        proc.kill();
-        return;
-      }
-      for (const raw of messages) {
-        this.#handleIncoming(raw);
-      }
-    });
-    proc.stderr.on("data", (chunk) => {
-      const text = chunk.toString("utf8");
-      this.#stderrTail = (this.#stderrTail + text).slice(-MAX_STDERR_TAIL_CHARS);
-    });
-    const onDrop = (reason) => {
-      if (this.#child === proc) {
-        this.#child = null;
-      }
-      this.#connected = false;
-      this.#failPending(reason);
-      if (!this.#closed) {
-        this.#config.onTransportDrop?.(reason);
-        this.#scheduleReconnect();
-      }
-    };
-    proc.once("error", (err) => onDrop(`SSH process error: ${err.message}`));
-    proc.once("exit", (code, signal) => onDrop(`SSH process exited (code=${code}, signal=${signal})`));
-  }
-  #handleIncoming(raw) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
-    const msg = raw;
-    if (typeof msg["method"] === "string" && msg["id"] === void 0) {
-      const method = msg["method"];
-      const params = msg["params"] ?? {};
-      if (method === "events/push") {
-        const parsed = EventEnvelopeSchema.safeParse(params);
-        if (!parsed.success) return;
-        const ev = parsed.data;
-        if (ev.eventSeq > this.#lastEventSeq) {
-          this.#lastEventSeq = ev.eventSeq;
-        }
-        for (const sub of this.#subs) {
-          if (ev.eventSeq > sub.afterEventSeq) {
-            sub.afterEventSeq = ev.eventSeq;
-            sub.onEvent(ev);
-          }
-        }
-      } else if (method === "events/gap") {
-        const oldest = typeof params["oldestAvailableSeq"] === "number" ? params["oldestAvailableSeq"] : 0;
-        for (const sub of this.#subs) {
-          sub.onGap?.(oldest);
-        }
-      }
-      return;
-    }
-    const id = typeof msg["id"] === "string" ? msg["id"] : null;
-    if (!id) return;
-    const pending = this.#pending.get(id);
-    if (!pending) return;
-    clearTimeout(pending.timer);
-    this.#pending.delete(id);
-    const errObj = msg["error"];
-    if (errObj) {
-      pending.reject(new RemoteRpcError(errObj.message || "Remote RPC error", errObj.code));
-    } else {
-      pending.resolve(msg["result"]);
-    }
-  }
-  async #activateSub(sub) {
-    const res = await this.invoke({
-      method: "events/subscribe",
-      params: { afterEventSeq: sub.afterEventSeq },
-      requestId: randomUUID7(),
-      timeoutMs: 1e4
-    });
-    if (res.oldestAvailableSeq > 0 && sub.afterEventSeq > 0 && sub.afterEventSeq < res.oldestAvailableSeq - 1) {
-      sub.onGap?.(res.oldestAvailableSeq);
-    }
-  }
-  async #resubscribeAll() {
-    for (const sub of this.#subs) {
-      try {
-        await this.#activateSub(sub);
-      } catch {
-      }
-    }
-  }
-  #startHeartbeat() {
-    if (this.#heartbeatTimer) clearInterval(this.#heartbeatTimer);
-    this.#heartbeatTimer = setInterval(() => {
-      if (!this.#connected || this.#closed) return;
-      void this.invoke({
-        method: "host/card",
-        params: {},
-        requestId: randomUUID7(),
-        timeoutMs: 1e4
-      }).catch(() => {
-        if (this.#child) this.#child.kill();
-      });
-    }, 3e4);
-    this.#heartbeatTimer.unref();
-  }
-  #scheduleReconnect() {
-    if (this.#reconnectTimer || this.#closed) return;
-    const delay = computeBackoffDelay(this.#reconnectAttempt);
-    this.#reconnectAttempt += 1;
-    this.#reconnectTimer = setTimeout(() => {
-      this.#reconnectTimer = null;
-      if (this.#closed) return;
-      void this.connect().catch(() => {
-        if (!this.#closed) this.#scheduleReconnect();
-      });
-    }, delay);
-    this.#reconnectTimer.unref();
-  }
-  #failPending(reason) {
-    for (const [id, entry] of this.#pending.entries()) {
-      clearTimeout(entry.timer);
-      this.#pending.delete(id);
-      entry.reject(new Error(reason));
-    }
-  }
-};
-
 // packages/transport/src/index.ts
 var TRANSPORT_FACTORY_REGISTRY = /* @__PURE__ */ new Map([
-  ["https-mtls", (config2) => new HttpsMtlsTransportAdapter(config2)],
-  ["ssh-stdio", (config2) => new SshStdioTransportAdapter(config2)]
+  ["https-mtls", (config2) => new HttpsMtlsTransportAdapter(config2)]
 ]);
 function registerTransportAdapterFactory(kind, factory) {
   TRANSPORT_FACTORY_REGISTRY.set(kind, factory);
@@ -26237,11 +25868,12 @@ import {
   fstatSync,
   mkdirSync as mkdirSync3,
   openSync,
+  readdirSync,
   readFileSync as readFileSync3,
   readSync,
   unlinkSync as unlinkSync3
 } from "node:fs";
-import { join as join8, resolve as resolve4 } from "node:path";
+import { dirname as dirname5, join as join8, resolve as resolve4 } from "node:path";
 function getDefaultConfigDir() {
   return resolveCanonicalConfigDir().configDir;
 }
@@ -26261,12 +25893,131 @@ function normalizeKnownHostEntry(entry) {
   }
   const primary = transports[0] ?? entry.transport;
   const fallbacks = transports.slice(1);
+  const { fallbackTransports: _prevFallbacks, ...rest } = entry;
   return {
-    ...entry,
+    ...rest,
     transport: primary,
     transports,
     ...fallbacks.length > 0 ? { fallbackTransports: fallbacks } : {}
   };
+}
+var LEGACY_SSH_TRANSPORT_KEYS = [
+  "sshAlias",
+  "remoteShell",
+  "remoteNodePath",
+  "remoteHostScript"
+];
+function isPlainRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function isSshStdioDescriptor(value) {
+  return isPlainRecord(value) && value["kind"] === "ssh-stdio";
+}
+function hasLegacySshKeys(value) {
+  if (!isPlainRecord(value)) return false;
+  return LEGACY_SSH_TRANSPORT_KEYS.some((key) => key in value);
+}
+function stripLegacySshKeys(obj) {
+  const next = { ...obj };
+  for (const key of LEGACY_SSH_TRANSPORT_KEYS) {
+    delete next[key];
+  }
+  return next;
+}
+function cachedCardContainsSshStdio(cachedCard) {
+  if (!isPlainRecord(cachedCard)) return false;
+  if (Array.isArray(cachedCard["transports"]) && cachedCard["transports"].some((t) => isSshStdioDescriptor(t))) {
+    return true;
+  }
+  if (Array.isArray(cachedCard["transportDiagnostics"]) && cachedCard["transportDiagnostics"].some(
+    (d) => isPlainRecord(d) && (d["transport"] === "ssh-stdio" || d["kind"] === "ssh-stdio")
+  )) {
+    return true;
+  }
+  return false;
+}
+function rawHostNeedsSshRemovalMigration(entry) {
+  if (!isPlainRecord(entry)) return false;
+  if (hasLegacySshKeys(entry)) return true;
+  if (isSshStdioDescriptor(entry["transport"]) || hasLegacySshKeys(entry["transport"])) {
+    return true;
+  }
+  for (const field of ["transports", "fallbackTransports"]) {
+    const list = entry[field];
+    if (Array.isArray(list) && list.some((t) => isSshStdioDescriptor(t) || hasLegacySshKeys(t))) {
+      return true;
+    }
+  }
+  if (Array.isArray(entry["transportOrder"]) && entry["transportOrder"].some((k) => k === "ssh-stdio")) {
+    return true;
+  }
+  return cachedCardContainsSshStdio(entry["cachedCard"]);
+}
+function sameRawTransport(a, b) {
+  if (a === b) return true;
+  if (!isPlainRecord(a) || !isPlainRecord(b)) return false;
+  return typeof a["kind"] === "string" && typeof b["kind"] === "string" && a["kind"] === b["kind"] && typeof a["endpoint"] === "string" && typeof b["endpoint"] === "string" && a["endpoint"] === b["endpoint"];
+}
+function migrateRawHostEntryForSshRemoval(rawEntry) {
+  if (!isPlainRecord(rawEntry)) {
+    return { kept: rawEntry };
+  }
+  const next = stripLegacySshKeys(rawEntry);
+  const cleanTransportList = (rawList) => {
+    if (!Array.isArray(rawList)) return void 0;
+    const out = [];
+    for (const item of rawList) {
+      if (isSshStdioDescriptor(item)) continue;
+      out.push(isPlainRecord(item) ? stripLegacySshKeys(item) : item);
+    }
+    return out;
+  };
+  let cleanedTransports = cleanTransportList(rawEntry["transports"]);
+  let cleanedFallbacks = cleanTransportList(rawEntry["fallbackTransports"]);
+  const rawPrimary = rawEntry["transport"];
+  if (isSshStdioDescriptor(rawPrimary)) {
+    const remaining = [...cleanedTransports ?? [], ...cleanedFallbacks ?? []];
+    const promoted = remaining[0];
+    if (promoted === void 0) {
+      return { quarantined: rawEntry };
+    }
+    next["transport"] = promoted;
+    if (cleanedFallbacks !== void 0) {
+      cleanedFallbacks = cleanedFallbacks.filter((t) => !sameRawTransport(t, promoted));
+    }
+    if (cleanedTransports !== void 0) {
+      cleanedTransports = [
+        promoted,
+        ...cleanedTransports.filter((t) => !sameRawTransport(t, promoted))
+      ];
+    }
+  } else if (rawPrimary !== void 0) {
+    next["transport"] = isPlainRecord(rawPrimary) ? stripLegacySshKeys(rawPrimary) : rawPrimary;
+  } else {
+    const hadSshInLists = Array.isArray(rawEntry["transports"]) && rawEntry["transports"].some((t) => isSshStdioDescriptor(t)) || Array.isArray(rawEntry["fallbackTransports"]) && rawEntry["fallbackTransports"].some((t) => isSshStdioDescriptor(t));
+    const remaining = [...cleanedTransports ?? [], ...cleanedFallbacks ?? []];
+    if (hadSshInLists && remaining.length === 0) {
+      return { quarantined: rawEntry };
+    }
+  }
+  if (cleanedTransports !== void 0) {
+    next["transports"] = cleanedTransports;
+  }
+  if (cleanedFallbacks !== void 0) {
+    if (cleanedFallbacks.length > 0) {
+      next["fallbackTransports"] = cleanedFallbacks;
+    } else {
+      delete next["fallbackTransports"];
+    }
+  }
+  if (Array.isArray(rawEntry["transportOrder"])) {
+    const filteredOrder = rawEntry["transportOrder"].filter((k) => k !== "ssh-stdio");
+    next["transportOrder"] = filteredOrder.length > 0 ? filteredOrder : [...DEFAULT_TRANSPORT_ORDER];
+  }
+  if (cachedCardContainsSshStdio(rawEntry["cachedCard"])) {
+    delete next["cachedCard"];
+  }
+  return { kept: next };
 }
 var MAX_AUDIT_TAIL_READ_BYTES = 512 * 1024;
 function readTailLinesFromFile(filePath, maxBytes) {
@@ -26630,7 +26381,62 @@ var LocalHubStore = class {
     try {
       const rawText = readFileSync3(this.knownHostsPath, "utf8");
       const rawJson = JSON.parse(rawText);
-      const wholeParsed = KnownHostsFileSchema.safeParse(rawJson);
+      const rawIsObj = isPlainRecord(rawJson);
+      const isV1 = rawIsObj && rawJson["schemaVersion"] === 1;
+      const rawHosts = rawIsObj && Array.isArray(rawJson["hosts"]) ? rawJson["hosts"] : null;
+      const needsSshMigration = rawHosts !== null && rawHosts.some((entry) => rawHostNeedsSshRemovalMigration(entry));
+      let candidateJson = rawJson;
+      if (needsSshMigration && rawIsObj && rawHosts !== null) {
+        this.ensureDirs();
+        if (isV1 && !existsSync8(this.knownHostsBackupPath)) {
+          writeFileAtomic(this.knownHostsBackupPath, rawText, { ownerOnly: true });
+        }
+        const ts = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
+        const knownHostsDir = dirname5(this.knownHostsPath);
+        const hasPreSshBackup = readdirSync(knownHostsDir).some(
+          (name) => name.startsWith("known-hosts.pre-ssh-removal.") && name.endsWith(".bak.json")
+        );
+        if (!hasPreSshBackup) {
+          writeFileAtomic(
+            join8(knownHostsDir, `known-hosts.pre-ssh-removal.${ts}.bak.json`),
+            rawText,
+            { ownerOnly: true }
+          );
+        }
+        const cleanedHosts = [];
+        const quarantined = [];
+        for (const rawEntry of rawHosts) {
+          const outcome = migrateRawHostEntryForSshRemoval(rawEntry);
+          if ("quarantined" in outcome) {
+            quarantined.push(outcome.quarantined);
+            const label = isPlainRecord(rawEntry) && typeof rawEntry["displayName"] === "string" ? rawEntry["displayName"] : "unknown";
+            const id = isPlainRecord(rawEntry) && typeof rawEntry["hostId"] === "string" ? rawEntry["hostId"] : "unknown";
+            console.warn(
+              `[local-hub] Quarantined SSH-only known host "${label}" (${id}) during v5.0.0 migration (no non-SSH transport remaining).`
+            );
+          } else {
+            cleanedHosts.push(outcome.kept);
+          }
+        }
+        if (quarantined.length > 0) {
+          writeFileAtomic(
+            join8(knownHostsDir, `known-hosts.ssh-only-quarantine.${ts}.json`),
+            JSON.stringify(
+              {
+                schemaVersion: 1,
+                quarantinedAt: (/* @__PURE__ */ new Date()).toISOString(),
+                reason: "ssh-stdio transport removed in v5.0.0",
+                hosts: quarantined
+              },
+              null,
+              2
+            ) + "\n",
+            { ownerOnly: true }
+          );
+        }
+        candidateJson = { ...rawJson, hosts: cleanedHosts };
+      }
+      const wholeParsed = KnownHostsFileSchema.safeParse(candidateJson);
       if (wholeParsed.success) {
         const parsed = wholeParsed.data;
         if (parsed.schemaVersion === 1) {
@@ -26639,10 +26445,10 @@ var LocalHubStore = class {
             writeFileAtomic(this.knownHostsBackupPath, rawText, { ownerOnly: true });
           }
           const migrated = parsed.hosts.map((entry) => {
-            const normalized = normalizeKnownHostEntry(entry);
+            const normalized2 = normalizeKnownHostEntry(entry);
             return {
-              ...normalized,
-              transportOrder: normalized.transportOrder && normalized.transportOrder.length > 0 ? [...normalized.transportOrder] : [...DEFAULT_TRANSPORT_ORDER]
+              ...normalized2,
+              transportOrder: normalized2.transportOrder && normalized2.transportOrder.length > 0 ? [...normalized2.transportOrder] : [...DEFAULT_TRANSPORT_ORDER]
             };
           });
           const doc = { schemaVersion: 2, hosts: migrated };
@@ -26651,23 +26457,41 @@ var LocalHubStore = class {
           });
           return migrated;
         }
-        return parsed.hosts.map((entry) => normalizeKnownHostEntry(entry));
+        const normalized = parsed.hosts.map((entry) => normalizeKnownHostEntry(entry));
+        if (needsSshMigration) {
+          const doc = { schemaVersion: 2, hosts: normalized };
+          writeFileAtomic(this.knownHostsPath, JSON.stringify(doc, null, 2) + "\n", {
+            ownerOnly: true
+          });
+        }
+        return normalized;
       }
-      if (rawJson && typeof rawJson === "object" && !Array.isArray(rawJson) && Array.isArray(rawJson.hosts)) {
+      if (isPlainRecord(candidateJson) && Array.isArray(candidateJson.hosts)) {
         const recovered = [];
-        for (const item of rawJson.hosts) {
+        for (const item of candidateJson.hosts) {
           const itemRes = KnownHostEntrySchema.safeParse(item);
           if (itemRes.success) {
             recovered.push(normalizeKnownHostEntry(itemRes.data));
             continue;
           }
-          if (item && typeof item === "object" && !Array.isArray(item) && "cachedCard" in item) {
+          if (isPlainRecord(item) && "cachedCard" in item) {
             const { cachedCard: _omit, ...withoutCachedCard } = item;
             const strippedRes = KnownHostEntrySchema.safeParse(withoutCachedCard);
             if (strippedRes.success) {
               recovered.push(normalizeKnownHostEntry(strippedRes.data));
             }
           }
+        }
+        if (needsSshMigration) {
+          const persisted = isV1 ? recovered.map((entry) => ({
+            ...entry,
+            transportOrder: entry.transportOrder && entry.transportOrder.length > 0 ? [...entry.transportOrder] : [...DEFAULT_TRANSPORT_ORDER]
+          })) : recovered;
+          const doc = { schemaVersion: 2, hosts: persisted };
+          writeFileAtomic(this.knownHostsPath, JSON.stringify(doc, null, 2) + "\n", {
+            ownerOnly: true
+          });
+          return persisted;
         }
         return recovered;
       }
@@ -26742,43 +26566,13 @@ var LocalHubStore = class {
     }
     const hasHttpsTransport = basePrimary.kind === "https-mtls" || nextFallbacks.some((t) => t.kind === "https-mtls");
     const applyTransportPatch = (t, isPrimary) => {
-      let next = { ...t };
-      if (t.kind === "ssh-stdio") {
-        if (validated.sshAlias !== void 0) {
-          next = { ...next, sshAlias: validated.sshAlias };
-        }
-        if (validated.remoteShell !== void 0) {
-          next = { ...next, remoteShell: validated.remoteShell };
-        }
-      }
       if (validated.overlayOnly !== void 0 && (t.kind === "https-mtls" || !hasHttpsTransport && isPrimary)) {
-        next = { ...next, overlayOnly: validated.overlayOnly };
+        return { ...t, overlayOnly: validated.overlayOnly };
       }
-      return next;
+      return { ...t };
     };
     const nextPrimary = applyTransportPatch(basePrimary, true);
     nextFallbacks = nextFallbacks.map((t) => applyTransportPatch(t, false));
-    if ((validated.sshAlias !== void 0 || validated.remoteShell !== void 0) && nextPrimary.kind !== "ssh-stdio" && !nextFallbacks.some((t) => t.kind === "ssh-stdio")) {
-      const sshEndpoint = validated.sshAlias ?? existing.displayName;
-      nextFallbacks.push({
-        kind: "ssh-stdio",
-        endpoint: sshEndpoint,
-        ...validated.sshAlias !== void 0 ? { sshAlias: validated.sshAlias } : {},
-        ...validated.remoteShell !== void 0 ? { remoteShell: validated.remoteShell } : {}
-      });
-    }
-    if (validated.sshAlias !== void 0) {
-      const prevAliases = [existing.transport, ...existing.transports ?? []].filter((t) => t.kind === "ssh-stdio").map((t) => t.sshAlias);
-      if (!prevAliases.includes(validated.sshAlias)) {
-        updatedFields.push("sshAlias");
-      }
-    }
-    if (validated.remoteShell !== void 0) {
-      const prevShells = [existing.transport, ...existing.transports ?? []].filter((t) => t.kind === "ssh-stdio").map((t) => t.remoteShell);
-      if (!prevShells.includes(validated.remoteShell)) {
-        updatedFields.push("remoteShell");
-      }
-    }
     if (validated.overlayOnly !== void 0) {
       const prevOverlays = [existing.transport, ...existing.transports ?? []].filter((t) => t.kind === "https-mtls" || !hasHttpsTransport).map((t) => t.overlayOnly);
       if (!prevOverlays.every((v) => v === validated.overlayOnly)) {
@@ -26955,58 +26749,56 @@ var LocalHubStore = class {
 };
 
 // packages/local-hub/src/local-attach-client.ts
-import { randomUUID as randomUUID8 } from "node:crypto";
+import { randomUUID as randomUUID7 } from "node:crypto";
 import { existsSync as existsSync9, readFileSync as readFileSync4 } from "node:fs";
 import { createConnection as createConnection2 } from "node:net";
 import { join as join9 } from "node:path";
 
 // packages/local-hub/src/fleet-upgrade.ts
-import { execFile as execFile2 } from "node:child_process";
 import { createHash as createHash8 } from "node:crypto";
 import { copyFileSync, existsSync as existsSync10, mkdirSync as mkdirSync4, readFileSync as readFileSync5 } from "node:fs";
-import { dirname as dirname5, resolve as resolve5 } from "node:path";
+import { dirname as dirname6, resolve as resolve5 } from "node:path";
 
 // packages/local-hub/src/setup-engine.ts
-import { execFile as execFile3 } from "node:child_process";
-import { randomUUID as randomUUID9 } from "node:crypto";
+import { execFile as execFile2 } from "node:child_process";
+import { randomUUID as randomUUID8 } from "node:crypto";
 import {
   existsSync as existsSync11,
   lstatSync as lstatSync3,
-  mkdirSync as mkdirSync5,
   readFileSync as readFileSync6,
   unlinkSync as unlinkSync4,
   writeFileSync as writeFileSync2
 } from "node:fs";
 import { createConnection as createConnection3, isIPv4 as isIPv43 } from "node:net";
-import { arch as osArch, homedir as homedir3, hostname as hostname4, networkInterfaces } from "node:os";
-import { join as join11, resolve as resolve6 } from "node:path";
+import { arch as osArch, hostname as hostname4, networkInterfaces } from "node:os";
+import { join as join10, resolve as resolve6 } from "node:path";
 var PLAN_TTL_MS = 5 * 6e4;
 
 // packages/local-hub/src/update-engine.ts
-import { execFile as execFile4, spawn as spawn2 } from "node:child_process";
+import { execFile as execFile3, spawn } from "node:child_process";
 import {
   existsSync as existsSync13,
   lstatSync as lstatSync5,
-  mkdirSync as mkdirSync7,
-  readdirSync as readdirSync2,
+  mkdirSync as mkdirSync6,
+  readdirSync as readdirSync3,
   readFileSync as readFileSync8,
   rmSync as rmSync2,
   unlinkSync as unlinkSync6
 } from "node:fs";
-import { homedir as homedir4 } from "node:os";
-import { basename as basename4, join as join13, resolve as resolve8 } from "node:path";
+import { homedir as homedir3 } from "node:os";
+import { basename as basename4, join as join12, resolve as resolve8 } from "node:path";
 
 // packages/local-hub/src/updater-worker.ts
 import {
   existsSync as existsSync12,
   lstatSync as lstatSync4,
-  mkdirSync as mkdirSync6,
-  readdirSync,
+  mkdirSync as mkdirSync5,
+  readdirSync as readdirSync2,
   readFileSync as readFileSync7,
   rmSync,
   unlinkSync as unlinkSync5
 } from "node:fs";
-import { basename as basename3, dirname as dirname6, join as join12, relative, resolve as resolve7, sep as sep3 } from "node:path";
+import { basename as basename3, dirname as dirname7, join as join11, relative, resolve as resolve7, sep as sep3 } from "node:path";
 
 // packages/local-hub/src/update-engine.ts
 var SHARED_UPDATE_LOCK_STALE_MS = 10 * 60 * 1e3;
@@ -27020,14 +26812,14 @@ import {
   existsSync as existsSync14,
   fstatSync as fstatSync2,
   openSync as openSync2,
-  readdirSync as readdirSync3,
+  readdirSync as readdirSync4,
   readSync as readSync2,
   realpathSync as realpathSync3,
   statSync as statSync2,
   watch
 } from "node:fs";
-import { homedir as homedir5, hostname as hostname5 } from "node:os";
-import { basename as basename5, dirname as dirname7, isAbsolute as isAbsolute3, join as join14, relative as relative2, resolve as resolve9, sep as sep4 } from "node:path";
+import { homedir as homedir4, hostname as hostname5 } from "node:os";
+import { basename as basename5, dirname as dirname8, isAbsolute as isAbsolute3, join as join13, relative as relative2, resolve as resolve9, sep as sep4 } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 var MAX_SWARM_JSON_BYTES = 64 * 1024;
 var MAX_SWARM_BOARD_TAIL_BYTES = 64 * 1024;
@@ -27042,7 +26834,7 @@ var DEFAULT_SESSION_STREAM_MAX_BYTES = 512 * 1024;
 import { randomBytes as randomBytes6 } from "node:crypto";
 
 // packages/local-hub/src/launcher.ts
-import { spawn as spawn3 } from "node:child_process";
+import { spawn as spawn2 } from "node:child_process";
 import {
   accessSync,
   closeSync as closeSync3,
@@ -27053,8 +26845,8 @@ import {
   statSync as statSync4,
   unlinkSync as unlinkSync7
 } from "node:fs";
-import { homedir as homedir6 } from "node:os";
-import { dirname as dirname9, join as join16, posix, resolve as resolve10, win32 } from "node:path";
+import { homedir as homedir5 } from "node:os";
+import { dirname as dirname10, join as join15, posix, resolve as resolve10, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 var DEFAULT_LOCAL_HUB_VERSION = "4.0.0";
 var LOCAL_HUB_LOG_FILENAME = "local-hub.log";
@@ -27087,7 +26879,7 @@ function resolveNodeExecutable(opts = {}) {
   const platform = opts.platform ?? process.platform;
   const execPath = opts.execPath ?? process.execPath;
   const versions = opts.versions ?? process.versions;
-  const home = opts.homeDir ?? homedir6();
+  const home = opts.homeDir ?? homedir5();
   const checkFile = opts.isExecutableFile ?? (opts.pathExists ? opts.pathExists : (candidate) => defaultIsExecutableFile(candidate, platform));
   const explicit = opts.nodeExecPath?.trim() || env["ANTIGRAVITY_REMOTE_NODE"]?.trim();
   if (explicit) {
@@ -27129,13 +26921,13 @@ function resolveNodeExecutable(opts = {}) {
 function resolveDefaultHubScript(hereOverride) {
   const envOverride = process.env["ANTIGRAVITY_REMOTE_HUB_SCRIPT"]?.trim();
   if (envOverride && existsSync16(envOverride)) return resolve10(envOverride);
-  const here = hereOverride ? resolve10(hereOverride) : dirname9(fileURLToPath(import.meta.url));
+  const here = hereOverride ? resolve10(hereOverride) : dirname10(fileURLToPath(import.meta.url));
   const candidates = [
-    join16(here, "local-hub.mjs"),
+    join15(here, "local-hub.mjs"),
     resolve10(here, "..", "..", "mcp", "remote_hub", "local-hub.mjs"),
     resolve10(here, "..", "plugins", "antigravity-remote", "mcp", "remote_hub", "local-hub.mjs"),
-    join16(homedir6(), ".gemini", "config", "plugins", "antigravity-remote", "mcp", "remote_hub", "local-hub.mjs"),
-    join16(here, "index.js")
+    join15(homedir5(), ".gemini", "config", "plugins", "antigravity-remote", "mcp", "remote_hub", "local-hub.mjs"),
+    join15(here, "index.js")
   ];
   for (const c of candidates) {
     if (existsSync16(c)) return c;
@@ -27145,8 +26937,8 @@ function resolveDefaultHubScript(hereOverride) {
 function prepareLocalHubLogFd(configDir, maxBytes = MAX_LOCAL_HUB_LOG_BYTES) {
   try {
     ensureOwnerOnlyDir(configDir);
-    const logPath = join16(configDir, LOCAL_HUB_LOG_FILENAME);
-    const prevPath = join16(configDir, LOCAL_HUB_PREV_LOG_FILENAME);
+    const logPath = join15(configDir, LOCAL_HUB_LOG_FILENAME);
+    const prevPath = join15(configDir, LOCAL_HUB_PREV_LOG_FILENAME);
     if (existsSync16(logPath)) {
       const size = statSync4(logPath).size;
       if (size > maxBytes) {
@@ -27226,7 +27018,7 @@ async function ensureLocalHubRunning(opts = {}) {
   delete spawnEnv["ANTIGRAVITY_SIDECAR_WEB_PORT"];
   let spawnError = null;
   try {
-    const child = spawn3(nodeExec.command, [scriptPath, `--config_dir=${configDir}`], {
+    const child = spawn2(nodeExec.command, [scriptPath, `--config_dir=${configDir}`], {
       detached: true,
       stdio: logFd !== null ? ["ignore", "ignore", logFd] : "ignore",
       windowsHide: true,
@@ -27257,7 +27049,7 @@ async function ensureLocalHubRunning(opts = {}) {
     await sleep(150);
   }
   throw new Error(
-    `Timed out waiting for Local Hub Daemon to start (${scriptPath}). See ${join16(configDir, LOCAL_HUB_LOG_FILENAME)} for stderr.`
+    `Timed out waiting for Local Hub Daemon to start (${scriptPath}). See ${join15(configDir, LOCAL_HUB_LOG_FILENAME)} for stderr.`
   );
 }
 async function connectToLocalHub(clientKind, opts = {}) {
@@ -27814,7 +27606,7 @@ ${preview.text}`
 }
 
 // packages/mcp-server/src/handlers-app.ts
-import { randomUUID as randomUUID11 } from "node:crypto";
+import { randomUUID as randomUUID10 } from "node:crypto";
 import { isAbsolute as isAbsolute4 } from "node:path";
 async function resolveSessionHostId(hub, sessionId, explicitHostId) {
   const trimmed = explicitHostId?.trim();
@@ -28554,7 +28346,7 @@ async function handleAppToolCall(name, rawArgs, hub) {
           {
             ...args,
             prompt,
-            requestId: args.requestId ?? randomUUID11(),
+            requestId: args.requestId ?? randomUUID10(),
             actor: "human_mcp_app"
           },
           6e4
@@ -28580,7 +28372,7 @@ async function handleAppToolCall(name, rawArgs, hub) {
           {
             ...args,
             ...resolvedHostId !== void 0 ? { hostId: resolvedHostId } : {},
-            requestId: args.requestId ?? randomUUID11(),
+            requestId: args.requestId ?? randomUUID10(),
             actor: "human_mcp_app"
           },
           6e4
@@ -29222,10 +29014,8 @@ var UI_TOOL_DEFINITIONS = [
         pairingToken: { type: "string", minLength: 16 },
         transportKind: {
           type: "string",
-          enum: ["overlay-https", "relay-wss-e2ee", "https-mtls", "ssh-stdio"]
+          enum: ["overlay-https", "relay-wss-e2ee", "https-mtls"]
         },
-        sshAlias: { type: "string" },
-        remoteShell: { type: "string", enum: ["posix", "win-cmd", "win-pwsh"] },
         fallbackTransports: {
           type: "array",
           items: {
@@ -29233,11 +29023,9 @@ var UI_TOOL_DEFINITIONS = [
             properties: {
               kind: {
                 type: "string",
-                enum: ["overlay-https", "relay-wss-e2ee", "https-mtls", "ssh-stdio"]
+                enum: ["overlay-https", "relay-wss-e2ee", "https-mtls"]
               },
               endpoint: { type: "string", minLength: 1 },
-              sshAlias: { type: "string" },
-              remoteShell: { type: "string", enum: ["posix", "win-cmd", "win-pwsh"] },
               certFingerprintSha256: { type: "string" }
             },
             required: ["kind", "endpoint"],
@@ -29361,7 +29149,7 @@ var UI_TOOL_DEFINITIONS = [
             properties: {
               kind: {
                 type: "string",
-                enum: ["overlay-https", "relay-wss-e2ee", "https-mtls", "ssh-stdio"]
+                enum: ["overlay-https", "relay-wss-e2ee", "https-mtls"]
               },
               endpoint: { type: "string", minLength: 1 },
               certFingerprintSha256: { type: "string" },
@@ -29441,7 +29229,7 @@ var UI_TOOL_DEFINITIONS = [
               minItems: 1,
               items: {
                 type: "string",
-                enum: ["overlay-https", "relay-wss-e2ee", "https-mtls", "ssh-stdio"]
+                enum: ["overlay-https", "relay-wss-e2ee", "https-mtls"]
               }
             },
             { type: "string", enum: ["default"] }
@@ -29492,13 +29280,13 @@ var UI_TOOL_DEFINITIONS = [
   {
     name: "app_get_setup_status",
     title: "Get Local Auto-Configuration Readiness Status (Human UI Only)",
-    description: "App-only human action running read-only preflight probes across Core Runtime, Broker E2EE Relay, LAN mTLS, OpenSSH, and Overlay (Headscale/Tailscale).",
+    description: "App-only human action running read-only preflight probes across Core Runtime, Broker E2EE Relay, LAN mTLS, and Overlay (Headscale/Tailscale).",
     inputSchema: {
       type: "object",
       properties: {
         modes: {
           type: "array",
-          items: { type: "string", enum: ["core", "relay", "lan_mtls", "ssh", "overlay", "all"] }
+          items: { type: "string", enum: ["core", "relay", "lan_mtls", "overlay", "all"] }
         }
       },
       additionalProperties: false
@@ -29515,7 +29303,7 @@ var UI_TOOL_DEFINITIONS = [
         modes: {
           type: "array",
           minItems: 1,
-          items: { type: "string", enum: ["core", "relay", "lan_mtls", "ssh", "overlay", "all"] }
+          items: { type: "string", enum: ["core", "relay", "lan_mtls", "overlay", "all"] }
         },
         options: {
           type: "object",
@@ -29523,7 +29311,6 @@ var UI_TOOL_DEFINITIONS = [
             brokerUrl: { type: "string" },
             headscaleUrl: { type: "string" },
             httpsPort: { type: "integer", minimum: 1, maximum: 65535 },
-            sshPort: { type: "integer", minimum: 1, maximum: 65535 },
             tlsMode: { type: "string", enum: ["mtls", "system-ca-pop", "pinned-pop"] },
             sanDnsNames: { type: "array", items: { type: "string" } },
             sanIpAddresses: { type: "array", items: { type: "string" } },
@@ -29556,7 +29343,6 @@ var UI_TOOL_DEFINITIONS = [
             brokerUrl: { type: "string" },
             headscaleUrl: { type: "string" },
             httpsPort: { type: "integer", minimum: 1, maximum: 65535 },
-            sshPort: { type: "integer", minimum: 1, maximum: 65535 },
             tlsMode: { type: "string", enum: ["mtls", "system-ca-pop", "pinned-pop"] },
             sanDnsNames: { type: "array", items: { type: "string" } },
             sanIpAddresses: { type: "array", items: { type: "string" } },
@@ -29734,7 +29520,7 @@ var UI_TOOL_DEFINITIONS = [
   {
     name: "app_update_known_host",
     title: "Update Paired Known-Host Settings (Human UI Only)",
-    description: "App-only human action updating hub-side settings (display name, mode, SSH alias, shell, transport order) for a paired host.",
+    description: "App-only human action updating hub-side settings (display name, mode, transport order) for a paired host.",
     inputSchema: {
       type: "object",
       properties: {
@@ -30189,9 +29975,9 @@ function getVisibleResources(supportsUiExtension) {
 
 // packages/mcp-server/src/index.ts
 var __filename = fileURLToPath2(import.meta.url);
-var __dirname = dirname10(__filename);
+var __dirname = dirname11(__filename);
 function readAgentControlPolicyFromConfigDir(configDir) {
-  const hubConfigPath = join17(resolve11(configDir), "hub-config.json");
+  const hubConfigPath = join16(resolve11(configDir), "hub-config.json");
   if (!existsSync17(hubConfigPath)) return "standard";
   try {
     const raw = JSON.parse(readFileSync10(hubConfigPath, "utf8"));
@@ -30210,7 +29996,7 @@ function detectUiExtension(params) {
 function resolveUiHtmlPath(override) {
   if (override) return override;
   if (process.env.ANTIGRAVITY_REMOTE_UI_HTML) return process.env.ANTIGRAVITY_REMOTE_UI_HTML;
-  return join17(__dirname, "dist", "fleet.html");
+  return join16(__dirname, "dist", "fleet.html");
 }
 function createMcpSession(opts = {}) {
   let supportsUiExtension = false;

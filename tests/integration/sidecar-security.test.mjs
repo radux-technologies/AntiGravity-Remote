@@ -87,7 +87,7 @@ function makeSampleOverview() {
             capabilities: ['cancel', 'sandbox', 'subagent_approvals'],
           },
         ],
-        transports: [{ kind: 'ssh-stdio', endpoint: 'linux-build-01' }],
+        transports: [{ kind: 'https-mtls', endpoint: 'https://linux-build-01:8443' }],
         workspaces: [
           {
             id: 'repo-main',
@@ -995,9 +995,9 @@ describe('Sidecar Security, Live SSE & UI Hardening (Phase 1E)', () => {
             aaaaaaaaaaaaaaaa: {
               activeKind: 'relay-wss-e2ee',
               primaryKind: 'overlay-https',
-              fallbackKinds: ['relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
-              availableKinds: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
-              transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+              fallbackKinds: ['relay-wss-e2ee', 'https-mtls'],
+              availableKinds: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
+              transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
               connected: true,
               relayQuotaExhausted: true,
             },
@@ -1005,8 +1005,8 @@ describe('Sidecar Security, Live SSE & UI Hardening (Phase 1E)', () => {
           transportSummaryByHostId: {
             aaaaaaaaaaaaaaaa: {
               activeTransport: 'relay-wss-e2ee',
-              availableTransports: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
-              transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+              availableTransports: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
+              transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
               identityProvider: 'google-oidc-broker',
               ownerEmail: 'operator@example.com',
               ownerHd: 'example.com',
@@ -1052,7 +1052,7 @@ describe('Sidecar Security, Live SSE & UI Hardening (Phase 1E)', () => {
       return { status: 'promoted', hostId: input.hostId, peerHostId: input.peerHostId ?? 'local' };
     };
     bridge.revokePeer = async (input) => ({ revoked: true, hostId: input.hostId, revokedAt: new Date().toISOString(), brokerRevoked: true, revokedLeaseCount: 0, revokedLeaseIds: [] });
-    bridge.setTransportOrder = async (input) => ({ ok: true, hostId: input.hostId, transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'] });
+    bridge.setTransportOrder = async (input) => ({ ok: true, hostId: input.hostId, transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'] });
     bridge.updateAllowedIdentities = async () => ({ ok: true, allowedIdentities: [] });
     bridge.removeHost = async (input) => ({ removed: true, hostId: input.hostId });
     bridge.listHostDrivers = async () => ({ drivers: [] });
@@ -1304,7 +1304,6 @@ describe('Sidecar Security, Live SSE & UI Hardening (Phase 1E)', () => {
       'overlay-https',
       'relay-wss-e2ee',
       'https-mtls',
-      'ssh-stdio',
     ]);
     assert.equal(hostSummary.identityProvider, 'google-oidc-broker');
     assert.equal(hostSummary.ownerEmail, 'operator@example.com');
@@ -1618,7 +1617,7 @@ describe('Sidecar Security, Live SSE & UI Hardening (Phase 1E)', () => {
           isElevated: false,
           overallStatus: 'needs_config',
           cards: [],
-          detectedEndpoints: { lanIps: ['192.168.1.10'], httpsPort: 8443, sshPort: 22 },
+          detectedEndpoints: { lanIps: ['192.168.1.10'], httpsPort: 8443 },
         };
       },
       async planSetup(input) {

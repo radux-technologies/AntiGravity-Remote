@@ -1,6 +1,6 @@
 # Commercial-Safe Headscale / Tailscale Mesh Overlay Setup (Track B)
 
-This directory provides production-ready templates for running **Track B (`overlay-https` + overlay-aware `ssh-stdio`)** of `antigravity-remote` over a self-hosted **Headscale v0.25+** WireGuard mesh control plane at **$0 SaaS cost**.
+This directory provides production-ready templates for running **Track B (`overlay-https`)** of `antigravity-remote` over a self-hosted **Headscale v0.25+** WireGuard mesh control plane at **$0 SaaS cost**.
 
 > **WARNING — Commercial Licensing Boundary (Tailscale Personal Free vs. Headscale):**
 > Tailscale's **Personal Free** tier ($0, up to 6 users, 50 tagged nodes) is **strictly non-commercial** under Tailscale's Terms of Service. Commercial/work fleets MUST NOT run on Tailscale Personal Free — use either **self-hosted Headscale + Google OIDC** (BSD-3-Clause OSS, $0 software license) or paid **Tailscale Standard** ($8/user/mo). Personal, non-commercial machines may optionally use Tailscale Personal Free with zero code changes in `antigravity-remote`.
@@ -145,5 +145,5 @@ node dist/antigravity-remote-host.mjs serve `
 
 ## 4. Zero-VPN Client Fast-Skip Behavior
 
-Clients that do **not** have Tailscale installed pay zero penalty under the default Global-first Overlay failover order (`overlay-https -> relay-wss-e2ee -> https-mtls -> ssh-stdio`):
-- `probeOverlayAvailability()` checks the OS LocalAPI named pipe / Unix socket directly without spawning any subprocess and returns `available: false` in `<5 ms`, immediately failing over to `relay-wss-e2ee`, `https-mtls`, or `ssh-stdio`.
+Clients that do **not** have Tailscale installed pay zero penalty under the default Global-first Overlay failover order (`overlay-https -> relay-wss-e2ee -> https-mtls`):
+- `probeOverlayAvailability()` checks the OS LocalAPI named pipe / Unix socket directly without spawning any subprocess and returns `available: false` in `<5 ms`, immediately failing over to `relay-wss-e2ee` or `https-mtls`.

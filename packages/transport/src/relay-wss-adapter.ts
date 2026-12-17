@@ -468,11 +468,12 @@ export class RelayWssTransportAdapter implements TransportAdapter {
             );
             return;
           }
+          const verifiedCard = verified.card ?? inner.card;
           ws.removeEventListener('open', onOpen);
           ws.removeEventListener('message', onMessage);
           ws.removeEventListener('close', onClose);
           ws.removeEventListener('error', onError);
-          finishResolve(inner.card);
+          finishResolve(verifiedCard);
         } catch (err) {
           finishReject(err instanceof Error ? err : new Error(String(err)));
         }

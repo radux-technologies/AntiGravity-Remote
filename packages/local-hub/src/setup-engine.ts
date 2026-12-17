@@ -3,13 +3,12 @@ import { randomUUID } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
-  mkdirSync,
   readFileSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createConnection, isIPv4 } from 'node:net';
-import { arch as osArch, homedir, hostname, networkInterfaces } from 'node:os';
+import { arch as osArch, hostname, networkInterfaces } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   canonicalJson,
@@ -49,7 +48,6 @@ export const ALL_SETUP_CARD_MODES: readonly SetupCardMode[] = [
   'core',
   'relay',
   'lan_mtls',
-  'ssh',
   'overlay',
 ];
 
@@ -119,7 +117,6 @@ interface DaemonConfigJson {
   tlsCertPath?: string;
   tlsKeyPath?: string;
   tlsCaPath?: string;
-  sshEndpoint?: string;
   overlayEnabled?: boolean;
   overlayTlsMode?: HttpsTlsMode;
   overlayWhoisAuth?: boolean;
@@ -299,7 +296,6 @@ export class SetupEngine {
   readonly #platform: HostPlatform;
   readonly #arch: HostArch;
   readonly #hostname: string;
-  readonly #homeDir: string;
   readonly #nodeVersion: string;
   readonly #nowMs: () => number;
   readonly #execFile: SetupExecFileFn;
@@ -319,7 +315,6 @@ export class SetupEngine {
     this.#platform = deps.platform ?? normalizePlatform(process.platform);
     this.#arch = deps.arch ?? normalizeArch(osArch());
     this.#hostname = deps.hostName ?? (hostname() || 'antigravity-host');
-    this.#homeDir = deps.homeDir ?? homedir();
     this.#nodeVersion = deps.nodeVersion ?? process.version;
     this.#nowMs = deps.nowMs ?? (() => Date.now());
     this.#execFile = deps.execFileImpl ?? defaultExecFile;
@@ -436,7 +431,6 @@ export class SetupEngine {
     const requestedModes = expandSetupModes(opts.modes);
     const daemonCfg = this.#readDaemonConfig();
     const httpsPort = sanitizeSafePort(daemonCfg.httpsPort, 8443);
-    const sshPort = 22;
     const brokerUrl = this.#resolveBrokerUrl();
     const lanIps = [...this.#lanIps()];
 
@@ -466,8 +460,6 @@ export class SetupEngine {
           return this.#probeRelayCard(brokerUrl, daemonCfg);
         case 'lan_mtls':
           return this.#probeLanMtlsCard(httpsPort, lanIps, daemonCfg);
-        case 'ssh':
-          return this.#probeSshCard(sshPort);
         case 'overlay':
           return this.#probeOverlayCard(httpsPort, overlayProbe, daemonCfg);
       }
@@ -493,7 +485,6 @@ export class SetupEngine {
         ...(brokerUrl ? { brokerUrl } : {}),
         lanIps,
         httpsPort,
-        sshPort,
         ...(overlayProbe.self?.tailscaleIps[0]
           ? { overlayIp: overlayProbe.self.tailscaleIps[0] }
           : {}),
@@ -936,93 +927,6 @@ export class SetupEngine {
     };
   }
 
-  async #probeSshCard(sshPort: number): Promise<SetupModeCard> {
-    const [sshClient, portListening, fw] = await Promise.all([
-      this.#execFile('ssh', ['-V']),
-      this.#probePort('127.0.0.1', sshPort),
-      this.#probeFirewallPort(sshPort, 'OpenSSH'),
-    ]);
-
-    const checks: SetupCheckItem[] = [];
-    const missingPrereqs: string[] = [];
-
-    if (sshClient.ok) {
-      checks.push({
-        id: 'ssh.client',
-        label: 'OpenSSH Client',
-        status: 'pass',
-        detail: (sshClient.stderr || sshClient.stdout).trim() || 'OpenSSH client detected.',
-        fixable: false,
-      });
-    } else {
-      checks.push({
-        id: 'ssh.client',
-        label: 'OpenSSH Client',
-        status: 'fail',
-        detail: 'ssh binary not found on PATH.',
-        fixable: true,
-        requiresAdmin: true,
-      });
-      missingPrereqs.push('OpenSSH Client');
-    }
-
-    checks.push({
-      id: 'ssh.sshd_service',
-      label: `OpenSSH Server (TCP ${sshPort})`,
-      status: portListening ? 'pass' : 'warn',
-      detail: portListening
-        ? `sshd listening on TCP ${sshPort}.`
-        : `No SSH server listening on 127.0.0.1:${sshPort}.`,
-      fixable: true,
-      requiresAdmin: true,
-    });
-    if (!portListening) missingPrereqs.push('OpenSSH Server (sshd)');
-
-    checks.push({
-      id: 'ssh.firewall',
-      label: `SSH Firewall (TCP ${sshPort})`,
-      status: fw.ok ? 'pass' : 'warn',
-      detail: fw.detail,
-      fixable: true,
-      requiresAdmin: true,
-    });
-
-    const sshDir = join(this.#homeDir, '.ssh');
-    const hasKey =
-      existsSync(join(sshDir, 'id_ed25519')) || existsSync(join(sshDir, 'id_rsa'));
-    const hasConfig = existsSync(join(sshDir, 'config'));
-    const authKeysPath =
-      this.#platform === 'win32'
-        ? 'C:\\ProgramData\\ssh\\administrators_authorized_keys'
-        : join(sshDir, 'authorized_keys');
-    const hasAuthKeys = existsSync(authKeysPath);
-
-    checks.push({
-      id: 'ssh.keys_and_config',
-      label: 'SSH Keys & Config',
-      status: hasKey && hasConfig ? 'pass' : 'warn',
-      detail: `key=${hasKey ? 'present' : 'missing'}, ~/.ssh/config=${hasConfig ? 'present' : 'missing'}, authorized_keys=${hasAuthKeys ? 'present' : 'not created'}.`,
-      fixable: true,
-    });
-
-    const status = cardStatusFromChecks(checks);
-    return {
-      mode: 'ssh',
-      title: 'OpenSSH (ssh-stdio)',
-      description: 'Agentless fallback transport over standard SSH stdio tunneling.',
-      status,
-      ready: status === 'ready',
-      summary:
-        status === 'ready'
-          ? `OpenSSH client, sshd (TCP ${sshPort}), and SSH keys ready.`
-          : 'Install/enable sshd, ensure user SSH keypair, and permit TCP 22.',
-      checks,
-      missingPrereqs,
-      canAutoConfigure: checks.some((c) => c.status !== 'pass' && c.fixable),
-      requiresAdminForFullSetup: checks.some((c) => c.status !== 'pass' && c.requiresAdmin),
-    };
-  }
-
   async #probeOverlayCard(
     httpsPort: number,
     overlayProbe: OverlayAvailability,
@@ -1140,7 +1044,6 @@ export class SetupEngine {
       cardByMode.get(mode)?.checks.find((c) => c.id === id)?.status === 'pass';
 
     const httpsPort = sanitizeSafePort(options.httpsPort, status.detectedEndpoints.httpsPort);
-    const sshPort = sanitizeSafePort(options.sshPort, status.detectedEndpoints.sshPort);
     const tlsMode: HttpsTlsMode = options.tlsMode ?? 'mtls';
     const brokerUrl = this.#resolveBrokerUrl(options.brokerUrl);
 
@@ -1324,44 +1227,6 @@ export class SetupEngine {
       }
     }
 
-    if (modes.includes('ssh')) {
-      const keysOk = checkPassed('ssh', 'ssh.keys_and_config');
-      steps.push({
-        stepId: 'ssh.ensure_user_keys',
-        mode: 'ssh',
-        title: 'Ensure User Ed25519 SSH Key & ~/.ssh/config',
-        description: 'Generate ~/.ssh/id_ed25519 (if missing) and ensure ~/.ssh/config exists with owner-only permissions.',
-        scope: 'user',
-        alreadySatisfied: keysOk,
-        commandPreview: 'ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519',
-        filesTouched: [
-          join(this.#homeDir, '.ssh', 'id_ed25519'),
-          join(this.#homeDir, '.ssh', 'config'),
-        ],
-        requiresRestart: false,
-      });
-
-      const sshdOk = checkPassed('ssh', 'ssh.sshd_service') && checkPassed('ssh', 'ssh.firewall');
-      const sshAdminCmd = this.#buildSshAdminCmd(sshPort);
-      steps.push({
-        stepId: 'ssh.install_and_start_sshd',
-        mode: 'ssh',
-        title: `Enable OpenSSH Server & Firewall (TCP ${sshPort})`,
-        description: 'Install/enable OpenSSH Server (sshd), start service, and allow inbound TCP 22 in firewall.',
-        scope: 'admin',
-        alreadySatisfied: sshdOk,
-        commandPreview: sshAdminCmd,
-        filesTouched:
-          this.#platform === 'win32'
-            ? ['C:\\ProgramData\\ssh\\administrators_authorized_keys']
-            : [],
-        requiresRestart: false,
-      });
-      if (!sshdOk) {
-        adminCommands.push(sshAdminCmd);
-      }
-    }
-
     if (modes.includes('overlay')) {
       const tsBinOk = checkPassed('overlay', 'overlay.binary');
       const installTsCmd = this.#buildTailscaleInstallCmd();
@@ -1475,21 +1340,6 @@ export class SetupEngine {
     }
     const pkgs = [needNode ? 'nodejs' : null, needGit ? 'git' : null].filter(Boolean).join(' ');
     return `apt-get update && apt-get install -y ${pkgs}`;
-  }
-
-  #buildSshAdminCmd(sshPort: number): string {
-    if (this.#platform === 'win32') {
-      return [
-        "Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction SilentlyContinue | Out-Null",
-        "Set-Service -Name sshd -StartupType Automatic",
-        "Start-Service sshd",
-        `if (-not (Get-NetFirewallRule -DisplayName 'OpenSSH Server (sshd)' -ErrorAction SilentlyContinue)) { New-NetFirewallRule -DisplayName 'OpenSSH Server (sshd)' -Direction Inbound -Action Allow -Protocol TCP -LocalPort ${sshPort} | Out-Null }`,
-      ].join('\n');
-    }
-    if (this.#platform === 'darwin') {
-      return 'systemsetup -setremotelogin on';
-    }
-    return `apt-get update && apt-get install -y openssh-server && systemctl enable --now ssh && (ufw allow ${sshPort}/tcp || true)`;
   }
 
   #buildTailscaleInstallCmd(): string {
@@ -1873,7 +1723,7 @@ export class SetupEngine {
             maxSnapshotBytes: 16384,
             maxPatchBytes: 2 * 1024 * 1024,
             maxStageBytes: 1024 * 1024,
-            hardDenyPathGlobs: ['**/.env', '**/.ssh/**', '**/id_rsa*', '**/id_ed25519*'],
+            hardDenyPathGlobs: ['**/.env'],
             hardDenyCommandRegexes: ['rm\\s+-rf\\s+/($|\\s)'],
             sandboxAutoEscalateRegexes: ['git\\s+push', 'npm\\s+publish'],
             workspaces: [],
@@ -2052,39 +1902,6 @@ export class SetupEngine {
           ...(existsSync(caCertPath) ? { tlsCaPath: caCertPath } : {}),
         });
         return `Configured HTTPS (${tlsMode}) on port ${httpsPort} in daemon-config.json and hub-config.json.`;
-      }
-
-      case 'ssh.ensure_user_keys': {
-        const sshDir = join(this.#homeDir, '.ssh');
-        if (!existsSync(sshDir)) {
-          mkdirSync(sshDir, { recursive: true, mode: 0o700 });
-        }
-        const keyPath = join(sshDir, 'id_ed25519');
-        if (!existsSync(keyPath)) {
-          const gen = await this.#execFile('ssh-keygen', [
-            '-t',
-            'ed25519',
-            '-N',
-            '',
-            '-C',
-            `antigravity-remote@${this.#hostname}`,
-            '-f',
-            keyPath,
-          ]);
-          if (!gen.ok) {
-            throw new Error(`ssh-keygen failed: ${gen.stderr || gen.stdout}`);
-          }
-          addLog('info', `Generated user Ed25519 SSH key at ${keyPath}`, stepId);
-        }
-        const sshConfigPath = join(sshDir, 'config');
-        if (!existsSync(sshConfigPath)) {
-          writeFileAtomic(
-            sshConfigPath,
-            '# Managed user SSH config (AntiGravity Remote)\nHost *\n  ServerAliveInterval 30\n  ServerAliveCountMax 3\n',
-            { ownerOnly: true },
-          );
-        }
-        return 'Verified user Ed25519 SSH keypair and ~/.ssh/config.';
       }
 
       case 'overlay.configure_daemon_overlay': {

@@ -4,7 +4,7 @@ Pure Node.js 26 Active LTS (`>=26.0.0`) implementation of **Track A** (`AuthBrok
 
 ---
 
-## Split-Origin Architecture (`v4.0.0`)
+## Split-Origin Architecture (`v5.0.0`)
 
 Track A separates bursty serverless control-plane traffic from long-lived WebSocket tunnels so both tiers run on ideal GCP primitives:
 

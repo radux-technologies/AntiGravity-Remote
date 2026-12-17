@@ -305,4 +305,4 @@ install_cli_path_shim
 
 echo "[done] Host Daemon installed at ${DEST_SCRIPT}"
 echo "[next] Edit ${DATA_DIR}/host-policy.json to allowlist workspaces, then run:"
-echo "       node \"${DEST_SCRIPT}\" pair-token --data-dir \"${DATA_DIR}\" --endpoint <ssh-alias-or-https-url>"
+echo "       node \"${DEST_SCRIPT}\" pair-token --data-dir \"${DATA_DIR}\" --endpoint <https-url>"

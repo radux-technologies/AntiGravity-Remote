@@ -130,21 +130,6 @@ function openEditKnownHostDialog(
       body.appendChild(domEl(doc, 'label', 'agr-field-label', 'Default Mode'));
       body.appendChild(modeSel);
 
-      const sshInput = domEl(doc, 'input', 'agr-input mono');
-      sshInput.type = 'text';
-      sshInput.placeholder = 'Optional SSH alias override';
-      body.appendChild(domEl(doc, 'label', 'agr-field-label', 'SSH Alias'));
-      body.appendChild(sshInput);
-
-      const shellSel = domEl(doc, 'select', 'agr-select');
-      for (const sh of ['', 'posix', 'win-pwsh', 'win-cmd'] as const) {
-        const opt = domEl(doc, 'option', undefined, sh || '(Unchanged)');
-        opt.value = sh;
-        shellSel.appendChild(opt);
-      }
-      body.appendChild(domEl(doc, 'label', 'agr-field-label', 'Remote Shell'));
-      body.appendChild(shellSel);
-
       const overlayOnlyLabel = domEl(doc, 'label', 'agr-checkbox-row');
       const overlayOnlyCb = domEl(doc, 'input');
       overlayOnlyCb.type = 'checkbox';
@@ -166,8 +151,6 @@ function openEditKnownHostDialog(
           patch['displayName'] = nameInput.value.trim();
         }
         if (modeSel.value) patch['defaultMode'] = modeSel.value;
-        if (sshInput.value.trim()) patch['sshAlias'] = sshInput.value.trim();
-        if (shellSel.value) patch['remoteShell'] = shellSel.value;
         if (overlayOnlyCb.checked) patch['overlayOnly'] = true;
 
         void api

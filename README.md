@@ -2,41 +2,41 @@
 
 # Remote Fleet (`antigravity-remote`)
 
-**Native cross-host agent-to-agent orchestration (`v4.0.0`) for Antigravity 2.0 Desktop App and `agy` CLI across Windows, Linux, and macOS.**  
+**Native cross-host agent-to-agent orchestration (`v5.0.0`) for Antigravity 2.0 Desktop App and `agy` CLI across Windows, Linux, and macOS.**  
 Built on **Node.js 26 Active LTS (`>=26.0.0`)** with Federated Mesh Hubs (`This Host` + shared same-owner fleet visibility), zero-port end-to-end encrypted cloud relay, commercial-safe mesh overlay support, sovereign human-in-the-loop approvals, and a dual-surface Onyx UI.
 
-[Quick Install](#quick-install-v400) · [Architecture Overview](#architecture-overview) · [Graphical Highlights](#graphical-highlights) · [Technical Overview](./docs/TECHNICAL_OVERVIEW.md)
+[Quick Install](#quick-install-v500) · [Architecture Overview](#architecture-overview) · [Graphical Highlights](#graphical-highlights) · [Technical Overview](./docs/TECHNICAL_OVERVIEW.md)
 
-![Remote Fleet v4.0.0 Cockpit Walkthrough](./docs/media/fleet-cockpit-tour.gif)
+![Remote Fleet v5.0.0 Cockpit Walkthrough](./docs/media/fleet-cockpit-tour.gif)
 
 ## Highlights
 
-- **Global-First 4-Transport Failover:** Seamless ordered fallback across `overlay-https` (self-hosted Headscale / Tailscale), `relay-wss-e2ee` (zero-port GCP Split-Origin Cloud Run AuthBroker + COS E2EE Relay Gateway with Cloud KMS Ed25519 signed tickets and X25519 + AES-256-GCM E2EE), `https-mtls` (TLS 1.3 LAN/domain), and persistent `ssh-stdio`, keeping exact lossless `eventSeq` cursors across switches.
+- **Global-First 3-Transport Failover:** Seamless ordered fallback across `overlay-https` (self-hosted Headscale / Tailscale), `relay-wss-e2ee` (zero-port GCP Split-Origin Cloud Run AuthBroker + COS E2EE Relay Gateway with Cloud KMS Ed25519 signed tickets and X25519 + AES-256-GCM E2EE), and `https-mtls` (TLS 1.3 LAN/domain), keeping exact lossless `eventSeq` cursors across switches.
 - **Multi-Driver Host Runtime:** Concurrent sessions per host across `agy-acp` (default), `a2a-v1.0` (outbound A2A with SSRF guards), `agy-sdk` (isolated Python worker profiles), and `ahp-v1.1` (VS Code Agent Host Protocol), plus an opt-in Inbound A2A `v1.0` server (`404` fail-closed by default).
 - **Sovereign Security & Explicit SAS Step-Up:** `effectiveMode = min(caller, lease, hostPolicy, workspacePolicy)`. Same-account discovery auto-enrolls up to `bridged` or `sandbox_auto` with a 1-year or permanent lease; `turbo` always requires out-of-band 6-digit + 3-word SAS verification, and instant per-device revocation immediately terminates streams and leases.
 - **Federated Mesh Hubs & Shared Same-Owner Fleet State:** Every workstation runs its own Local Hub + co-located `HostDaemon` (`This Host` local pipe attach) with configurable `sessionSharingPolicy` (`owner_full`, `owner_observe`, `peer_isolated`), durable `sessions-history.jsonl` ledgers (`sessions list --history --local`), and **Zero-Knowledge Swarm Registry** (`X25519` key wrapping + `swarm list` / **Discover Fleet Swarms**) so inbound sessions and swarms initiated from any same-owner workstation stay visible across the entire fleet without exposing secrets to guest peers or the broker.
 - **Cross-Host Swarm Workstreams & E2EE Board:** Correlates local `/swarm` and `/council-swarm` plans and broker/overlay-discovered fleet swarms with remote workers (`worker@host`), visual SVG topology graphs, HKDF-SHA256 + AES-256-GCM distributed boards for autonomous `@mention` wakeups, and one-click **Hand Off to Chat** / `mirrorToDesktopConversations` Antigravity 2.0 bookmarks.
 - **Dual-Surface Stage 4.5 Cockpit:** Full telemetry, `This Host` card, session scope filter chips (`Hosted Here` / `Fleet Peer` / `History`), swarm topology, live diff drawer, Queue/Steer composer, setup readiness, and rolling fleet upgrades shared identically across both the **MCP App** (`open_remote_fleet`, `< 800 KiB`) and **Live Sidecar Cockpit** (`sidecar://antigravity-remote/fleet_board/`).
 - **100% Pure-GCP & Pure-Pulumi Releases (`stable`):** Automated single-stream SemVer 2.0 release pipeline on `main` uses `scripts/bump-version.mjs` with Conventional Commits to auto-release verified `vX.Y.Z` releases on push to `main`, builds immutable Node 26 container digests to GCP Artifact Registry via keyless Workload Identity Federation (WIF), and deploys the `stable` Pulumi stack (Track A: Cloud Run v2 AuthBroker + Firestore + Cloud KMS + COS Relay MIG, plus Track B Headscale VM with Litestream GCS WAL replication) when `deploy/` changes.
-- **Autonomous Hybrid Pull + Native RPC Fleet Auto-Updates:** Every `HostDaemon` runs a lightweight ETag-cached `HostSelfUpdateAgent` (12h default poll (configurable), mandatory `SHA256SUMS.txt` verification, rollback snapshot, detached restart) coordinated with `LocalHub` via a shared lockfile; `LocalHub` orchestrates ordered Remote -> Local rollouts over `host/applyUpdate` RPC across all 4 transports (plus Windows PowerShell & POSIX SSH fallback for legacy daemons).
+- **Autonomous Hybrid Pull + Native RPC Fleet Auto-Updates:** Every `HostDaemon` runs a lightweight ETag-cached `HostSelfUpdateAgent` (12h default poll (configurable), mandatory `SHA256SUMS.txt` verification, rollback snapshot, detached restart) coordinated with `LocalHub` via a shared lockfile; `LocalHub` orchestrates ordered Remote -> Local rollouts over `host/applyUpdate` RPC across all 3 transports.
 - **Lean CLI Hygiene & 4-Tier `agentControlPolicy`:** Defaults strictly to `agentControlPolicy: "standard"` (**10 agent tools**, zero `app_*` leakage, privileged CLI/IPC fail-closed for agent shells); owners can explicitly elevate individual hubs/hosts to `"updates"`, `"admin"`, or `"unrestricted"` to unlock matching CLI/IPC controls and a single conditional 11th multiplexed **`manage_fleet`** MCP tool with truthful `actor: "mcp_agent"` audit logging. UI hosts negotiate **51 UI tools** (`open_remote_fleet` + 50 `app_*` tools) strictly via `io.modelcontextprotocol/ui`.
 
 ---
 
-## Quick Install (`v4.0.0`)
+## Quick Install (`v5.0.0`)
 
 **Prerequisites:** **Node.js 26 Active LTS (`>=26.0.0`)**, **Git**, and authenticated **Antigravity CLI (`agy`)** on hosts you control.
 
 ### 1. Install the Antigravity Plugin (Pre-Built Release)
 
-Download and extract the latest pre-built [`v4.0.0` plugin archive](https://github.com/radux-technologies/AntiGravity-Remote/releases/tag/v4.0.0) into `~/.gemini/config/plugins/antigravity-remote` (verify hashes against [`SHA256SUMS.txt`](https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v4.0.0/SHA256SUMS.txt) if desired):
+Download and extract the latest pre-built [`v5.0.0` plugin archive](https://github.com/radux-technologies/AntiGravity-Remote/releases/tag/v5.0.0) into `~/.gemini/config/plugins/antigravity-remote` (verify hashes against [`SHA256SUMS.txt`](https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v5.0.0/SHA256SUMS.txt) if desired):
 
 #### Windows (PowerShell 5.1+ / `pwsh`)
 
 ```pwsh
-$tmp = Join-Path $env:TEMP 'ag-remote-v4.0.0'
+$tmp = Join-Path $env:TEMP 'ag-remote-v5.0.0'
 New-Item -ItemType Directory -Force $tmp | Out-Null
-Invoke-WebRequest -Uri 'https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v4.0.0/antigravity-remote-plugin-v4.0.0.zip' -OutFile "$tmp\plugin.zip"
+Invoke-WebRequest -Uri 'https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v5.0.0/antigravity-remote-plugin-v5.0.0.zip' -OutFile "$tmp\plugin.zip"
 Expand-Archive "$tmp\plugin.zip" "$tmp\extracted" -Force
 $src = (Get-ChildItem "$tmp\extracted" -Recurse -Filter plugin.json | Select-Object -First 1).DirectoryName
 $dest = Join-Path $HOME '.gemini\config\plugins\antigravity-remote'
@@ -49,7 +49,7 @@ agy plugin validate --strict $dest
 
 ```bash
 tmp=$(mktemp -d)
-curl -fsSL "https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v4.0.0/antigravity-remote-plugin-v4.0.0.tar.gz" -o "$tmp/plugin.tar.gz"
+curl -fsSL "https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v5.0.0/antigravity-remote-plugin-v5.0.0.tar.gz" -o "$tmp/plugin.tar.gz"
 mkdir -p "$tmp/extracted" "$HOME/.gemini/config/plugins/antigravity-remote"
 tar -xzf "$tmp/plugin.tar.gz" -C "$tmp/extracted"
 src=$(dirname "$(find "$tmp/extracted" -name plugin.json | head -n 1)")
@@ -66,10 +66,10 @@ Run on each workstation you want to orchestrate or pair with. Both installers de
 #### Windows Host (PowerShell)
 
 ```pwsh
-$bin = Join-Path $env:TEMP 'ag-remote-host-v4.0.0'
+$bin = Join-Path $env:TEMP 'ag-remote-host-v5.0.0'
 New-Item -ItemType Directory -Force $bin | Out-Null
 foreach ($f in @('install-host-service.ps1', 'antigravity-remote-host.mjs', 'antigravity-remote-cli.mjs')) {
-  Invoke-WebRequest -Uri "https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v4.0.0/$f" -OutFile (Join-Path $bin $f)
+  Invoke-WebRequest -Uri "https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v5.0.0/$f" -OutFile (Join-Path $bin $f)
 }
 # Registers Scheduled Task "AntiGravityRemoteHost" in strict bridged default mode
 # (add -UnrestrictedTurbo -HttpsPort 8443 for owner-authorized autonomous turbo + LAN mTLS)
@@ -81,7 +81,7 @@ pwsh -NoProfile -File "$bin\install-host-service.ps1" -SourceBundle "$bin\antigr
 ```bash
 bin=$(mktemp -d)
 for f in install-host-service.sh antigravity-remote-host.mjs antigravity-remote-cli.mjs; do
-  curl -fsSL "https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v4.0.0/$f" -o "$bin/$f"
+  curl -fsSL "https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v5.0.0/$f" -o "$bin/$f"
 done
 chmod +x "$bin/install-host-service.sh"
 # Use --systemd on Linux or --launchd on macOS
@@ -93,7 +93,7 @@ chmod +x "$bin/install-host-service.sh"
 Run from an interactive human terminal (`antigravity-remote` privileged mutations strictly fail closed for agent shells and non-TTY sessions):
 
 ```pwsh
-# 1. Sign in via GCP Cloud Run Google OIDC AuthBroker (auto-detects headless SSH -> 8-char short code)
+# 1. Sign in via GCP Cloud Run Google OIDC AuthBroker (pass --headless for the 8-char short code)
 antigravity-remote login --broker https://ag-remote-broker-<hash>-ue.a.run.app
 
 # 2. Explicitly enroll this host for Split-Origin Broker / Overlay discovery
@@ -127,7 +127,7 @@ For full rolling fleet upgrade commands (`hosts upgrade`), offline LAN pairing (
 
 ## Architecture Overview
 
-### End-to-End Topology, 4-Transport Failover & Multi-Driver Execution
+### End-to-End Topology, 3-Transport Failover & Multi-Driver Execution
 
 ```mermaid
 flowchart TB
@@ -140,11 +140,10 @@ flowchart TB
         SelfHost["Co-located HostDaemon (This Host Local Attach)"]
     end
 
-    subgraph Transports["4-Transport Auto Failover (Lossless eventSeq)"]
+    subgraph Transports["3-Transport Auto Failover (Lossless eventSeq)"]
         T1["1. overlay-https (Headscale / Tailscale)"]
         T2["2. relay-wss-e2ee (GCP Split-Origin AuthBroker + COS Relay E2EE)"]
         T3["3. https-mtls (Direct TLS 1.3 LAN/Domain)"]
-        T4["4. ssh-stdio (Persistent Daemon Attach)"]
     end
 
     subgraph Cloud["Optional Global Plane (100% GCP / Pure Pulumi)"]
@@ -170,14 +169,12 @@ flowchart TB
     Hub --> T1
     T1 -. failover .-> T2
     T2 -. failover .-> T3
-    T3 -. failover .-> T4
 
     T1 <--> Mesh
     Mesh <--> Host
     T2 <--> Broker
     Broker <--> Host
     T3 <--> Host
-    T4 <--> Host
 
     Host --> D1
     Host --> D2
@@ -268,7 +265,7 @@ Lean `< 800 KiB` SEP-1865 MCP App running inside Antigravity 2.0 desktop sidebar
 
 ### Auto-Setup Readiness, Auto-Update & Rolling Fleet Upgrades
 
-Pre-flight diagnostics for Node 26, Local Hub pipe, GCP Split-Origin E2EE Relay, LAN mTLS, Mesh Overlay, and SSH fallback alongside GitHub Release checks and rolling upgrade dry-run plans.
+Pre-flight diagnostics for Node 26, Local Hub pipe, GCP Split-Origin E2EE Relay, LAN mTLS, and Mesh Overlay alongside GitHub Release checks and rolling upgrade dry-run plans.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/media/setup-discovery-dark.png" />
@@ -282,7 +279,7 @@ Pre-flight diagnostics for Node 26, Local Hub pipe, GCP Split-Origin E2EE Relay,
 
 | Document | Scope |
 | :--- | :--- |
-| [Technical Overview](./docs/TECHNICAL_OVERVIEW.md) | Full `v4.0.0` architecture, Cross-Host Swarm E2EE Sequence Diagram, security model, source build guide, and complete CLI reference |
+| [Technical Overview](./docs/TECHNICAL_OVERVIEW.md) | Full `v5.0.0` architecture, Cross-Host Swarm E2EE Sequence Diagram, security model, source build guide, and complete CLI reference |
 | [Plugin Reference](./plugins/antigravity-remote/README.md) | Bundled plugin manifest highlights, dual-surface controls, and operator CLI summary |
 | [GCP Split-Origin Broker & Relay](./deploy/gcp-broker/README.md) | Track A: Cloud Run v2 AuthBroker (Cloud KMS Ed25519 + Firestore Native) and auto-healed COS E2EE WSS Relay & SwarmBoard Gateway |
 | [Self-Hosted Headscale Mesh](./deploy/headscale/README.md) | Track B: Commercial-safe Headscale v0.25+ WireGuard mesh overlay + Litestream GCS WAL backup setup |

@@ -86,7 +86,7 @@ export type IdentityMatchRule =
       readonly maxAutoEnrollMode?: 'bridged' | 'sandbox_auto' | undefined;
     };
 
-export type TransportKind = 'overlay-https' | 'relay-wss-e2ee' | 'https-mtls' | 'ssh-stdio';
+export type TransportKind = 'overlay-https' | 'relay-wss-e2ee' | 'https-mtls';
 
 export interface HostTransportDescriptor {
   readonly kind: TransportKind;

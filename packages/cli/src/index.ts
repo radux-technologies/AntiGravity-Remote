@@ -32,11 +32,8 @@ import {
   TransportKindSchema,
   type AgentControlPolicy,
   type AuthHealthWarning,
-  type HostCard,
-  type HostPlatform,
   type HttpsTlsMode,
   type HubConfigPatch,
-  type KnownHostTransport,
   type LocalHubIpcMessages,
   type LocalIpcClient,
   type PermissionMode,
@@ -51,11 +48,10 @@ import {
 } from '@ag-remote/protocol';
 import { parseLeaseDuration } from './duration.js';
 import {
-  buildFleetUpgradeTargetsFromHosts,
+  assertNoRemovedUpgradeFlags,
+  parseHostsUpgradeFilter,
   runFleetUpgrade,
-  type FleetUpgradeExecutors,
-  type FleetUpgradeTarget,
-  type HostHealthProbeResult,
+  type FleetUpgradeRpcClient,
 } from './fleet-upgrade.js';
 import {
   formatApprovalsTable,
@@ -187,20 +183,14 @@ export class HumanPrivilegeError extends Error {
 }
 
 /**
- * Q4.3 Option A — Auto-detects headless SSH or non-GUI Linux sessions so `antigravity-remote login`
- * switches seamlessly to the short-code broker flow without requiring `--headless`.
+ * Auto-detects non-GUI Linux sessions so `antigravity-remote login` switches to the
+ * short-code broker flow automatically. Pass `--headless` or `--no-browser` explicitly
+ * on other environments without a GUI.
  */
 export function isHeadlessEnvironment(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  if (
-    (typeof env['SSH_CONNECTION'] === 'string' && env['SSH_CONNECTION'].trim().length > 0) ||
-    (typeof env['SSH_TTY'] === 'string' && env['SSH_TTY'].trim().length > 0) ||
-    (typeof env['SSH_CLIENT'] === 'string' && env['SSH_CLIENT'].trim().length > 0)
-  ) {
-    return true;
-  }
   if (platform === 'linux') {
     const hasDisplay =
       typeof env['DISPLAY'] === 'string' && env['DISPLAY'].trim().length > 0;
@@ -278,9 +268,7 @@ const BOOLEAN_CLI_FLAGS = new Set<string>([
   'no-login',
   'no-register',
   'reauth',
-  'no-auto-spawn',
   'auto-init',
-  'attach-stdio',
   'remove',
   'clear',
   'all',
@@ -299,39 +287,6 @@ const BOOLEAN_CLI_FLAGS = new Set<string>([
   'no-cli',
   'fleet',
 ]);
-
-const UNICODE_CONFUSABLE_QUOTES_DASHES_RE = /[\u2018-\u201F\u2010-\u2015\u2212\uFF07\uFF02\uFF0D]/;
-const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/;
-
-function validateRemoteShellFlag(raw: unknown): 'posix' | 'win-cmd' | 'win-pwsh' | undefined {
-  if (raw === undefined || raw === false) return undefined;
-  if (typeof raw !== 'string' || !raw.trim()) {
-    throw new Error('Invalid --remote-shell value (expected posix, win-cmd, or win-pwsh).');
-  }
-  const trimmed = raw.trim();
-  if (trimmed !== 'posix' && trimmed !== 'win-cmd' && trimmed !== 'win-pwsh') {
-    throw new Error(`Invalid --remote-shell "${trimmed}" (expected posix, win-cmd, or win-pwsh).`);
-  }
-  return trimmed;
-}
-
-function validateSshTargetFlag(raw: unknown, flagName: string): string | undefined {
-  if (raw === undefined || raw === false) return undefined;
-  if (typeof raw !== 'string') {
-    throw new Error(`Invalid --${flagName} value.`);
-  }
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  if (
-    trimmed.startsWith('-') ||
-    CONTROL_CHARS_RE.test(trimmed) ||
-    UNICODE_CONFUSABLE_QUOTES_DASHES_RE.test(trimmed) ||
-    !/^[A-Za-z0-9][A-Za-z0-9._@:[\]-]{0,254}$/.test(trimmed)
-  ) {
-    throw new Error(`Invalid or unsafe --${flagName} value.`);
-  }
-  return trimmed;
-}
 
 function redactEndpointDescriptor(
   desc: ReturnType<LocalHubStore['readEndpointDescriptor']>,
@@ -493,35 +448,6 @@ function resolveHostDaemonScript(): string | null {
     if (existsSync(c)) return c;
   }
   return null;
-}
-
-function resolveDefaultUpgradeBundlePath(fileName: string): string | undefined {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    join(here, fileName),
-    resolve(here, '..', '..', '..', 'dist', fileName),
-  ];
-  for (const c of candidates) {
-    if (existsSync(c)) return c;
-  }
-  return undefined;
-}
-
-function resolveDefaultInstallerDir(): string | undefined {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    resolve(here, '..', 'scripts'),
-    resolve(here, '..', '..', '..', 'scripts'),
-  ];
-  for (const dir of candidates) {
-    if (
-      existsSync(join(dir, 'install-host-service.ps1')) ||
-      existsSync(join(dir, 'install-host-service.sh'))
-    ) {
-      return dir;
-    }
-  }
-  return undefined;
 }
 
 const VALID_SWARM_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
@@ -1093,11 +1019,11 @@ function printHelp(): string {
     '  whoami [--json]',
     '  hub start|status|stop|config [--agent-control standard|updates|admin|unrestricted] [--broker <url>] [--json]',
     '  hosts list|probe|discover [--broker <url>]|drivers <hostId> [--refresh]|remove <hostId>|transport-order <hostId> <order|default>',
-    '  hosts upgrade [--hosts <h1,h2|all>] [--source-host <path>] [--source-cli <path>] [--source-installer <path>] [--dry-run] [--skip-local] [--json]',
+    '  hosts upgrade [--hosts <h1,h2|all> | --all] [--version <ver>] [--dry-run] [--skip-local] [--json]',
     '  swarm --json [--watch] [--roster-only] [--db <db>] <swarmId>',
     '  swarm post [--channel <ch>] [--mentions a,b] [--swarm <swarmId>] [--json] "<message>"',
     '  swarm read [--since <seq>] [--limit <n>] [--swarm <swarmId>] [--json]',
-    '  pair <pairing-token> [--transport overlay-https|relay-wss-e2ee|https-mtls|ssh-stdio] [--ssh-alias <name>] [--fallback-ssh <alias>] [--remote-shell posix|win-cmd|win-pwsh] [--mode bridged|sandbox_auto|turbo] [--permanent] [--unlimited]',
+    '  pair <pairing-token> [--transport overlay-https|relay-wss-e2ee|https-mtls] [--mode bridged|sandbox_auto|turbo] [--permanent] [--unlimited]',
     '  sessions list|inspect <hostId> <sessionId>|cancel <hostId> <sessionId>|dispose <hostId> <sessionId>',
     '  approvals list|watch',
     '  approve <approvalId> [--host <hostId>] [--session <sessionId>] [--option <optionId>]',
@@ -1105,8 +1031,8 @@ function printHelp(): string {
     '  lease mint <hostId> [--workspaces <w1,w2|*>] [--mode bridged|sandbox_auto|turbo] [--ttl 1y|<dur>] [--permanent] [--unlimited] [--confirm-turbo]',
     '  lease create --host <hostId> [--workspaces <w1,w2|*>] --mode bridged|sandbox_auto|turbo [--ttl 1y|<dur>] [--permanent] [--unlimited] [--confirm-turbo]',
     '  lease list [--host <hostId>] | lease revoke <leaseId>',
-    '  doctor [core|relay|lan_mtls|ssh|overlay|all] [--json]',
-    '  setup [core|relay|lan_mtls|ssh|overlay|all] [--dry-run] [--broker <url>] [--headscale <url>] [--https-port <port>] [--tls-mode mtls|pinned-pop|system-ca-pop] [--install-deps] [--admin-elevate] [--unrestricted-turbo] [--json]',
+    '  doctor [core|relay|lan_mtls|overlay|all] [--json]',
+    '  setup [core|relay|lan_mtls|overlay|all] [--dry-run] [--broker <url>] [--headscale <url>] [--https-port <port>] [--tls-mode mtls|pinned-pop|system-ca-pop] [--install-deps] [--admin-elevate] [--unrestricted-turbo] [--json]',
     '  update check [--force] [--json] | status [--json] | apply [--version <ver>] [--no-plugin] [--no-host] [--no-cli] [--fleet] [--json] | rollback [--version <ver>] [--json] | config [--repo <owner/repo>] [--interval-minutes <n>] [--auto-check true|false] [--auto-apply true|false] [--auto-rollout-fleet true|false] [--json]',
     '  host init|enroll|promote-peer|revoke-peer|allow-identity|trust-peer|pair-token|serve|status|drivers',
   ].join('\n');
@@ -1122,8 +1048,8 @@ export interface RunCliOptions {
   readonly appDataDir?: string | undefined;
   readonly swarmWatchIntervalMs?: number | undefined;
   readonly registerSignals?: boolean | undefined;
-  readonly fleetUpgradeExecutors?: FleetUpgradeExecutors | undefined;
-  readonly fleetUpgradeTargets?: readonly FleetUpgradeTarget[] | undefined;
+  readonly fleetUpgradeClient?: FleetUpgradeRpcClient | undefined;
+  readonly fleetUpgradePollIntervalMs?: number | undefined;
 }
 
 export async function runCli(
@@ -1340,8 +1266,6 @@ export async function runCli(
           : ['all'];
       const httpsPortRaw =
         typeof flags['https-port'] === 'string' ? Number.parseInt(flags['https-port'], 10) : undefined;
-      const sshPortRaw =
-        typeof flags['ssh-port'] === 'string' ? Number.parseInt(flags['ssh-port'], 10) : undefined;
       const tlsMode =
         typeof flags['tls-mode'] === 'string'
           ? (HttpsTlsModeSchema.parse(flags['tls-mode']) as HttpsTlsMode)
@@ -1364,9 +1288,6 @@ export async function runCli(
           : {}),
         ...(httpsPortRaw !== undefined && Number.isInteger(httpsPortRaw)
           ? { httpsPort: httpsPortRaw }
-          : {}),
-        ...(sshPortRaw !== undefined && Number.isInteger(sshPortRaw)
-          ? { sshPort: sshPortRaw }
           : {}),
         ...(tlsMode !== undefined ? { tlsMode } : {}),
         ...(sanDnsNames !== undefined ? { sanDnsNames } : {}),
@@ -1919,164 +1840,41 @@ export async function runCli(
 
     // Human-only rolling fleet upgrade (`antigravity-remote hosts upgrade`)
     if (cmd === 'hosts' && sub === 'upgrade') {
+      assertNoRemovedUpgradeFlags(flags);
       const dryRun = flags['dry-run'] === true;
       const skipLocal = flags['skip-local'] === true;
-      const hostsFilter =
-        typeof flags['hosts'] === 'string' && flags['hosts'].trim()
-          ? flags['hosts'].trim()
-          : undefined;
-      const sourceHostPath =
-        (typeof flags['source-host'] === 'string' && flags['source-host'].trim()
-          ? flags['source-host'].trim()
-          : undefined) ?? resolveDefaultUpgradeBundlePath('antigravity-remote-host.mjs');
-      if (!sourceHostPath) {
+      const all = flags['all'] === true;
+      if (flags['hosts'] === true) {
         throw new Error(
-          'Host daemon bundle not found. Pass --source-host <path> or run `npm run build` first.',
+          'Invalid --hosts value: expected a comma-separated list of host IDs or "all".',
         );
       }
-      const sourceCliPath =
-        (typeof flags['source-cli'] === 'string' && flags['source-cli'].trim()
-          ? flags['source-cli'].trim()
-          : undefined) ?? resolveDefaultUpgradeBundlePath('antigravity-remote-cli.mjs');
-      const sourceInstallerPath =
-        (typeof flags['source-installer'] === 'string' && flags['source-installer'].trim()
-          ? flags['source-installer'].trim()
-          : undefined) ?? resolveDefaultInstallerDir();
+      const hostsFilter = typeof flags['hosts'] === 'string' ? flags['hosts'] : undefined;
+      const hostIds = parseHostsUpgradeFilter(hostsFilter, all);
+      if (flags['version'] === true) {
+        throw new Error('Invalid --version value: expected a release version (e.g. 5.0.0).');
+      }
+      const version =
+        typeof flags['version'] === 'string' ? flags['version'].trim() : undefined;
+      if (flags['version'] !== undefined && !version) {
+        throw new Error('Invalid --version value: expected a release version (e.g. 5.0.0).');
+      }
 
-      const hubClient = opts.fleetUpgradeTargets
+      const ownedClient = opts.fleetUpgradeClient
         ? null
-        : await tryConnectExistingLocalHub(configDir);
-
+        : await connectToLocalHub('human_cli', { configDir });
+      const rpcClient = opts.fleetUpgradeClient ?? ownedClient!;
       try {
-        let targets: readonly FleetUpgradeTarget[];
-        if (opts.fleetUpgradeTargets) {
-          targets = opts.fleetUpgradeTargets;
-        } else {
-          const store = new LocalHubStore(configDir);
-          const knownHosts = store.loadKnownHosts();
-          let liveHosts: HostCard[] = [];
-          if (hubClient) {
-            try {
-              const res = await hubClient.request<LocalHubIpcMessages['hub/listHosts']['result']>(
-                'hub/listHosts',
-                { includeOffline: true },
-                10_000,
-              );
-              liveHosts = res.hosts;
-            } catch {
-              // Proceed with known-hosts metadata if Hub probe fails
-            }
-          }
-          const localIdentity = store.loadOrCreateIdentity();
-          const localPlatform: HostPlatform =
-            process.platform === 'win32' || process.platform === 'darwin'
-              ? process.platform
-              : 'linux';
-          targets = buildFleetUpgradeTargetsFromHosts({
-            knownHosts,
-            liveHosts,
-            localHost: {
-              hostId: localIdentity.hostId,
-              displayName: hostname() || 'local',
-              platform: localPlatform,
-              dataDir: configDir,
-            },
-          });
-        }
-
-        const defaultProbeHostHealth = async (req: {
-          readonly target: FleetUpgradeTarget;
-        }): Promise<HostHealthProbeResult> => {
-          if (req.target.isLocal) {
-            const hostBin =
-              req.target.platform === 'win32'
-                ? join(req.target.dataDir ?? configDir, 'bin', 'antigravity-remote-host.mjs')
-                : join(req.target.dataDir ?? configDir, 'antigravity-remote-host.mjs');
-            const scriptToProbe = existsSync(hostBin) ? hostBin : resolveHostDaemonScript();
-            if (!scriptToProbe) {
-              return { healthy: false, reachable: false, error: 'Local host daemon script not found for probe.' };
-            }
-            const res = spawnSync(
-              process.execPath,
-              [scriptToProbe, 'status', '--data-dir', req.target.dataDir ?? configDir, '--json'],
-              { encoding: 'utf8', windowsHide: true, timeout: 10_000 },
-            );
-            if (res.status !== 0) {
-              return {
-                healthy: false,
-                reachable: false,
-                error: `Local host status probe failed (exit=${res.status}): ${(res.stderr || res.stdout || '').trim()}`,
-              };
-            }
-            try {
-              const parsed = JSON.parse(res.stdout || '{}') as {
-                daemonVersion?: string;
-                version?: string;
-              };
-              return {
-                healthy: true,
-                reachable: true,
-                ...(parsed.daemonVersion || parsed.version
-                  ? { daemonVersion: parsed.daemonVersion ?? parsed.version }
-                  : {}),
-              };
-            } catch {
-              return { healthy: true, reachable: true };
-            }
-          }
-
-          // Remote host probe via Local Hub `hub/listHosts({ includeOffline: false })`
-          const activeHub = hubClient ?? (await tryConnectExistingLocalHub(configDir, 3000));
-          const shouldCloseActiveHub = activeHub !== null && activeHub !== hubClient;
-          try {
-            if (!activeHub) {
-              return {
-                healthy: false,
-                reachable: false,
-                error: 'Local Hub unreachable for post-upgrade remote host/card health probe.',
-              };
-            }
-            const listRes = await activeHub.request<LocalHubIpcMessages['hub/listHosts']['result']>(
-              'hub/listHosts',
-              { includeOffline: false },
-              15_000,
-            );
-            const matched = listRes.hosts.find((h) => h.hostId === req.target.hostId);
-            if (!matched) {
-              return {
-                healthy: false,
-                reachable: false,
-                error: `Host ${req.target.displayName} (${req.target.hostId}) did not return an online host/card after upgrade.`,
-              };
-            }
-            const activeTr = listRes.transportStatus?.[req.target.hostId]?.activeKind;
-            return {
-              healthy: true,
-              reachable: true,
-              daemonVersion: matched.daemonVersion,
-              ...(activeTr ? { activeTransport: activeTr } : {}),
-            };
-          } finally {
-            if (shouldCloseActiveHub && activeHub) activeHub.close();
-          }
-        };
-
-        const executors: FleetUpgradeExecutors = {
-          probeHostHealth: defaultProbeHostHealth,
-          ...opts.fleetUpgradeExecutors,
-        };
-
         const report = await runFleetUpgrade({
-          targets,
-          hostsFilter,
-          sourceHostPath,
-          ...(sourceCliPath ? { sourceCliPath } : {}),
-          ...(sourceInstallerPath ? { sourceInstallerPath } : {}),
+          client: rpcClient,
+          ...(hostIds !== undefined ? { hostIds } : {}),
+          ...(version !== undefined ? { version } : {}),
           dryRun,
           skipLocal,
-          executors,
+          ...(opts.fleetUpgradePollIntervalMs !== undefined
+            ? { pollIntervalMs: opts.fleetUpgradePollIntervalMs }
+            : {}),
         });
-
         return {
           exitCode: report.ok ? 0 : 1,
           stdout:
@@ -2084,7 +1882,7 @@ export async function runCli(
           stderr: '',
         };
       } finally {
-        if (hubClient) hubClient.close();
+        if (ownedClient) ownedClient.close();
       }
     }
 
@@ -2281,7 +2079,7 @@ export async function runCli(
           const rawOrder = positionals[3];
           if (!hostId || !rawOrder) {
             throw new Error(
-              'Usage: antigravity-remote hosts transport-order <hostId> <overlay-https,relay-wss-e2ee,https-mtls,ssh-stdio | default>',
+              'Usage: antigravity-remote hosts transport-order <hostId> <overlay-https,relay-wss-e2ee,https-mtls | default>',
             );
           }
           const transportOrder: TransportKind[] | 'default' =
@@ -2324,23 +2122,19 @@ export async function runCli(
       if (cmd === 'pair') {
         const pairingToken = positionals[1];
         if (!pairingToken) throw new Error('Usage: antigravity-remote pair <pairing-token>');
-        const remoteShell = validateRemoteShellFlag(flags['remote-shell']);
+        if (flags['transport'] === true) {
+          throw new Error(
+            'Invalid --transport value (expected overlay-https, relay-wss-e2ee, or https-mtls).',
+          );
+        }
+        const transportKind =
+          typeof flags['transport'] === 'string'
+            ? TransportKindSchema.parse(flags['transport'])
+            : undefined;
         const defaultMode =
           typeof flags['mode'] === 'string'
             ? PermissionModeSchema.parse(flags['mode'])
             : undefined;
-        const fallbackSsh = validateSshTargetFlag(flags['fallback-ssh'], 'fallback-ssh');
-        const sshAlias = validateSshTargetFlag(flags['ssh-alias'], 'ssh-alias');
-        const fallbackTransports: KnownHostTransport[] | undefined = fallbackSsh
-          ? [
-              {
-                kind: 'ssh-stdio',
-                endpoint: fallbackSsh,
-                sshAlias: fallbackSsh,
-                ...(remoteShell !== undefined ? { remoteShell } : {}),
-              },
-            ]
-          : undefined;
         const permanent = flags['permanent'] === true;
         const unlimited = flags['unlimited'] === true;
         const confirmTurbo = flags['confirm-turbo'] === true;
@@ -2349,13 +2143,7 @@ export async function runCli(
           'hub/pairHost',
           {
             pairingToken,
-            transportKind:
-              typeof flags['transport'] === 'string'
-                ? (flags['transport'] as TransportKind)
-                : undefined,
-            sshAlias,
-            remoteShell,
-            ...(fallbackTransports ? { fallbackTransports } : {}),
+            ...(transportKind !== undefined ? { transportKind } : {}),
             ...(defaultMode !== undefined ? { defaultMode } : {}),
             ...(permanent ? { permanent: true } : {}),
             ...(unlimited ? { unlimited: true } : {}),

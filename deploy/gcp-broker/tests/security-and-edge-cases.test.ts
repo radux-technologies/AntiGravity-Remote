@@ -16,6 +16,7 @@ import {
   deriveHostIdFromPem,
   evaluateBrokerEdgeAllowlist,
   sha256Hex,
+  validateTransports,
 } from '../src/shared/crypto.js';
 import { InMemoryBrokerStore } from '../src/shared/firestore-store.js';
 import { StaticInternalTokenAuth } from '../src/shared/gcp-iam-auth.js';
@@ -139,6 +140,48 @@ describe('GCP Broker & Relay Security Invariants', () => {
 
   after(async () => {
     for (const fn of cleanups.reverse()) await fn();
+  });
+
+  it('validateTransports strips legacy ssh-stdio in R1 when another valid transport exists and rejects ssh-only arrays', () => {
+    assert.deepEqual(validateTransports(undefined), []);
+    assert.equal(validateTransports([]), null);
+
+    // Mixed legacy + valid transport: ssh-stdio is stripped cleanly during R1 rolling upgrade
+    const filtered = validateTransports([
+      { kind: 'ssh-stdio', endpoint: 'legacy-host' },
+      { kind: 'https-mtls', endpoint: 'https://10.0.0.5:8443', tlsMode: 'mtls' },
+      { kind: 'overlay-https', endpoint: 'https://host.tailnet.internal:8443', tlsMode: 'pinned-pop' },
+    ]);
+    assert.deepEqual(filtered, [
+      { kind: 'https-mtls', endpoint: 'https://10.0.0.5:8443', tlsMode: 'mtls' },
+      { kind: 'overlay-https', endpoint: 'https://host.tailnet.internal:8443', tlsMode: 'pinned-pop' },
+    ]);
+
+    // SSH-only arrays fail closed (no remaining supported transport)
+    assert.equal(validateTransports([{ kind: 'ssh-stdio', endpoint: 'legacy-host' }]), null);
+    assert.equal(
+      validateTransports([
+        { kind: 'ssh-stdio', endpoint: 'legacy-a' },
+        { kind: 'ssh-stdio', endpoint: 'legacy-b' },
+      ]),
+      null,
+    );
+
+    // Unknown kinds and invalid endpoints alongside ssh-stdio are still rejected
+    assert.equal(
+      validateTransports([
+        { kind: 'ssh-stdio', endpoint: 'legacy-host' },
+        { kind: 'telnet', endpoint: 'telnet://10.0.0.5:23' },
+      ]),
+      null,
+    );
+    assert.equal(
+      validateTransports([
+        { kind: 'ssh-stdio', endpoint: 'legacy-host' },
+        { kind: 'https-mtls', endpoint: 'http://insecure.example:8443' },
+      ]),
+      null,
+    );
   });
 
   it('enforces edge allowlist, PoP replay/skew protection, and self-revocation carve-out', async () => {

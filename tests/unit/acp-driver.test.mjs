@@ -15,7 +15,7 @@ import {
 import { request as httpsRequest } from 'node:https';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PassThrough } from 'node:stream';
+import { createConnection } from 'node:net';
 
 import {
   createCapabilityLease,
@@ -43,7 +43,6 @@ import {
   reapProcessTree,
 } from '../../packages/drivers/dist/index.js';
 import {
-  attachStdioToHostDaemon,
   computeCertFingerprintSha256,
   createDefaultHostPolicy,
   createHostHttpsServer,
@@ -52,6 +51,7 @@ import {
   loadDaemonConfig,
   loadHostPolicy,
   parseLastEventId,
+  readHostEndpointDescriptor,
   runHostDaemonCli,
   verifyAuditChain,
 } from '../../packages/host-daemon/dist/index.js';
@@ -1572,8 +1572,8 @@ describe('4. Path-jailed artifacts (exportPatch, fetchArtifact, stageContext)', 
   });
 });
 
-describe('5. Persistent HostDaemon + --attach-stdio reconnect & eventSeq replay', () => {
-  it('survives SSH stdio disconnect mid-turn and replays all missed events on reconnect', async () => {
+describe('5. Persistent HostDaemon + local attach IPC reconnect & eventSeq replay', () => {
+  it('survives local attach IPC disconnect mid-turn and replays all missed events on reconnect', async () => {
     const dataDir = join(rootTmp, 'daemon-attach');
     const peerKp = generateEd25519KeyPair();
     const { identity } = initHostDataDir(dataDir, { displayName: 'attach-host' });
@@ -1631,16 +1631,21 @@ describe('5. Persistent HostDaemon + --attach-stdio reconnect & eventSeq replay'
         maxMode: 'sandbox_auto',
       });
 
-      // Helper to talk NDJSON over attachStdioToHostDaemon
-      function openAttachClient() {
-        const stdin = new PassThrough();
-        const stdout = new PassThrough();
+      // Helper to talk NDJSON over HostDaemon's authenticated local attach IPC socket
+      async function openAttachClient() {
+        const desc = readHostEndpointDescriptor(dataDir);
+        assert.ok(desc, 'Expected HostDaemon endpoint descriptor to exist');
+        const socket = createConnection(desc.pipeOrSocket);
+        await new Promise((resolve, reject) => {
+          socket.once('connect', resolve);
+          socket.once('error', reject);
+        });
         const framer = new NdjsonFramer();
         const pending = new Map();
         const pushedEvents = [];
         const pushListeners = new Set();
 
-        stdout.on('data', (chunk) => {
+        socket.on('data', (chunk) => {
           for (const frame of framer.push(chunk)) {
             if (frame.method === 'events/push') {
               pushedEvents.push(frame.params);
@@ -1654,36 +1659,36 @@ describe('5. Persistent HostDaemon + --attach-stdio reconnect & eventSeq replay'
           }
         });
 
-        const bridgePromise = attachStdioToHostDaemon({
-          dataDir,
-          stdin,
-          stdout,
-          autoSpawn: false,
-        });
-
         let nextId = 1;
+        const rpc = (method, params = {}) =>
+          new Promise((resolve, reject) => {
+            const id = `c-${nextId++}`;
+            pending.set(id, { resolve, reject });
+            socket.write(encodeNdjsonLine({ jsonrpc: '2.0', id, method, params }));
+          });
+
+        const hello = await rpc('attach/hello', { bootToken: desc.bootToken });
+        assert.equal(hello.ok, true);
+
         return {
           pushedEvents,
           onPush(fn) {
             pushListeners.add(fn);
             return () => pushListeners.delete(fn);
           },
-          rpc(method, params = {}) {
-            return new Promise((resolve, reject) => {
-              const id = `c-${nextId++}`;
-              pending.set(id, { resolve, reject });
-              stdin.write(encodeNdjsonLine({ jsonrpc: '2.0', id, method, params }));
-            });
-          },
+          rpc,
           async disconnect() {
-            stdin.end();
-            await bridgePromise;
+            if (socket.destroyed) return;
+            await new Promise((resolve) => {
+              socket.once('close', resolve);
+              socket.end();
+            });
           },
         };
       }
 
       // Attach Client #1: verify signed HostCard, subscribe, start slow in-flight turn
-      const client1 = openAttachClient();
+      const client1 = await openAttachClient();
       const card = await client1.rpc('host/card');
       assert.equal(verifyHostCard(card, identity.publicKeyPem).valid, true);
       assert.equal(card.hostId, identity.hostId);
@@ -1721,14 +1726,14 @@ describe('5. Persistent HostDaemon + --attach-stdio reconnect & eventSeq replay'
       );
       assert.ok(lastSeqBeforeDrop > 0);
 
-      // SIMULATE SSH DROP while the remote turn is STILL running!
+      // SIMULATE LOCAL ATTACH IPC DROP while the remote turn is STILL running!
       await client1.disconnect();
 
       // Wait for the in-flight turn to finish inside the still-running HostDaemon
       await new Promise((r) => setTimeout(r, 500));
 
       // Attach Client #2: reconnect and replay missed eventSeq!
-      const client2 = openAttachClient();
+      const client2 = await openAttachClient();
       const subRes = await client2.rpc('events/subscribe', { afterEventSeq: lastSeqBeforeDrop });
       assert.equal(subRes.subscribed, true);
       assert.ok(subRes.currentSeq > lastSeqBeforeDrop);
@@ -2248,13 +2253,13 @@ describe('8. Full Unrestricted Turbo, arbitrary cwd, 0 unlimited caps, auditEnab
     assert.equal(loadDaemonConfig(turboDir), null);
     writeFileSync(
       join(turboDir, 'daemon-config.json'),
-      JSON.stringify({ httpsHost: '127.0.0.1', httpsPort: 9443, sshEndpoint: 'turbo-box' }),
+      JSON.stringify({ httpsHost: '127.0.0.1', httpsPort: 9443, overlayEnabled: true }),
       'utf8',
     );
     const loadedCfg = loadDaemonConfig(turboDir);
     assert.equal(loadedCfg?.httpsHost, '127.0.0.1');
     assert.equal(loadedCfg?.httpsPort, 9443);
-    assert.equal(loadedCfg?.sshEndpoint, 'turbo-box');
+    assert.equal(loadedCfg?.overlayEnabled, true);
   });
 
   it('runs Full Unrestricted Turbo E2E: arbitrary cwd, --dangerously-skip-permissions, hardDeny bypass, unlimited artifacts/patch, permanent lease & auditEnabled=false', async () => {

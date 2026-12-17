@@ -998,7 +998,6 @@ const VALID_TRANSPORTS = new Set<string>([
   'overlay-https',
   'relay-wss-e2ee',
   'https-mtls',
-  'ssh-stdio',
 ]);
 
 function isTransportKind(value: unknown): value is TransportKind {
@@ -2728,16 +2727,6 @@ export async function createStandaloneSidecarServer(
               }
               fallbackTransports = fbParsed.data;
             }
-            const sshAlias =
-              typeof body['sshAlias'] === 'string' && body['sshAlias'].trim()
-                ? body['sshAlias'].trim()
-                : undefined;
-            const remoteShell =
-              body['remoteShell'] === 'posix' ||
-              body['remoteShell'] === 'win-cmd' ||
-              body['remoteShell'] === 'win-pwsh'
-                ? body['remoteShell']
-                : undefined;
             const defaultMode =
               body['defaultMode'] === 'bridged' ||
               body['defaultMode'] === 'sandbox_auto' ||
@@ -2754,8 +2743,6 @@ export async function createStandaloneSidecarServer(
             const result = await opts.bridge.pairHost({
               pairingToken,
               ...(transportKind !== undefined ? { transportKind } : {}),
-              ...(sshAlias !== undefined ? { sshAlias } : {}),
-              ...(remoteShell !== undefined ? { remoteShell } : {}),
               ...(fallbackTransports !== undefined ? { fallbackTransports } : {}),
               ...(defaultMode !== undefined ? { defaultMode } : {}),
               ...(permanent !== undefined ? { permanent } : {}),

@@ -253,7 +253,7 @@ export interface AppUpdateHostPolicyUiOutput {
   readonly warnings?: readonly string[] | undefined;
 }
 
-export type SetupCardMode = 'core' | 'relay' | 'lan_mtls' | 'ssh' | 'overlay';
+export type SetupCardMode = 'core' | 'relay' | 'lan_mtls' | 'overlay';
 export type SetupMode = SetupCardMode | 'all';
 export type SetupCheckStatus = 'pass' | 'warn' | 'fail';
 export type SetupCardStatus = 'ready' | 'needs_config' | 'missing_deps' | 'error';
@@ -284,7 +284,6 @@ export interface SetupDetectedEndpoints {
   readonly brokerUrl?: string | undefined;
   readonly lanIps: readonly string[];
   readonly httpsPort: number;
-  readonly sshPort: number;
   readonly overlayIp?: string | undefined;
   readonly overlayDnsName?: string | undefined;
 }
@@ -306,7 +305,6 @@ export interface SetupPlanOptions {
   readonly brokerUrl?: string | undefined;
   readonly headscaleUrl?: string | undefined;
   readonly httpsPort?: number | undefined;
-  readonly sshPort?: number | undefined;
   readonly tlsMode?: 'mtls' | 'pinned-pop' | undefined;
   readonly sanDnsNames?: readonly string[] | undefined;
   readonly sanIpAddresses?: readonly string[] | undefined;
@@ -512,7 +510,6 @@ export interface SetupOptionsDraft {
   brokerUrl: string;
   headscaleUrl: string;
   httpsPort: string;
-  sshPort: string;
   tlsMode: 'mtls' | 'pinned-pop';
   installDeps: boolean;
   unrestrictedTurbo: boolean;
@@ -521,8 +518,6 @@ export interface SetupOptionsDraft {
 export interface PairWizardDraft {
   pairingToken: string;
   transportKind: '' | TransportKind;
-  sshAlias: string;
-  remoteShell: '' | 'posix' | 'win-cmd' | 'win-pwsh';
 }
 
 export interface LeaseWizardDraft {

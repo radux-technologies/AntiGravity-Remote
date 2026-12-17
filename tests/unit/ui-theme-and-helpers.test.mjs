@@ -335,7 +335,6 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
     assert.equal(formatTransportPillMeta('overlay-https').label, 'Overlay');
     assert.equal(formatTransportPillMeta('relay-wss-e2ee').label, 'E2EE Relay');
     assert.equal(formatTransportPillMeta('https-mtls').label, 'LAN mTLS');
-    assert.equal(formatTransportPillMeta('ssh-stdio').label, 'SSH');
   });
 
   it('routes app_revoke_peer through ToolCallScheduler urgent slot 4 and wires all 7 new app_* tools', async () => {
@@ -438,7 +437,7 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
     await Promise.all([pAuthAct, pPairDisc, pPromote]);
   });
 
-  it('renders capability-gated Sidecar Cockpit & MCP App parity (all 4 transports, discover/step-up/revoke/policy) plus Open Full Cockpit handoff on MCP App only', async () => {
+  it('renders capability-gated Sidecar Cockpit & MCP App parity (all 3 transports, discover/step-up/revoke/policy) plus Open Full Cockpit handoff on MCP App only', async () => {
     function createFakeDom() {
       class FakeNode {
         constructor(tag) {
@@ -545,9 +544,9 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
         'host-auto-1': {
           activeKind: 'overlay-https',
           primaryKind: 'overlay-https',
-          fallbackKinds: ['relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
-          availableKinds: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
-          transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+          fallbackKinds: ['relay-wss-e2ee', 'https-mtls'],
+          availableKinds: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
+          transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
           connected: true,
           relayQuotaExhausted: true,
         },
@@ -555,8 +554,8 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
       transportSummaryByHostId: {
         'host-auto-1': {
           activeTransport: 'overlay-https',
-          availableTransports: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
-          transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+          availableTransports: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
+          transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
           identityProvider: 'google-oidc-broker',
           ownerEmail: 'operator@example.com',
           ownerHd: 'example.com',
@@ -574,7 +573,7 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
       },
     };
 
-    // 1. SIDECAR surface (minimal client without optional interactive methods): all 4 transports in pair wizard, no handoff banner
+    // 1. SIDECAR surface (minimal client without optional interactive methods): all 3 transports in pair wizard, no handoff banner
     const sidecarDom = createFakeDom();
     const sidecarPairCalls = [];
     const sidecarClient = {
@@ -592,7 +591,7 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
     const sidecarApp = createFleetBoardApp(sidecarDom.root, sidecarClient);
     sidecarApp.applySnapshot(richSnapshot);
 
-    // Pair wizard defaults to Auto ('') and Sidecar unlocks ALL 4 Global-First transports
+    // Pair wizard defaults to Auto ('') and Sidecar unlocks ALL 3 Global-First transports
     assert.equal(sidecarApp.state.pairDraft.transportKind, '');
     sidecarApp.state.wizardOpen = 'pair';
     sidecarApp.render();
@@ -602,7 +601,7 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
     assert.ok(sidecarPairSel);
     assert.deepEqual(
       sidecarPairSel.children.map((o) => o.value),
-      ['', 'overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+      ['', 'overlay-https', 'relay-wss-e2ee', 'https-mtls'],
     );
     // Submitting with Auto ('') omits transportKind so token endpoints are never mislabeled
     sidecarApp.state.pairDraft.pairingToken = 'agrp1.test-token-value-0123456789';
@@ -651,7 +650,7 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
         return { revoked: true, hostId: 'host-auto-1', revokedAt: new Date().toISOString(), brokerRevoked: true, revokedLeaseCount: 0, revokedLeaseIds: [] };
       },
       async updateHostPolicy() {
-        return { ok: true, hostId: 'host-auto-1', transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'], allowedIdentities: [] };
+        return { ok: true, hostId: 'host-auto-1', transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'], allowedIdentities: [] };
       },
     };
     const fullSidecarApp = createFleetBoardApp(fullSidecarDom.root, fullSidecarClient);
@@ -701,7 +700,7 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
         return { revoked: true, hostId: 'host-auto-1', revokedAt: new Date().toISOString(), brokerRevoked: true, revokedLeaseCount: 0, revokedLeaseIds: [] };
       },
       async updateHostPolicy() {
-        return { ok: true, hostId: 'host-auto-1', transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'], allowedIdentities: [] };
+        return { ok: true, hostId: 'host-auto-1', transportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'], allowedIdentities: [] };
       },
     };
     const mcpApp = createFleetBoardApp(mcpDom.root, mcpClient);
@@ -801,7 +800,7 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
       `Expected SAS toast to reflect chosen 86400s TTL (1d lease), got: ${mcpApp.state.toast?.text}`,
     );
 
-    // MCP App pair wizard offers Auto ('') + all 4 ordered transports
+    // MCP App pair wizard offers Auto ('') + all 3 ordered transports
     mcpApp.state.wizardOpen = 'pair';
     mcpApp.render();
     const mcpPairSel = collectNodes(mcpDom.root).find(
@@ -810,7 +809,7 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
     assert.ok(mcpPairSel);
     assert.deepEqual(
       mcpPairSel.children.map((o) => o.value),
-      ['', 'overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+      ['', 'overlay-https', 'relay-wss-e2ee', 'https-mtls'],
     );
     mcpApp.destroy();
   });
@@ -2383,7 +2382,7 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
     }
   });
 
-  it('wires all 9 Setup & Updates tools/routes and renders Setup 5 Readiness Cards, Dry-Run Plan Preview, Hybrid Elevation, Live Job Logs, and Updates Panel with zero HTML injection', async () => {
+  it('wires all 9 Setup & Updates tools/routes and renders Setup 4 Readiness Cards, Dry-Run Plan Preview, Hybrid Elevation, Live Job Logs, and Updates Panel with zero HTML injection', async () => {
     // 1. parseSidecarQueryParams accepts ?tab=setup
     assert.equal(parseSidecarQueryParams('?token=t1&tab=setup').tab, 'setup');
 
@@ -2547,7 +2546,6 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
         brokerUrl: 'https://ag-remote-broker.example-remote.workers.dev',
         lanIps: ['192.0.2.5'],
         httpsPort: 8443,
-        sshPort: 22,
         overlayIp: '100.64.0.3',
         overlayDnsName: 'workstation-01.tailnet.example.internal',
       },
@@ -2555,7 +2553,6 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
         { mode: 'core', title: 'Core Runtime & Daemon', description: 'Node, Git, agy, Host Daemon', status: 'ready', ready: true, summary: 'All core checks pass.', checks: [{ id: 'node', label: 'Node.js >= 26', status: 'pass', detail: 'v26.15.0', fixable: false }], missingPrereqs: [], canAutoConfigure: true, requiresAdminForFullSetup: false },
         { mode: 'relay', title: 'Broker E2EE Relay', description: 'Zero-trust E2EE relay', status: 'ready', ready: true, summary: 'Enrolled and connected.', checks: [], missingPrereqs: [], canAutoConfigure: true, requiresAdminForFullSetup: false },
         { mode: 'lan_mtls', title: 'LAN Direct mTLS', description: 'Fleet CA & TCP 8443', status: 'needs_config', ready: false, summary: 'Firewall rule needed.', checks: [{ id: 'fw', label: 'Firewall TCP 8443', status: 'fail', detail: 'Missing rule', fixable: true, requiresAdmin: true }], missingPrereqs: ['Windows Firewall TCP 8443'], canAutoConfigure: true, requiresAdminForFullSetup: true },
-        { mode: 'ssh', title: 'OpenSSH (ssh-stdio)', description: 'Fallback stdio transport', status: 'missing_deps', ready: false, summary: 'OpenSSH Server not running.', checks: [], missingPrereqs: ['OpenSSH.Server'], canAutoConfigure: true, requiresAdminForFullSetup: true },
         { mode: 'overlay', title: 'Overlay (Headscale / Tailscale)', description: 'Direct WireGuard mesh', status: 'ready', ready: true, summary: 'Connected to tailnet.', checks: [], missingPrereqs: [], canAutoConfigure: true, requiresAdminForFullSetup: true },
       ],
     };
@@ -2688,12 +2685,12 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(app.state.activeTab, 'setup');
 
-    // All 5 Readiness Cards rendered
+    // All 4 Readiness Cards rendered
     const setupNodes = walk(root);
     const cardModes = setupNodes
       .filter((n) => n.getAttribute('data-setup-card-mode') !== null)
       .map((n) => n.getAttribute('data-setup-card-mode'));
-    assert.deepEqual(cardModes, ['core', 'relay', 'lan_mtls', 'ssh', 'overlay']);
+    assert.deepEqual(cardModes, ['core', 'relay', 'lan_mtls', 'overlay']);
 
     // Click Auto-Configure on LAN mTLS -> Dry-Run Plan Preview renders with [User]/[Admin] & Hybrid Elevation controls
     const lanBtn = setupNodes.find(

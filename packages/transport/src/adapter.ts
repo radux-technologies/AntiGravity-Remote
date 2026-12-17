@@ -136,17 +136,11 @@ export interface HostConnectionConfig {
   readonly overlayDnsName?: string | undefined;
   readonly overlayOnly?: boolean | undefined;
   readonly identityAttestation?: IdentityAttestation | undefined;
-  readonly sshAlias?: string | undefined;
-  readonly remoteShell?: 'posix' | 'win-cmd' | 'win-pwsh' | undefined;
-  readonly remoteNodePath?: string | undefined;
-  readonly remoteHostScript?: string | undefined;
   readonly certFingerprintSha256?: string | undefined;
   readonly clientCertPath?: string | undefined;
   readonly clientKeyPath?: string | undefined;
   readonly caCertPath?: string | undefined;
   readonly defaultCertsDir?: string | undefined;
-  readonly sshBinary?: string | undefined;
-  readonly customCommand?: readonly string[] | undefined;
   readonly connectTimeoutMs?: number | undefined;
   readonly transportOrder?: readonly TransportKind[] | undefined;
   readonly candidateTransports?: readonly HostConnectionConfig[] | undefined;

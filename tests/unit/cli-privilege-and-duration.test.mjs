@@ -145,7 +145,7 @@ describe('CLI Human Privilege Guard & Delegation Parity (Plan 4 Component 1)', (
       ['host', 'pair-token'],
       ['login', '--broker', 'https://broker.example.workers.dev'],
       ['logout'],
-      ['hosts', 'transport-order', '0123456789abcdef', 'https-mtls,ssh-stdio'],
+      ['hosts', 'transport-order', '0123456789abcdef', 'https-mtls,relay-wss-e2ee'],
       ['lease', 'mint', '0123456789abcdef', '--mode', 'sandbox_auto'],
       ['lease', 'revoke', 'lease-123'],
       ['host', 'init', '--unrestricted-turbo', '--force'],
@@ -512,19 +512,20 @@ describe('CLI Human Privilege Guard & Delegation Parity (Plan 4 Component 1)', (
   });
 });
 
-describe('Headless SSH Auto-Detection (Q4.3 Option A) & Duration Parser', () => {
-  it('detects headless SSH and Linux !DISPLAY environments accurately', () => {
-    assert.equal(isHeadlessEnvironment({ SSH_CONNECTION: '10.0.0.1 1234 10.0.0.2 22' }, 'win32'), true);
-    assert.equal(isHeadlessEnvironment({ SSH_TTY: '/dev/pts/0' }, 'darwin'), true);
+describe('Headless Environment Auto-Detection & Duration Parser', () => {
+  it('detects headless non-GUI Linux/Unix environments without treating SSH env vars as headless', () => {
+    assert.equal(isHeadlessEnvironment({ SSH_CONNECTION: '10.0.0.1 1234 10.0.0.2 22' }, 'win32'), false);
+    assert.equal(isHeadlessEnvironment({ SSH_TTY: '/dev/pts/0' }, 'darwin'), false);
+    assert.equal(isHeadlessEnvironment({ SSH_CLIENT: '10.0.0.1 5555 22', DISPLAY: ':0' }, 'linux'), false);
     assert.equal(isHeadlessEnvironment({}, 'linux'), true);
     assert.equal(isHeadlessEnvironment({ DISPLAY: ':0' }, 'linux'), false);
     assert.equal(isHeadlessEnvironment({ WAYLAND_DISPLAY: 'wayland-0' }, 'linux'), false);
     assert.equal(isHeadlessEnvironment({}, 'win32'), false);
     assert.equal(isHeadlessEnvironment({}, 'darwin'), false);
 
-    assert.equal(isHeadlessHostEnvironment({ SSH_CONNECTION: '10.0.0.1 1234 10.0.0.2 22' }, 'win32'), true);
-    assert.equal(isHeadlessHostEnvironment({ SSH_TTY: '/dev/pts/0' }, 'darwin'), true);
-    assert.equal(isHeadlessHostEnvironment({ SSH_CLIENT: '10.0.0.1 5555 22' }, 'win32'), true);
+    assert.equal(isHeadlessHostEnvironment({ SSH_CONNECTION: '10.0.0.1 1234 10.0.0.2 22' }, 'win32'), false);
+    assert.equal(isHeadlessHostEnvironment({ SSH_TTY: '/dev/pts/0' }, 'darwin'), false);
+    assert.equal(isHeadlessHostEnvironment({ SSH_CLIENT: '10.0.0.1 5555 22' }, 'win32'), false);
     assert.equal(isHeadlessHostEnvironment({}, 'linux'), true);
     assert.equal(isHeadlessHostEnvironment({}, 'freebsd'), true);
     assert.equal(isHeadlessHostEnvironment({ DISPLAY: ':0' }, 'linux'), false);

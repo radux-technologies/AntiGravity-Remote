@@ -459,10 +459,8 @@ export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         pairingToken: { type: 'string', minLength: 16 },
         transportKind: {
           type: 'string',
-          enum: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+          enum: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
         },
-        sshAlias: { type: 'string' },
-        remoteShell: { type: 'string', enum: ['posix', 'win-cmd', 'win-pwsh'] },
         fallbackTransports: {
           type: 'array',
           items: {
@@ -470,11 +468,9 @@ export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
             properties: {
               kind: {
                 type: 'string',
-                enum: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+                enum: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
               },
               endpoint: { type: 'string', minLength: 1 },
-              sshAlias: { type: 'string' },
-              remoteShell: { type: 'string', enum: ['posix', 'win-cmd', 'win-pwsh'] },
               certFingerprintSha256: { type: 'string' },
             },
             required: ['kind', 'endpoint'],
@@ -603,7 +599,7 @@ export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
             properties: {
               kind: {
                 type: 'string',
-                enum: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+                enum: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
               },
               endpoint: { type: 'string', minLength: 1 },
               certFingerprintSha256: { type: 'string' },
@@ -686,7 +682,7 @@ export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
               minItems: 1,
               items: {
                 type: 'string',
-                enum: ['overlay-https', 'relay-wss-e2ee', 'https-mtls', 'ssh-stdio'],
+                enum: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
               },
             },
             { type: 'string', enum: ['default'] },
@@ -740,13 +736,13 @@ export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'app_get_setup_status',
     title: 'Get Local Auto-Configuration Readiness Status (Human UI Only)',
     description:
-      'App-only human action running read-only preflight probes across Core Runtime, Broker E2EE Relay, LAN mTLS, OpenSSH, and Overlay (Headscale/Tailscale).',
+      'App-only human action running read-only preflight probes across Core Runtime, Broker E2EE Relay, LAN mTLS, and Overlay (Headscale/Tailscale).',
     inputSchema: {
       type: 'object',
       properties: {
         modes: {
           type: 'array',
-          items: { type: 'string', enum: ['core', 'relay', 'lan_mtls', 'ssh', 'overlay', 'all'] },
+          items: { type: 'string', enum: ['core', 'relay', 'lan_mtls', 'overlay', 'all'] },
         },
       },
       additionalProperties: false,
@@ -764,7 +760,7 @@ export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         modes: {
           type: 'array',
           minItems: 1,
-          items: { type: 'string', enum: ['core', 'relay', 'lan_mtls', 'ssh', 'overlay', 'all'] },
+          items: { type: 'string', enum: ['core', 'relay', 'lan_mtls', 'overlay', 'all'] },
         },
         options: {
           type: 'object',
@@ -772,7 +768,6 @@ export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
             brokerUrl: { type: 'string' },
             headscaleUrl: { type: 'string' },
             httpsPort: { type: 'integer', minimum: 1, maximum: 65535 },
-            sshPort: { type: 'integer', minimum: 1, maximum: 65535 },
             tlsMode: { type: 'string', enum: ['mtls', 'system-ca-pop', 'pinned-pop'] },
             sanDnsNames: { type: 'array', items: { type: 'string' } },
             sanIpAddresses: { type: 'array', items: { type: 'string' } },
@@ -806,7 +801,6 @@ export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
             brokerUrl: { type: 'string' },
             headscaleUrl: { type: 'string' },
             httpsPort: { type: 'integer', minimum: 1, maximum: 65535 },
-            sshPort: { type: 'integer', minimum: 1, maximum: 65535 },
             tlsMode: { type: 'string', enum: ['mtls', 'system-ca-pop', 'pinned-pop'] },
             sanDnsNames: { type: 'array', items: { type: 'string' } },
             sanIpAddresses: { type: 'array', items: { type: 'string' } },
@@ -987,7 +981,7 @@ export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: 'app_update_known_host',
     title: 'Update Paired Known-Host Settings (Human UI Only)',
-    description: 'App-only human action updating hub-side settings (display name, mode, SSH alias, shell, transport order) for a paired host.',
+    description: 'App-only human action updating hub-side settings (display name, mode, transport order) for a paired host.',
     inputSchema: {
       type: 'object',
       properties: {

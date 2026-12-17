@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -360,14 +359,13 @@ describe('4-Tier agentControlPolicy Across CLI, HostDaemon, Policy Engine & Appr
   });
 });
 
-describe('Fleet Upgrade Native RPC Rollout & Windows PowerShell SSH Fallback', () => {
-  it('prefers native host/applyUpdate RPC over SSH and orders Remotes -> Local', async () => {
+describe('Fleet Upgrade Native RPC Rollout', () => {
+  it('upgrades remotes via native host/applyUpdate RPC and orders Remotes -> Local', async () => {
     const order = [];
-    const sshCalls = [];
     const targets = [
       { hostId: 'local-1', displayName: 'PC1', platform: 'win32', role: 'local', isLocal: true },
-      { hostId: 'rem-b', displayName: 'DC1', platform: 'win32', role: 'remote', isLocal: false, sshTarget: 'dc1' },
-      { hostId: 'rem-a', displayName: 'SVR2', platform: 'win32', role: 'remote', isLocal: false, sshTarget: 'svr2' },
+      { hostId: 'rem-b', displayName: 'DC1', platform: 'win32', role: 'remote', isLocal: false },
+      { hostId: 'rem-a', displayName: 'SVR2', platform: 'win32', role: 'remote', isLocal: false },
     ];
 
     const report = await runFleetUpgrade({
@@ -390,14 +388,9 @@ describe('Fleet Upgrade Native RPC Rollout & Windows PowerShell SSH Fallback', (
         order.push(`probe:${target.hostId}`);
         return { ok: true, daemonVersion: '4.0.0' };
       },
-      execCommand: async (file, args) => {
-        sshCalls.push([file, ...args]);
-        return { stdout: '', stderr: '', exitCode: 0 };
-      },
     });
 
     assert.equal(report.ok, true);
-    assert.equal(sshCalls.length, 0, 'SSH must not be invoked when native RPC succeeds');
     assert.deepEqual(order, [
       'rpc:rem-a:4.0.0',
       'probe:rem-a',
@@ -407,55 +400,41 @@ describe('Fleet Upgrade Native RPC Rollout & Windows PowerShell SSH Fallback', (
     ]);
   });
 
-  it('falls back to Windows PowerShell SSH commands (not POSIX mkdir -p) for legacy win32 hosts', async () => {
-    const dir = makeTempDir('ag-win-ssh-');
-    const bundlePath = join(dir, 'antigravity-remote-host.mjs');
-    const payload = 'export const v = "4.0.0";\n';
-    writeFileSync(bundlePath, payload, 'utf8');
-    const expectedSha = createHash('sha256').update(payload).digest('hex');
+  it('fails closed without SSH fallback when native host/applyUpdate RPC is unavailable or omitted', async () => {
+    const target = {
+      hostId: 'win-legacy',
+      displayName: 'RDX-WIN-SVR2',
+      platform: 'win32',
+      role: 'remote',
+      isLocal: false,
+    };
 
-    const recordedCmds = [];
-    const report = await runFleetUpgrade({
-      targets: [
-        {
-          hostId: 'win-legacy',
-          displayName: 'RDX-WIN-SVR2',
-          platform: 'win32',
-          role: 'remote',
-          isLocal: false,
-          sshTarget: 'rdx-win-svr2',
-          remoteShell: 'win-pwsh',
-          remoteHostScript: 'C:\\Users\\Administrator\\.gemini\\config\\antigravity-remote\\bin\\antigravity-remote-host.mjs',
-        },
-      ],
+    const methodMissingReport = await runFleetUpgrade({
+      targets: [target],
       skipLocal: true,
-      expectedVersion: '4.0.0',
-      sourceHostPath: bundlePath,
+      expectedVersion: '5.0.0',
       applyRemoteUpdateRpc: async () => {
         throw new Error('Method not found: host/applyUpdate');
       },
-      probeHost: async () => ({ ok: true, daemonVersion: '4.0.0' }),
-      execCommand: async (file, args) => {
-        recordedCmds.push({ file, args });
-        const lastArg = args[args.length - 1] ?? '';
-        if (file === 'ssh' && lastArg.includes('-EncodedCommand')) {
-          const b64 = lastArg.split('-EncodedCommand ')[1]?.trim() ?? '';
-          const decoded = Buffer.from(b64, 'base64').toString('utf16le');
-          if (decoded.includes('Get-FileHash')) {
-            return { stdout: `${expectedSha}\n`, stderr: '', exitCode: 0 };
-          }
-        }
-        return { stdout: '', stderr: '', exitCode: 0 };
-      },
+      probeHost: async () => ({ ok: true, daemonVersion: '5.0.0' }),
     });
 
-    assert.equal(report.ok, true);
-    const sshCmds = recordedCmds.filter((c) => c.file === 'ssh');
-    assert.equal(sshCmds.length, 3);
-    for (const call of sshCmds) {
-      const cmdStr = call.args[call.args.length - 1];
-      assert.ok(cmdStr.startsWith('powershell -NoProfile -NonInteractive -EncodedCommand '));
-      assert.equal(cmdStr.includes('mkdir -p'), false);
-    }
+    assert.equal(methodMissingReport.ok, false);
+    assert.equal(methodMissingReport.aborted, true);
+    assert.equal(methodMissingReport.abortedAtHostId, 'win-legacy');
+    assert.equal(methodMissingReport.results.length, 1);
+    assert.equal(methodMissingReport.results[0].status, 'failed');
+    assert.match(methodMissingReport.results[0].error ?? '', /Method not found: host\/applyUpdate/);
+
+    const omittedRpcReport = await runFleetUpgrade({
+      targets: [target],
+      skipLocal: true,
+      expectedVersion: '5.0.0',
+    });
+
+    assert.equal(omittedRpcReport.ok, false);
+    assert.equal(omittedRpcReport.aborted, true);
+    assert.equal(omittedRpcReport.results[0].status, 'failed');
+    assert.match(omittedRpcReport.results[0].error ?? '', /requires native host\/applyUpdate RPC/i);
   });
 });

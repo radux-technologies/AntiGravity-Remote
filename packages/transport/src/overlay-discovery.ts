@@ -602,7 +602,6 @@ export async function probeOverlayAvailability(
 export interface DiscoveredOverlayHost {
   readonly peer: OverlayPeerInfo;
   readonly endpoint: string;
-  readonly sshEndpoint?: string | undefined;
   readonly tlsMode: HttpsTlsMode;
   readonly certFingerprintSha256?: string | undefined;
   readonly card?: HostCard | undefined;
@@ -794,11 +793,12 @@ async function probeSingleOverlayHostCard(opts: {
             });
             return;
           }
+          const verifiedCard = check.card ?? parsed.result;
 
           // Anti-MITM fingerprint verification: if the Ed25519-signed HostCard advertises TLS
           // cert fingerprints for overlay-https/https-mtls, the live TLS socket cert MUST match one.
           // In pinned-pop mode, fail closed if no valid fingerprint is advertised.
-          const advertisedFingerprints = parsed.result.transports
+          const advertisedFingerprints = verifiedCard.transports
             .filter(
               (t) =>
                 (t.kind === 'overlay-https' || t.kind === 'https-mtls') &&
@@ -830,7 +830,7 @@ async function probeSingleOverlayHostCard(opts: {
           }
 
           finish({
-            card: parsed.result,
+            card: verifiedCard,
             ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
           });
         } catch (err) {
@@ -944,7 +944,6 @@ export async function discoverOverlayHosts(
       const peer = candidates[idx]!;
       const host = choosePeerAddress(peer)!;
       const endpoint = `https://${formatHostForUrl(host)}:${port}`;
-      const sshEndpoint = peer.dnsName || peer.tailscaleIps[0];
       const knownTargetId =
         opts.knownTargetHostIds?.get(peer.overlayNodeStableId) ??
         opts.knownTargetHostIds?.get(peer.dnsName) ??
@@ -964,7 +963,6 @@ export async function discoverOverlayHosts(
       results[idx] = {
         peer,
         endpoint,
-        ...(sshEndpoint ? { sshEndpoint } : {}),
         tlsMode: effectiveTlsMode,
         ...(probed.certFingerprintSha256
           ? { certFingerprintSha256: probed.certFingerprintSha256 }

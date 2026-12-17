@@ -32,7 +32,6 @@ export const TransportKindSchema = z.enum([
   'overlay-https',
   'relay-wss-e2ee',
   'https-mtls',
-  'ssh-stdio',
 ]);
 export const HttpsTlsModeSchema = z.enum(['mtls', 'system-ca-pop', 'pinned-pop']);
 export const LandingModeSchema = z.enum(['patch', 'ephemeral_branch']);
@@ -120,8 +119,8 @@ export const EventTypeSchema = z.enum([
   'session.queue_updated',
 ]);
 
-export const SetupCardModeSchema = z.enum(['core', 'relay', 'lan_mtls', 'ssh', 'overlay']);
-export const SetupModeSchema = z.enum(['core', 'relay', 'lan_mtls', 'ssh', 'overlay', 'all']);
+export const SetupCardModeSchema = z.enum(['core', 'relay', 'lan_mtls', 'overlay']);
+export const SetupModeSchema = z.enum(['core', 'relay', 'lan_mtls', 'overlay', 'all']);
 export const AgentControlPolicySchema = z.enum(['standard', 'updates', 'admin', 'unrestricted']);
 // Accept legacy 'canary' / 'prerelease' values on read (e.g. HostCards signed by older peers)
 // and coerce them to 'stable' without mutating raw inputs passed to verifyHostCard.
@@ -134,7 +133,6 @@ export const SetupPlanOptionsSchema = z
     brokerUrl: z.string().min(1).max(512).optional(),
     headscaleUrl: z.string().min(1).max(512).optional(),
     httpsPort: z.number().int().min(1).max(65535).optional(),
-    sshPort: z.number().int().min(1).max(65535).optional(),
     tlsMode: HttpsTlsModeSchema.optional(),
     sanDnsNames: z.array(z.string().min(1).max(255)).max(32).optional(),
     sanIpAddresses: z.array(z.string().min(3).max(64)).max(32).optional(),
@@ -540,8 +538,6 @@ export const HostDriversConfigSchema = z
   })
   .strict();
 
-const SAFE_SSH_TARGET_RE = /^[A-Za-z0-9[][A-Za-z0-9._:@[\]-]{0,254}$/;
-
 export const HostTransportDescriptorSchema = z
   .object({
     kind: TransportKindSchema,
@@ -552,16 +548,7 @@ export const HostTransportDescriptorSchema = z
     overlayNodeStableId: z.string().min(1).max(128).optional(),
     overlayDnsName: z.string().min(1).max(255).optional(),
   })
-  .strict()
-  .superRefine((val, ctx) => {
-    if (val.kind === 'ssh-stdio' && !SAFE_SSH_TARGET_RE.test(val.endpoint.trim())) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['endpoint'],
-        message: 'ssh-stdio endpoint must be a safe SSH host/target identifier.',
-      });
-    }
-  });
+  .strict();
 
 export const IdentityPrincipalSchema = z
   .object({
@@ -1006,10 +993,6 @@ export const KnownHostTransportSchema = z
   .object({
     kind: TransportKindSchema,
     endpoint: z.string().min(1).max(512),
-    sshAlias: z.string().min(1).max(128).optional(),
-    remoteShell: z.enum(['posix', 'win-cmd', 'win-pwsh']).optional(),
-    remoteNodePath: z.string().min(1).max(512).optional(),
-    remoteHostScript: z.string().min(1).max(1024).optional(),
     certFingerprintSha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional(),
     tlsMode: HttpsTlsModeSchema.optional(),
     brokerUrl: z.string().min(1).max(512).optional(),
@@ -1020,25 +1003,7 @@ export const KnownHostTransportSchema = z
     caCertPath: z.string().min(1).max(1024).optional(),
     overlayOnly: z.boolean().optional(),
   })
-  .strict()
-  .superRefine((val, ctx) => {
-    if (val.kind === 'ssh-stdio') {
-      if (!SAFE_SSH_TARGET_RE.test(val.endpoint.trim())) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['endpoint'],
-          message: 'ssh-stdio endpoint must be a safe SSH host/target identifier.',
-        });
-      }
-      if (val.sshAlias !== undefined && !SAFE_SSH_TARGET_RE.test(val.sshAlias.trim())) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['sshAlias'],
-          message: 'sshAlias must be a safe SSH host alias.',
-        });
-      }
-    }
-  });
+  .strict();
 
 export const KnownHostEntrySchema = z
   .object({
@@ -1340,8 +1305,6 @@ export const KnownHostPatchSchema = z
   .object({
     displayName: z.string().min(1).max(128).optional(),
     defaultMode: PermissionModeSchema.optional(),
-    sshAlias: z.string().min(1).max(128).optional(),
-    remoteShell: z.enum(['posix', 'win-cmd', 'win-pwsh']).optional(),
     fallbackTransports: z.array(KnownHostTransportSchema).optional(),
     overlayOnly: z.boolean().optional(),
     transportOrder: z.array(TransportKindSchema).min(1).max(8).optional(),
@@ -1412,7 +1375,6 @@ export const DaemonConfigPatchSchema = z
     allowedClientCertFingerprints: z.array(z.string().regex(/^[a-fA-F0-9]{64}$/)).optional(),
     requireLeaseHeader: z.boolean().optional(),
     requirePopOnMtls: z.boolean().optional(),
-    sshEndpoint: z.string().min(1).max(512).optional(),
     transports: z.array(HostTransportDescriptorSchema).optional(),
     overlayEnabled: z.boolean().optional(),
     overlayBindIp: z.string().min(3).max(64).optional(),
@@ -1587,8 +1549,6 @@ export const UiToolInputSchemas = {
     .object({
       pairingToken: z.string().min(16).max(16384),
       transportKind: TransportKindSchema.optional(),
-      sshAlias: z.string().min(1).max(128).optional(),
-      remoteShell: z.enum(['posix', 'win-cmd', 'win-pwsh']).optional(),
       fallbackTransports: z.array(KnownHostTransportSchema).optional(),
       defaultMode: PermissionModeSchema.optional(),
       permanent: z.boolean().optional(),
@@ -1714,13 +1674,13 @@ export const UiToolInputSchemas = {
 
   app_get_setup_status: z
     .object({
-      modes: z.array(SetupModeSchema).max(6).optional(),
+      modes: z.array(SetupModeSchema).max(5).optional(),
     })
     .strict(),
 
   app_plan_setup: z
     .object({
-      modes: z.array(SetupModeSchema).min(1).max(6),
+      modes: z.array(SetupModeSchema).min(1).max(5),
       options: SetupPlanOptionsSchema.optional(),
     })
     .strict(),
