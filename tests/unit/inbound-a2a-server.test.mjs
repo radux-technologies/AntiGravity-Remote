@@ -1,7 +1,7 @@
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import https from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,6 +29,10 @@ import {
   initHostDataDir,
   runHostDaemonCli,
 } from '../../packages/host-daemon/dist/index.js';
+
+const CURRENT_REPO_VERSION = JSON.parse(
+  readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
+).version;
 
 const tempDirs = [];
 function makeTmpDir(prefix) {
@@ -1297,12 +1301,12 @@ describe('Inbound A2A v1.0 Server (A2aServer + A2aExecutor + SQLite TaskStore)',
       const desc = placeholder.getDescriptor();
       const health = await placeholder.healthCheck();
 
-      assert.equal(desc.version, '5.1.0');
+      assert.equal(desc.version, CURRENT_REPO_VERSION);
       assert.notEqual(desc.version, '0.0.0-phase2-stub');
       assert.equal(desc.available, false);
       assert.ok(desc.details.includes('Disabled in daemon-config.json'), `Unexpected details for ${kind}: ${desc.details}`);
 
-      assert.equal(health.version, '5.1.0');
+      assert.equal(health.version, CURRENT_REPO_VERSION);
       assert.notEqual(health.version, '0.0.0-phase2-stub');
       assert.equal(health.ok, false);
       assert.ok(health.details.includes('Disabled in daemon-config.json'));
@@ -1322,7 +1326,7 @@ describe('Inbound A2A v1.0 Server (A2aServer + A2aExecutor + SQLite TaskStore)',
     const a2aDesc = descriptors.find((d) => d.kind === 'a2a-v1.0');
     assert.ok(a2aDesc, 'Expected disabled descriptor for unregistered a2a-v1.0');
     assert.equal(a2aDesc.available, false);
-    assert.equal(a2aDesc.version, '5.1.0');
+    assert.equal(a2aDesc.version, CURRENT_REPO_VERSION);
     assert.ok(a2aDesc.details.includes('Disabled in daemon-config.json'));
   });
 });
