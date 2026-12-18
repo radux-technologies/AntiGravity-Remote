@@ -105,7 +105,7 @@ describe('FirewallManager & Host Restart Script (v9.0.0)', () => {
     assert.ok(res.removedRules.includes(`${FIREWALL_RULE_GROUP}-HTTPS-In-TCP-LAN`));
     const applyScript = calls[1]?.[calls[1].length - 1] ?? '';
     assert.ok(applyScript.includes(`-Name '${FIREWALL_RULE_GROUP}-HTTPS-In-TCP-LAN'`));
-    assert.ok(applyScript.includes(`-RemoteAddress '${TAILNET_REMOTE_ADDRESSES}'`));
+    assert.ok(applyScript.includes("-RemoteAddress '100.64.0.0/10','fd7a:115c:a1e0::/48'"));
     assert.ok(applyScript.includes('Remove-NetFirewallRule'));
 
     // 2. When NetSecurity returns masked Tailnet CIDR (100.64.0.0/255.192.0.0), idempotent no-op

@@ -2012,6 +2012,7 @@ export async function runHostDaemonCli(
     });
     const res = await manager.reconcile({
       dryRun,
+      ...(sub === 'sync' && !dryRun ? { force: true } : {}),
       ...(includeWireGuard !== undefined ? { includeWireGuard } : {}),
     });
     if (parsed.booleans.has('json')) {

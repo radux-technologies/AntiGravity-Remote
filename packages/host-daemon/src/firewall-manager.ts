@@ -317,7 +317,10 @@ function buildWindowsReconcileScript(
     if (!/^[a-zA-Z0-9._-]+$/.test(rule.name)) continue;
     const profiles = (rule.profiles ?? ['Private', 'Domain']).join(',');
     const remotePart = rule.remoteAddresses
-      ? ` -RemoteAddress '${rule.remoteAddresses}'`
+      ? ` -RemoteAddress ${rule.remoteAddresses
+          .split(',')
+          .map((s) => `'${s.trim()}'`)
+          .join(',')}`
       : '';
     lines.push(
       `New-NetFirewallRule -Name '${rule.name}' -DisplayName '${rule.name}' -Group '${FIREWALL_RULE_GROUP}' -Direction Inbound -Action Allow -Protocol '${rule.protocol}' -LocalPort ${rule.port} -Profile ${profiles}${remotePart} -ErrorAction Stop | Out-Null`,
@@ -375,27 +378,29 @@ export class FirewallManager {
   async reconcile(opts?: {
     readonly dryRun?: boolean | undefined;
     readonly includeWireGuard?: boolean | undefined;
+    readonly force?: boolean | undefined;
   }): Promise<ReconcileFirewallResponse> {
     const dryRun = opts?.dryRun === true;
     const cfg = this.#getConfig() ?? {};
     const autoManage = cfg.autoManageFirewall !== false;
+    const allowApply = autoManage || opts?.force === true;
     const desired = deriveDesiredFirewallRules(cfg, {
       platform: this.#platform,
       includeWireGuard: opts?.includeWireGuard,
     });
 
     if (this.#platform === 'win32') {
-      const res = await this.#reconcileWindows(desired, autoManage, dryRun);
+      const res = await this.#reconcileWindows(desired, allowApply, dryRun);
       this.#lastStatus = res.status;
       return res;
     }
     if (this.#platform === 'linux') {
-      const res = await this.#reconcileLinux(desired, autoManage, dryRun);
+      const res = await this.#reconcileLinux(desired, allowApply, dryRun);
       this.#lastStatus = res.status;
       return res;
     }
     if (this.#platform === 'darwin') {
-      const res = await this.#reconcileMacos(desired, autoManage, dryRun);
+      const res = await this.#reconcileMacos(desired, allowApply, dryRun);
       this.#lastStatus = res.status;
       return res;
     }

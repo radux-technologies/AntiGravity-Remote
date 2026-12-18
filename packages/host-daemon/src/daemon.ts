@@ -5253,6 +5253,7 @@ export class HostDaemon {
       typeof stripped?.includeWireGuard === 'boolean' ? stripped.includeWireGuard : undefined;
     const res = await this.firewallManager.reconcile({
       dryRun,
+      ...(!dryRun ? { force: true } : {}),
       ...(includeWireGuard !== undefined ? { includeWireGuard } : {}),
     });
     this.auditLog.append({
