@@ -2619,7 +2619,7 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
         channel: 'stable',
         autoCheck: true,
         autoApply: true,
-        checkIntervalHours: 12,
+        checkIntervalMinutes: 720,
         updatePlugin: true,
         updateHostDaemon: true,
         updateCli: true,

@@ -1738,6 +1738,8 @@ export function formatHealthAlertMeta(alert: AuthHealthWarning): HealthAlertMeta
       return { label: 'Competing Rollout Hubs', pillClass: 'agr-pill agr-pill-warn', isHubAlert: true };
     case 'hub_sync_conflict':
       return { label: 'Hub Sync Conflict', pillClass: 'agr-pill agr-pill-warn', isHubAlert: true };
+    case 'firewall_rule_missing':
+      return { label: 'Firewall Rule Missing', pillClass: 'agr-pill agr-pill-warn', isHubAlert: false };
     default:
       return { label: kind, pillClass: defaultCls, isHubAlert: false };
   }
@@ -2133,6 +2135,17 @@ export function createFleetBoardApp(
     dot.setAttribute('aria-hidden', 'true');
     toast.appendChild(dot);
     toast.appendChild(doc.createTextNode(state.toast.text));
+    if (state.toast.text.includes('Invalid or missing MCP App UI session nonce')) {
+      const reloadBtn = el(doc, 'button', 'agr-btn agr-btn-sm agr-btn-primary', 'Reload UI');
+      reloadBtn.type = 'button';
+      reloadBtn.setAttribute('data-action', 'reload-ui');
+      reloadBtn.addEventListener('click', () => {
+        const viewLoc = (doc.defaultView as { location?: { reload?: () => void } } | null)?.location;
+        const globalLoc = (globalThis as { location?: { reload?: () => void } }).location;
+        (viewLoc ?? globalLoc)?.reload?.();
+      });
+      toast.appendChild(reloadBtn);
+    }
     return toast;
   };
 
@@ -2153,6 +2166,10 @@ export function createFleetBoardApp(
     state.toast = { text, kind };
     updateToastInPlace();
     if (toastTimer !== null) clearTimeout(toastTimer);
+    if (text.includes('Invalid or missing MCP App UI session nonce')) {
+      toastTimer = null;
+      return;
+    }
     toastTimer = setTimeout(() => {
       if (destroyed) return;
       state.toast = null;
@@ -3794,9 +3811,11 @@ export function createFleetBoardApp(
     topRow.appendChild(actions);
     inner.appendChild(topRow);
 
-    const healthStrip = renderHealthAlertStrip();
-    if (healthStrip) {
-      inner.appendChild(healthStrip);
+    if (state.activeTab !== 'hub') {
+      const healthStrip = renderHealthAlertStrip();
+      if (healthStrip) {
+        inner.appendChild(healthStrip);
+      }
     }
 
     // Underline Tabs with Horizontal Scroll, Fade Masks, Chevrons & Full ARIA Navigation
@@ -3827,8 +3846,8 @@ export function createFleetBoardApp(
       swarmList.length > 0 ? swarmList : deriveSwarmWorkstreamsFromSessions(state);
     const activeSwarmCount = allSwarms.filter(isSwarmActive).length;
 
-    const hubAlerts = state.healthAlerts.filter((a) => formatHealthAlertMeta(a).isHubAlert);
-    const hasHubError = hubAlerts.some((a) => a.severity === 'error');
+    const allAlerts = state.healthAlerts;
+    const hasAlertError = allAlerts.some((a) => a.severity === 'error');
 
     const setupAttentionCount =
       (state.updateStatus?.updateAvailable || state.updateStatus?.reloadRequired ? 1 : 0) +
@@ -3856,9 +3875,9 @@ export function createFleetBoardApp(
       {
         id: 'hub',
         label: 'Hub',
-        count: hubAlerts.length,
-        pill: hubAlerts.length > 0,
-        urgent: hasHubError,
+        count: allAlerts.length,
+        pill: allAlerts.length > 0,
+        urgent: hasAlertError,
       },
       { id: 'swarm', label: 'Swarm', count: activeSwarmCount },
       { id: 'sessions', label: 'Sessions', count: state.sessions.length },
@@ -7329,7 +7348,7 @@ export function createFleetBoardApp(
       // Config controls: Auto-Apply toggle, polling interval, auto fleet rollout, component checkboxes
       const cfgGrid = el(doc, 'div', 'agr-update-grid');
       const cfgDisabled = Boolean(state.busyActions['updates:config']) || !client.setUpdateConfig;
-      const effMinutes = upd.config.checkIntervalMinutes ?? upd.config.checkIntervalHours * 60;
+      const effMinutes = upd.config.checkIntervalMinutes ?? 60;
       const intervalHuman =
         effMinutes < 60
           ? `${effMinutes}m`

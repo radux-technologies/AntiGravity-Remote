@@ -24,9 +24,11 @@ import type {
   KnownHostPatch,
   LandingMode,
   LocalHubDiagnostics,
+  McpRuntimeStatus,
   McpToolSchemas,
   PermissionMode,
   QueuedTurnSummary,
+  ReconcileFirewallResponse,
   RemoteEvent,
   RemoteHubStatus,
   SessionControlResult,
@@ -296,6 +298,12 @@ export interface CockpitApi {
   headscaleRouteAction?(input: { readonly routeId: string; readonly action: 'enable' | 'disable' }): Promise<HubActionResult>;
   headscaleCreatePreauthKey?(input: HeadscaleCreatePreauthKeyRequest): Promise<HeadscaleCreatePreauthKeyResponse | HubActionResult>;
   headscaleExpirePreauthKey?(input: HeadscaleExpirePreauthKeyRequest): Promise<HubActionResult>;
+  reconcileHostFirewall?(input?: {
+    readonly hostId?: string | undefined;
+    readonly dryRun?: boolean | undefined;
+    readonly includeWireGuard?: boolean | undefined;
+  }): Promise<ReconcileFirewallResponse & { readonly hostId: string }>;
+  getMcpRuntimeStatus?(): Promise<McpRuntimeStatus>;
 }
 
 export type SidecarCockpitApi = CockpitApi;

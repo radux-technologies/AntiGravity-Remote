@@ -5,7 +5,9 @@ import type {
   HostDiagnosticsSnapshot,
   HubConfig,
   HubMetricsRange,
+  McpRuntimeStatus,
   QueuedTurnSummary,
+  ReconcileFirewallResponse,
   RemoteEvent,
 } from '@ag-remote/protocol';
 import type { UpdateStatusSnapshot } from '../types.js';
@@ -91,6 +93,8 @@ export interface CockpitRuntimeStore {
   hubMetricsSourceId: string;
   hubKnownMetricSources: string[];
   headscaleOverview: HeadscaleOverviewResponse | null;
+  mcpRuntimeStatus: McpRuntimeStatus | null;
+  firewallPreviewByHostId: Record<string, ReconcileFirewallResponse>;
   hubErrors: Record<string, string>;
   hubUnrevokeDraft: string;
   hubPruneSwarmDraft: string;
@@ -131,6 +135,8 @@ export function createCockpitRuntimeStore(): CockpitRuntimeStore {
     hubMetricsSourceId: 'all',
     hubKnownMetricSources: [],
     headscaleOverview: null,
+    mcpRuntimeStatus: null,
+    firewallPreviewByHostId: {},
     hubErrors: {},
     hubUnrevokeDraft: '',
     hubPruneSwarmDraft: '',

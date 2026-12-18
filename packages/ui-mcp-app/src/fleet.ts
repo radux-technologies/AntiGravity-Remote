@@ -341,7 +341,11 @@ function createRawToolCaller(app: App, scheduler: ToolCallScheduler): RawToolCal
     return scheduler.schedule(async () => {
       const nonce = readUiSessionNonce();
       const reqParams = nonce
-        ? { name, arguments: args, _meta: { uiSessionNonce: nonce } }
+        ? {
+            name,
+            arguments: name.startsWith('app_') ? { ...args, _uiSessionNonce: nonce } : args,
+            _meta: { uiSessionNonce: nonce },
+          }
         : { name, arguments: args };
       const res = await app.callServerTool(
         reqParams as Parameters<App['callServerTool']>[0],
@@ -496,6 +500,19 @@ function createMcpCockpitApiFromCaller(
       callRawTool('app_headscale_create_preauth_key', { ...input }),
     headscaleExpirePreauthKey: (input) =>
       callRawTool('app_headscale_expire_preauth_key', { ...input }),
+    reconcileHostFirewall: (input = {}) =>
+      callRawTool(
+        'app_reconcile_host_firewall',
+        {
+          ...(input.hostId !== undefined ? { hostId: input.hostId } : {}),
+          ...(input.dryRun !== undefined ? { dryRun: input.dryRun } : {}),
+          ...(input.includeWireGuard !== undefined
+            ? { includeWireGuard: input.includeWireGuard }
+            : {}),
+        },
+        'urgent',
+      ),
+    getMcpRuntimeStatus: () => callRawTool('app_get_mcp_runtime_status', {}),
   };
 }
 

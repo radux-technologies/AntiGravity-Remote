@@ -429,9 +429,10 @@ export interface UpdateConfig {
   readonly channel: UpdateChannel;
   readonly autoCheck: boolean;
   readonly autoApply: boolean;
-  readonly checkIntervalHours: number;
-  readonly checkIntervalMinutes?: number | undefined;
+  readonly checkIntervalMinutes: number;
   readonly autoRolloutFleet?: boolean | undefined;
+  readonly autoRefreshMcp?: boolean | undefined;
+  readonly autoRestartOnStalePlugin?: boolean | undefined;
   readonly updatePlugin: boolean;
   readonly updateHostDaemon: boolean;
   readonly updateCli: boolean;
@@ -443,9 +444,10 @@ export interface UpdateConfigPatch {
   readonly channel?: UpdateChannelInput | undefined;
   readonly autoCheck?: boolean | undefined;
   readonly autoApply?: boolean | undefined;
-  readonly checkIntervalHours?: number | undefined;
   readonly checkIntervalMinutes?: number | undefined;
   readonly autoRolloutFleet?: boolean | undefined;
+  readonly autoRefreshMcp?: boolean | undefined;
+  readonly autoRestartOnStalePlugin?: boolean | undefined;
   readonly updatePlugin?: boolean | undefined;
   readonly updateHostDaemon?: boolean | undefined;
   readonly updateCli?: boolean | undefined;

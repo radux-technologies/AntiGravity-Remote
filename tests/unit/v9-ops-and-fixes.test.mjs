@@ -27,6 +27,7 @@ import {
   UI_EXTENSION_ID,
   UI_TOOL_DEFINITIONS,
 } from '../../packages/mcp-server/dist/index.js';
+import { createMcpAppTransport } from '../../packages/ui-mcp-app/dist/index.js';
 
 const tempDirs = [];
 function makeTmpDir(prefix = 'ag-v9-test-') {
@@ -729,5 +730,43 @@ describe('v9 LocalHubService onFailover error preservation & firewall_rule_missi
     const fwAlert = alerts.find((a) => a.kind === 'firewall_rule_missing' && a.hostId === peerKp.hostId);
     assert.ok(fwAlert, 'Expected firewall_rule_missing health alert');
     assert.match(fwAlert.message, /TCP 8444/);
+  });
+});
+
+describe('v9 ui-mcp-app _uiSessionNonce injection in arguments', () => {
+  it('sends _uiSessionNonce inside arguments alongside _meta so stripped-_meta bridges succeed', async () => {
+    const prevDoc = globalThis.document;
+    const calledParams = [];
+    globalThis.document = {
+      querySelector: (selector) =>
+        selector === 'meta[name="ag-ui-nonce"]'
+          ? { getAttribute: (name) => (name === 'content' ? 'nonce-xyz-999' : null) }
+          : null,
+    };
+    try {
+      const transport = createMcpAppTransport({
+        callServerTool: async (params) => {
+          calledParams.push(params);
+          return {
+            structuredContent: {
+              hosts: [],
+              sessions: [],
+              pendingApprovals: [],
+              cursors: {},
+            },
+          };
+        },
+        getHostCapabilities: () => ({}),
+      });
+      await transport.getFleetState({ includeOffline: true });
+      assert.equal(calledParams.length, 1);
+      assert.equal(calledParams[0].name, 'app_get_fleet_state');
+      assert.equal(calledParams[0].arguments?._uiSessionNonce, 'nonce-xyz-999');
+      assert.equal(calledParams[0].arguments?.includeOffline, true);
+      assert.equal(calledParams[0]._meta?.uiSessionNonce, 'nonce-xyz-999');
+    } finally {
+      if (prevDoc === undefined) delete globalThis.document;
+      else globalThis.document = prevDoc;
+    }
   });
 });

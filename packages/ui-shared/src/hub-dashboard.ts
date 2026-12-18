@@ -231,6 +231,19 @@ export async function refreshHubSectionData(
     );
   }
 
+  if ((section === 'all' || section === 'local') && api.getMcpRuntimeStatus) {
+    tasks.push(
+      api
+        .getMcpRuntimeStatus()
+        .then((res) => {
+          store.mcpRuntimeStatus = res;
+        })
+        .catch(() => {
+          // Non-fatal if connected LocalHub predates mcp-runtime endpoint
+        }),
+    );
+  }
+
   if (section === 'logs' && api.getHubLogs) {
     store.busy['hub:logs'] = true;
     tasks.push(
@@ -732,6 +745,10 @@ function renderLocalHubSection(
     section.appendChild(peerCard);
   }
 
+  if (store.mcpRuntimeStatus || diag) {
+    section.appendChild(renderMcpRuntimeCard(doc, store));
+  }
+
   // local-hub.log tail viewer
   if (api.getHubLogs) {
     const logCard = domEl(doc, 'div', 'agr-cockpit-card');
@@ -814,6 +831,86 @@ function renderLocalHubSection(
   return section;
 }
 
+function renderMcpRuntimeCard(
+  doc: Document,
+  store: CockpitRuntimeStore,
+): HTMLElement {
+  const card = domEl(doc, 'div', 'agr-cockpit-card');
+  card.setAttribute('data-mcp-runtime-card', 'true');
+  const rt = store.mcpRuntimeStatus;
+
+  const head = domEl(doc, 'div', 'agr-cockpit-between');
+  head.appendChild(domEl(doc, 'strong', 'agr-section-title', 'MCP Runtime & Auto-Refresh'));
+  if (rt) {
+    const staleOrReload = rt.reloadRequired || rt.staleClientCount > 0;
+    head.appendChild(
+      createStatusPill(
+        doc,
+        staleOrReload ? 'warn' : 'ok',
+        rt.reloadRequired ? 'Reload Required' : rt.staleClientCount > 0 ? `${rt.staleClientCount} Stale` : 'In Sync',
+      ),
+    );
+  } else {
+    head.appendChild(createStatusPill(doc, 'neutral', 'Unavailable'));
+  }
+  card.appendChild(head);
+
+  if (!rt) {
+    card.appendChild(
+      domEl(doc, 'div', 'agr-muted agr-text-xs', 'MCP runtime telemetry not loaded yet; click Refresh All.'),
+    );
+    return card;
+  }
+
+  const kpis = domEl(doc, 'div', 'agr-grid-kpi');
+  kpis.appendChild(createKpiCard(doc, 'LocalHub Version', `v${rt.currentVersion}`));
+  kpis.appendChild(
+    createKpiCard(
+      doc,
+      'Plugin on Disk',
+      rt.installedPluginVersion ? `v${rt.installedPluginVersion}` : '—',
+      rt.latestVersion ? `Latest v${rt.latestVersion}` : undefined,
+    ),
+  );
+  kpis.appendChild(createKpiCard(doc, 'LS Bridges', formatCount(rt.lsBridgeCount)));
+  kpis.appendChild(
+    createKpiCard(
+      doc,
+      'Stale Clients',
+      formatCount(rt.staleClientCount),
+      rt.autoRefreshMcp ? 'Auto-refresh ON' : 'Auto-refresh OFF',
+      rt.staleClientCount > 0 ? 'warn' : 'ok',
+    ),
+  );
+  card.appendChild(kpis);
+
+  if (rt.lastRefreshMessage) {
+    card.appendChild(
+      domEl(
+        doc,
+        'div',
+        'agr-muted agr-text-xs mono',
+        rt.lastRefreshAt
+          ? `${formatTimestampShort(rt.lastRefreshAt)} · ${rt.lastRefreshMessage}`
+          : rt.lastRefreshMessage,
+      ),
+    );
+  }
+
+  if (rt.connectedClients.length > 0) {
+    const rows = rt.connectedClients.map((c) => [
+      c.kind,
+      c.clientVersion ? `v${c.clientVersion}` : '—',
+      createStatusPill(doc, c.hasLsBridge ? 'ok' : 'neutral', c.hasLsBridge ? 'Yes' : 'No'),
+    ]);
+    card.appendChild(
+      createSemanticTable(doc, 'Connected IPC / MCP Clients', ['Client', 'Version', 'LS Bridge'], rows),
+    );
+  }
+
+  return card;
+}
+
 function renderUpdateConfigCard(
   doc: Document,
   state: FleetOverviewState,
@@ -872,12 +969,12 @@ function renderUpdateConfigCard(
 
   const intIn = domEl(doc, 'input', 'agr-input tabular');
   intIn.type = 'number';
-  intIn.min = '1';
-  intIn.max = '720';
+  intIn.min = '5';
+  intIn.max = '10080';
   intIn.style.width = '88px';
-  intIn.value = String(cfg.checkIntervalHours ?? 24);
-  intIn.setAttribute('aria-label', 'Check interval hours');
-  intIn.title = 'Check interval (hours)';
+  intIn.value = String(cfg.checkIntervalMinutes ?? 60);
+  intIn.setAttribute('aria-label', 'Check interval minutes');
+  intIn.title = 'Check interval (minutes)';
   form.appendChild(intIn);
 
   const mkCheck = (label: string, checked: boolean) => {
@@ -893,6 +990,8 @@ function renderUpdateConfigCard(
   const autoCheckCb = mkCheck('Auto-check', Boolean(cfg.autoCheck));
   const autoApplyCb = mkCheck('Auto-apply', Boolean(cfg.autoApply));
   const autoRolloutCb = mkCheck('Auto-rollout fleet', Boolean(cfg.autoRolloutFleet));
+  const autoRefreshCb = mkCheck('Auto-refresh MCP', cfg.autoRefreshMcp !== false);
+  const autoRestartCb = mkCheck('Auto-restart stale plugin', cfg.autoRestartOnStalePlugin !== false);
 
   const saveBtn = domEl(
     doc,
@@ -904,7 +1003,7 @@ function renderUpdateConfigCard(
   saveBtn.disabled = Boolean(store.busy['hub:upd-save']);
   saveBtn.setAttribute('data-action', 'hub-save-update-config');
   saveBtn.addEventListener('click', () => {
-    const hours = Number.parseInt(intIn.value, 10);
+    const minutes = Number.parseInt(intIn.value, 10);
     store.busy['hub:upd-save'] = true;
     ctx.controller.render();
     void api
@@ -913,7 +1012,11 @@ function renderUpdateConfigCard(
         autoCheck: autoCheckCb.checked,
         autoApply: autoApplyCb.checked,
         autoRolloutFleet: autoRolloutCb.checked,
-        ...(Number.isInteger(hours) && hours >= 1 ? { checkIntervalHours: hours } : {}),
+        autoRefreshMcp: autoRefreshCb.checked,
+        autoRestartOnStalePlugin: autoRestartCb.checked,
+        ...(Number.isInteger(minutes) && minutes >= 5 && minutes <= 10080
+          ? { checkIntervalMinutes: minutes }
+          : {}),
       })
       .then((res) => {
         store.extendedUpdateStatus = res;

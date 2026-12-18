@@ -1,6 +1,7 @@
 import type { HostCard, RemoteAdminStatus } from '@ag-remote/protocol';
 import { formatBytes, formatTimestampShort } from '../components.js';
 import type { FleetBoardRenderContext, FleetOverviewState } from '../types.js';
+import { safeCopyText } from './ag2-bridge.js';
 import type { CockpitApi } from './cockpit-api.js';
 import { createSemanticTable, createStatusPill, domEl, openCockpitPopoverInspector } from './cockpit-dialogs.js';
 import type { CockpitRuntimeStore } from './cockpit-store.js';
@@ -273,6 +274,154 @@ export function renderTelemetryInspectorCard(opts: {
         rows,
       ),
     );
+  }
+
+  const firewallStatus = diag?.firewallStatus;
+  if (diag && (firewallStatus || api.reconcileHostFirewall)) {
+    const fwWrap = domEl(doc, 'div', 'agr-stack-xs');
+    fwWrap.setAttribute('data-cockpit-firewall', 'true');
+    const fwHead = domEl(doc, 'div', 'agr-cockpit-between');
+    const fwTitle = domEl(doc, 'div', 'agr-cockpit-flex');
+    fwTitle.appendChild(domEl(doc, 'span', 'agr-field-label', 'OS Firewall Status'));
+    if (firewallStatus) {
+      const fwTone =
+        firewallStatus.status === 'ok'
+          ? 'ok'
+          : firewallStatus.status === 'missing' || firewallStatus.status === 'elevation_required'
+            ? 'warn'
+            : firewallStatus.status === 'error'
+              ? 'danger'
+              : 'neutral';
+      fwTitle.appendChild(
+        createStatusPill(doc, fwTone, `${firewallStatus.status} (${firewallStatus.backend})`),
+      );
+    }
+    fwHead.appendChild(fwTitle);
+
+    if (api.reconcileHostFirewall) {
+      const fwBtns = domEl(doc, 'div', 'agr-cockpit-flex');
+      const fwBusy = Boolean(store.busy[`fw:${hostCard.hostId}`]);
+      const runReconcile = (dryRun: boolean) => {
+        store.busy[`fw:${hostCard.hostId}`] = true;
+        ctx.controller.render();
+        void api
+          .reconcileHostFirewall!({ hostId: hostCard.hostId, dryRun })
+          .then((res) => {
+            if (dryRun) {
+              store.firewallPreviewByHostId[hostCard.hostId] = res;
+              ctx.controller.showToast(
+                res.changed
+                  ? `Preview: +${res.addedRules.length} add, -${res.removedRules.length} remove.`
+                  : 'Firewall rules already match desired state.',
+                res.changed ? 'warn' : 'ok',
+              );
+            } else {
+              delete store.firewallPreviewByHostId[hostCard.hostId];
+              const curDiag = store.diagnosticsByHostId[hostCard.hostId];
+              if (curDiag) {
+                store.diagnosticsByHostId[hostCard.hostId] = {
+                  ...curDiag,
+                  firewallStatus: res.status,
+                };
+              }
+              ctx.controller.showToast(
+                res.ok
+                  ? `Firewall reconciled (${res.status.status}, +${res.addedRules.length}/-${res.removedRules.length}).`
+                  : res.error || `Firewall status: ${res.status.status}`,
+                res.ok ? 'ok' : res.status.status === 'elevation_required' ? 'warn' : 'err',
+              );
+            }
+          })
+          .catch((err) => {
+            ctx.controller.showToast(
+              `Firewall reconcile failed: ${err instanceof Error ? err.message : String(err)}`,
+              'err',
+            );
+          })
+          .finally(() => {
+            store.busy[`fw:${hostCard.hostId}`] = false;
+            ctx.controller.render();
+          });
+      };
+
+      const prevBtn = domEl(
+        doc,
+        'button',
+        'agr-btn agr-btn-sm',
+        fwBusy ? 'Working...' : 'Preview Firewall',
+      );
+      prevBtn.type = 'button';
+      prevBtn.disabled = fwBusy;
+      prevBtn.setAttribute('data-action', 'cockpit-firewall-preview');
+      prevBtn.addEventListener('click', () => runReconcile(true));
+      fwBtns.appendChild(prevBtn);
+
+      const applyBtn = domEl(
+        doc,
+        'button',
+        'agr-btn agr-btn-sm agr-btn-primary',
+        fwBusy ? 'Applying...' : 'Reconcile Firewall',
+      );
+      applyBtn.type = 'button';
+      applyBtn.disabled = fwBusy;
+      applyBtn.setAttribute('data-action', 'cockpit-firewall-reconcile');
+      applyBtn.addEventListener('click', () => runReconcile(false));
+      fwBtns.appendChild(applyBtn);
+      fwHead.appendChild(fwBtns);
+    }
+    fwWrap.appendChild(fwHead);
+
+    const preview = store.firewallPreviewByHostId[hostCard.hostId];
+    if (preview && preview.dryRun) {
+      const addTxt =
+        preview.addedRules.length > 0 ? `+${preview.addedRules.join(', ')}` : '0 additions';
+      const remTxt =
+        preview.removedRules.length > 0 ? `-${preview.removedRules.join(', ')}` : '0 removals';
+      const prevNote = domEl(
+        doc,
+        'div',
+        'agr-muted agr-text-xs mono',
+        `Dry-run plan: ${addTxt} · ${remTxt}`,
+      );
+      prevNote.setAttribute('data-cockpit-firewall-preview', 'true');
+      fwWrap.appendChild(prevNote);
+    }
+
+    if (firewallStatus && firewallStatus.rules.length > 0) {
+      const fwRows = firewallStatus.rules.map((r) => [
+        r.name,
+        `${r.protocol} ${r.port}`,
+        `${r.scope}${r.profiles?.length ? ` (${r.profiles.join(', ')})` : ''}`,
+        createStatusPill(doc, r.present ? 'ok' : 'warn', r.present ? 'Present' : 'Missing'),
+      ]);
+      fwWrap.appendChild(
+        createSemanticTable(
+          doc,
+          'OS Firewall Rules',
+          ['Rule', 'Protocol / Port', 'Scope / Profile', 'Status'],
+          fwRows,
+        ),
+      );
+    }
+
+    if (firewallStatus?.commandHint) {
+      const hintPre = domEl(doc, 'pre', 'agr-pre agr-text-xs', firewallStatus.commandHint);
+      fwWrap.appendChild(hintPre);
+      const copyBtn = domEl(doc, 'button', 'agr-btn agr-btn-sm', 'Copy Firewall Command');
+      copyBtn.type = 'button';
+      copyBtn.setAttribute('data-action', 'cockpit-firewall-copy-hint');
+      copyBtn.addEventListener('click', () => {
+        void safeCopyText(doc, firewallStatus.commandHint!).then((ok) =>
+          ctx.controller.showToast(
+            ok ? 'Copied firewall command.' : 'Copy firewall command manually.',
+            ok ? 'ok' : 'warn',
+          ),
+        );
+      });
+      fwWrap.appendChild(copyBtn);
+    }
+
+    card.appendChild(fwWrap);
   }
 
   if (logs && logs.length > 0) {

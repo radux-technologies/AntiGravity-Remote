@@ -203,5 +203,13 @@ export function createCockpitApi(token: string): SidecarCockpitApi {
       post(`/api/hub/headscale/routes/${encodeURIComponent(routeId)}/${encodeURIComponent(action)}`, {}),
     headscaleCreatePreauthKey: (input) => post('/api/hub/headscale/preauthkeys', input),
     headscaleExpirePreauthKey: (input) => post('/api/hub/headscale/preauthkeys/expire', input),
+    reconcileHostFirewall: (input = {}) =>
+      post(`/api/hosts/${encodeURIComponent(input.hostId ?? 'local')}/reconcile-firewall`, {
+        ...(input.dryRun !== undefined ? { dryRun: input.dryRun } : {}),
+        ...(input.includeWireGuard !== undefined
+          ? { includeWireGuard: input.includeWireGuard }
+          : {}),
+      }),
+    getMcpRuntimeStatus: () => get('/api/hub/mcp-runtime'),
   };
 }

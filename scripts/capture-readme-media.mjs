@@ -41,6 +41,7 @@ const MCP_APP_HTML_PATH = join(PLUGIN_ROOT, 'mcp', 'remote_hub', 'dist', 'fleet.
 const DEFAULT_OUT_DIR = join(REPO_ROOT, 'docs', 'media');
 
 const SIDECAR_TOKEN = 'fixture-sidecar-token-0123456789abcdef';
+const FIXTURE_UI_NONCE = 'fixture-ui-nonce-v9';
 const PLUGIN_VERSION = JSON.parse(
   readFileSync(join(PLUGIN_ROOT, 'plugin.json'), 'utf8'),
 ).version;
@@ -1178,7 +1179,9 @@ function createFixtureStore() {
       channel: 'stable',
       autoCheck: true,
       autoApply: false,
-      checkIntervalHours: 12,
+      checkIntervalMinutes: 720,
+      autoRefreshMcp: true,
+      autoRestartOnStalePlugin: true,
       updatePlugin: true,
       updateHostDaemon: true,
       updateCli: true,
@@ -1215,6 +1218,39 @@ function createFixtureStore() {
 
   let hubSyncEnabled = true;
   let hubSyncRevision = 14;
+  const fixtureFirewallByHostId = new Map([
+    [
+      'host-win-01',
+      {
+        platform: 'win32',
+        backend: 'windows_netsecurity',
+        status: 'missing',
+        autoManageFirewall: true,
+        elevated: false,
+        rules: [
+          {
+            name: 'AntiGravity-Remote-HTTPS-In-TCP-LAN',
+            service: 'https',
+            protocol: 'TCP',
+            port: 8443,
+            scope: 'lan',
+            present: true,
+            profiles: ['Private', 'Domain'],
+          },
+          {
+            name: 'AntiGravity-Remote-gRPC-In-TCP-LAN',
+            service: 'grpc',
+            protocol: 'TCP',
+            port: 8444,
+            scope: 'lan',
+            present: false,
+            profiles: ['Private', 'Domain'],
+          },
+        ],
+        commandHint: 'antigravity-remote host firewall sync',
+      },
+    ],
+  ]);
   let hubConfigState = {
     defaultMode: 'bridged',
     defaultBrokerUrl: authStatus.brokerUrl,
@@ -1438,7 +1474,7 @@ function createFixtureStore() {
               description: 'Binds HostDaemon TLS listener to local overlay IP 100.64.0.10:8443.',
               scope: 'user',
               alreadySatisfied: false,
-              commandPreview: 'antigravity-remote host config set --overlay-enabled true',
+              commandPreview: 'Edit daemon-config.json locally on the host and restart AntiGravityRemoteHost.',
               filesTouched: ['~/.gemini/config/antigravity-remote/daemon-config.json'],
               requiresRestart: true,
             },
@@ -1552,6 +1588,31 @@ function createFixtureStore() {
           activeSessions: h.activeSessions,
           pendingCreations: h.pendingCreations,
           transportDiagnostics: h.transportDiagnostics,
+          firewallStatus: fixtureFirewallByHostId.get(h.hostId) ?? {
+            platform: h.resources.platform,
+            backend: h.resources.platform === 'win32' ? 'windows_netsecurity' : h.resources.platform === 'darwin' ? 'macos_alf' : 'ufw',
+            status: 'ok',
+            autoManageFirewall: true,
+            elevated: true,
+            rules: [
+              {
+                name: 'AntiGravity-Remote-HTTPS-In-TCP-LAN',
+                service: 'https',
+                protocol: 'TCP',
+                port: 8443,
+                scope: 'lan',
+                present: true,
+              },
+              {
+                name: 'AntiGravity-Remote-gRPC-In-TCP-LAN',
+                service: 'grpc',
+                protocol: 'TCP',
+                port: 8444,
+                scope: 'lan',
+                present: true,
+              },
+            ],
+          },
           drivers: h.drivers,
           recentErrorCount: 0,
         };
@@ -2101,6 +2162,69 @@ function createFixtureStore() {
       }
       case 'app_headscale_expire_preauth_key':
         return { ok: true, expired: true };
+      case 'app_get_mcp_runtime_status':
+        return {
+          currentVersion: PLUGIN_VERSION,
+          installedPluginVersion: PLUGIN_VERSION,
+          latestVersion: PLUGIN_VERSION,
+          staleClientCount: 0,
+          reloadRequired: false,
+          autoRefreshMcp: true,
+          autoRestartOnStalePlugin: true,
+          lsBridgeCount: 1,
+          lastRefreshAt: isoMinutesAgo(2),
+          lastRefreshOk: true,
+          lastRefreshMessage: 'Refreshed antigravity-remote_hub on 1/1 Language Server window(s).',
+          connectedClients: [
+            {
+              clientId: 'mcp-1',
+              kind: 'mcp_app_ui',
+              clientVersion: PLUGIN_VERSION,
+              hasLsBridge: true,
+              connectedAt: isoMinutesAgo(10),
+            },
+          ],
+        };
+      case 'app_reconcile_host_firewall': {
+        const hid = args.hostId || 'host-win-01';
+        const h = hosts.find((x) => x.hostId === hid) ?? hosts[0];
+        const current = fixtureFirewallByHostId.get(hid) ?? {
+          platform: h.resources.platform,
+          backend: h.resources.platform === 'win32' ? 'windows_netsecurity' : h.resources.platform === 'darwin' ? 'macos_alf' : 'ufw',
+          status: 'ok',
+          autoManageFirewall: true,
+          elevated: true,
+          rules: [],
+        };
+        const missingNames = current.rules.filter((r) => !r.present).map((r) => r.name);
+        if (args.dryRun) {
+          return {
+            ok: true,
+            hostId: hid,
+            changed: missingNames.length > 0,
+            dryRun: true,
+            addedRules: missingNames,
+            removedRules: [],
+            status: current,
+          };
+        }
+        const reconciled = {
+          ...current,
+          status: 'ok',
+          rules: current.rules.map((r) => ({ ...r, present: true })),
+          lastReconciledAt: new Date().toISOString(),
+        };
+        fixtureFirewallByHostId.set(hid, reconciled);
+        return {
+          ok: true,
+          hostId: hid,
+          changed: missingNames.length > 0,
+          dryRun: false,
+          addedRules: missingNames,
+          removedRules: [],
+          status: reconciled,
+        };
+      }
       default:
         return { ok: true };
     }
@@ -2274,20 +2398,32 @@ function buildMcpHostHtml(theme, tab, mode = 'aux_pane') {
         if (msg.method === 'tools/call') {
           var toolName = msg.params && msg.params.name;
           var toolArgs = (msg.params && msg.params.arguments) || {};
-          var toolMeta = (msg.params && msg.params._meta) || undefined;
+          // Match Antigravity 2.0 host bridge behavior: params._meta is stripped intentionally
           fetch('/api/mcp-tool', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name: toolName, arguments: toolArgs, _meta: toolMeta })
+            body: JSON.stringify({ name: toolName, arguments: toolArgs })
           })
-            .then(function(r) { return r.json(); })
-            .then(function(data) {
+            .then(function(r) {
+              return r.json().then(function(data) {
+                return { ok: r.ok, status: r.status, data: data };
+              });
+            })
+            .then(function(res) {
+              if (!res.ok || (res.data && res.data.error)) {
+                win.postMessage({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  error: (res.data && res.data.error) || { code: -32000, message: 'HTTP ' + res.status }
+                }, '*');
+                return;
+              }
               win.postMessage({
                 jsonrpc: '2.0',
                 id: msg.id,
                 result: {
-                  content: [{ type: 'text', text: JSON.stringify(data) }],
-                  structuredContent: data
+                  content: [{ type: 'text', text: JSON.stringify(res.data) }],
+                  structuredContent: res.data
                 }
               }, '*');
             })
@@ -2403,8 +2539,13 @@ async function startFixtureServer(opts = {}) {
         return;
       }
       if (pathname === '/fleet.html') {
+        const cleanedHtml = mcpFleetHtml.replace(/<meta\s+name=["']ag-ui-nonce["'][^>]*>/i, '');
+        const nonceMeta = `<meta name="ag-ui-nonce" content="${FIXTURE_UI_NONCE}">`;
+        const withNonce = cleanedHtml.includes('</head>')
+          ? cleanedHtml.replace('</head>', `${nonceMeta}\n</head>`)
+          : `${nonceMeta}\n${cleanedHtml}`;
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(mcpFleetHtml);
+        res.end(withNonce);
         return;
       }
       if (pathname === '/mcp-host.html') {
@@ -2435,7 +2576,22 @@ async function startFixtureServer(opts = {}) {
 
       if (pathname === '/api/mcp-tool' && method === 'POST') {
         const body = await readJsonBody(req);
-        const result = store.handleAction(body.name, body.arguments ?? {});
+        const toolName = typeof body.name === 'string' ? body.name : '';
+        const rawArgs =
+          body.arguments && typeof body.arguments === 'object' && !Array.isArray(body.arguments)
+            ? body.arguments
+            : {};
+        if (toolName.startsWith('app_') && rawArgs._uiSessionNonce !== FIXTURE_UI_NONCE) {
+          sendJson(res, 401, {
+            error: {
+              code: -32001,
+              message: 'Invalid or missing MCP App UI session nonce; reload the UI resource.',
+            },
+          });
+          return;
+        }
+        const { _uiSessionNonce: _dropNonce, ...cleanArgs } = rawArgs;
+        const result = store.handleAction(toolName, cleanArgs);
         sendJson(res, 200, result);
         return;
       }
@@ -2832,9 +2988,27 @@ async function startFixtureServer(opts = {}) {
         return;
       }
 
+      const hostFirewallMatch = /^\/api\/hosts\/([^/]+)\/reconcile-firewall$/.exec(pathname);
+      if (hostFirewallMatch && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(
+          res,
+          200,
+          store.handleAction('app_reconcile_host_firewall', {
+            hostId: decodeURIComponent(hostFirewallMatch[1]),
+            ...body,
+          }),
+        );
+        return;
+      }
+
       // v8.0 Hub Management Dashboard routes
       if (pathname === '/api/hub/diagnostics' && method === 'GET') {
         sendJson(res, 200, store.handleAction('app_get_hub_diagnostics'));
+        return;
+      }
+      if (pathname === '/api/hub/mcp-runtime' && method === 'GET') {
+        sendJson(res, 200, store.handleAction('app_get_mcp_runtime_status'));
         return;
       }
       if (pathname === '/api/hub/logs' && method === 'GET') {

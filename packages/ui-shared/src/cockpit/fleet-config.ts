@@ -344,7 +344,7 @@ function openWorkspaceCrudDialog(opts: {
           .catch((err) => {
             if (isCockpitErrorCode(err, ['LOCAL_ONLY_ESCALATION'])) {
               store.adminEscalationCliHintByHostId[hostId] =
-                'antigravity-remote host policy set --allow-remote-admin true';
+                'Edit host-policy.json locally on the host and restart/reload.';
             }
             ctx.controller.showToast(
               `Workspace update failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -727,7 +727,7 @@ function renderHostAdminPanel(opts: {
                 isCockpitErrorCode(err, ['LOCAL_ONLY_ESCALATION', 'REMOTE_ADMIN_DISABLED'])
               ) {
                 store.adminEscalationCliHintByHostId[hostId] =
-                  'antigravity-remote host policy set --allow-remote-admin true';
+                  'Edit host-policy.json locally on the host and restart/reload.';
                 ctx.controller.render();
               }
               ctx.controller.showToast(

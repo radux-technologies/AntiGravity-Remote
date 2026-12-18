@@ -244,7 +244,7 @@ describe('v8 UI Surfaces, Hub Dashboard & QA fixes', () => {
     assert.equal(sidecarFrontend.parseSidecarQueryParams('?tab=hub').tab, 'hub');
   });
 
-  it('sends _uiSessionNonce in params._meta instead of arguments', async () => {
+  it('sends _uiSessionNonce in both arguments and params._meta for app_* tools', async () => {
     const prevDoc = globalThis.document;
     const { doc } = createFakeDom();
     doc.metaNonce = 'nonce-secret-123';
@@ -262,8 +262,7 @@ describe('v8 UI Surfaces, Hub Dashboard & QA fixes', () => {
       await api.getHubLogs({ lines: 50 });
       assert.equal(seen.length, 1);
       assert.equal(seen[0].name, 'app_get_hub_logs');
-      assert.deepEqual(seen[0].arguments, { lines: 50 });
-      assert.equal('_uiSessionNonce' in seen[0].arguments, false);
+      assert.deepEqual(seen[0].arguments, { lines: 50, _uiSessionNonce: 'nonce-secret-123' });
       assert.deepEqual(seen[0]._meta, { uiSessionNonce: 'nonce-secret-123' });
     } finally {
       if (prevDoc === undefined) delete globalThis.document;
@@ -759,5 +758,218 @@ describe('v8 UI Surfaces, Hub Dashboard & QA fixes', () => {
       if (prevWin === undefined) delete globalThis.window;
       else globalThis.window = prevWin;
     }
+  });
+
+  it('v9 wires firewall + MCP runtime APIs, deduplicates Hub alerts, renders Reload UI CTA on nonce error, and drops checkIntervalHours', async () => {
+    const { doc, root, getHtmlWrites } = createFakeDom();
+    const mcpCalls = [];
+    const mcpApi = mcpFleet.createMcpCockpitApi({
+      callServerTool: async (p) => {
+        mcpCalls.push(p.name);
+        return { structuredContent: { ok: true } };
+      },
+      getHostCapabilities: () => ({}),
+    });
+    const prevWin = globalThis.window;
+    const scCalls = [];
+    globalThis.window = {
+      sidecar: {
+        fetch: async (url, init) => {
+          scCalls.push(`${init.method} ${url}`);
+          return { ok: true, status: 200, headers: new Headers(), json: async () => ({ ok: true }) };
+        },
+      },
+    };
+    try {
+      const scApi = sidecarClient.createCockpitApi('tok');
+      for (const api of [mcpApi, scApi]) {
+        await api.reconcileHostFirewall({ hostId: 'h1', dryRun: true });
+        await api.getMcpRuntimeStatus();
+      }
+      assert.deepEqual(mcpCalls, ['app_reconcile_host_firewall', 'app_get_mcp_runtime_status']);
+      assert.deepEqual(scCalls, ['POST /api/hosts/h1/reconcile-firewall', 'GET /api/hub/mcp-runtime']);
+    } finally {
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
+    }
+
+    assert.equal(
+      uiShared.formatHealthAlertMeta({ kind: 'firewall_rule_missing', severity: 'warn', message: 'fw missing' }).label,
+      'Firewall Rule Missing',
+    );
+
+    // Hub badge reflects total healthAlerts.length and hides topbar alert strip on activeTab === 'hub'
+    let hubRenders = 0;
+    const app = uiShared.createFleetBoardApp(
+      root,
+      {
+        surface: 'sidecar',
+        getFleetState: async () => ({
+          hosts: [makeHost('h1')],
+          sessions: [],
+          pendingApprovals: [],
+          healthAlerts: [
+            { kind: 'transport_degraded', severity: 'warn', hostId: 'h1', message: 'degraded transport banner' },
+            { kind: 'firewall_rule_missing', severity: 'warn', hostId: 'h1', message: 'missing rule 8444' },
+          ],
+          cursors: {},
+        }),
+        resolveApproval: async () => ({}),
+        cancelOrDispose: async () => ({}),
+        pairHost: async () => ({}),
+        manageLease: async () => ({ leases: [] }),
+        readAuditTail: async () => ({ entries: [] }),
+      },
+      {
+        onRenderTabExtension(tab) {
+          if (tab === 'hub') hubRenders += 1;
+          return null;
+        },
+      },
+    );
+    await app.refresh();
+    const hubTabBtn = root.querySelectorAll('button').find((b) => b.allText.includes('Hub') && b.allText.includes('2'));
+    assert.ok(hubTabBtn, 'Hub tab badge must match total state.healthAlerts.length (2)');
+    assert.ok(root.allText.includes('degraded transport banner'), 'Topbar alert strip should render on Fleet tab');
+
+    app.selectTab('hub');
+    assert.ok(hubRenders >= 1);
+    assert.equal(root.allText.includes('degraded transport banner'), false, 'Topbar alert strip must hide on Hub tab to avoid duplicate stack');
+
+    app.showToast('MCP error: Invalid or missing MCP App UI session nonce; reload the UI resource.', 'err');
+    const reloadBtn = root.querySelector('[data-action="reload-ui"]');
+    assert.ok(reloadBtn, 'Nonce error toast must expose Reload UI button');
+    assert.equal(reloadBtn.textContent, 'Reload UI');
+    app.destroy();
+
+    // Telemetry panel renders OS Firewall Status and reconciles rules
+    const store = uiShared.createCockpitRuntimeStore();
+    const state = uiShared.createInitialFleetState('sidecar');
+    const host1 = makeHost('h1');
+    state.hosts = [host1];
+    store.diagnosticsByHostId.h1 = {
+      hostId: 'h1',
+      displayName: 'Host 1',
+      daemonVersion: '8.0.0',
+      platform: 'win32',
+      arch: 'x64',
+      pid: 100,
+      uptimeSec: 10,
+      serviceStatus: 'service',
+      remoteAdminStatus: 'operational',
+      activeSessions: 0,
+      pendingCreations: 0,
+      resources: host1.resources,
+      transportDiagnostics: [],
+      recentLogs: [],
+      firewallStatus: {
+        platform: 'win32',
+        backend: 'windows_netsecurity',
+        status: 'missing',
+        autoManageFirewall: true,
+        elevated: false,
+        rules: [{ name: 'Rule-8444', service: 'grpc', protocol: 'TCP', port: 8444, scope: 'lan', present: false }],
+        commandHint: 'antigravity-remote host firewall sync',
+      },
+    };
+    const reconcilePayloads = [];
+    const ctx = { controller: { render() {}, showToast() {} } };
+    const fwApi = {
+      reconcileHostFirewall: async (input) => {
+        reconcilePayloads.push(input);
+        return {
+          ok: true,
+          hostId: 'h1',
+          changed: true,
+          dryRun: Boolean(input.dryRun),
+          addedRules: ['Rule-8444'],
+          removedRules: [],
+          status: {
+            platform: 'win32',
+            backend: 'windows_netsecurity',
+            status: input.dryRun ? 'missing' : 'ok',
+            autoManageFirewall: true,
+            elevated: true,
+            rules: [{ name: 'Rule-8444', service: 'grpc', protocol: 'TCP', port: 8444, scope: 'lan', present: !input.dryRun }],
+          },
+        };
+      },
+    };
+    const tel = uiShared.renderTelemetryInspectorCard({ doc, state, api: fwApi, store, ctx });
+    assert.ok(tel.querySelector('[data-cockpit-firewall="true"]'));
+    await tel.querySelector('[data-action="cockpit-firewall-preview"]').click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(reconcilePayloads[0]?.dryRun, true);
+    await tel.querySelector('[data-action="cockpit-firewall-reconcile"]').click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(reconcilePayloads[1]?.dryRun, false);
+    assert.equal(store.diagnosticsByHostId.h1.firewallStatus.status, 'ok');
+
+    // Hub dashboard renders MCP Runtime card & submits checkIntervalMinutes + autoRefresh toggles
+    store.hubLoaded = true;
+    store.hubDiagnostics = {
+      pid: 1, uptimeSec: 5, startedAtMs: 1, version: '8.0.0', nodeVersion: 'v22', memoryRssBytes: 1, heapUsedBytes: 1,
+      pipePath: '/p', connectedIpcClients: 1, ipcClientsByKind: {}, sseSubscribers: 0, activeAdapters: 0,
+      inMemoryCounts: { hosts: 1, sessions: 0, pendingApprovals: 0, swarms: 0, events: 0 },
+      localDaemonAttached: true, syncStatus: { enabled: true, revision: 1 }, autoRolloutFleet: false,
+      agentControlPolicy: 'standard', peerHubs: [], competingAutoRolloutHubs: [],
+    };
+    store.mcpRuntimeStatus = {
+      currentVersion: '8.0.0',
+      installedPluginVersion: '8.0.0',
+      latestVersion: '8.0.0',
+      staleClientCount: 0,
+      reloadRequired: false,
+      autoRefreshMcp: true,
+      autoRestartOnStalePlugin: true,
+      lsBridgeCount: 1,
+      lastRefreshMessage: 'Refreshed cleanly',
+      connectedClients: [{ clientId: 'c1', kind: 'mcp_app_ui', clientVersion: '8.0.0', hasLsBridge: true, connectedAt: new Date().toISOString() }],
+    };
+    state.updateStatus = {
+      currentVersion: '8.0.0',
+      updateAvailable: false,
+      state: 'up_to_date',
+      repo: 'radux-technologies/AntiGravity-Remote',
+      authSource: 'gh_cli',
+      rollbackAvailable: false,
+      reloadRequired: false,
+      config: {
+        repo: 'radux-technologies/AntiGravity-Remote',
+        channel: 'stable',
+        autoCheck: true,
+        autoApply: false,
+        checkIntervalMinutes: 120,
+        autoRefreshMcp: true,
+        autoRestartOnStalePlugin: false,
+        updatePlugin: true,
+        updateHostDaemon: true,
+        updateCli: true,
+        hasCustomToken: false,
+      },
+    };
+    const savedConfigs = [];
+    const dash = uiShared.renderHubDashboard(
+      doc,
+      state,
+      {
+        setUpdateConfig: async (patch) => {
+          savedConfigs.push(patch);
+          return state.updateStatus;
+        },
+        getAg2Health: async () => ({ available: false, pluginFound: false, mcpServers: [], sidecars: [], drift: { staleFiles: [], syncRecommended: false } }),
+      },
+      store,
+      ctx,
+    );
+    assert.ok(dash.querySelector('[data-mcp-runtime-card="true"]'));
+    await dash.querySelector('[data-action="hub-save-update-config"]').click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(savedConfigs.length, 1);
+    assert.equal(savedConfigs[0].checkIntervalMinutes, 120);
+    assert.equal('checkIntervalHours' in savedConfigs[0], false);
+    assert.equal(savedConfigs[0].autoRefreshMcp, true);
+    assert.equal(savedConfigs[0].autoRestartOnStalePlugin, false);
+    assert.equal(getHtmlWrites(), 0);
   });
 });
