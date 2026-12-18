@@ -15,9 +15,9 @@ import {
   verifyFleetAgentCard,
 } from '../../packages/protocol/dist/index.js';
 import {
+  createDisabledDriverPlaceholder,
   DisabledDriverPlaceholder,
   DriverRegistry,
-  Phase2StubDriver,
 } from '../../packages/drivers/dist/index.js';
 import {
   A2aExecutor,
@@ -1298,8 +1298,8 @@ describe('Inbound A2A v1.0 Server (A2aServer + A2aExecutor + SQLite TaskStore)',
     assert.equal('sendInboundA2aMessage' in HostDaemon.prototype, false);
     assert.equal(HostDaemon.prototype.sendInboundA2aMessage, undefined);
 
-    // Phase2StubDriver is an alias for DisabledDriverPlaceholder
-    assert.equal(Phase2StubDriver, DisabledDriverPlaceholder);
+    // createDisabledDriverPlaceholder constructs DisabledDriverPlaceholder instances cleanly
+    assert.ok(createDisabledDriverPlaceholder('ahp-v1.1') instanceof DisabledDriverPlaceholder);
 
     for (const kind of ['ahp-v1.1', 'a2a-v1.0', 'agy-sdk']) {
       const placeholder = new DisabledDriverPlaceholder(kind);

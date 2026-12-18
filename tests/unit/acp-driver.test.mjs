@@ -40,7 +40,7 @@ import {
   exportWorktreePatch,
   inspectWorktree,
   PHASE2_DRIVER_DESCRIPTORS,
-  createPhase2StubDriver,
+  createDisabledDriverPlaceholder,
   prepareSessionWorktree,
   reapProcessTree,
 } from '../../packages/drivers/dist/index.js';
@@ -756,9 +756,9 @@ describe('1. AgyAcpDriver security invariants, lifecycle, steer/FIFO, fork, canc
       await driver.stop();
     }
 
-    // Verify Phase-2 stub descriptors & factories
+    // Verify disabled-driver placeholder descriptors & factories
     assert.equal(PHASE2_DRIVER_DESCRIPTORS.length, 3);
-    const ahpStub = createPhase2StubDriver('ahp-v1.1');
+    const ahpStub = createDisabledDriverPlaceholder('ahp-v1.1');
     assert.equal((await ahpStub.healthCheck()).ok, false);
     await assert.rejects(() =>
       ahpStub.createSession({

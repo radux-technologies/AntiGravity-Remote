@@ -995,7 +995,7 @@ describe('Stage 4.5 E2E: Sovereign Remote Admin, Local Attach IPC, Telemetry, Tu
     assert.equal(blockedTier2.json.error.code, -32003);
     assert.equal(blockedTier2.json.error.data.statusCode, 403);
     assert.equal(blockedTier2.json.error.data.code, 'LOCAL_ONLY_ESCALATION');
-    assert.match(blockedTier2.json.error.message, /antigravity-remote host policy/i);
+    assert.match(blockedTier2.json.error.message, /Edit host-policy\.json locally/i);
 
     // 4. Local attach IPC (isRemote: false) enables allowRemoteAdmin=true and hot-reloads
     const localEnable = await callAttachIpcRpc(dir, 'host/updatePolicy', {

@@ -105,7 +105,7 @@ describe('Two-Tier Sovereign Policy Engine (classifyAndValidatePolicyPatch)', ()
         assert.ok(isLocalOnlyEscalationError(err));
         assert.equal(err.code, LOCAL_ONLY_ESCALATION);
         assert.equal(err.statusCode, 403);
-        assert.match(err.message, /antigravity-remote host policy/i);
+        assert.match(err.message, /Edit host-policy\.json locally/i);
         return true;
       },
     );
@@ -428,7 +428,7 @@ describe('Two-Tier Sovereign Policy Engine (classifyAndValidatePolicyPatch)', ()
         (err) => {
           assert.ok(isLocalOnlyEscalationError(err), `Expected LOCAL_ONLY_ESCALATION for ${JSON.stringify(patch)}`);
           assert.equal(err.statusCode, 403);
-          assert.match(err.message, /antigravity-remote host policy/);
+          assert.match(err.message, /Edit host-policy\.json locally/);
           return true;
         },
       );

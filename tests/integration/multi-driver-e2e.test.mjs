@@ -857,7 +857,7 @@ describe('Multi-Driver E2E: Concurrent agy-acp + a2a-v1.0 + agy-sdk on One HostD
         id: 2,
         method: 'tools/list',
       });
-      assert.equal(appToolsRes.result.tools.length, 78, 'App 2.0 must expose exact 78 tools');
+      assert.equal(appToolsRes.result.tools.length, 80, 'App 2.0 must expose exact 80 tools');
       const appResourcesRes = await appMcp.handleMessage({
         jsonrpc: '2.0',
         id: 3,
