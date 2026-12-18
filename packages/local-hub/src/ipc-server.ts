@@ -12,6 +12,7 @@ import {
   type HumanApprovalActor,
   type LocalHubIpcMessages,
   type LocalIpcClientContext,
+  type LocalIpcClientKind,
   type LocalIpcServerHandle,
 } from '@ag-remote/protocol';
 import { LocalHubService } from './hub-service.js';
@@ -81,6 +82,24 @@ export const AGENT_ADMIN_IPC_METHODS = new Set<string>([
   'hub/getTurboStepUpStatus',
 ]);
 
+/**
+ * Methods strictly restricted to human callers (`human_cli`, `mcp_app_ui`, `sidecar_ui`)
+ * regardless of `agentControlPolicy` (even under `"unrestricted"`).
+ */
+export const HUMAN_ONLY_IPC_METHODS = new Set<string>([
+  'hub/restart',
+  'hub/stop',
+  'hub/setSyncEnabled',
+  'hub/remoteRelayDisconnect',
+  'hub/remoteDeregisterHost',
+  'hub/remoteRemoveRevocation',
+  'hub/remotePruneSwarm',
+  'hub/headscaleNodeAction',
+  'hub/headscaleRouteAction',
+  'hub/headscaleCreatePreauthKey',
+  'hub/headscaleExpirePreauthKey',
+]);
+
 export function getRequiredAgentPolicyForIpcMethod(method: string): AgentControlPolicy {
   if (AGENT_ALLOWED_IPC_METHODS.has(method)) return 'standard';
   if (AGENT_UPDATES_IPC_METHODS.has(method)) return 'updates';
@@ -107,6 +126,7 @@ export interface StartHubIpcServerOptions {
   readonly endpointPath?: string | undefined;
   readonly bootToken?: string | undefined;
   readonly agentBootToken?: string | undefined;
+  readonly onLifecycleAction?: ((action: 'restart' | 'stop') => Promise<void> | void) | undefined;
 }
 
 const MAX_IPC_EVENT_SUBSCRIPTIONS = 64;
@@ -142,6 +162,7 @@ export async function startHubIpcServer(
   const bootToken = opts.bootToken ?? randomBytes(32).toString('hex');
   const agentBootToken = opts.agentBootToken ?? randomBytes(32).toString('hex');
 
+  const connectedClients = new Map<string, LocalIpcClientKind>();
   const eventSubscriptions = new Map<
     string,
     {
@@ -149,6 +170,19 @@ export async function startHubIpcServer(
       minSeq: number;
     }
   >();
+
+  service.setIpcStatsProvider(() => {
+    const ipcClientsByKind: Record<string, number> = {};
+    for (const kind of connectedClients.values()) {
+      ipcClientsByKind[kind] = (ipcClientsByKind[kind] ?? 0) + 1;
+    }
+    return {
+      pipePath: endpointPath,
+      connectedIpcClients: connectedClients.size,
+      ipcClientsByKind,
+      sseSubscribers: eventSubscriptions.size,
+    };
+  });
   const unsubscribeHubEvents = service.subscribeEvents((seq, event) => {
     for (const [socketId, sub] of eventSubscriptions.entries()) {
       if (seq <= sub.minSeq) continue;
@@ -169,6 +203,7 @@ export async function startHubIpcServer(
       hubHostId: service.identity.hostId,
       hubVersion: service.hubVersion,
       onSocketClosed(socketId: string) {
+        connectedClients.delete(socketId);
         eventSubscriptions.delete(socketId);
       },
       onError(err: Error) {
@@ -179,19 +214,43 @@ export async function startHubIpcServer(
         }
       },
       async onRequest(method: string, params: Record<string, unknown>, ctx: LocalIpcClientContext) {
-        if (ctx.clientKind === 'mcp_agent') {
-          const requiredPolicy = getRequiredAgentPolicyForIpcMethod(method);
-          const activePolicy = normalizeAgentControlPolicy(
-            service.store.loadHubConfig().agentControlPolicy,
-          );
-          if (!agentControlPolicyAllows(activePolicy, requiredPolicy)) {
-            throw new Error(
-              `Forbidden: IPC method "${method}" cannot be invoked by an LLM agent client under agentControlPolicy="${activePolicy}" (requires "${requiredPolicy}").`,
+        connectedClients.set(ctx.socketId, ctx.clientKind);
+        const reqStartedAt = performance.now();
+        let reqFailed = false;
+        try {
+          if (ctx.clientKind === 'mcp_agent') {
+            if (HUMAN_ONLY_IPC_METHODS.has(method)) {
+              throw new Error(
+                `Forbidden: IPC method "${method}" is strictly restricted to human callers (cannot be invoked by mcp_agent).`,
+              );
+            }
+            const requiredPolicy = getRequiredAgentPolicyForIpcMethod(method);
+            const activePolicy = normalizeAgentControlPolicy(
+              service.store.loadHubConfig().agentControlPolicy,
             );
+            if (!agentControlPolicyAllows(activePolicy, requiredPolicy)) {
+              throw new Error(
+                `Forbidden: IPC method "${method}" cannot be invoked by an LLM agent client under agentControlPolicy="${activePolicy}" (requires "${requiredPolicy}").`,
+              );
+            }
           }
-        }
 
-        switch (method) {
+          return await dispatchRequest(method, params, ctx);
+        } catch (err) {
+          reqFailed = true;
+          throw err;
+        } finally {
+          service.metrics.recordIpcRequest(performance.now() - reqStartedAt, reqFailed);
+        }
+      },
+    });
+
+    async function dispatchRequest(
+      method: string,
+      params: Record<string, unknown>,
+      ctx: LocalIpcClientContext,
+    ): Promise<unknown> {
+      switch (method) {
           case 'hub/getOverview':
             return service.getOverview(params as LocalHubIpcMessages['hub/getOverview']['params']);
           case 'hub/listHosts':
@@ -482,14 +541,134 @@ export async function startHubIpcServer(
             return service.discoverSwarms(
               params as LocalHubIpcMessages['hub/discoverSwarms']['params'],
             );
+          case 'hub/listSwarms':
+            return service.getSwarmWorkstreams({
+              ...(params as LocalHubIpcMessages['hub/getSwarmWorkstreams']['params']),
+              includePosts: params['includePosts'] === true,
+            });
+          case 'hub/getDiagnostics':
+            return service.getHubDiagnostics();
+          case 'hub/getLogs':
+            return service.getHubLogs({
+              ...(typeof params['lines'] === 'number' ? { lines: params['lines'] } : {}),
+            });
+          case 'hub/restart':
+          case 'hub/stop': {
+            const actor = verifiedHumanActor(ctx.clientKind);
+            if (params['confirm'] !== true) {
+              throw new Error(`Confirmation required: pass { confirm: true } for ${method}.`);
+            }
+            const action: 'restart' | 'stop' = method === 'hub/restart' ? 'restart' : 'stop';
+            service.store.appendAudit({
+              hostId: service.identity.hostId,
+              event: 'hub.lifecycle_requested',
+              actor,
+              details: { action },
+            });
+            if (opts.onLifecycleAction) {
+              setTimeout(() => {
+                void Promise.resolve(opts.onLifecycleAction?.(action)).catch(() => {});
+              }, 100);
+            }
+            return { ok: true, action, scheduled: true };
+          }
+          case 'hub/syncNow':
+            return service.syncHubNow({
+              ...(typeof params['force'] === 'boolean' ? { force: params['force'] } : {}),
+              ...(params['direction'] === 'auto' ||
+              params['direction'] === 'pull' ||
+              params['direction'] === 'push'
+                ? { direction: params['direction'] }
+                : {}),
+            });
+          case 'hub/setSyncEnabled': {
+            verifiedHumanActor(ctx.clientKind);
+            if (typeof params['enabled'] !== 'boolean') {
+              throw new Error('Invalid params: enabled (boolean) is required.');
+            }
+            return service.setHubSyncEnabled({ enabled: params['enabled'] });
+          }
+          case 'hub/getRemoteHubStatus':
+            return service.getRemoteHubStatus();
+          case 'hub/getMetrics':
+            return service.getHubMetrics({
+              ...(typeof params['range'] === 'string' ? { range: params['range'] } : {}),
+              ...(typeof params['sourceId'] === 'string' ? { sourceId: params['sourceId'] } : {}),
+            });
+          case 'hub/remoteRelayDisconnect': {
+            verifiedHumanActor(ctx.clientKind);
+            return service.remoteRelayDisconnect({
+              hostId: String(params['hostId'] ?? ''),
+              ...(typeof params['connIdHex'] === 'string' ? { connIdHex: params['connIdHex'] } : {}),
+              ...(typeof params['reason'] === 'string' ? { reason: params['reason'] } : {}),
+            });
+          }
+          case 'hub/remoteDeregisterHost': {
+            verifiedHumanActor(ctx.clientKind);
+            return service.remoteDeregisterHost({ hostId: String(params['hostId'] ?? '') });
+          }
+          case 'hub/remoteRemoveRevocation': {
+            verifiedHumanActor(ctx.clientKind);
+            return service.remoteRemoveRevocation({ targetId: String(params['targetId'] ?? '') });
+          }
+          case 'hub/remotePruneSwarm': {
+            verifiedHumanActor(ctx.clientKind);
+            return service.remotePruneSwarm({ swarmId: String(params['swarmId'] ?? '') });
+          }
+          case 'hub/getHeadscaleOverview':
+            return service.getHeadscaleOverview();
+          case 'hub/headscaleNodeAction': {
+            verifiedHumanActor(ctx.clientKind);
+            const action = params['action'];
+            if (action !== 'expire' && action !== 'delete') {
+              throw new Error('Invalid params: action must be "expire" or "delete".');
+            }
+            return service.headscaleNodeAction({
+              nodeId: String(params['nodeId'] ?? ''),
+              action,
+            });
+          }
+          case 'hub/headscaleRouteAction': {
+            verifiedHumanActor(ctx.clientKind);
+            const action = params['action'];
+            if (action !== 'enable' && action !== 'disable') {
+              throw new Error('Invalid params: action must be "enable" or "disable".');
+            }
+            return service.headscaleRouteAction({
+              routeId: String(params['routeId'] ?? ''),
+              action,
+            });
+          }
+          case 'hub/headscaleCreatePreauthKey': {
+            verifiedHumanActor(ctx.clientKind);
+            return service.headscaleCreatePreauthKey({
+              user: String(params['user'] ?? ''),
+              ...(typeof params['reusable'] === 'boolean' ? { reusable: params['reusable'] } : {}),
+              ...(typeof params['ephemeral'] === 'boolean' ? { ephemeral: params['ephemeral'] } : {}),
+              ...(typeof params['expiration'] === 'string'
+                ? { expiration: params['expiration'] }
+                : {}),
+              ...(Array.isArray(params['aclTags'])
+                ? { aclTags: params['aclTags'].map((t) => String(t)) }
+                : {}),
+            });
+          }
+          case 'hub/headscaleExpirePreauthKey': {
+            verifiedHumanActor(ctx.clientKind);
+            return service.headscaleExpirePreauthKey({
+              user: String(params['user'] ?? ''),
+              key: String(params['key'] ?? ''),
+            });
+          }
           default:
             throw new Error(`Unknown Local Hub IPC method: ${method}`);
-        }
-      },
-    });
+      }
+    }
   } catch (err) {
     unsubscribeHubEvents();
     eventSubscriptions.clear();
+    connectedClients.clear();
+    service.setIpcStatsProvider(undefined);
     throw err;
   }
 
@@ -511,6 +690,8 @@ export async function startHubIpcServer(
     async close() {
       unsubscribeHubEvents();
       eventSubscriptions.clear();
+      connectedClients.clear();
+      service.setIpcStatsProvider(undefined);
       await handle.close();
       const current = service.store.readEndpointDescriptor();
       if (current && current.pid === process.pid) {

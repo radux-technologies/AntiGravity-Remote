@@ -31,7 +31,9 @@ import {
   HostPolicySchema,
   HostPolicyUpdateParamsSchema,
   HostReloadOrRestartParamsSchema,
+  HUB_METRICS_BUCKET_MS,
   HubEndpointDescriptorSchema,
+  HubMetricsRangeSchema,
   HumanApprovalActorSchema,
   isAllowedSwarmBoardEndpointUrl,
   isLoopbackOrigin,
@@ -68,6 +70,7 @@ import {
   wrapSwarmBoardKeyForRecipient,
   writeFileAtomic,
   type A2aProtocolBinding,
+  type A2aSupportedInterface,
   type ApplyUpdateResult,
   type ApprovalActor,
   type ApprovalRequest,
@@ -100,7 +103,13 @@ import {
   type HostTransportDiagnostic,
   type HostTransportStatus,
   type HttpsTlsMode,
+  type HeadscaleCreatePreauthKeyRequest,
+  type HeadscaleCreatePreauthKeyResponse,
+  type HeadscaleExpirePreauthKeyRequest,
+  type HeadscaleOverview,
   type HubConfigPatch,
+  type HubMetricsBucket,
+  type HubMetricsRange,
   type HumanApprovalActor,
   type IdentityAttestation,
   type IdentityMatchRule,
@@ -108,7 +117,9 @@ import {
   type KnownHostPatch,
   type KnownHostTransport,
   type LocalAuthSession,
+  type LocalHubDiagnostics,
   type LocalHubIpcMessages,
+  type PeerLocalHubStatus,
   type PendingHeadlessAuth,
   type PermissionMode,
   type RedactedAuthStatus,
@@ -117,6 +128,7 @@ import {
   type RemoteBoardViewerDoc,
   type RemoteBoardViewerMessage,
   type RemoteEvent,
+  type RemoteHubStatus,
   type RemoteRpcMethods,
   type RemoteSessionState,
   type RemoteSessionSummary,
@@ -148,6 +160,23 @@ import {
 } from '@ag-remote/transport';
 import { LocalHubStore, resolveDefaultBrokerUrl, type HubConfig } from './store.js';
 import { LocalHostAttachClient } from './local-attach-client.js';
+import { HubMetricsCollector } from './hub-metrics.js';
+import { HubSyncManager, type HubSyncNowResult } from './hub-sync.js';
+import {
+  deleteRemoteHost,
+  fetchRemoteHubStatus,
+  getBrokerMetrics,
+  getHeadscaleOverview,
+  postBrokerMetrics,
+  postHeadscaleCreatePreauthKey,
+  postHeadscaleExpirePreauthKey,
+  postHeadscaleNodeAction,
+  postHeadscaleRouteAction,
+  postRemotePruneSwarm,
+  postRemoteRelayDisconnect,
+  postRemoteRemoveRevocation,
+  probeServiceHealth,
+} from './remote-hub-client.js';
 import {
   buildFleetUpgradeTargetsFromHosts,
   orderFleetUpgradeTargets,
@@ -203,6 +232,8 @@ export interface LocalHubServiceOptions {
   readonly updateEngine?: UpdateEngine | undefined;
   readonly enableAutoUpdateTimer?: boolean | undefined;
   readonly enableSwarmWatch?: boolean | undefined;
+  readonly enableBackgroundSync?: boolean | undefined;
+  readonly enableMetricsFlush?: boolean | undefined;
   readonly trustedDelegationSignerPublicKeys?: readonly string[] | undefined;
   readonly fleetUpgradeRpc?:
     | ((target: FleetUpgradeTarget, version?: string) => Promise<ApplyUpdateResult>)
@@ -709,7 +740,10 @@ export class LocalHubService {
   readonly hubVersion: string;
   readonly setupEngine: SetupEngine;
   readonly updateEngine: UpdateEngine;
+  readonly metrics: HubMetricsCollector;
+  readonly syncManager: HubSyncManager;
 
+  readonly #startedAtMs = Date.now();
   readonly #transportFactory: TransportFactory;
   readonly #fetchImpl?: typeof fetch | undefined;
   readonly #swarmCorrelator: SwarmCorrelator;
@@ -789,6 +823,19 @@ export class LocalHubService {
   #localAttachSyncInFlight: Promise<HostCard | null> | null = null;
   readonly #swarmRegistryEntries = new Map<string, SwarmRegistryEntry>();
   #swarmDiscoveryLastAt = 0;
+  readonly #verifiedHumanBoardPosts = new Map<string, HumanApprovalActor>();
+  readonly #cachedHostDiagnostics = new Map<string, HostDiagnosticsSnapshot>();
+  #localDaemonError: string | undefined;
+  #lastBrokerVersion: string | undefined;
+  #lastRelayVersion: string | undefined;
+  #ipcStatsProvider:
+    | (() => {
+        readonly pipePath: string;
+        readonly connectedIpcClients: number;
+        readonly ipcClientsByKind: Record<string, number>;
+        readonly sseSubscribers: number;
+      })
+    | undefined;
 
   constructor(opts: LocalHubServiceOptions = {}) {
     this.store = opts.store ?? new LocalHubStore();
@@ -832,6 +879,10 @@ export class LocalHubService {
         fetchImpl: this.#fetchImpl,
         emitEvent: emitLocal,
         onAutoRolloutFleet: async (version) => {
+          const hubCfg = this.store.loadHubConfig();
+          if (hubCfg.autoRolloutHubId && !this.#isLocalHostId(hubCfg.autoRolloutHubId)) {
+            return;
+          }
           const remotes = this.store
             .loadKnownHosts()
             .filter((h) => h.hostId !== this.identity.hostId);
@@ -843,6 +894,80 @@ export class LocalHubService {
           });
         },
       });
+
+    this.metrics = new HubMetricsCollector({
+      sourceId: this.identity.hostId,
+      flushBucket: async (bucket) => {
+        const auth = this.#resolveSignedBrokerAuth();
+        if (!auth) throw new Error('unauthenticated');
+        await postBrokerMetrics({
+          ...auth,
+          fetchImpl: this.#fetchImpl,
+          bucket: {
+            sourceKind: bucket.sourceKind,
+            sourceId: bucket.sourceId,
+            bucketStartMs: bucket.bucketStartMs,
+            metrics: bucket.metrics,
+          },
+        });
+      },
+    });
+
+    this.syncManager = new HubSyncManager({
+      store: this.store,
+      identity: this.identity,
+      x25519Identity: this.x25519Identity,
+      getSelfHostIds: () => {
+        const ids = [this.identity.hostId];
+        if (this.#localHostCard?.hostId) ids.push(this.#localHostCard.hostId);
+        const diskDaemonId = readLocalHostDaemonId(this.store.configDir);
+        if (diskDaemonId) ids.push(diskDaemonId);
+        return ids;
+      },
+      getRecipients: () => this.#collectSameOwnerRecipientKeys(),
+      getAuthContext: () => this.#resolveSignedBrokerAuth(),
+      getSharedUpdateConfig: () => {
+        const cfg = this.updateEngine.getPublicConfig();
+        return {
+          channel: cfg.channel,
+          autoCheck: cfg.autoCheck,
+          checkIntervalHours: cfg.checkIntervalHours,
+          autoApply: cfg.autoApply,
+          autoRolloutFleet: cfg.autoRolloutFleet,
+        };
+      },
+      applySharedUpdateConfig: (cfg) => {
+        this.updateEngine.setConfig({
+          ...(cfg.autoCheck !== undefined ? { autoCheck: cfg.autoCheck } : {}),
+          ...(cfg.checkIntervalHours !== undefined
+            ? { checkIntervalHours: Math.max(1, Math.min(168, Math.floor(cfg.checkIntervalHours))) }
+            : {}),
+          ...(cfg.autoApply !== undefined ? { autoApply: cfg.autoApply } : {}),
+          ...(cfg.autoRolloutFleet !== undefined ? { autoRolloutFleet: cfg.autoRolloutFleet } : {}),
+        });
+        this.#scheduleAutoUpdateInterval();
+      },
+      onAppliedRemotePolicy: ({ previousPolicy, nextPolicy, updatedByHostId, revision }) => {
+        this.store.appendAudit({
+          hostId: this.identity.hostId,
+          event: 'hub.sync_applied_policy',
+          details: {
+            previousPolicy: previousPolicy ?? null,
+            nextPolicy,
+            updatedByHostId,
+            revision,
+          },
+        });
+      },
+      onStateApplied: ({ revision }) => {
+        this.#emitLocalEvent('host.config_updated', {
+          scope: 'hub_sync',
+          hostId: this.identity.hostId,
+          revision,
+        });
+      },
+      fetchImpl: this.#fetchImpl,
+    });
 
     // Hydrate persisted state cleanly across restarts
     this.#leases = this.store.loadLeases();
@@ -876,6 +1001,13 @@ export class LocalHubService {
 
       this.#scheduleAutoUpdateInterval();
     }
+
+    if (opts.enableBackgroundSync !== false && this.#autoUpdateTimerEnabled) {
+      this.syncManager.start();
+    }
+    if (opts.enableMetricsFlush !== false && this.#autoUpdateTimerEnabled) {
+      this.metrics.start();
+    }
   }
 
   #scheduleAutoUpdateInterval(): void {
@@ -901,6 +1033,8 @@ export class LocalHubService {
       clearInterval(this.#autoUpdateIntervalTimer);
       this.#autoUpdateIntervalTimer = undefined;
     }
+    this.syncManager.stop();
+    this.metrics.stop();
     for (const waiter of this.#waiters) {
       if (waiter.timer) clearTimeout(waiter.timer);
       waiter.resolve([]);
@@ -1028,8 +1162,19 @@ export class LocalHubService {
       ...(hubConfig.failbackProbeIntervalMs !== undefined
         ? { failbackProbeIntervalMs: hubConfig.failbackProbeIntervalMs }
         : {}),
+      ...(hubConfig.preferredA2aBindings !== undefined && hubConfig.preferredA2aBindings.length > 0
+        ? { preferredBindings: [...hubConfig.preferredA2aBindings] }
+        : {}),
       ...(remaining.length > 0
-        ? { candidateTransports: remaining, fallbackTransports: remaining }
+        ? {
+            candidateTransports: remaining.map((r) =>
+              hubConfig.preferredA2aBindings !== undefined &&
+              hubConfig.preferredA2aBindings.length > 0
+                ? { ...r, preferredBindings: [...hubConfig.preferredA2aBindings] }
+                : r,
+            ),
+            fallbackTransports: remaining,
+          }
         : {}),
     };
   }
@@ -1134,8 +1279,10 @@ export class LocalHubService {
         if (!connected) {
           this.#localHostCard = null;
           this.#localAttachAdapter = null;
+          this.#localDaemonError = 'Co-located HostDaemon pipe unavailable.';
           return null;
         }
+        this.#localDaemonError = undefined;
         const card = await this.#localAttachClient.invoke('host/card', {});
         this.#localHostCard = card;
         this.#cards.set(card.hostId, card);
@@ -1151,7 +1298,8 @@ export class LocalHubService {
         this.#localAttachAdapter = this.#buildLocalAttachAdapter(card);
         await this.#resyncLocalHostSessions();
         return card;
-      } catch {
+      } catch (err) {
+        this.#localDaemonError = err instanceof Error ? err.message : String(err);
         return null;
       } finally {
         this.#localAttachSyncInFlight = null;
@@ -1340,6 +1488,14 @@ export class LocalHubService {
     this.#eventRing.push(ev);
     if (this.#eventRing.length > MAX_EVENT_RING) {
       this.#eventRing.splice(0, this.#eventRing.length - MAX_EVENT_RING);
+    }
+    this.metrics.recordEvent();
+    if (ev.type === 'session.created') {
+      this.metrics.recordSessionCreated();
+    } else if (ev.type === 'turn.completed') {
+      this.metrics.recordSessionCompleted();
+    } else if (ev.type === 'turn.failed') {
+      this.metrics.recordSessionFailed();
     }
 
     const payload = (ev.payload ?? {}) as Record<string, unknown>;
@@ -1627,6 +1783,9 @@ export class LocalHubService {
     const prev = byKind.get(kind);
     const nowIso = new Date().toISOString();
     const trimmedErr = errorMessage ? errorMessage.slice(0, 1024) : undefined;
+    if (healthy && rttMs !== undefined) {
+      this.metrics.recordTransportRtt(kind, rttMs);
+    }
     byKind.set(kind, {
       transport: kind,
       healthy,
@@ -1722,6 +1881,9 @@ export class LocalHubService {
         this.#recordTransportOutcome(hostId, activeKind, true);
       }
       if (configuredKinds.length > 1 && activeKind !== preferredKind) {
+        if (!this.#degradedTransports.has(hostId) || (prevKind && prevKind !== activeKind)) {
+          this.metrics.recordTransportFailover();
+        }
         const reason = `active transport failed over from ${preferredKind} to ${activeKind}`;
         this.#degradedTransports.set(hostId, {
           fromKind: prevKind && prevKind !== activeKind ? prevKind : preferredKind,
@@ -2170,6 +2332,7 @@ export class LocalHubService {
           });
         }
         this.store.upsertKnownHost(nextEntry);
+        this.syncManager.markLocalChange();
 
         // Mint a default <= sandbox_auto lease (1-year default or selectable permanent; NEVER turbo)
         const hasValidLease = this.#leases.some(
@@ -2748,6 +2911,128 @@ export class LocalHubService {
       });
     }
 
+    // 4. Co-located HostDaemon stopped (only when daemon files exist in configDir)
+    const hasLocalDaemonFiles =
+      existsSync(join(this.store.configDir, 'host-endpoint.json')) ||
+      existsSync(join(this.store.configDir, 'host-identity.json')) ||
+      existsSync(join(this.store.configDir, 'daemon-config.json'));
+    if (hasLocalDaemonFiles && !this.#localAttachClient?.isConnected()) {
+      alerts.push({
+        kind: 'local_host_daemon_stopped',
+        severity: 'warn',
+        hostId: this.identity.hostId,
+        message: this.#localDaemonError
+          ? `Co-located HostDaemon is not attached: ${this.#localDaemonError}`
+          : 'Co-located HostDaemon is not running or not attached.',
+      });
+    }
+
+    // 5. Broker / Relay version mismatch vs Local Hub
+    const mismatchedServices: string[] = [];
+    if (this.#lastBrokerVersion && this.#lastBrokerVersion !== this.hubVersion) {
+      mismatchedServices.push(`AuthBroker v${this.#lastBrokerVersion}`);
+    }
+    if (this.#lastRelayVersion && this.#lastRelayVersion !== this.hubVersion) {
+      mismatchedServices.push(`RelayGateway v${this.#lastRelayVersion}`);
+    }
+    if (mismatchedServices.length > 0) {
+      alerts.push({
+        kind: 'broker_version_mismatch',
+        severity: 'warn',
+        message: `Remote Hub version mismatch: ${mismatchedServices.join(', ')} vs Local Hub v${this.hubVersion}.`,
+      });
+    }
+
+    // 6. Legacy peers missing owner identity (when signed in or local trustedPeers lack sameOwner & identitySub)
+    const legacyAlertedHosts = new Set<string>();
+    if (authSession) {
+      for (const entry of knownHosts) {
+        if (
+          !entry.ownerSub &&
+          entry.enrolledVia !== 'google_oidc_auto' &&
+          entry.enrolledVia !== 'overlay_whois_auto' &&
+          (entry as { sameOwner?: unknown }).sameOwner === undefined
+        ) {
+          legacyAlertedHosts.add(entry.hostId);
+          alerts.push({
+            kind: 'legacy_peer_missing_owner_identity',
+            severity: 'warn',
+            hostId: entry.hostId,
+            message: `Known host ${entry.displayName} (${entry.hostId}) lacks verified owner identity (ownerSub/sameOwner).`,
+          });
+        }
+      }
+    }
+    const localPolicyPath = join(this.store.configDir, 'host-policy.json');
+    if (existsSync(localPolicyPath)) {
+      try {
+        const policy = readLocalHostPolicyFile(this.store.configDir, this.identity.hostId);
+        for (const peer of policy.trustedPeers ?? []) {
+          if (
+            peer.sameOwner === undefined &&
+            !peer.identitySub &&
+            !legacyAlertedHosts.has(peer.peerHostId)
+          ) {
+            legacyAlertedHosts.add(peer.peerHostId);
+            alerts.push({
+              kind: 'legacy_peer_missing_owner_identity',
+              severity: 'warn',
+              hostId: peer.peerHostId,
+              message: `Trusted peer ${peer.label || peer.peerHostId} (${peer.peerHostId}) lacks sameOwner and identitySub; re-trust with --same-owner if owned by you.`,
+            });
+          }
+        }
+      } catch {
+        // ignore unreadable local host policy
+      }
+    }
+
+    // 7. Low disk space on any host with cached diagnostics (<10% or <25 GB free)
+    const LOW_DISK_BYTES = 25 * 1024 * 1024 * 1024;
+    for (const [diagHostId, diag] of this.#cachedHostDiagnostics.entries()) {
+      if (
+        typeof diag.diskTotalBytes === 'number' &&
+        diag.diskTotalBytes > 0 &&
+        typeof diag.diskFreeBytes === 'number' &&
+        diag.diskFreeBytes >= 0
+      ) {
+        const ratio = diag.diskFreeBytes / diag.diskTotalBytes;
+        if (ratio < 0.1 || diag.diskFreeBytes < LOW_DISK_BYTES) {
+          const freeGb = (diag.diskFreeBytes / (1024 ** 3)).toFixed(1);
+          const pct = Math.round(ratio * 100);
+          alerts.push({
+            kind: 'low_disk_space',
+            severity: 'warn',
+            hostId: diagHostId,
+            message: `Host ${diag.displayName || diagHostId} is low on disk space (${freeGb} GiB free, ${pct}%).`,
+          });
+        }
+      }
+    }
+
+    // 8. Competing auto-rollout hubs without a designated autoRolloutHubId
+    const competingHubs = this.#computeCompetingAutoRolloutHubs(hubConfig);
+    if (competingHubs.length > 0) {
+      alerts.push({
+        kind: 'competing_auto_rollout_hubs',
+        severity: 'warn',
+        message: `Multiple Hubs have autoRolloutFleet enabled without an assigned autoRolloutHubId: ${competingHubs.join(', ')}.`,
+      });
+    }
+
+    // 9. Hub state sync conflict
+    const syncStatus = this.syncManager.getStatus();
+    if (syncStatus.conflict === true) {
+      alerts.push({
+        kind: 'hub_sync_conflict',
+        severity: 'error',
+        hostId: this.identity.hostId,
+        message:
+          syncStatus.lastError ??
+          `Hub state sync conflict at revision ${syncStatus.revision}. Run Sync Now to reconcile.`,
+      });
+    }
+
     if (opts.hostId) {
       return alerts.filter((a) => a.hostId === undefined || a.hostId === opts.hostId);
     }
@@ -2797,10 +3082,24 @@ export class LocalHubService {
     return { hostDisplayNames, activeTransports };
   }
 
+  #attachVerifiedActorToPost(
+    swarmId: string,
+    post: SwarmBoardDecryptedPost,
+  ): SwarmBoardDecryptedPost {
+    const actor = this.#verifiedHumanBoardPosts.get(
+      `${swarmId}\0${post.senderHostId}\0${post.clientPostId}`,
+    );
+    if (!actor) return post;
+    return { ...post, verifiedActor: actor } as SwarmBoardDecryptedPost;
+  }
+
   #collectDistributedBoardSummaries(): Map<string, SwarmBoardSummarySnapshot> {
     const out = new Map<string, SwarmBoardSummarySnapshot>();
     for (const [swarmId, client] of this.#swarmBoardClients.entries()) {
-      const posts = client.getCachedPosts(0).slice(-100);
+      const posts = client
+        .getCachedPosts(0)
+        .slice(-100)
+        .map((p) => this.#attachVerifiedActorToPost(swarmId, p));
       out.set(swarmId, {
         backend: client.backend,
         endpointUrl: client.endpointUrl,
@@ -3365,7 +3664,7 @@ export class LocalHubService {
     this.#emitLocalEvent('swarm.board_post', {
       swarmId,
       backend,
-      post,
+      post: this.#attachVerifiedActorToPost(swarmId, post),
     });
   }
 
@@ -3413,10 +3712,28 @@ export class LocalHubService {
       swarmId: params.swarmId,
       includeDisposed: params.includeDisposed,
     });
-    const swarms = fitSwarmWorkstreamsToIpcBudget(rawSwarms);
+    const totalCount = rawSwarms.length;
+    const offset =
+      typeof params.offset === 'number' && Number.isFinite(params.offset) && params.offset > 0
+        ? Math.floor(params.offset)
+        : 0;
+    const limit =
+      typeof params.limit === 'number' && Number.isFinite(params.limit) && params.limit > 0
+        ? Math.min(500, Math.floor(params.limit))
+        : undefined;
+    const sliced =
+      limit !== undefined ? rawSwarms.slice(offset, offset + limit) : rawSwarms.slice(offset);
+    const includePosts = params.includePosts !== false;
+    const prepared = includePosts
+      ? sliced
+      : sliced.map((sw) => compactSwarmSnapshot(sw, 0, 0, 0));
+    const swarms = fitSwarmWorkstreamsToIpcBudget(prepared);
+    const hasMore = offset + sliced.length < totalCount;
     return {
       swarms,
       updatedAt: new Date().toISOString(),
+      totalCount,
+      hasMore,
     };
   }
 
@@ -3574,11 +3891,42 @@ export class LocalHubService {
 
   async getOverview(
     params: LocalHubIpcMessages['hub/getOverview']['params'] = {},
-  ): Promise<LocalHubIpcMessages['hub/getOverview']['result']> {
+  ): Promise<
+    LocalHubIpcMessages['hub/getOverview']['result'] & {
+      readonly hostStatusById?: Record<string, 'online' | 'offline'> | undefined;
+      readonly a2aBindingByHostId?: Record<string, A2aProtocolBinding> | undefined;
+      readonly agentCardsByHostId?: Record<string, Record<string, unknown>> | undefined;
+    }
+  > {
     const localHostCard = await this.#ensureLocalHostAttached().catch(() => null);
-    const { hosts, transportStatus, transportSummaryByHostId, healthAlerts } = await this.listHosts({
+    const {
+      hosts,
+      transportStatus,
+      transportSummaryByHostId,
+      healthAlerts,
+      a2aBindingByHostId,
+      agentCardsByHostId,
+    } = await this.listHosts({
       includeOffline: params.includeOffline ?? true,
+      includeAgentCard: true,
     });
+    const hostStatusById: Record<string, 'online' | 'offline'> = {};
+    for (const host of hosts) {
+      const isLocalAttached =
+        this.#isLocalHostId(host.hostId) && Boolean(this.#localAttachClient?.isConnected());
+      const connected = transportStatus?.[host.hostId]?.connected === true || isLocalAttached;
+      hostStatusById[host.hostId] = connected ? 'online' : 'offline';
+    }
+    if (params.includeOffline ?? true) {
+      for (const known of this.store.loadKnownHosts()) {
+        if (!Object.prototype.hasOwnProperty.call(hostStatusById, known.hostId)) {
+          const isLocalAttached =
+            this.#isLocalHostId(known.hostId) && Boolean(this.#localAttachClient?.isConnected());
+          const connected = transportStatus?.[known.hostId]?.connected === true || isLocalAttached;
+          hostStatusById[known.hostId] = connected ? 'online' : 'offline';
+        }
+      }
+    }
     const authStatus = await this.getAuthStatus({ refreshOverlay: false });
     return {
       localHostId: localHostCard?.hostId ?? this.identity.hostId,
@@ -3589,6 +3937,13 @@ export class LocalHubService {
       cursors: this.getCursorsRecord(),
       ...(transportStatus ? { transportStatus } : {}),
       ...(transportSummaryByHostId ? { transportSummaryByHostId } : {}),
+      hostStatusById,
+      ...(a2aBindingByHostId !== undefined && Object.keys(a2aBindingByHostId).length > 0
+        ? { a2aBindingByHostId }
+        : {}),
+      ...(agentCardsByHostId !== undefined && Object.keys(agentCardsByHostId).length > 0
+        ? { agentCardsByHostId }
+        : {}),
       authStatus,
       ...(healthAlerts !== undefined ? { healthAlerts } : {}),
     };
@@ -4025,6 +4380,20 @@ export class LocalHubService {
         clientPostId: params.requestId,
         senderWorker: workerName ?? 'coordinator',
       });
+      if (
+        verifiedActor === 'human_cli' ||
+        verifiedActor === 'human_mcp_app' ||
+        verifiedActor === 'human_sidecar'
+      ) {
+        this.#verifiedHumanBoardPosts.set(
+          `${swarmId}\0${posted.post.senderHostId}\0${posted.post.clientPostId}`,
+          verifiedActor,
+        );
+        if (this.#verifiedHumanBoardPosts.size > 2048) {
+          const oldestKey = this.#verifiedHumanBoardPosts.keys().next().value;
+          if (oldestKey !== undefined) this.#verifiedHumanBoardPosts.delete(oldestKey);
+        }
+      }
       this.#emitSwarmBoardPostEvent(swarmId, client.backend, posted.post);
       this.store.appendAudit({
         hostId: this.identity.hostId,
@@ -4528,6 +4897,8 @@ export class LocalHubService {
       },
     });
 
+    this.syncManager.markLocalChange();
+
     return {
       paired: true,
       hostId: token.hostId,
@@ -4555,6 +4926,7 @@ export class LocalHubService {
     const removed = this.store.removeKnownHost(hostId);
     if (removed) {
       this.store.appendAudit({ hostId, event: 'host.removed', details: {} });
+      this.syncManager.markLocalChange({ tombstoneKey: `host:${hostId}` });
     }
     return { removed, hostId };
   }
@@ -4797,6 +5169,11 @@ export class LocalHubService {
           autoEnrolledMode: item.autoEnrollMaxMode,
           pairedAt: existing?.pairedAt ?? nowIso,
           lastSeenAt: item.lastSeenAt,
+          ...(item.supportedInterfaces !== undefined
+            ? { supportedInterfaces: [...item.supportedInterfaces] }
+            : existing?.supportedInterfaces !== undefined
+              ? { supportedInterfaces: existing.supportedInterfaces }
+              : {}),
         };
 
         const prevAdapter = this.#adapters.get(item.hostId);
@@ -4817,6 +5194,7 @@ export class LocalHubService {
         }
 
         this.store.upsertKnownHost(nextEntry);
+        this.syncManager.markLocalChange();
         mergedHostIds.push(item.hostId);
       }
 
@@ -5275,6 +5653,9 @@ export class LocalHubService {
       overlayNodeStableId?: string | undefined;
       overlayDnsName?: string | undefined;
       autoEnrollMaxMode: 'bridged' | 'sandbox_auto';
+      supportedInterfaces?: readonly A2aSupportedInterface[] | undefined;
+      a2aVersion?: string | undefined;
+      version?: string | undefined;
       lastSeenAt?: string | undefined;
     }
 
@@ -5327,6 +5708,11 @@ export class LocalHubService {
               overlayNodeStableId: overlayT?.overlayNodeStableId,
               overlayDnsName: overlayT?.overlayDnsName,
               autoEnrollMaxMode: item.autoEnrollMaxMode,
+              ...(item.supportedInterfaces !== undefined
+                ? { supportedInterfaces: [...item.supportedInterfaces] }
+                : {}),
+              ...(item.a2aVersion !== undefined ? { a2aVersion: item.a2aVersion } : {}),
+              ...(item.version !== undefined ? { version: item.version } : {}),
               lastSeenAt: item.lastSeenAt,
             });
           }
@@ -5452,8 +5838,13 @@ export class LocalHubService {
         alreadyPaired,
         enrollmentStatus,
         stepUpRequiredForTurbo: stepUpRequired,
+        ...(item.supportedInterfaces !== undefined
+          ? { supportedInterfaces: [...item.supportedInterfaces] }
+          : {}),
+        ...(item.a2aVersion !== undefined ? { a2aVersion: item.a2aVersion } : {}),
+        ...(item.version !== undefined ? { version: item.version } : {}),
         ...(item.lastSeenAt !== undefined ? { lastSeenAt: item.lastSeenAt } : {}),
-      };
+      } as DiscoveredHostSummary;
       this.#discoveredCache.set(item.hostId, summary);
       if (item.encryptionPublicKeyPem) {
         this.#discoveredEncryptionKeys.set(item.hostId, item.encryptionPublicKeyPem);
@@ -5615,6 +6006,18 @@ export class LocalHubService {
       defaultLeasePermanent: isPermanent,
       pairedAt: existing?.pairedAt ?? nowIso,
       lastSeenAt: discovered?.lastSeenAt ?? nowIso,
+      ...((discovered as unknown as { supportedInterfaces?: readonly A2aSupportedInterface[] } | undefined)
+        ?.supportedInterfaces !== undefined
+        ? {
+            supportedInterfaces: [
+              ...(
+                discovered as unknown as { supportedInterfaces: readonly A2aSupportedInterface[] }
+              ).supportedInterfaces,
+            ],
+          }
+        : existing?.supportedInterfaces !== undefined
+          ? { supportedInterfaces: existing.supportedInterfaces }
+          : {}),
     };
 
     // Reset stale adapter so new transport set takes effect cleanly
@@ -5630,6 +6033,7 @@ export class LocalHubService {
     }
 
     this.store.upsertKnownHost(nextEntry);
+    this.syncManager.markLocalChange();
 
     // Mint 1-year default (or selectable permanent) auto-enrolled lease (capped at <= sandbox_auto)
     this.#leases = this.#leases.filter((l) => !isLeaseExpired(l, nowMs));
@@ -6064,6 +6468,7 @@ export class LocalHubService {
       ...(storedOverride !== undefined ? { transportOrder: storedOverride } : {}),
     };
     this.store.upsertKnownHost(nextEntry);
+    this.syncManager.markLocalChange();
 
     // Disconnect active adapter so updated transport preference order applies on next RPC
     const unsub = this.#eventUnsubs.get(params.hostId);
@@ -6283,6 +6688,7 @@ export class LocalHubService {
   ): LocalHubIpcMessages['hub/setUpdateConfig']['result'] {
     const snap = this.updateEngine.setConfig(params);
     this.#scheduleAutoUpdateInterval();
+    this.syncManager.markLocalChange();
     return snap;
   }
 
@@ -6423,10 +6829,35 @@ export class LocalHubService {
         'tlsCertPath',
         'tlsKeyPath',
         'tlsCaPath',
+        'preferredA2aBindings',
       ].includes(f),
     );
     if (transportSettingsTouched) {
       await this.#invalidateAdapters();
+    }
+
+    const syncedHubFieldsTouched = res.updatedFields.some((f) =>
+      ['defaultBrokerUrl', 'defaultTransportOrder', 'autoRolloutHubId', 'agentControlPolicy'].includes(
+        f,
+      ),
+    );
+    if (syncedHubFieldsTouched) {
+      const tombstoneKeys: string[] = [];
+      const clearTombstoneKeys: string[] = [];
+      for (const clearable of ['defaultBrokerUrl', 'autoRolloutHubId'] as const) {
+        if (!res.updatedFields.includes(clearable)) continue;
+        if (res.config[clearable] === undefined) {
+          tombstoneKeys.push(`config:${clearable}`);
+        } else {
+          clearTombstoneKeys.push(`config:${clearable}`);
+        }
+      }
+      this.syncManager.markLocalChange({
+        ...(tombstoneKeys.length > 0 ? { tombstoneKeys } : {}),
+        ...(clearTombstoneKeys.length > 0 ? { clearTombstoneKeys } : {}),
+        agentControlPolicyChanged: res.updatedFields.includes('agentControlPolicy'),
+        byHuman: actor !== 'mcp_agent',
+      });
     }
 
     this.store.appendAudit({
@@ -6488,6 +6919,10 @@ export class LocalHubService {
       updatedFields: res.updatedFields,
       actor,
     });
+
+    if (res.updatedFields.length > 0) {
+      this.syncManager.markLocalChange();
+    }
 
     return {
       ok: true,
@@ -6835,10 +7270,12 @@ export class LocalHubService {
 
     const rpc = await this.#invokeHostAdminRpc(params.hostId, 'host/diagnostics', {});
     if (rpc.handled) {
-      return {
+      const mergedDiag: HostDiagnosticsSnapshot = {
         ...rpc.result,
         transportDiagnostics: mergeTransportDiagnostics(rpc.result.transportDiagnostics),
       };
+      this.#cachedHostDiagnostics.set(params.hostId, mergedDiag);
+      return mergedDiag;
     }
 
     const localPolicy = readLocalHostPolicyFile(this.store.configDir, this.identity.hostId);
@@ -7338,6 +7775,505 @@ export class LocalHubService {
       job: targetJob,
       recentJobs,
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // v8.0.0 Local Hub Diagnostics, Logs, Sync, Metrics, Remote Hub & Headscale
+  // -------------------------------------------------------------------------
+
+  setIpcStatsProvider(
+    provider:
+      | (() => {
+          readonly pipePath: string;
+          readonly connectedIpcClients: number;
+          readonly ipcClientsByKind: Record<string, number>;
+          readonly sseSubscribers: number;
+        })
+      | undefined,
+  ): void {
+    this.#ipcStatsProvider = provider;
+  }
+
+  #resolveSignedBrokerAuth(): {
+    readonly brokerUrl: string;
+    readonly identity: Pick<Ed25519KeyPair, 'hostId' | 'privateKeyPem'>;
+    readonly attestation: LocalAuthSession['attestation'];
+  } | undefined {
+    const authSession = this.#loadActiveAuthSession();
+    if (!authSession) return undefined;
+    const rawBroker = authSession.brokerUrl || resolveDefaultBrokerUrl(this.store.loadHubConfig());
+    if (!rawBroker) return undefined;
+    try {
+      const brokerUrl = normalizeBrokerOrigin(rawBroker);
+      if (normalizeBrokerOrigin(authSession.attestation.brokerUrl) !== brokerUrl) {
+        return undefined;
+      }
+      return {
+        brokerUrl,
+        identity: this.identity,
+        attestation: authSession.attestation,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  #requireSignedBrokerAuth(): {
+    readonly brokerUrl: string;
+    readonly identity: Pick<Ed25519KeyPair, 'hostId' | 'privateKeyPem'>;
+    readonly attestation: LocalAuthSession['attestation'];
+  } {
+    const auth = this.#resolveSignedBrokerAuth();
+    if (!auth) {
+      throw new Error(
+        'Not signed in to a configured AuthBroker (or attestation expired). Sign in first.',
+      );
+    }
+    return auth;
+  }
+
+  #collectPeerHubs(): Array<{
+    readonly hostId: string;
+    readonly label?: string | undefined;
+    readonly localHubStatus: PeerLocalHubStatus;
+  }> {
+    const knownById = new Map(this.store.loadKnownHosts().map((h) => [h.hostId, h]));
+    const peers: Array<{
+      readonly hostId: string;
+      readonly label?: string | undefined;
+      readonly localHubStatus: PeerLocalHubStatus;
+    }> = [];
+    for (const [hostId, diag] of this.#cachedHostDiagnostics.entries()) {
+      if (this.#isLocalHostId(hostId)) continue;
+      if (!diag.localHubStatus) continue;
+      const label = diag.displayName || knownById.get(hostId)?.displayName;
+      peers.push({
+        hostId,
+        ...(label ? { label } : {}),
+        localHubStatus: diag.localHubStatus,
+      });
+    }
+    return peers.sort((a, b) => a.hostId.localeCompare(b.hostId));
+  }
+
+  #computeCompetingAutoRolloutHubs(hubConfig: HubConfig = this.store.loadHubConfig()): string[] {
+    if (hubConfig.autoRolloutHubId) return [];
+    const active: string[] = [];
+    if (this.updateEngine.getPublicConfig().autoRolloutFleet) {
+      active.push(this.identity.hostId);
+    }
+    for (const peer of this.#collectPeerHubs()) {
+      if (peer.localHubStatus.running && peer.localHubStatus.autoRolloutFleet === true) {
+        active.push(peer.hostId);
+      }
+    }
+    return active.length > 1 ? active : [];
+  }
+
+  async getHubDiagnostics(): Promise<
+    LocalHubDiagnostics & {
+      readonly peerHubs: Array<{
+        readonly hostId: string;
+        readonly label?: string | undefined;
+        readonly localHubStatus: PeerLocalHubStatus;
+      }>;
+      readonly competingAutoRolloutHubs: string[];
+    }
+  > {
+    await this.#ensureLocalHostAttached().catch(() => null);
+    // Refresh diagnostics from currently connected remote peers (bounded best-effort).
+    const connectedPeerIds = [...this.#adapters.entries()]
+      .filter(([hostId, adapter]) => !this.#isLocalHostId(hostId) && adapter.isConnected())
+      .map(([hostId]) => hostId);
+    if (connectedPeerIds.length > 0) {
+      await Promise.allSettled(
+        connectedPeerIds.map((hostId) =>
+          Promise.race([
+            this.getHostDiagnostics({ hostId }),
+            new Promise<never>((_, reject) => {
+              const t = setTimeout(() => reject(new Error('timeout')), 3_000);
+              t.unref();
+            }),
+          ]),
+        ),
+      );
+    }
+
+    const mem = process.memoryUsage();
+    const ipcStats = this.#ipcStatsProvider?.();
+    const endpointDesc = this.store.readEndpointDescriptor();
+    const pipePath =
+      ipcStats?.pipePath ??
+      endpointDesc?.pipeOrSocket ??
+      deriveIpcEndpointPath('hub', { configDir: this.store.configDir });
+    const hubConfig = this.store.loadHubConfig();
+    const updateCfg = this.updateEngine.getPublicConfig();
+    const localDaemonAttached = Boolean(this.#localAttachClient?.isConnected());
+    const knownHosts = this.store.loadKnownHosts();
+    const swarmsCount = this.#swarmCorrelator.correlateWorkstreams({
+      sessions: [...this.#sessions.values()],
+      hostDisplayNames: new Map(),
+      activeTransports: new Map(),
+      distributedBoardsBySwarmId: new Map(),
+      registryEntriesBySwarmId: this.#swarmRegistryEntries,
+      includeDisposed: false,
+    }).length;
+    const peerHubs = this.#collectPeerHubs();
+    const competingAutoRolloutHubs = this.#computeCompetingAutoRolloutHubs(hubConfig);
+
+    return {
+      pid: process.pid,
+      uptimeSec: Math.max(0, Math.floor((Date.now() - this.#startedAtMs) / 1000)),
+      startedAtMs: this.#startedAtMs,
+      version: this.hubVersion,
+      nodeVersion: process.version,
+      memoryRssBytes: mem.rss,
+      heapUsedBytes: mem.heapUsed,
+      pipePath,
+      connectedIpcClients: ipcStats?.connectedIpcClients ?? 0,
+      ipcClientsByKind: ipcStats?.ipcClientsByKind ?? {},
+      sseSubscribers: ipcStats?.sseSubscribers ?? this.#eventSubscribers.size,
+      activeAdapters: [...this.#adapters.values()].filter((a) => a.isConnected()).length,
+      inMemoryCounts: {
+        hosts: Math.max(knownHosts.length, this.#cards.size),
+        sessions: this.#sessions.size,
+        pendingApprovals: [...this.#pendingApprovals.values()].filter((a) => a.status === 'pending')
+          .length,
+        swarms: swarmsCount,
+        events: this.#eventRing.length,
+      },
+      localDaemonAttached,
+      ...(!localDaemonAttached && this.#localDaemonError !== undefined
+        ? { localDaemonError: this.#localDaemonError.slice(0, 1024) }
+        : {}),
+      syncStatus: this.syncManager.getStatus(),
+      autoRolloutFleet: updateCfg.autoRolloutFleet,
+      agentControlPolicy: normalizeAgentControlPolicy(hubConfig.agentControlPolicy),
+      peerHubs,
+      competingAutoRolloutHubs,
+    };
+  }
+
+  getHubLogs(params: { readonly lines?: number | undefined } = {}): {
+    readonly ok: true;
+    readonly lines: string[];
+    readonly path?: string | undefined;
+    readonly truncated?: boolean | undefined;
+  } {
+    return this.store.readHubLogTail(params.lines ?? 200);
+  }
+
+  syncHubNow(
+    params: { readonly force?: boolean | undefined; readonly direction?: 'auto' | 'pull' | 'push' | undefined } = {},
+  ): Promise<HubSyncNowResult> {
+    return this.syncManager.syncNow(params);
+  }
+
+  setHubSyncEnabled(params: { readonly enabled: boolean }): {
+    readonly ok: true;
+    readonly syncEnabled: boolean;
+  } {
+    const res = this.syncManager.setEnabled(Boolean(params.enabled));
+    this.store.appendAudit({
+      hostId: this.identity.hostId,
+      event: 'hub.sync_enabled_changed',
+      details: { syncEnabled: res.syncEnabled },
+    });
+    return res;
+  }
+
+  async getRemoteHubStatus(): Promise<{
+    readonly ok: true;
+    readonly configured: boolean;
+    readonly brokerUrl?: string | undefined;
+    readonly brokerRttMs?: number | undefined;
+    readonly relayRttMs?: number | undefined;
+    readonly status?: RemoteHubStatus | undefined;
+    readonly error?: string | undefined;
+  }> {
+    const hubConfig = this.store.loadHubConfig();
+    const authSession = this.#loadActiveAuthSession();
+    const rawBroker = authSession?.brokerUrl || resolveDefaultBrokerUrl(hubConfig);
+    if (!rawBroker) {
+      return { ok: true, configured: false };
+    }
+    let brokerUrl: string;
+    try {
+      brokerUrl = normalizeBrokerOrigin(rawBroker);
+    } catch (err) {
+      return {
+        ok: true,
+        configured: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    const auth = this.#resolveSignedBrokerAuth();
+    if (!auth) {
+      // Unauthenticated: probe public /health only so RTT & version still show cleanly.
+      const probe = await probeServiceHealth(brokerUrl, {
+        fetchImpl: this.#fetchImpl,
+        timeoutMs: 5_000,
+      });
+      if (probe.version) this.#lastBrokerVersion = probe.version;
+      let relayRttMs: number | undefined;
+      if (probe.relayOrigin) {
+        const relayProbe = await probeServiceHealth(probe.relayOrigin, {
+          fetchImpl: this.#fetchImpl,
+          timeoutMs: 5_000,
+        });
+        relayRttMs = relayProbe.rttMs;
+        if (relayProbe.version) this.#lastRelayVersion = relayProbe.version;
+      }
+      return {
+        ok: true,
+        configured: true,
+        brokerUrl,
+        brokerRttMs: probe.rttMs,
+        ...(relayRttMs !== undefined ? { relayRttMs } : {}),
+        error: 'Not signed in to AuthBroker (or attestation expired).',
+      };
+    }
+
+    try {
+      const { status, rttMs: brokerRttMs } = await fetchRemoteHubStatus({
+        ...auth,
+        fetchImpl: this.#fetchImpl,
+        timeoutMs: 10_000,
+      });
+      this.#lastBrokerVersion = status.broker.version;
+      if (status.relay.ok) {
+        this.#lastRelayVersion = status.relay.version;
+      }
+      let relayRttMs: number | undefined;
+      const relayOrigin = status.broker.relayOrigin;
+      if (relayOrigin) {
+        const relayProbe = await probeServiceHealth(relayOrigin, {
+          fetchImpl: this.#fetchImpl,
+          timeoutMs: 5_000,
+        });
+        relayRttMs = relayProbe.rttMs;
+        if (relayProbe.version) this.#lastRelayVersion = relayProbe.version;
+      }
+      return {
+        ok: true,
+        configured: true,
+        brokerUrl,
+        brokerRttMs,
+        ...(relayRttMs !== undefined ? { relayRttMs } : {}),
+        status,
+      };
+    } catch (err) {
+      return {
+        ok: true,
+        configured: true,
+        brokerUrl,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async getHubMetrics(
+    params: { readonly range?: string | undefined; readonly sourceId?: string | undefined } = {},
+  ): Promise<{
+    readonly ok: true;
+    readonly range: HubMetricsRange;
+    readonly bucketMs: typeof HUB_METRICS_BUCKET_MS;
+    readonly buckets: HubMetricsBucket[];
+    readonly liveBucket?: HubMetricsBucket | undefined;
+    readonly remoteError?: string | undefined;
+  }> {
+    const parsedRange = HubMetricsRangeSchema.safeParse(params.range ?? '24h');
+    const range: HubMetricsRange = parsedRange.success ? parsedRange.data : '24h';
+    const sourceId = params.sourceId?.trim() || undefined;
+
+    let remoteBuckets: HubMetricsBucket[] = [];
+    let remoteError: string | undefined;
+    const auth = this.#resolveSignedBrokerAuth();
+    if (auth) {
+      try {
+        const remote = await getBrokerMetrics({
+          ...auth,
+          range,
+          ...(sourceId !== undefined ? { sourceId } : {}),
+          fetchImpl: this.#fetchImpl,
+          timeoutMs: 10_000,
+        });
+        remoteBuckets = remote.buckets;
+      } catch (err) {
+        remoteError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    const merged = this.metrics.mergeBuckets({ range, sourceId, remoteBuckets });
+    return {
+      ok: true,
+      range,
+      bucketMs: HUB_METRICS_BUCKET_MS,
+      buckets: merged.buckets,
+      ...(merged.liveBucket !== undefined ? { liveBucket: merged.liveBucket } : {}),
+      ...(remoteError !== undefined ? { remoteError } : {}),
+    };
+  }
+
+  async remoteRelayDisconnect(params: {
+    readonly hostId: string;
+    readonly connIdHex?: string | undefined;
+    readonly reason?: string | undefined;
+  }): Promise<Record<string, unknown>> {
+    const auth = this.#requireSignedBrokerAuth();
+    const res = await postRemoteRelayDisconnect({
+      ...auth,
+      hostId: params.hostId,
+      ...(params.connIdHex !== undefined ? { connIdHex: params.connIdHex } : {}),
+      ...(params.reason !== undefined ? { reason: params.reason } : {}),
+      fetchImpl: this.#fetchImpl,
+    });
+    this.store.appendAudit({
+      hostId: params.hostId,
+      event: 'hub.remote_relay_disconnect',
+      details: { connIdHex: params.connIdHex ?? null, reason: params.reason ?? null },
+    });
+    return res;
+  }
+
+  async remoteDeregisterHost(params: { readonly hostId: string }): Promise<Record<string, unknown>> {
+    const auth = this.#requireSignedBrokerAuth();
+    const res = await deleteRemoteHost({
+      ...auth,
+      hostId: params.hostId,
+      fetchImpl: this.#fetchImpl,
+    });
+    this.store.appendAudit({
+      hostId: params.hostId,
+      event: 'hub.remote_deregister_host',
+      details: {},
+    });
+    return res;
+  }
+
+  async remoteRemoveRevocation(params: {
+    readonly targetId: string;
+  }): Promise<Record<string, unknown>> {
+    const auth = this.#requireSignedBrokerAuth();
+    const res = await postRemoteRemoveRevocation({
+      ...auth,
+      targetId: params.targetId,
+      fetchImpl: this.#fetchImpl,
+    });
+    this.store.appendAudit({
+      hostId: params.targetId,
+      event: 'hub.remote_remove_revocation',
+      details: {},
+    });
+    return res;
+  }
+
+  async remotePruneSwarm(params: { readonly swarmId: string }): Promise<Record<string, unknown>> {
+    const auth = this.#requireSignedBrokerAuth();
+    const res = await postRemotePruneSwarm({
+      ...auth,
+      swarmId: params.swarmId,
+      fetchImpl: this.#fetchImpl,
+    });
+    this.store.appendAudit({
+      hostId: this.identity.hostId,
+      event: 'hub.remote_prune_swarm',
+      details: { swarmId: params.swarmId },
+    });
+    return res;
+  }
+
+  async getHeadscaleOverview(): Promise<HeadscaleOverview> {
+    const auth = this.#resolveSignedBrokerAuth();
+    if (!auth) {
+      return {
+        ok: false,
+        configured: false,
+        error: 'Not signed in to a configured AuthBroker (or attestation expired).',
+      };
+    }
+    return getHeadscaleOverview({
+      ...auth,
+      fetchImpl: this.#fetchImpl,
+      timeoutMs: 10_000,
+    });
+  }
+
+  async headscaleNodeAction(params: {
+    readonly nodeId: string;
+    readonly action: 'expire' | 'delete';
+  }): Promise<Record<string, unknown>> {
+    const auth = this.#requireSignedBrokerAuth();
+    const res = await postHeadscaleNodeAction({
+      ...auth,
+      nodeId: params.nodeId,
+      action: params.action,
+      fetchImpl: this.#fetchImpl,
+    });
+    this.store.appendAudit({
+      hostId: this.identity.hostId,
+      event: 'hub.headscale_node_action',
+      details: { nodeId: params.nodeId, action: params.action },
+    });
+    return res;
+  }
+
+  async headscaleRouteAction(params: {
+    readonly routeId: string;
+    readonly action: 'enable' | 'disable';
+  }): Promise<Record<string, unknown>> {
+    const auth = this.#requireSignedBrokerAuth();
+    const res = await postHeadscaleRouteAction({
+      ...auth,
+      routeId: params.routeId,
+      action: params.action,
+      fetchImpl: this.#fetchImpl,
+    });
+    this.store.appendAudit({
+      hostId: this.identity.hostId,
+      event: 'hub.headscale_route_action',
+      details: { routeId: params.routeId, action: params.action },
+    });
+    return res;
+  }
+
+  async headscaleCreatePreauthKey(
+    params: HeadscaleCreatePreauthKeyRequest,
+  ): Promise<HeadscaleCreatePreauthKeyResponse> {
+    const auth = this.#requireSignedBrokerAuth();
+    const res = await postHeadscaleCreatePreauthKey({
+      ...auth,
+      ...params,
+      fetchImpl: this.#fetchImpl,
+    });
+    this.store.appendAudit({
+      hostId: this.identity.hostId,
+      event: 'hub.headscale_create_preauth_key',
+      details: {
+        user: params.user,
+        reusable: params.reusable === true,
+        ephemeral: params.ephemeral === true,
+      },
+    });
+    return res;
+  }
+
+  async headscaleExpirePreauthKey(
+    params: HeadscaleExpirePreauthKeyRequest,
+  ): Promise<Record<string, unknown>> {
+    const auth = this.#requireSignedBrokerAuth();
+    const res = await postHeadscaleExpirePreauthKey({
+      ...auth,
+      ...params,
+      fetchImpl: this.#fetchImpl,
+    });
+    this.store.appendAudit({
+      hostId: this.identity.hostId,
+      event: 'hub.headscale_expire_preauth_key',
+      details: { user: params.user },
+    });
+    return res;
   }
 }
 

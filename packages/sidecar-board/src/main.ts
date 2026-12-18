@@ -25,11 +25,14 @@ import {
   DEFAULT_TRANSPORT_ORDER,
   DesktopBookmarkSyncer,
   GitRemoteNameSchema,
+  HeadscaleCreatePreauthKeyRequestSchema,
+  HeadscaleExpirePreauthKeyRequestSchema,
   HostPolicyPatchSchema,
   HostReloadOrRestartParamsSchema,
   HostTransportDescriptorSchema,
   HubConfigPatchSchema,
   HubEndpointDescriptorSchema,
+  HubMetricsRangeSchema,
   IdentityMatchRuleSchema,
   isLocalIpcTransportError,
   isPreTransmissionIpcError,
@@ -38,6 +41,9 @@ import {
   KnownHostTransportSchema,
   listAg2Conversations,
   PermissionModeSchema,
+  PruneSwarmRequestSchema,
+  RelayDisconnectRequestSchema,
+  RemoveRevocationRequestSchema,
   resolveCanonicalConfigDir,
   SessionControlUpdateSchema,
   timingSafeEqualStrings,
@@ -290,6 +296,54 @@ export interface SidecarHubBridge {
   listHostDrivers?(
     input?: LocalHubIpcMessages['hub/listHostDrivers']['params'],
   ): Promise<LocalHubIpcMessages['hub/listHostDrivers']['result']>;
+  getAgentCard?(
+    input: LocalHubIpcMessages['hub/getAgentCard']['params'],
+  ): Promise<LocalHubIpcMessages['hub/getAgentCard']['result']>;
+  /** v8.0.0 Local Hub diagnostics, logs, lifecycle, sync, metrics, remote hub & Headscale. */
+  getHubDiagnostics?(): Promise<Record<string, unknown>>;
+  getHubLogs?(input?: { readonly lines?: number | undefined }): Promise<Record<string, unknown>>;
+  hubLifecycle?(input: {
+    readonly action: 'restart' | 'stop';
+    readonly confirm: true;
+  }): Promise<Record<string, unknown>>;
+  hubSyncNow?(input?: {
+    readonly force?: boolean | undefined;
+    readonly direction?: 'auto' | 'pull' | 'push' | undefined;
+  }): Promise<Record<string, unknown>>;
+  hubSetSyncEnabled?(input: { readonly enabled: boolean }): Promise<Record<string, unknown>>;
+  getRemoteHubStatus?(): Promise<Record<string, unknown>>;
+  getHubMetrics?(input?: {
+    readonly range?: string | undefined;
+    readonly sourceId?: string | undefined;
+  }): Promise<Record<string, unknown>>;
+  remoteRelayDisconnect?(input: {
+    readonly hostId: string;
+    readonly connIdHex?: string | undefined;
+    readonly reason?: string | undefined;
+  }): Promise<Record<string, unknown>>;
+  remoteDeregisterHost?(input: { readonly hostId: string }): Promise<Record<string, unknown>>;
+  remoteRemoveRevocation?(input: { readonly targetId: string }): Promise<Record<string, unknown>>;
+  remotePruneSwarm?(input: { readonly swarmId: string }): Promise<Record<string, unknown>>;
+  getHeadscaleOverview?(): Promise<Record<string, unknown>>;
+  headscaleNodeAction?(input: {
+    readonly nodeId: string;
+    readonly action: 'expire' | 'delete';
+  }): Promise<Record<string, unknown>>;
+  headscaleRouteAction?(input: {
+    readonly routeId: string;
+    readonly action: 'enable' | 'disable';
+  }): Promise<Record<string, unknown>>;
+  headscaleCreatePreauthKey?(input: {
+    readonly user: string;
+    readonly reusable?: boolean | undefined;
+    readonly ephemeral?: boolean | undefined;
+    readonly expiration?: string | undefined;
+    readonly aclTags?: readonly string[] | undefined;
+  }): Promise<Record<string, unknown>>;
+  headscaleExpirePreauthKey?(input: {
+    readonly user: string;
+    readonly key: string;
+  }): Promise<Record<string, unknown>>;
   /** Hub, Known Host & Sovereign Host Admin Config (Stage 4.5). */
   getHubConfig?(): Promise<LocalHubIpcMessages['hub/getHubConfig']['result']>;
   updateHubConfig?(
@@ -865,6 +919,61 @@ export function createLocalIpcHubBridge(opts: LocalIpcHubBridgeOptions = {}): Si
     listHostDrivers(input) {
       return callHub('hub/listHostDrivers', input ? { ...input } : {}, 30_000);
     },
+    getAgentCard(input) {
+      return callHub('hub/getAgentCard', { ...input }, 20_000);
+    },
+    getHubDiagnostics() {
+      return callHub('hub/getDiagnostics', {}, 20_000);
+    },
+    getHubLogs(input) {
+      return callHub('hub/getLogs', input ? { ...input } : {}, 15_000);
+    },
+    hubLifecycle(input) {
+      return callHub(
+        input.action === 'restart' ? 'hub/restart' : 'hub/stop',
+        { confirm: true },
+        15_000,
+      );
+    },
+    hubSyncNow(input) {
+      return callHub('hub/syncNow', input ? { ...input } : {}, 30_000);
+    },
+    hubSetSyncEnabled(input) {
+      return callHub('hub/setSyncEnabled', { enabled: input.enabled }, 15_000);
+    },
+    getRemoteHubStatus() {
+      return callHub('hub/getRemoteHubStatus', {}, 20_000);
+    },
+    getHubMetrics(input) {
+      return callHub('hub/getMetrics', input ? { ...input } : {}, 20_000);
+    },
+    remoteRelayDisconnect(input) {
+      return callHub('hub/remoteRelayDisconnect', { ...input }, 20_000);
+    },
+    remoteDeregisterHost(input) {
+      return callHub('hub/remoteDeregisterHost', { hostId: input.hostId }, 20_000);
+    },
+    remoteRemoveRevocation(input) {
+      return callHub('hub/remoteRemoveRevocation', { targetId: input.targetId }, 20_000);
+    },
+    remotePruneSwarm(input) {
+      return callHub('hub/remotePruneSwarm', { swarmId: input.swarmId }, 30_000);
+    },
+    getHeadscaleOverview() {
+      return callHub('hub/getHeadscaleOverview', {}, 20_000);
+    },
+    headscaleNodeAction(input) {
+      return callHub('hub/headscaleNodeAction', { ...input }, 20_000);
+    },
+    headscaleRouteAction(input) {
+      return callHub('hub/headscaleRouteAction', { ...input }, 20_000);
+    },
+    headscaleCreatePreauthKey(input) {
+      return callHub('hub/headscaleCreatePreauthKey', { ...input }, 20_000);
+    },
+    headscaleExpirePreauthKey(input) {
+      return callHub('hub/headscaleExpirePreauthKey', { ...input }, 20_000);
+    },
     getHubConfig() {
       return callHub('hub/getHubConfig', {});
     },
@@ -1163,6 +1272,12 @@ const VALID_HEALTH_KINDS = new Set<AuthHealthWarningKind>([
   'relay_quota_exhausted',
   'transport_degraded',
   'plugin_update_available',
+  'local_host_daemon_stopped',
+  'broker_version_mismatch',
+  'legacy_peer_missing_owner_identity',
+  'low_disk_space',
+  'competing_auto_rollout_hubs',
+  'hub_sync_conflict',
 ]);
 
 const VALID_STREAM_ENTRY_TYPES = new Set<SessionStreamEntryType>([
@@ -1330,6 +1445,32 @@ function sanitizeSidecarSwarmWorker(raw: unknown): SwarmWorkstreamWorker | null 
         }
       : undefined;
 
+  const rawLifecycle = obj['lifecycle'];
+  const lifecycle =
+    rawLifecycle === 'creating' ||
+    rawLifecycle === 'running' ||
+    rawLifecycle === 'idle' ||
+    rawLifecycle === 'needs_input' ||
+    rawLifecycle === 'completed' ||
+    rawLifecycle === 'failed' ||
+    rawLifecycle === 'cancelled' ||
+    rawLifecycle === 'disposed' ||
+    rawLifecycle === 'disconnected'
+      ? rawLifecycle
+      : undefined;
+  const rawDriverKind = obj['driverKind'];
+  const driverKind =
+    rawDriverKind === 'agy-acp' ||
+    rawDriverKind === 'a2a-v1.0' ||
+    rawDriverKind === 'agy-sdk' ||
+    rawDriverKind === 'ahp-v1.1'
+      ? rawDriverKind
+      : undefined;
+  const driverProfile =
+    typeof obj['driverProfile'] === 'string' && obj['driverProfile'].trim()
+      ? redactSidecarText(obj['driverProfile'].trim()).slice(0, 128)
+      : undefined;
+
   return {
     workerName: redactSidecarText(workerName),
     ...(typeof obj['role'] === 'string' && obj['role']
@@ -1354,6 +1495,9 @@ function sanitizeSidecarSwarmWorker(raw: unknown): SwarmWorkstreamWorker | null 
       ? { threadId: obj['threadId'] }
       : {}),
     status,
+    ...(lifecycle !== undefined ? { lifecycle } : {}),
+    ...(driverKind !== undefined ? { driverKind } : {}),
+    ...(driverProfile !== undefined ? { driverProfile } : {}),
     ...(activeTransport !== undefined ? { activeTransport } : {}),
     pendingApprovals:
       typeof obj['pendingApprovals'] === 'number' && Number.isFinite(obj['pendingApprovals'])
@@ -1370,7 +1514,7 @@ function sanitizeSidecarSwarmWorker(raw: unknown): SwarmWorkstreamWorker | null 
     ...(typeof obj['updatedAt'] === 'string' && obj['updatedAt']
       ? { updatedAt: obj['updatedAt'] }
       : {}),
-  };
+  } as SwarmWorkstreamWorker;
 }
 
 export function sanitizeSidecarSwarmWorkstreams(raw: unknown): SwarmWorkstreamSnapshot[] {
@@ -1495,6 +1639,12 @@ export function sanitizeSidecarSwarmWorkstreams(raw: unknown): SwarmWorkstreamSn
                 time: typeof p['time'] === 'string' ? p['time'] : '1970-01-01T00:00:00.000Z',
                 createdAt: typeof p['createdAt'] === 'string' ? p['createdAt'] : '1970-01-01T00:00:00.000Z',
                 backend,
+                ...(p['verifiedActor'] === 'human_cli' ||
+                p['verifiedActor'] === 'human_mcp_app' ||
+                p['verifiedActor'] === 'human_sidecar' ||
+                p['verifiedActor'] === 'mcp_agent'
+                  ? { verifiedActor: p['verifiedActor'] }
+                  : {}),
               }))
           : [];
         return {
@@ -1615,6 +1765,26 @@ export function projectRedactedSidecarSnapshot(overview: FleetStateSnapshot): Fl
       ? sanitizeSidecarSwarmWorkstreams(overview.swarmWorkstreams)
       : undefined;
 
+  const rawOverview = overview as unknown as Record<string, unknown>;
+  const a2aBindingByHostId =
+    rawOverview['a2aBindingByHostId'] &&
+    typeof rawOverview['a2aBindingByHostId'] === 'object' &&
+    !Array.isArray(rawOverview['a2aBindingByHostId'])
+      ? rawOverview['a2aBindingByHostId']
+      : undefined;
+  const agentCardsByHostId =
+    rawOverview['agentCardsByHostId'] &&
+    typeof rawOverview['agentCardsByHostId'] === 'object' &&
+    !Array.isArray(rawOverview['agentCardsByHostId'])
+      ? rawOverview['agentCardsByHostId']
+      : undefined;
+  const hostStatusById =
+    rawOverview['hostStatusById'] &&
+    typeof rawOverview['hostStatusById'] === 'object' &&
+    !Array.isArray(rawOverview['hostStatusById'])
+      ? rawOverview['hostStatusById']
+      : undefined;
+
   return redactPayloadValue({
     ...(overview.localHostId !== undefined ? { localHostId: overview.localHostId } : {}),
     ...(overview.localHostCard !== undefined ? { localHostCard: overview.localHostCard } : {}),
@@ -1624,6 +1794,9 @@ export function projectRedactedSidecarSnapshot(overview: FleetStateSnapshot): Fl
     cursors: overview.cursors && typeof overview.cursors === 'object' ? overview.cursors : {},
     ...(transportStatus !== undefined ? { transportStatus } : {}),
     transportSummaryByHostId,
+    ...(hostStatusById !== undefined ? { hostStatusById } : {}),
+    ...(a2aBindingByHostId !== undefined ? { a2aBindingByHostId } : {}),
+    ...(agentCardsByHostId !== undefined ? { agentCardsByHostId } : {}),
     ...(redactedAuth !== undefined
       ? { authStatus: redactedAuth as unknown as FleetStateSnapshot['authStatus'] }
       : {}),
@@ -2436,6 +2609,22 @@ export async function createStandaloneSidecarServer(
               : includeDisposedParam === 'false'
                 ? false
                 : undefined;
+          const includePostsParam = url.searchParams.get('includePosts');
+          const includePosts =
+            includePostsParam === 'true'
+              ? true
+              : includePostsParam === 'false'
+                ? false
+                : undefined;
+          const limitRaw = url.searchParams.get('limit');
+          const parsedLimit = limitRaw !== null ? Number.parseInt(limitRaw, 10) : NaN;
+          const limit =
+            Number.isInteger(parsedLimit) && parsedLimit >= 1
+              ? Math.min(500, parsedLimit)
+              : undefined;
+          const offsetRaw = url.searchParams.get('offset');
+          const parsedOffset = offsetRaw !== null ? Number.parseInt(offsetRaw, 10) : NaN;
+          const offset = Number.isInteger(parsedOffset) && parsedOffset >= 0 ? parsedOffset : undefined;
 
           if (!opts.bridge.getSwarmWorkstreams) {
             sendJson(res, 200, { swarms: [], updatedAt: new Date().toISOString() });
@@ -2445,6 +2634,9 @@ export async function createStandaloneSidecarServer(
             const swarmRes = await opts.bridge.getSwarmWorkstreams({
               ...(swarmId !== undefined ? { swarmId } : {}),
               ...(includeDisposed !== undefined ? { includeDisposed } : {}),
+              ...(includePosts !== undefined ? { includePosts } : {}),
+              ...(limit !== undefined ? { limit } : {}),
+              ...(offset !== undefined ? { offset } : {}),
             });
             sendJson(res, 200, {
               swarms: sanitizeSidecarSwarmWorkstreams(swarmRes.swarms),
@@ -2452,6 +2644,8 @@ export async function createStandaloneSidecarServer(
                 typeof swarmRes.updatedAt === 'string' && swarmRes.updatedAt
                   ? swarmRes.updatedAt
                   : new Date().toISOString(),
+              ...(typeof swarmRes.totalCount === 'number' ? { totalCount: swarmRes.totalCount } : {}),
+              ...(typeof swarmRes.hasMore === 'boolean' ? { hasMore: swarmRes.hasMore } : {}),
             });
           } catch (err) {
             if (isUnsupportedHubMethodError(err)) {
@@ -3482,11 +3676,18 @@ export async function createStandaloneSidecarServer(
             return;
           }
           const body = await readJsonBody(req);
-          const candidatePatch =
+          const rawCandidate =
             body['patch'] && typeof body['patch'] === 'object' && !Array.isArray(body['patch'])
-              ? body['patch']
-              : body;
-          const parsed = HubConfigPatchSchema.safeParse(candidatePatch);
+              ? { ...(body['patch'] as Record<string, unknown>) }
+              : { ...body };
+          const clearedFields: Record<string, null> = {};
+          for (const key of ['defaultBrokerUrl', 'autoRolloutHubId'] as const) {
+            if (rawCandidate[key] === null || rawCandidate[key] === '') {
+              delete rawCandidate[key];
+              clearedFields[key] = null;
+            }
+          }
+          const parsed = HubConfigPatchSchema.safeParse(rawCandidate);
           if (!parsed.success) {
             sendJson(res, 400, { error: `Invalid hub config patch: ${parsed.error.message}` });
             return;
@@ -3495,7 +3696,7 @@ export async function createStandaloneSidecarServer(
             res,
             200,
             await opts.bridge.updateHubConfig({
-              patch: parsed.data,
+              patch: { ...parsed.data, ...clearedFields } as unknown as typeof parsed.data,
               actor: 'human_sidecar',
             }),
           );
@@ -3546,8 +3747,8 @@ export async function createStandaloneSidecarServer(
           return;
         }
 
-        // Sovereign Host Config, Admin, Diagnostics & Log Tail routes: /api/hosts/:hostId/*
-        const hostRouteMatch = /^\/api\/hosts\/([^/]+)\/(config|policy|daemon-config|reload-or-restart|diagnostics|logs|step-up-status)$/.exec(pathname);
+        // Sovereign Host Config, Admin, Diagnostics, AgentCard & Log Tail routes: /api/hosts/:hostId/*
+        const hostRouteMatch = /^\/api\/hosts\/([^/]+)\/(config|policy|daemon-config|reload-or-restart|diagnostics|logs|step-up-status|agent-card)$/.exec(pathname);
         if (hostRouteMatch) {
           const hostId = decodeRouteParam(hostRouteMatch[1]!);
           const subroute = hostRouteMatch[2]!;
@@ -3620,6 +3821,28 @@ export async function createStandaloneSidecarServer(
               return;
             }
             sendJson(res, 200, await opts.bridge.getTurboStepUpStatus({ hostId }));
+            return;
+          }
+
+          if (subroute === 'agent-card') {
+            if (method !== 'GET') {
+              sendJson(res, 405, { error: 'Method Not Allowed' });
+              return;
+            }
+            if (!opts.bridge.getAgentCard) {
+              sendJson(res, 501, { error: 'AgentCard retrieval is not supported by this hub bridge.' });
+              return;
+            }
+            const refreshParam = url.searchParams.get('refresh');
+            const refresh = refreshParam === 'true' ? true : undefined;
+            sendJson(
+              res,
+              200,
+              await opts.bridge.getAgentCard({
+                hostId,
+                ...(refresh !== undefined ? { refresh } : {}),
+              }),
+            );
             return;
           }
 
@@ -4281,6 +4504,393 @@ export async function createStandaloneSidecarServer(
             redactText: redactSidecarText,
           });
           sendJson(res, 200, result);
+          return;
+        }
+
+        // -------------------------------------------------------------------
+        // v8.0.0 Local Hub, Sync, Metrics, Remote Hub & Headscale routes
+        // -------------------------------------------------------------------
+        if (pathname === '/api/hub/diagnostics') {
+          if (method !== 'GET') {
+            sendJson(res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          if (!opts.bridge.getHubDiagnostics) {
+            sendJson(res, 501, { error: 'Hub diagnostics are not supported by this hub bridge.' });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.getHubDiagnostics());
+          return;
+        }
+
+        if (pathname === '/api/hub/logs') {
+          if (method !== 'GET') {
+            sendJson(res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          if (!opts.bridge.getHubLogs) {
+            sendJson(res, 501, { error: 'Hub logs are not supported by this hub bridge.' });
+            return;
+          }
+          const linesRaw = url.searchParams.get('lines');
+          const parsedLines = linesRaw !== null ? Number.parseInt(linesRaw, 10) : 200;
+          const lines = Number.isInteger(parsedLines)
+            ? Math.max(1, Math.min(1000, parsedLines))
+            : 200;
+          const logRes = await opts.bridge.getHubLogs({ lines });
+          const rawLines = Array.isArray(logRes['lines']) ? logRes['lines'] : [];
+          sendJson(res, 200, {
+            ...logRes,
+            ok: true,
+            lines: rawLines.map((l) => redactSidecarText(String(l))),
+          });
+          return;
+        }
+
+        if (pathname === '/api/hub/lifecycle') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, 'content-type'))) {
+            sendJson(res, 415, {
+              error: 'Unsupported Media Type: Content-Type must be application/json.',
+            });
+            return;
+          }
+          if (!opts.bridge.hubLifecycle) {
+            sendJson(res, 501, { error: 'Hub lifecycle control is not supported by this hub bridge.' });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const parsed = z
+            .object({
+              action: z.enum(['restart', 'stop']),
+              confirm: z.literal(true),
+            })
+            .strict()
+            .safeParse(body);
+          if (!parsed.success) {
+            sendJson(res, 400, { error: `Invalid hub lifecycle payload: ${parsed.error.message}` });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.hubLifecycle(parsed.data));
+          return;
+        }
+
+        if (pathname === '/api/hub/sync') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, 'content-type'))) {
+            sendJson(res, 415, {
+              error: 'Unsupported Media Type: Content-Type must be application/json.',
+            });
+            return;
+          }
+          if (!opts.bridge.hubSyncNow) {
+            sendJson(res, 501, { error: 'Hub sync is not supported by this hub bridge.' });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const parsed = z
+            .object({
+              force: z.boolean().optional(),
+              direction: z.enum(['auto', 'pull', 'push']).optional(),
+            })
+            .strict()
+            .safeParse(body);
+          if (!parsed.success) {
+            sendJson(res, 400, { error: `Invalid hub sync payload: ${parsed.error.message}` });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.hubSyncNow(parsed.data));
+          return;
+        }
+
+        if (pathname === '/api/hub/sync-enabled') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, 'content-type'))) {
+            sendJson(res, 415, {
+              error: 'Unsupported Media Type: Content-Type must be application/json.',
+            });
+            return;
+          }
+          if (!opts.bridge.hubSetSyncEnabled) {
+            sendJson(res, 501, { error: 'Hub sync toggle is not supported by this hub bridge.' });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const parsed = z.object({ enabled: z.boolean() }).strict().safeParse(body);
+          if (!parsed.success) {
+            sendJson(res, 400, { error: `Invalid sync-enabled payload: ${parsed.error.message}` });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.hubSetSyncEnabled(parsed.data));
+          return;
+        }
+
+        if (pathname === '/api/hub/remote-status') {
+          if (method !== 'GET') {
+            sendJson(res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          if (!opts.bridge.getRemoteHubStatus) {
+            sendJson(res, 501, { error: 'Remote hub status is not supported by this hub bridge.' });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.getRemoteHubStatus());
+          return;
+        }
+
+        if (pathname === '/api/hub/metrics') {
+          if (method !== 'GET') {
+            sendJson(res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          if (!opts.bridge.getHubMetrics) {
+            sendJson(res, 501, { error: 'Hub metrics are not supported by this hub bridge.' });
+            return;
+          }
+          const rawRange = url.searchParams.get('range')?.trim() || '24h';
+          const rangeParsed = HubMetricsRangeSchema.safeParse(rawRange);
+          if (!rangeParsed.success) {
+            sendJson(res, 400, { error: 'Invalid range query parameter (expected 1h|24h|7d|14d).' });
+            return;
+          }
+          const sourceId = url.searchParams.get('sourceId')?.trim() || undefined;
+          if (sourceId !== undefined && sourceId.length > 64) {
+            sendJson(res, 400, { error: 'Invalid sourceId query parameter.' });
+            return;
+          }
+          sendJson(
+            res,
+            200,
+            await opts.bridge.getHubMetrics({
+              range: rangeParsed.data,
+              ...(sourceId !== undefined ? { sourceId } : {}),
+            }),
+          );
+          return;
+        }
+
+        if (pathname === '/api/hub/remote/disconnect') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, 'content-type'))) {
+            sendJson(res, 415, {
+              error: 'Unsupported Media Type: Content-Type must be application/json.',
+            });
+            return;
+          }
+          if (!opts.bridge.remoteRelayDisconnect) {
+            sendJson(res, 501, { error: 'Remote relay disconnect is not supported by this hub bridge.' });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const parsed = RelayDisconnectRequestSchema.safeParse(body);
+          if (!parsed.success) {
+            sendJson(res, 400, { error: `Invalid relay disconnect payload: ${parsed.error.message}` });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.remoteRelayDisconnect(parsed.data));
+          return;
+        }
+
+        const remoteHostDeleteMatch = /^\/api\/hub\/remote\/hosts\/([^/]+)$/.exec(pathname);
+        if (remoteHostDeleteMatch) {
+          if (method !== 'DELETE') {
+            sendJson(res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          if (!opts.bridge.remoteDeregisterHost) {
+            sendJson(res, 501, { error: 'Remote host deregistration is not supported by this hub bridge.' });
+            return;
+          }
+          const hostId = decodeRouteParam(remoteHostDeleteMatch[1]!);
+          if (!hostId || !/^[a-zA-Z0-9._-]{1,128}$/.test(hostId)) {
+            sendJson(res, 400, { error: 'Invalid hostId parameter.' });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.remoteDeregisterHost({ hostId }));
+          return;
+        }
+
+        if (pathname === '/api/hub/remote/revocations/remove') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, 'content-type'))) {
+            sendJson(res, 415, {
+              error: 'Unsupported Media Type: Content-Type must be application/json.',
+            });
+            return;
+          }
+          if (!opts.bridge.remoteRemoveRevocation) {
+            sendJson(res, 501, { error: 'Remote revocation removal is not supported by this hub bridge.' });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const parsed = RemoveRevocationRequestSchema.safeParse(body);
+          if (!parsed.success) {
+            sendJson(res, 400, { error: `Invalid remove-revocation payload: ${parsed.error.message}` });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.remoteRemoveRevocation(parsed.data));
+          return;
+        }
+
+        if (pathname === '/api/hub/remote/swarms/prune') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, 'content-type'))) {
+            sendJson(res, 415, {
+              error: 'Unsupported Media Type: Content-Type must be application/json.',
+            });
+            return;
+          }
+          if (!opts.bridge.remotePruneSwarm) {
+            sendJson(res, 501, { error: 'Remote swarm prune is not supported by this hub bridge.' });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const parsed = PruneSwarmRequestSchema.safeParse(body);
+          if (!parsed.success) {
+            sendJson(res, 400, { error: `Invalid prune-swarm payload: ${parsed.error.message}` });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.remotePruneSwarm(parsed.data));
+          return;
+        }
+
+        if (pathname === '/api/hub/headscale/overview') {
+          if (method !== 'GET') {
+            sendJson(res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          if (!opts.bridge.getHeadscaleOverview) {
+            sendJson(res, 501, { error: 'Headscale overview is not supported by this hub bridge.' });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.getHeadscaleOverview());
+          return;
+        }
+
+        const hsNodeMatch = /^\/api\/hub\/headscale\/nodes\/([^/]+)\/(expire|delete)$/.exec(pathname);
+        if (hsNodeMatch) {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, 'content-type'))) {
+            sendJson(res, 415, {
+              error: 'Unsupported Media Type: Content-Type must be application/json.',
+            });
+            return;
+          }
+          if (!opts.bridge.headscaleNodeAction) {
+            sendJson(res, 501, { error: 'Headscale node actions are not supported by this hub bridge.' });
+            return;
+          }
+          const nodeId = decodeRouteParam(hsNodeMatch[1]!);
+          const action = hsNodeMatch[2]! as 'expire' | 'delete';
+          if (!nodeId || !/^[0-9]{1,20}$/.test(nodeId)) {
+            sendJson(res, 400, { error: 'Invalid Headscale nodeId parameter.' });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.headscaleNodeAction({ nodeId, action }));
+          return;
+        }
+
+        const hsRouteMatch = /^\/api\/hub\/headscale\/routes\/([^/]+)\/(enable|disable)$/.exec(pathname);
+        if (hsRouteMatch) {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, 'content-type'))) {
+            sendJson(res, 415, {
+              error: 'Unsupported Media Type: Content-Type must be application/json.',
+            });
+            return;
+          }
+          if (!opts.bridge.headscaleRouteAction) {
+            sendJson(res, 501, { error: 'Headscale route actions are not supported by this hub bridge.' });
+            return;
+          }
+          const routeId = decodeRouteParam(hsRouteMatch[1]!);
+          const action = hsRouteMatch[2]! as 'enable' | 'disable';
+          if (!routeId || !/^[0-9]{1,20}$/.test(routeId)) {
+            sendJson(res, 400, { error: 'Invalid Headscale routeId parameter.' });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.headscaleRouteAction({ routeId, action }));
+          return;
+        }
+
+        if (pathname === '/api/hub/headscale/preauthkeys') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, 'content-type'))) {
+            sendJson(res, 415, {
+              error: 'Unsupported Media Type: Content-Type must be application/json.',
+            });
+            return;
+          }
+          if (!opts.bridge.headscaleCreatePreauthKey) {
+            sendJson(res, 501, { error: 'Headscale pre-auth key creation is not supported by this hub bridge.' });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const parsed = HeadscaleCreatePreauthKeyRequestSchema.safeParse(body);
+          if (!parsed.success) {
+            sendJson(res, 400, { error: `Invalid pre-auth key payload: ${parsed.error.message}` });
+            return;
+          }
+          // Return newly created one-time key verbatim over authenticated loopback with no-store (never redact `preAuthKey.key`).
+          const created = await opts.bridge.headscaleCreatePreauthKey(parsed.data);
+          res.writeHead(200, {
+            ...BASE_SECURITY_HEADERS,
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(JSON.stringify(created));
+          return;
+        }
+
+        if (pathname === '/api/hub/headscale/preauthkeys/expire') {
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, 'content-type'))) {
+            sendJson(res, 415, {
+              error: 'Unsupported Media Type: Content-Type must be application/json.',
+            });
+            return;
+          }
+          if (!opts.bridge.headscaleExpirePreauthKey) {
+            sendJson(res, 501, { error: 'Headscale pre-auth key expiry is not supported by this hub bridge.' });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const parsed = HeadscaleExpirePreauthKeyRequestSchema.safeParse(body);
+          if (!parsed.success) {
+            sendJson(res, 400, { error: `Invalid expire pre-auth key payload: ${parsed.error.message}` });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.headscaleExpirePreauthKey(parsed.data));
           return;
         }
       }

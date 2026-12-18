@@ -12,6 +12,7 @@ import {
   LocalHubStore,
   SetupEngine,
   UpdateEngine,
+  type ExtendedSetupPlanOptions,
 } from '@ag-remote/local-hub';
 import {
   agentControlPolicyAllows,
@@ -41,7 +42,6 @@ import {
   type RemoteBoardViewerMember,
   type RemoteBoardViewerMessage,
   type SetupMode,
-  type SetupPlanOptions,
   type SwarmWorkstreamSnapshot,
   type TransportKind,
   type UpdateConfigPatch,
@@ -286,6 +286,8 @@ const BOOLEAN_CLI_FLAGS = new Set<string>([
   'no-host',
   'no-cli',
   'fleet',
+  'enable-grpc',
+  'include-posts',
 ]);
 
 function redactEndpointDescriptor(
@@ -1017,9 +1019,10 @@ function printHelp(): string {
     '  login [--broker <url>] [--headless] [--no-browser]',
     '  logout',
     '  whoami [--json]',
-    '  hub start|status|stop|config [--agent-control standard|updates|admin|unrestricted] [--broker <url>] [--json]',
-    '  hosts list|probe|discover [--broker <url>]|drivers <hostId> [--refresh]|remove <hostId>|transport-order <hostId> <order|default>',
+    '  hub start|status|stop|logs [--lines <n>]|sync [--force] [--direction auto|pull|push]|remote-status|config [--agent-control standard|updates|admin|unrestricted] [--broker <url>] [--json]',
+    '  hosts list|probe|discover [--broker <url>]|card <hostId> [--refresh]|drivers <hostId> [--refresh]|remove <hostId>|transport-order <hostId> <order|default>',
     '  hosts upgrade [--hosts <h1,h2|all> | --all] [--version <ver>] [--dry-run] [--skip-local] [--json]',
+    '  swarm list [--refresh] [--include-posts] [--limit <n>] [--offset <n>] [--json]',
     '  swarm --json [--watch] [--roster-only] [--db <db>] <swarmId>',
     '  swarm post [--channel <ch>] [--mentions a,b] [--swarm <swarmId>] [--json] "<message>"',
     '  swarm read [--since <seq>] [--limit <n>] [--swarm <swarmId>] [--json]',
@@ -1032,9 +1035,9 @@ function printHelp(): string {
     '  lease create --host <hostId> [--workspaces <w1,w2|*>] --mode bridged|sandbox_auto|turbo [--ttl 1y|<dur>] [--permanent] [--unlimited] [--confirm-turbo]',
     '  lease list [--host <hostId>] | lease revoke <leaseId>',
     '  doctor [core|relay|lan_mtls|overlay|all] [--json]',
-    '  setup [core|relay|lan_mtls|overlay|all] [--dry-run] [--broker <url>] [--headscale <url>] [--https-port <port>] [--tls-mode mtls|pinned-pop|system-ca-pop] [--install-deps] [--admin-elevate] [--unrestricted-turbo] [--json]',
+    '  setup [core|relay|lan_mtls|overlay|all] [--dry-run] [--broker <url>] [--headscale <url>] [--https-port <port>] [--enable-grpc] [--grpc-port <port>] [--tls-mode mtls|pinned-pop|system-ca-pop] [--install-deps] [--admin-elevate] [--unrestricted-turbo] [--json]',
     '  update check [--force] [--json] | status [--json] | apply [--version <ver>] [--no-plugin] [--no-host] [--no-cli] [--fleet] [--json] | rollback [--version <ver>] [--json] | config [--repo <owner/repo>] [--interval-minutes <n>] [--auto-check true|false] [--auto-apply true|false] [--auto-rollout-fleet true|false] [--json]',
-    '  host init|enroll|promote-peer|revoke-peer|allow-identity|trust-peer|pair-token|serve|status|drivers',
+    '  host init|enroll|promote-peer|revoke-peer|allow-identity|trust-peer|pair-token|serve|status|drivers|a2a-card',
   ].join('\n');
 }
 
@@ -1129,12 +1132,172 @@ export async function runCli(
       if (sub === 'status') {
         const desc = store.readEndpointDescriptor();
         const alive = desc ? isProcessAlive(desc.pid) && (await probeIpcEndpoint(desc.pipeOrSocket, 800)) : false;
-        const out = { running: alive, descriptor: alive ? redactEndpointDescriptor(desc) : null };
+        let diagnostics: Record<string, unknown> | undefined;
+        if (alive) {
+          const hubClient = await tryConnectExistingLocalHub(configDir, 2000);
+          if (hubClient) {
+            try {
+              diagnostics = await hubClient.request<Record<string, unknown>>(
+                'hub/getDiagnostics',
+                {},
+                10_000,
+              );
+            } catch {
+              // Fall back cleanly to endpoint descriptor metadata.
+            } finally {
+              hubClient.close();
+            }
+          }
+        }
+        const out = {
+          running: alive,
+          descriptor: alive ? redactEndpointDescriptor(desc) : null,
+          ...(diagnostics !== undefined ? { diagnostics } : {}),
+        };
+        if (jsonOut) {
+          return { exitCode: 0, stdout: JSON.stringify(out, null, 2) + '\n', stderr: '' };
+        }
+        if (!alive) {
+          return { exitCode: 0, stdout: 'Local Hub stopped.\n', stderr: '' };
+        }
+        if (!diagnostics) {
+          return {
+            exitCode: 0,
+            stdout: `Local Hub running (pid=${desc!.pid}, endpoint=${desc!.pipeOrSocket})\n`,
+            stderr: '',
+          };
+        }
+        const rssMb =
+          typeof diagnostics['memoryRssBytes'] === 'number'
+            ? (diagnostics['memoryRssBytes'] / (1024 * 1024)).toFixed(1)
+            : '?';
+        const sync = (diagnostics['syncStatus'] ?? {}) as Record<string, unknown>;
+        const peers = Array.isArray(diagnostics['peerHubs']) ? diagnostics['peerHubs'].length : 0;
+        const competing = Array.isArray(diagnostics['competingAutoRolloutHubs'])
+          ? (diagnostics['competingAutoRolloutHubs'] as string[])
+          : [];
+        const lines = [
+          `Local Hub running v${String(diagnostics['version'] ?? desc!.version)} (pid=${String(diagnostics['pid'] ?? desc!.pid)}, uptime=${String(diagnostics['uptimeSec'] ?? 0)}s, node=${String(diagnostics['nodeVersion'] ?? process.version)})`,
+          `  Endpoint:      ${String(diagnostics['pipePath'] ?? desc!.pipeOrSocket)}`,
+          `  Memory RSS:    ${rssMb} MiB  IPC clients: ${String(diagnostics['connectedIpcClients'] ?? 0)}  Event subs: ${String(diagnostics['sseSubscribers'] ?? 0)}`,
+          `  Local Daemon:  ${diagnostics['localDaemonAttached'] === true ? 'attached' : `detached${diagnostics['localDaemonError'] ? ` (${String(diagnostics['localDaemonError'])})` : ''}`}`,
+          `  Sync:          ${sync['enabled'] === false ? 'disabled' : 'enabled'} (rev=${String(sync['revision'] ?? 0)}${sync['conflict'] === true ? ', CONFLICT' : ''})`,
+          `  Peer Hubs:     ${peers}  AutoRolloutFleet: ${String(diagnostics['autoRolloutFleet'] === true)}  Policy: ${String(diagnostics['agentControlPolicy'] ?? 'standard')}`,
+          ...(competing.length > 0
+            ? [`  WARNING:       Competing auto-rollout hubs: ${competing.join(', ')}`]
+            : []),
+        ];
+        return { exitCode: 0, stdout: lines.join('\n') + '\n', stderr: '' };
+      }
+      if (sub === 'logs') {
+        const linesRaw = typeof flags['lines'] === 'string' ? Number.parseInt(flags['lines'], 10) : 200;
+        const lines = Number.isInteger(linesRaw) ? Math.max(1, Math.min(1000, linesRaw)) : 200;
+        let res: { ok: true; lines: string[]; path?: string; truncated?: boolean } | null = null;
+        const hubClient = await tryConnectExistingLocalHub(configDir, 1500);
+        if (hubClient) {
+          try {
+            res = await hubClient.request<{ ok: true; lines: string[]; path?: string; truncated?: boolean }>(
+              'hub/getLogs',
+              { lines },
+              10_000,
+            );
+          } catch {
+            res = null;
+          } finally {
+            hubClient.close();
+          }
+        }
+        if (!res) {
+          res = store.readHubLogTail(lines);
+        }
         return {
           exitCode: 0,
-          stdout: (jsonOut ? JSON.stringify(out, null, 2) : alive ? `Local Hub running (pid=${desc!.pid}, endpoint=${desc!.pipeOrSocket})` : 'Local Hub stopped.') + '\n',
+          stdout:
+            (jsonOut
+              ? JSON.stringify(res, null, 2)
+              : res.lines.length > 0
+                ? res.lines.join('\n')
+                : `No log lines found (${res.path ?? store.logFilePath}).`) + '\n',
           stderr: '',
         };
+      }
+      if (sub === 'sync') {
+        const force = flags['force'] === true;
+        const rawDir = typeof flags['direction'] === 'string' ? flags['direction'].trim() : undefined;
+        if (rawDir !== undefined && rawDir !== 'auto' && rawDir !== 'pull' && rawDir !== 'push') {
+          throw new Error('Invalid --direction value (expected auto|pull|push).');
+        }
+        const hubClient = await connectToLocalHub('human_cli', { configDir });
+        try {
+          const res = await hubClient.request<Record<string, unknown>>(
+            'hub/syncNow',
+            {
+              ...(force ? { force: true } : {}),
+              ...(rawDir !== undefined ? { direction: rawDir } : {}),
+            },
+            30_000,
+          );
+          const isConflict = res['conflict'] === true;
+          const isErr = res['status'] === 'error';
+          return {
+            exitCode: isConflict || isErr ? 1 : 0,
+            stdout:
+              (jsonOut
+                ? JSON.stringify(res, null, 2)
+                : `Hub sync: ${String(res['status'] ?? 'done')} (rev=${String(res['revision'] ?? 0)})${res['error'] ? ` — ${String(res['error'])}` : ''}`) +
+              '\n',
+            stderr: '',
+          };
+        } finally {
+          hubClient.close();
+        }
+      }
+      if (sub === 'remote-status') {
+        const hubClient = await connectToLocalHub('human_cli', { configDir });
+        try {
+          const res = await hubClient.request<Record<string, unknown>>(
+            'hub/getRemoteHubStatus',
+            {},
+            20_000,
+          );
+          if (jsonOut) {
+            return { exitCode: 0, stdout: JSON.stringify(res, null, 2) + '\n', stderr: '' };
+          }
+          if (res['configured'] !== true) {
+            return { exitCode: 0, stdout: 'Remote Hub is not configured.\n', stderr: '' };
+          }
+          const status = res['status'] as Record<string, unknown> | undefined;
+          const broker = status?.['broker'] as Record<string, unknown> | undefined;
+          const relay = status?.['relay'] as Record<string, unknown> | undefined;
+          const counts = status?.['counts'] as Record<string, unknown> | undefined;
+          const lines = [
+            `Remote Hub: ${String(res['brokerUrl'] ?? '(unknown)')} (brokerRtt=${String(res['brokerRttMs'] ?? '?')}ms, relayRtt=${String(res['relayRttMs'] ?? '?')}ms)`,
+            ...(res['error'] ? [`  Note:      ${String(res['error'])}`] : []),
+            ...(broker
+              ? [
+                  `  Broker:    v${String(broker['version'] ?? '?')} (${String(broker['channel'] ?? 'stable')}, kid=${String(broker['activeKeyId'] ?? '?')})`,
+                ]
+              : []),
+            ...(relay
+              ? [
+                  relay['ok'] === true
+                    ? `  Relay:     v${String(relay['version'] ?? '?')} (hosts=${String(relay['activeHosts'] ?? 0)}, callers=${String(relay['activeCallers'] ?? 0)}, swarmSockets=${String(relay['activeSwarmSockets'] ?? 0)})`
+                    : `  Relay:     unavailable (${String(relay['error'] ?? 'error')})`,
+                ]
+              : []),
+            ...(counts
+              ? [
+                  `  Counts:    hosts=${String(counts['registeredHosts'] ?? 0)} (online=${String(counts['onlineHosts'] ?? 0)}, stale=${String(counts['staleHosts'] ?? 0)}), swarms=${String(counts['swarmRegistry'] ?? 0)}, revocations=${String(counts['revocations'] ?? 0)}`,
+                ]
+              : []),
+            ...(status
+              ? [`  Headscale: ${status['headscaleConfigured'] === true ? String(status['headscaleUrl'] ?? 'configured') : 'not configured'}`]
+              : []),
+          ];
+          return { exitCode: 0, stdout: lines.join('\n') + '\n', stderr: '' };
+        } finally {
+          hubClient.close();
+        }
       }
       if (sub === 'start') {
         const desc = await ensureLocalHubRunning({ configDir });
@@ -1266,6 +1429,15 @@ export async function runCli(
           : ['all'];
       const httpsPortRaw =
         typeof flags['https-port'] === 'string' ? Number.parseInt(flags['https-port'], 10) : undefined;
+      const enableGrpc = flags['enable-grpc'] === true;
+      const grpcPortRaw =
+        typeof flags['grpc-port'] === 'string' ? Number.parseInt(flags['grpc-port'], 10) : undefined;
+      if (
+        flags['grpc-port'] !== undefined &&
+        (grpcPortRaw === undefined || !Number.isInteger(grpcPortRaw) || grpcPortRaw < 1 || grpcPortRaw > 65535)
+      ) {
+        throw new Error(`Invalid --grpc-port value: "${String(flags['grpc-port'])}" (expected 1-65535).`);
+      }
       const tlsMode =
         typeof flags['tls-mode'] === 'string'
           ? (HttpsTlsModeSchema.parse(flags['tls-mode']) as HttpsTlsMode)
@@ -1279,7 +1451,7 @@ export async function runCli(
           ? flags['san-ip'].split(',').map((s) => s.trim()).filter(Boolean)
           : undefined;
 
-      const planOpts: SetupPlanOptions = {
+      const planOpts: ExtendedSetupPlanOptions = {
         ...(typeof flags['broker'] === 'string' && flags['broker'].trim()
           ? { brokerUrl: flags['broker'].trim() }
           : {}),
@@ -1288,6 +1460,10 @@ export async function runCli(
           : {}),
         ...(httpsPortRaw !== undefined && Number.isInteger(httpsPortRaw)
           ? { httpsPort: httpsPortRaw }
+          : {}),
+        ...(enableGrpc ? { enableGrpc: true } : {}),
+        ...(grpcPortRaw !== undefined && Number.isInteger(grpcPortRaw)
+          ? { grpcPort: grpcPortRaw }
           : {}),
         ...(tlsMode !== undefined ? { tlsMode } : {}),
         ...(sanDnsNames !== undefined ? { sanDnsNames } : {}),
@@ -1646,14 +1822,42 @@ export async function runCli(
       const hub = await connectToLocalHub('human_cli', { configDir });
       try {
         const refresh = flags['refresh'] === true;
-        const res = await hub.request<LocalHubIpcMessages['hub/discoverSwarms']['result']>(
-          'hub/discoverSwarms',
-          { refresh },
+        const includePosts = flags['include-posts'] === true;
+        const limitRaw =
+          typeof flags['limit'] === 'string' ? Number.parseInt(flags['limit'].trim(), 10) : undefined;
+        const offsetRaw =
+          typeof flags['offset'] === 'string' ? Number.parseInt(flags['offset'].trim(), 10) : undefined;
+        const limit =
+          limitRaw !== undefined && Number.isInteger(limitRaw) && limitRaw >= 1
+            ? Math.min(500, limitRaw)
+            : undefined;
+        const offset =
+          offsetRaw !== undefined && Number.isInteger(offsetRaw) && offsetRaw >= 0
+            ? offsetRaw
+            : undefined;
+        let discoveredCount: number | undefined;
+        if (refresh) {
+          const disc = await hub.request<LocalHubIpcMessages['hub/discoverSwarms']['result']>(
+            'hub/discoverSwarms',
+            { refresh: true },
+            30_000,
+          );
+          discoveredCount = disc.discoveredCount;
+        }
+        const res = await hub.request<LocalHubIpcMessages['hub/getSwarmWorkstreams']['result']>(
+          'hub/listSwarms',
+          {
+            includePosts,
+            ...(limit !== undefined ? { limit } : {}),
+            ...(offset !== undefined ? { offset } : {}),
+          },
           30_000,
         );
+        const payload =
+          discoveredCount !== undefined ? { ...res, discoveredCount } : res;
         return {
           exitCode: 0,
-          stdout: (jsonOut ? JSON.stringify(res, null, 2) : formatSwarmsTable(res.swarms)) + '\n',
+          stdout: (jsonOut ? JSON.stringify(payload, null, 2) : formatSwarmsTable(res.swarms)) + '\n',
           stderr: '',
         };
       } finally {
@@ -2029,6 +2233,50 @@ export async function runCli(
                   )) + '\n',
             stderr: '',
           };
+        }
+        if (sub === 'card') {
+          const hostId = positionals[2]?.trim();
+          if (!hostId) {
+            throw new Error(
+              'Usage: antigravity-remote hosts card <hostId> [--refresh] [--json]',
+            );
+          }
+          const refresh = flags['refresh'] === true;
+          const res = await client.request<LocalHubIpcMessages['hub/getAgentCard']['result']>(
+            'hub/getAgentCard',
+            {
+              hostId,
+              ...(refresh ? { refresh: true } : {}),
+            },
+            20_000,
+          );
+          if (jsonOut) {
+            return { exitCode: 0, stdout: JSON.stringify(res, null, 2) + '\n', stderr: '' };
+          }
+          if (!res.agentCard) {
+            return {
+              exitCode: 1,
+              stdout: `No AgentCard available for ${res.hostId}${res.verificationError ? `: ${res.verificationError}` : ''}.\n`,
+              stderr: '',
+            };
+          }
+          const card = res.agentCard;
+          const skills = Array.isArray(card['skills']) ? card['skills'] : [];
+          const ifaces = Array.isArray(card['supportedInterfaces'])
+            ? (card['supportedInterfaces'] as Array<Record<string, unknown>>)
+            : [];
+          const lines = [
+            `AgentCard: ${String(card['name'] ?? res.hostId)} (${res.hostId})`,
+            `  Version:    ${String(card['version'] ?? '?')}  A2A: ${String(card['protocolVersion'] ?? '1.0')}  Binding: ${res.binding ?? 'unknown'}`,
+            `  Verified:   ${res.verified ? `yes${res.verifiedKid ? ` (kid=${res.verifiedKid})` : ''}` : `no${res.verificationError ? ` (${res.verificationError})` : ''}`}`,
+            `  Skills:     ${skills.length}`,
+            ...(ifaces.length > 0
+              ? [
+                  `  Interfaces: ${ifaces.map((i) => `${String(i['protocolBinding'] ?? '?')} -> ${String(i['url'] ?? '?')}`).join(', ')}`,
+                ]
+              : []),
+          ];
+          return { exitCode: 0, stdout: lines.join('\n') + '\n', stderr: '' };
         }
         if (sub === 'drivers') {
           const hostId = positionals[2]?.trim();

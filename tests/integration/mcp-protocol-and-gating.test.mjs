@@ -345,7 +345,7 @@ async function runStdioRpcSequence(env, messages) {
 }
 
 describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
-  it('live stdio MCP server exposes 62 tools + ui:// resource to App 2.0 and ONLY 10 agent tools to agy CLI', async () => {
+  it('live stdio MCP server exposes 78 tools + ui:// resource to App 2.0 and ONLY 10 agent tools to agy CLI', async () => {
     const { dir, htmlPath } = createMockHubFixture();
 
     // 1. App 2.0 client advertising io.modelcontextprotocol/ui
@@ -368,7 +368,7 @@ describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
     );
 
     const appTools = appResponses.find((r) => r.id === 2).result.tools;
-    assert.equal(appTools.length, 62);
+    assert.equal(appTools.length, 78);
     assert.ok(appTools.some((t) => t.name === 'open_remote_fleet'));
     assert.ok(appTools.some((t) => t.name === 'app_resolve_approval'));
     const newAppToolNames = [
@@ -416,6 +416,22 @@ describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
       'app_discover_swarms',
       'app_get_agent_card',
       'app_handoff_to_chat',
+      'app_get_hub_diagnostics',
+      'app_get_hub_logs',
+      'app_hub_lifecycle',
+      'app_hub_sync_now',
+      'app_hub_set_sync_enabled',
+      'app_get_remote_hub_status',
+      'app_get_hub_metrics',
+      'app_remote_relay_disconnect',
+      'app_remote_deregister_host',
+      'app_remote_remove_revocation',
+      'app_remote_prune_swarm',
+      'app_get_headscale_overview',
+      'app_headscale_node_action',
+      'app_headscale_route_action',
+      'app_headscale_create_preauth_key',
+      'app_headscale_expire_preauth_key',
     ];
     for (const toolName of newAppToolNames) {
       const def = appTools.find((t) => t.name === toolName);

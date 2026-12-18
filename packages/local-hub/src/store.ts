@@ -39,6 +39,7 @@ import {
   validateX25519PrivateKeyPem,
   validateX25519PublicKeyPem,
   writeFileAtomic,
+  type A2aProtocolBinding,
   type AgentControlPolicy,
   type AuditLogEntry,
   type CapabilityLease,
@@ -165,6 +166,7 @@ export class LocalHubStore {
   readonly leasesPath: string;
   readonly sessionsCachePath: string;
   readonly endpointPath: string;
+  readonly logFilePath: string;
   readonly auditFilePath: string;
 
   #lastAuditHash = '0'.repeat(64);
@@ -189,6 +191,7 @@ export class LocalHubStore {
     this.leasesPath = join(this.configDir, 'leases.json');
     this.sessionsCachePath = join(this.configDir, 'sessions-cache.json');
     this.endpointPath = join(this.configDir, 'hub-endpoint.json');
+    this.logFilePath = join(this.configDir, 'local-hub.log');
     this.auditFilePath = join(this.auditDir, 'hub.jsonl');
   }
 
@@ -376,6 +379,21 @@ export class LocalHubStore {
         ...(failbackMs !== undefined ? { failbackProbeIntervalMs: failbackMs } : {}),
         ...(allowedIdentitiesByHost !== undefined ? { allowedIdentitiesByHost } : {}),
         ...(mirrorToDesktopConversations !== undefined ? { mirrorToDesktopConversations } : {}),
+        ...(typeof raw['syncEnabled'] === 'boolean' ? { syncEnabled: raw['syncEnabled'] } : {}),
+        ...(parsePath(raw['autoRolloutHubId']) !== undefined
+          ? { autoRolloutHubId: parsePath(raw['autoRolloutHubId']) }
+          : {}),
+        ...(() => {
+          if (!Array.isArray(raw['preferredA2aBindings'])) return {};
+          const bindings: A2aProtocolBinding[] = [];
+          for (const item of raw['preferredA2aBindings']) {
+            const parsedBinding = A2aProtocolBindingSchema.safeParse(item);
+            if (parsedBinding.success && !bindings.includes(parsedBinding.data)) {
+              bindings.push(parsedBinding.data);
+            }
+          }
+          return bindings.length > 0 ? { preferredA2aBindings: bindings.slice(0, 3) } : {};
+        })(),
       };
     } catch {
       return {};
@@ -392,7 +410,21 @@ export class LocalHubStore {
     updatedFields: string[];
     warnings: string[];
   } {
-    const validated = HubConfigPatchSchema.parse(patch);
+    const rawPatch =
+      patch && typeof patch === 'object' && !Array.isArray(patch)
+        ? { ...(patch as Record<string, unknown>) }
+        : {};
+    const clearedKeys: string[] = [];
+    for (const clearable of ['defaultBrokerUrl', 'autoRolloutHubId'] as const) {
+      if (
+        Object.prototype.hasOwnProperty.call(rawPatch, clearable) &&
+        (rawPatch[clearable] === null || rawPatch[clearable] === '')
+      ) {
+        delete rawPatch[clearable];
+        clearedKeys.push(clearable);
+      }
+    }
+    const validated = HubConfigPatchSchema.parse(rawPatch);
     const current = this.loadHubConfig();
 
     const dedupeTransportOrder = (order: readonly TransportKind[]): TransportKind[] => {
@@ -416,11 +448,24 @@ export class LocalHubStore {
     const merged: Record<string, unknown> = { ...current };
     const updatedFields: string[] = [];
 
+    for (const clearable of clearedKeys) {
+      if (merged[clearable] !== undefined) {
+        delete merged[clearable];
+        updatedFields.push(clearable);
+      }
+    }
+
     for (const [key, rawValue] of Object.entries(validated)) {
       if (rawValue === undefined) continue;
       let nextValue: unknown = rawValue;
       if (key === 'defaultTransportOrder' && Array.isArray(rawValue)) {
         nextValue = dedupeTransportOrder(rawValue as readonly TransportKind[]);
+      } else if (key === 'preferredA2aBindings' && Array.isArray(rawValue)) {
+        const seenBindings: A2aProtocolBinding[] = [];
+        for (const item of rawValue as readonly A2aProtocolBinding[]) {
+          if (!seenBindings.includes(item)) seenBindings.push(item);
+        }
+        nextValue = seenBindings.slice(0, 3);
       } else if (
         key === 'allowedIdentitiesByHost' &&
         rawValue &&
@@ -965,6 +1010,41 @@ export class LocalHubStore {
     return full;
   }
 
+  readHubLogTail(maxLines = 200): {
+    readonly ok: true;
+    readonly lines: string[];
+    readonly path: string;
+    readonly truncated: boolean;
+  } {
+    const clamped = Math.max(1, Math.min(1000, Math.floor(Number.isFinite(maxLines) ? maxLines : 200)));
+    if (!existsSync(this.logFilePath)) {
+      return { ok: true, lines: [], path: this.logFilePath, truncated: false };
+    }
+    let truncatedByBytes = false;
+    try {
+      const fd = openSync(this.logFilePath, 'r');
+      try {
+        const st = fstatSync(fd);
+        truncatedByBytes = st.isFile() && st.size > MAX_AUDIT_TAIL_READ_BYTES;
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      return { ok: true, lines: [], path: this.logFilePath, truncated: false };
+    }
+    const allLines = readTailLinesFromFile(this.logFilePath, MAX_AUDIT_TAIL_READ_BYTES);
+    const truncatedByLines = allLines.length > clamped;
+    const rawLines = truncatedByLines ? allLines.slice(allLines.length - clamped) : allLines;
+    const lines =
+      rawLines.length === 0 ? [] : redactHubLogText(rawLines.join('\n')).split('\n');
+    return {
+      ok: true,
+      lines,
+      path: this.logFilePath,
+      truncated: truncatedByBytes || truncatedByLines,
+    };
+  }
+
   readAuditTail(limit = 100): AuditLogEntry[] {
     const clampedLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
     const lines = readTailLinesFromFile(this.auditFilePath, MAX_AUDIT_TAIL_READ_BYTES);
@@ -979,4 +1059,29 @@ export class LocalHubStore {
     }
     return out;
   }
+}
+
+function redactHubLogText(raw: string): string {
+  return raw
+    .replace(
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+      '[REDACTED_PRIVATE_KEY]',
+    )
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g, '[REDACTED_PRIVATE_KEY]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
+    .replace(/\bBasic\s+[A-Za-z0-9+/=]{8,}/gi, 'Basic [REDACTED]')
+    .replace(/\bya29\.[A-Za-z0-9._-]{8,}/g, '[REDACTED]')
+    .replace(/\b1\/\/[A-Za-z0-9._-]{8,}/g, '[REDACTED]')
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b/g, '[REDACTED]')
+    .replace(/\bAIza[0-9A-Za-z_-]{35}\b/g, '[REDACTED]')
+    .replace(/\bsk-(?:ant-|or-v1-)?[A-Za-z0-9_-]{20,}\b/g, '[REDACTED]')
+    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED]')
+    .replace(/\btskey-[a-z]+-[A-Za-z0-9-]+\b/g, '[REDACTED]')
+    .replace(/\bag(?:ba|rp|rt|st|dt)1\.[A-Za-z0-9._-]{12,}/g, '[REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
+    .replace(/(https?:\/\/)[^:@\s/]+:[^@\s/]+@/gi, '$1[REDACTED]@')
+    .replace(
+      /\b(x-sidecar-token|x-codeium-csrf-token|x-ag-attestation|x-ag-signature|brokerSessionHandle|bootToken|agentBootToken|boardKeyB64u|AG_REMOTE_SWARM_TOKEN|ANTIGRAVITY_CSRF_TOKEN|ANTIGRAVITY_SIDECAR_UI_TOKEN|githubToken|csrfToken|uiToken|pairingToken|leaseToken|idToken|access[_-]?token|refresh[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|secret|password|passwd|authorization)['"]?\s*([:=])\s*(?:"[^"\r\n]{6,}"|'[^'\r\n]{6,}'|[^\s'",;}\]]{6,})/gi,
+      (_m, key: string, sep: string) => `${key}${sep}[REDACTED]`,
+    );
 }

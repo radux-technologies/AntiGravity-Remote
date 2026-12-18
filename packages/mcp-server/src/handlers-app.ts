@@ -4,12 +4,28 @@ import {
   buildHandoffConversationPrompt,
   createAg2Conversation,
   DEFAULT_TRANSPORT_ORDER,
+  HeadscaleCreatePreauthKeyRequestSchema,
+  HeadscaleExpirePreauthKeyRequestSchema,
+  HeadscaleNodeActionRequestSchema,
+  HubMetricsRangeSchema,
+  PruneSwarmRequestSchema,
+  RelayDisconnectRequestSchema,
+  RemoveRevocationRequestSchema,
   UiToolInputSchemas,
   type LocalHubIpcMessages,
   type McpToolSchemas,
   type TransportKind,
 } from '@ag-remote/protocol';
 import { makeToolError, type HubRpcClient, type McpToolCallResult } from './handlers-agent.js';
+
+function assertOnlyKeys(obj: Record<string, unknown>, allowed: readonly string[], toolName: string): void {
+  const allowSet = new Set(allowed);
+  for (const key of Object.keys(obj)) {
+    if (!allowSet.has(key)) {
+      throw new Error(`Unexpected parameter "${key}" for ${toolName}.`);
+    }
+  }
+}
 
 async function resolveSessionHostId(
   hub: HubRpcClient,
@@ -76,11 +92,14 @@ export async function handleAppToolCall(
           args as Record<string, unknown>,
         );
         const alertCount = res.healthAlerts?.length ?? 0;
+        const hostCount = Array.isArray(res.hosts) ? res.hosts.length : 0;
+        const sessionCount = Array.isArray(res.sessions) ? res.sessions.length : 0;
+        const approvalCount = Array.isArray(res.pendingApprovals) ? res.pendingApprovals.length : 0;
         return {
           content: [
             {
               type: 'text',
-              text: `Loaded fleet state (${res.hosts.length} hosts, ${res.sessions.length} sessions, ${res.pendingApprovals.length} pending approvals${alertCount > 0 ? `, ${alertCount} health alert(s)` : ''}).`,
+              text: `Loaded fleet state (${hostCount} hosts, ${sessionCount} sessions, ${approvalCount} pending approvals${alertCount > 0 ? `, ${alertCount} health alert(s)` : ''}).`,
             },
           ],
           structuredContent: res,
@@ -94,7 +113,7 @@ export async function handleAppToolCall(
           args as Record<string, unknown>,
         );
         return {
-          content: [{ type: 'text', text: `Polled ${res.events.length} event(s).` }],
+          content: [{ type: 'text', text: `Polled ${Array.isArray(res.events) ? res.events.length : 0} event(s).` }],
           structuredContent: res,
         };
       }
@@ -401,7 +420,7 @@ export async function handleAppToolCall(
           content: [
             {
               type: 'text',
-              text: `Loaded ${res.swarms.length} swarm workstream(s).`,
+              text: `Loaded ${Array.isArray(res.swarms) ? res.swarms.length : 0} swarm workstream(s).`,
             },
           ],
           structuredContent: res,
@@ -469,6 +488,7 @@ export async function handleAppToolCall(
             ...(args.includeAdminElevation !== undefined
               ? { includeAdminElevation: args.includeAdminElevation }
               : {}),
+            ...(args.confirmTurbo !== undefined ? { confirmTurbo: args.confirmTurbo } : {}),
             ...(args.options !== undefined ? { options: args.options } : {}),
           },
           180_000,
@@ -647,16 +667,32 @@ export async function handleAppToolCall(
       }
 
       case 'app_update_hub_config': {
-        const args = UiToolInputSchemas.app_update_hub_config.parse(obj);
+        const rawObj = obj as Record<string, unknown>;
+        const rawPatch =
+          rawObj['patch'] && typeof rawObj['patch'] === 'object' && !Array.isArray(rawObj['patch'])
+            ? { ...(rawObj['patch'] as Record<string, unknown>) }
+            : undefined;
+        const clearedFields: Record<string, null> = {};
+        if (rawPatch) {
+          for (const key of ['defaultBrokerUrl', 'autoRolloutHubId'] as const) {
+            if (rawPatch[key] === null || rawPatch[key] === '') {
+              delete rawPatch[key];
+              clearedFields[key] = null;
+            }
+          }
+        }
+        const args = UiToolInputSchemas.app_update_hub_config.parse(
+          rawPatch ? { ...rawObj, patch: rawPatch } : obj,
+        );
         const res = await hub.request<LocalHubIpcMessages['hub/updateHubConfig']['result']>(
           'hub/updateHubConfig',
-          { patch: args.patch, actor: 'human_mcp_app' },
+          { patch: { ...args.patch, ...clearedFields }, actor: 'human_mcp_app' },
         );
         return {
           content: [
             {
               type: 'text',
-              text: `Updated local hub config (${res.updatedFields.join(', ') || 'no fields'}).`,
+              text: `Updated local hub config (${(res.updatedFields ?? []).join(', ') || 'no fields'}).`,
             },
           ],
           structuredContent: res,
@@ -993,11 +1029,15 @@ export async function handleAppToolCall(
           },
           30_000,
         );
+        const changedCount = Array.isArray(res.changedFiles) ? res.changedFiles.length : 0;
         return {
           content: [
-            { type: 'text', text: `Exported patch (${res.changedFiles.length} file(s)).` },
+            { type: 'text', text: `Exported patch (${changedCount} file(s)).` },
           ],
-          structuredContent: res,
+          structuredContent: {
+            ...res,
+            changedFiles: Array.isArray(res.changedFiles) ? res.changedFiles : [],
+          },
         };
       }
 
@@ -1056,7 +1096,7 @@ export async function handleAppToolCall(
           content: [
             {
               type: 'text',
-              text: `Discovered ${res.discoveredCount} federated swarm(s) (${res.swarms.length} workstream(s)).`,
+              text: `Discovered ${res.discoveredCount ?? 0} federated swarm(s) (${Array.isArray(res.swarms) ? res.swarms.length : 0} workstream(s)).`,
             },
           ],
           structuredContent: res,
@@ -1114,6 +1154,310 @@ export async function handleAppToolCall(
             },
           ],
           structuredContent: out,
+        };
+      }
+
+      case 'app_get_hub_diagnostics': {
+        const rec = obj as Record<string, unknown>;
+        assertOnlyKeys(rec, [], name);
+        const res = await hub.request<Record<string, unknown>>('hub/getDiagnostics', {}, 20_000);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Local Hub v${String(res['version'] ?? '?')} (pid=${String(res['pid'] ?? '?')}, uptime=${String(res['uptimeSec'] ?? 0)}s).`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_get_hub_logs': {
+        const rec = obj as Record<string, unknown>;
+        assertOnlyKeys(rec, ['lines'], name);
+        let lines: number | undefined;
+        if (rec['lines'] !== undefined) {
+          if (
+            typeof rec['lines'] !== 'number' ||
+            !Number.isInteger(rec['lines']) ||
+            rec['lines'] < 1 ||
+            rec['lines'] > 1000
+          ) {
+            throw new Error('lines must be an integer between 1 and 1000.');
+          }
+          lines = rec['lines'];
+        }
+        const res = await hub.request<{ ok: true; lines: string[]; path?: string; truncated?: boolean }>(
+          'hub/getLogs',
+          lines !== undefined ? { lines } : {},
+          15_000,
+        );
+        return {
+          content: [{ type: 'text', text: `Loaded ${(res.lines ?? []).length} Local Hub log line(s).` }],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_hub_lifecycle': {
+        const rec = obj as Record<string, unknown>;
+        assertOnlyKeys(rec, ['action', 'confirm'], name);
+        const action = rec['action'];
+        if (action !== 'restart' && action !== 'stop') {
+          throw new Error('action must be "restart" or "stop".');
+        }
+        if (rec['confirm'] !== true) {
+          throw new Error('confirm: true is required to restart or stop Local Hub.');
+        }
+        const res = await hub.request<Record<string, unknown>>(
+          action === 'restart' ? 'hub/restart' : 'hub/stop',
+          { confirm: true },
+          15_000,
+        );
+        return {
+          content: [{ type: 'text', text: `Scheduled Local Hub ${action}.` }],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_hub_sync_now': {
+        const rec = obj as Record<string, unknown>;
+        assertOnlyKeys(rec, ['force', 'direction'], name);
+        if (rec['force'] !== undefined && typeof rec['force'] !== 'boolean') {
+          throw new Error('force must be a boolean.');
+        }
+        if (
+          rec['direction'] !== undefined &&
+          rec['direction'] !== 'auto' &&
+          rec['direction'] !== 'pull' &&
+          rec['direction'] !== 'push'
+        ) {
+          throw new Error('direction must be "auto", "pull", or "push".');
+        }
+        const res = await hub.request<Record<string, unknown>>(
+          'hub/syncNow',
+          {
+            ...(rec['force'] !== undefined ? { force: rec['force'] } : {}),
+            ...(rec['direction'] !== undefined ? { direction: rec['direction'] } : {}),
+          },
+          30_000,
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Hub sync ${String(res['status'] ?? 'done')} (rev=${String(res['revision'] ?? 0)}).`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_hub_set_sync_enabled': {
+        const rec = obj as Record<string, unknown>;
+        assertOnlyKeys(rec, ['enabled'], name);
+        if (typeof rec['enabled'] !== 'boolean') {
+          throw new Error('enabled (boolean) is required.');
+        }
+        const res = await hub.request<{ ok: true; syncEnabled: boolean }>(
+          'hub/setSyncEnabled',
+          { enabled: rec['enabled'] },
+          15_000,
+        );
+        return {
+          content: [
+            { type: 'text', text: `Local Hub sync ${res.syncEnabled ? 'enabled' : 'disabled'}.` },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_get_remote_hub_status': {
+        const rec = obj as Record<string, unknown>;
+        assertOnlyKeys(rec, [], name);
+        const res = await hub.request<Record<string, unknown>>('hub/getRemoteHubStatus', {}, 20_000);
+        return {
+          content: [
+            {
+              type: 'text',
+              text:
+                res['configured'] === true
+                  ? `Remote Hub status fetched (${String(res['brokerUrl'] ?? 'broker')}).`
+                  : 'Remote Hub is not configured.',
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_get_hub_metrics': {
+        const rec = obj as Record<string, unknown>;
+        assertOnlyKeys(rec, ['range', 'sourceId'], name);
+        const range = rec['range'] !== undefined ? HubMetricsRangeSchema.parse(rec['range']) : undefined;
+        let sourceId: string | undefined;
+        if (rec['sourceId'] !== undefined) {
+          if (typeof rec['sourceId'] !== 'string' || !rec['sourceId'].trim() || rec['sourceId'].length > 64) {
+            throw new Error('sourceId must be a non-empty string (max 64 chars).');
+          }
+          sourceId = rec['sourceId'].trim();
+        }
+        const res = await hub.request<{ buckets?: unknown[]; range?: string }>(
+          'hub/getMetrics',
+          {
+            ...(range !== undefined ? { range } : {}),
+            ...(sourceId !== undefined ? { sourceId } : {}),
+          },
+          20_000,
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Loaded ${Array.isArray(res.buckets) ? res.buckets.length : 0} metric bucket(s) (${res.range ?? range ?? '24h'}).`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_remote_relay_disconnect': {
+        const parsed = RelayDisconnectRequestSchema.parse(obj);
+        const res = await hub.request<Record<string, unknown>>(
+          'hub/remoteRelayDisconnect',
+          parsed as Record<string, unknown>,
+          20_000,
+        );
+        return {
+          content: [{ type: 'text', text: `Disconnected host ${parsed.hostId} from relay.` }],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_remote_deregister_host': {
+        const rec = obj as Record<string, unknown>;
+        assertOnlyKeys(rec, ['hostId'], name);
+        const hostId = typeof rec['hostId'] === 'string' ? rec['hostId'].trim() : '';
+        if (!hostId || hostId.length > 128) {
+          throw new Error('hostId (1-128 chars) is required.');
+        }
+        const res = await hub.request<Record<string, unknown>>(
+          'hub/remoteDeregisterHost',
+          { hostId },
+          20_000,
+        );
+        return {
+          content: [{ type: 'text', text: `Deregistered host ${hostId} from broker.` }],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_remote_remove_revocation': {
+        const parsed = RemoveRevocationRequestSchema.parse(obj);
+        const res = await hub.request<Record<string, unknown>>(
+          'hub/remoteRemoveRevocation',
+          parsed as Record<string, unknown>,
+          20_000,
+        );
+        return {
+          content: [{ type: 'text', text: `Removed revocation for ${parsed.targetId}.` }],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_remote_prune_swarm': {
+        const parsed = PruneSwarmRequestSchema.parse(obj);
+        const res = await hub.request<Record<string, unknown>>(
+          'hub/remotePruneSwarm',
+          parsed as Record<string, unknown>,
+          30_000,
+        );
+        return {
+          content: [{ type: 'text', text: `Pruned remote swarm ${parsed.swarmId}.` }],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_get_headscale_overview': {
+        const rec = obj as Record<string, unknown>;
+        assertOnlyKeys(rec, [], name);
+        const res = await hub.request<Record<string, unknown>>('hub/getHeadscaleOverview', {}, 20_000);
+        return {
+          content: [
+            {
+              type: 'text',
+              text:
+                res['configured'] === true
+                  ? 'Loaded Headscale overview.'
+                  : 'Headscale Admin API is not configured.',
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_headscale_node_action': {
+        const rec = obj as Record<string, unknown>;
+        assertOnlyKeys(rec, ['nodeId', 'action'], name);
+        const { nodeId } = HeadscaleNodeActionRequestSchema.parse({ nodeId: rec['nodeId'] });
+        const action = rec['action'];
+        if (action !== 'expire' && action !== 'delete') {
+          throw new Error('action must be "expire" or "delete".');
+        }
+        const res = await hub.request<Record<string, unknown>>(
+          'hub/headscaleNodeAction',
+          { nodeId, action },
+          20_000,
+        );
+        return {
+          content: [{ type: 'text', text: `Headscale node ${nodeId} ${action}d.` }],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_headscale_route_action': {
+        const rec = obj as Record<string, unknown>;
+        assertOnlyKeys(rec, ['routeId', 'action'], name);
+        const routeId = typeof rec['routeId'] === 'string' ? rec['routeId'].trim() : '';
+        if (!/^[0-9]{1,20}$/.test(routeId)) {
+          throw new Error('routeId must be 1-20 ASCII digits.');
+        }
+        const action = rec['action'];
+        if (action !== 'enable' && action !== 'disable') {
+          throw new Error('action must be "enable" or "disable".');
+        }
+        const res = await hub.request<Record<string, unknown>>(
+          'hub/headscaleRouteAction',
+          { routeId, action },
+          20_000,
+        );
+        return {
+          content: [{ type: 'text', text: `Headscale route ${routeId} ${action}d.` }],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_headscale_create_preauth_key': {
+        const parsed = HeadscaleCreatePreauthKeyRequestSchema.parse(obj);
+        const res = await hub.request<Record<string, unknown>>(
+          'hub/headscaleCreatePreauthKey',
+          parsed as Record<string, unknown>,
+          20_000,
+        );
+        return {
+          content: [{ type: 'text', text: `Created Headscale pre-auth key for user ${parsed.user}.` }],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_headscale_expire_preauth_key': {
+        const parsed = HeadscaleExpirePreauthKeyRequestSchema.parse(obj);
+        const res = await hub.request<Record<string, unknown>>(
+          'hub/headscaleExpirePreauthKey',
+          parsed as Record<string, unknown>,
+          20_000,
+        );
+        return {
+          content: [{ type: 'text', text: `Expired Headscale pre-auth key for user ${parsed.user}.` }],
+          structuredContent: res,
         };
       }
 
