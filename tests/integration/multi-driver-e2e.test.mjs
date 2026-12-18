@@ -622,7 +622,7 @@ async function startMockA2aServer(expectedToken) {
 }
 
 describe('Multi-Driver E2E: Concurrent agy-acp + a2a-v1.0 + agy-sdk on One HostDaemon + LocalHub + MCP Server', () => {
-  it('advertises all 3 live drivers + profiles, runs concurrent isolated sessions with approvals & cleanup, enforces exact 10/62 MCP tool counts, and fails closed on DRIVER_NOT_ALLOWED', async (t) => {
+  it('advertises all 3 live drivers + profiles, runs concurrent isolated sessions with approvals & cleanup, enforces exact 10/78 MCP tool counts, and fails closed on DRIVER_NOT_ALLOWED', async (t) => {
     const pythonExe = findPythonOnPath();
     if (!pythonExe) {
       t.skip('Python 3 executable is not available on PATH');
@@ -813,7 +813,7 @@ describe('Multi-Driver E2E: Concurrent agy-acp + a2a-v1.0 + agy-sdk on One HostD
       );
       hubService.pairHost({ pairingToken, transportKind: 'https-mtls' });
 
-      // 1. Verify exact MCP tool counts: agy CLI = 10 agent tools, App 2.0 = 62 tools
+      // 1. Verify exact MCP tool counts: agy CLI = 10 agent tools, App 2.0 = 78 tools
       const cliMcp = createMcpSession({
         agentHubClient: agentClient,
         appHubClient: appClient,
@@ -857,7 +857,7 @@ describe('Multi-Driver E2E: Concurrent agy-acp + a2a-v1.0 + agy-sdk on One HostD
         id: 2,
         method: 'tools/list',
       });
-      assert.equal(appToolsRes.result.tools.length, 62, 'App 2.0 must expose exact 62 tools');
+      assert.equal(appToolsRes.result.tools.length, 78, 'App 2.0 must expose exact 78 tools');
       const appResourcesRes = await appMcp.handleMessage({
         jsonrpc: '2.0',
         id: 3,

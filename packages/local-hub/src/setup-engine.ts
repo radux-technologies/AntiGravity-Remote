@@ -43,7 +43,13 @@ import {
   type SetupStatusSnapshot,
 } from '@ag-remote/protocol';
 import { probeOverlayAvailability, type OverlayAvailability } from '@ag-remote/transport';
+import { probeServiceHealth } from './remote-hub-client.js';
 import type { LocalHubStore } from './store.js';
+
+export interface ExtendedSetupPlanOptions extends SetupPlanOptions {
+  readonly enableGrpc?: boolean | undefined;
+  readonly grpcPort?: number | undefined;
+}
 
 export const ALL_SETUP_CARD_MODES: readonly SetupCardMode[] = [
   'core',
@@ -103,7 +109,7 @@ export interface SetupEngineDeps {
 
 interface CachedPlan {
   readonly plan: SetupPlan;
-  readonly options: SetupPlanOptions;
+  readonly options: ExtendedSetupPlanOptions;
   readonly expiresAtMs: number;
 }
 
@@ -664,17 +670,36 @@ export class SetupEngine {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
         timer.unref();
-        const [healthRes, jwksRes] = await Promise.all([
-          this.#fetchImpl(`${brokerUrl}/health`, { signal: controller.signal }),
+        const [brokerHealth, jwksRes] = await Promise.all([
+          probeServiceHealth(brokerUrl, {
+            fetchImpl: this.#fetchImpl,
+            timeoutMs: PROBE_TIMEOUT_MS,
+          }),
           this.#fetchImpl(`${brokerUrl}/.well-known/ag-broker-jwks.json`, { signal: controller.signal }),
         ]).finally(() => clearTimeout(timer));
 
-        if (healthRes.ok && jwksRes.ok) {
+        let jwksRelayOrigin: string | undefined;
+        if (jwksRes.ok) {
+          try {
+            const jwksJson = (await jwksRes.json()) as { relayOrigin?: unknown };
+            if (typeof jwksJson?.relayOrigin === 'string' && jwksJson.relayOrigin.trim()) {
+              jwksRelayOrigin = jwksJson.relayOrigin.trim();
+            }
+          } catch {
+            // ignore non-JSON JWKS body when extracting optional relayOrigin
+          }
+        }
+
+        if (brokerHealth.ok && jwksRes.ok) {
+          const metaParts: string[] = [];
+          if (brokerHealth.version) metaParts.push(`v${brokerHealth.version}`);
+          if (brokerHealth.activeKeyId) metaParts.push(`kid=${brokerHealth.activeKeyId}`);
+          const metaSuffix = metaParts.length > 0 ? ` (${metaParts.join(', ')})` : '';
           checks.push({
             id: 'relay.broker_health',
             label: 'Broker Health & JWKS',
             status: 'pass',
-            detail: `Broker /health (${healthRes.status}) and JWKS (${jwksRes.status}) reachable.`,
+            detail: `Broker /health (${brokerHealth.statusCode ?? 200}, ${brokerHealth.rttMs}ms)${metaSuffix} and JWKS (${jwksRes.status}) reachable.`,
             fixable: false,
           });
         } else {
@@ -682,9 +707,37 @@ export class SetupEngine {
             id: 'relay.broker_health',
             label: 'Broker Health & JWKS',
             status: 'fail',
-            detail: `Broker returned /health=${healthRes.status}, jwks=${jwksRes.status}.`,
+            detail: brokerHealth.error
+              ? `Broker health check failed: ${brokerHealth.error} (jwks=${jwksRes.status}).`
+              : `Broker returned /health=${brokerHealth.statusCode ?? 'err'}, jwks=${jwksRes.status}.`,
             fixable: false,
           });
+        }
+
+        const resolvedRelayOrigin = brokerHealth.relayOrigin ?? jwksRelayOrigin;
+        if (resolvedRelayOrigin) {
+          const relayHealth = await probeServiceHealth(resolvedRelayOrigin, {
+            fetchImpl: this.#fetchImpl,
+            timeoutMs: PROBE_TIMEOUT_MS,
+          });
+          if (relayHealth.ok) {
+            const relayVer = relayHealth.version ? ` v${relayHealth.version}` : '';
+            checks.push({
+              id: 'relay.relay_health',
+              label: 'Relay Gateway Health',
+              status: 'pass',
+              detail: `Relay ${resolvedRelayOrigin}${relayVer} reachable (${relayHealth.rttMs}ms).`,
+              fixable: false,
+            });
+          } else {
+            checks.push({
+              id: 'relay.relay_health',
+              label: 'Relay Gateway Health',
+              status: 'warn',
+              detail: `Relay ${resolvedRelayOrigin} health probe failed: ${relayHealth.error ?? 'unreachable'}.`,
+              fixable: false,
+            });
+          }
         }
       } catch (err) {
         checks.push({
@@ -1097,11 +1150,11 @@ export class SetupEngine {
 
   async planSetup(input: {
     readonly modes: readonly SetupMode[];
-    readonly options?: SetupPlanOptions | undefined;
+    readonly options?: ExtendedSetupPlanOptions | undefined;
   }): Promise<SetupPlan> {
     this.#pruneExpiredPlans();
     const modes = expandSetupModes(input.modes);
-    const options: SetupPlanOptions = input.options ?? {};
+    const options: ExtendedSetupPlanOptions = input.options ?? {};
     const status = await this.getSetupStatus({ modes });
     const cardByMode = new Map(status.cards.map((c) => [c.mode, c]));
     const checkPassed = (mode: SetupCardMode, id: string): boolean =>
@@ -1110,9 +1163,11 @@ export class SetupEngine {
     const httpsPort = sanitizeSafePort(options.httpsPort, status.detectedEndpoints.httpsPort);
     const planDaemonCfg = this.#readDaemonConfig();
     const grpcEnabled =
-      planDaemonCfg.grpcEnabled === true || planDaemonCfg.inboundA2a?.grpcEnabled === true;
+      options.enableGrpc === true ||
+      planDaemonCfg.grpcEnabled === true ||
+      planDaemonCfg.inboundA2a?.grpcEnabled === true;
     const grpcPort = sanitizeSafePort(
-      planDaemonCfg.grpcPort ?? planDaemonCfg.inboundA2a?.grpcPort,
+      options.grpcPort ?? planDaemonCfg.grpcPort ?? planDaemonCfg.inboundA2a?.grpcPort,
       DEFAULT_A2A_GRPC_PORT,
     );
     const tlsMode: HttpsTlsMode = options.tlsMode ?? 'mtls';
@@ -1779,7 +1834,7 @@ export class SetupEngine {
 
   async #executeUserStep(
     stepId: string,
-    options: SetupPlanOptions,
+    options: ExtendedSetupPlanOptions,
     addLog: (level: 'info' | 'warn' | 'error', msg: string, stepId?: string) => void,
   ): Promise<string> {
     this.#store.ensureDirs();
@@ -1850,8 +1905,23 @@ export class SetupEngine {
             httpsHost: '0.0.0.0',
             httpsPort: sanitizeSafePort(options.httpsPort, 8443),
             overlayTlsMode: options.tlsMode ?? 'mtls',
+            ...(options.enableGrpc === true
+              ? {
+                  grpcEnabled: true,
+                  grpcPort: sanitizeSafePort(options.grpcPort, DEFAULT_A2A_GRPC_PORT),
+                }
+              : {}),
           };
           writeFileAtomic(daemonCfgPath, JSON.stringify(starterDaemonCfg, null, 2) + '\n', {
+            ownerOnly: true,
+          });
+        } else if (options.enableGrpc === true || options.grpcPort !== undefined) {
+          const existingDaemonCfg = this.#readDaemonConfig();
+          if (options.enableGrpc === true) existingDaemonCfg.grpcEnabled = true;
+          if (options.grpcPort !== undefined) {
+            existingDaemonCfg.grpcPort = sanitizeSafePort(options.grpcPort, DEFAULT_A2A_GRPC_PORT);
+          }
+          writeFileAtomic(daemonCfgPath, JSON.stringify(existingDaemonCfg, null, 2) + '\n', {
             ownerOnly: true,
           });
         }
@@ -1991,6 +2061,12 @@ export class SetupEngine {
         const daemonCfg = this.#readDaemonConfig();
         daemonCfg.httpsHost = daemonCfg.httpsHost || '0.0.0.0';
         daemonCfg.httpsPort = httpsPort;
+        if (options.enableGrpc === true) {
+          daemonCfg.grpcEnabled = true;
+          daemonCfg.grpcPort = sanitizeSafePort(options.grpcPort, DEFAULT_A2A_GRPC_PORT);
+        } else if (options.grpcPort !== undefined) {
+          daemonCfg.grpcPort = sanitizeSafePort(options.grpcPort, DEFAULT_A2A_GRPC_PORT);
+        }
         daemonCfg.overlayTlsMode = tlsMode;
         daemonCfg.tlsCert = hostCertPath;
         daemonCfg.tlsKey = hostKeyPath;

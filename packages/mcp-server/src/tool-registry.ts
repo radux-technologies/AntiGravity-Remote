@@ -380,7 +380,7 @@ export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        tab: { type: 'string', enum: ['fleet', 'swarm', 'sessions', 'approvals', 'audit', 'setup'] },
+        tab: { type: 'string', enum: ['fleet', 'hub', 'swarm', 'sessions', 'approvals', 'audit', 'setup'] },
         hostId: { type: 'string' },
         sessionId: { type: 'string' },
       },
@@ -722,6 +722,9 @@ export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
       properties: {
         swarmId: { type: 'string', minLength: 1 },
         includeDisposed: { type: 'boolean' },
+        includePosts: { type: 'boolean' },
+        limit: { type: 'integer', minimum: 1, maximum: 500 },
+        offset: { type: 'integer', minimum: 0 },
       },
       additionalProperties: false,
     },
@@ -1364,6 +1367,243 @@ export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
       required: ['title', 'summaryText'],
       additionalProperties: false,
     },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_get_hub_diagnostics',
+    title: 'Get Local Hub Diagnostics (Human UI Only)',
+    description:
+      'App-only read-only UI helper returning Local Hub PID, uptime, version, memory, IPC/SSE clients, sync status, peer hubs, and competing auto-rollout hubs.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_get_hub_logs',
+    title: 'Get Local Hub Log Tail (Human UI Only)',
+    description: 'App-only read-only UI helper reading a bounded tail of local-hub.log (default 200, max 1000 lines).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        lines: { type: 'integer', minimum: 1, maximum: 1000 },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_hub_lifecycle',
+    title: 'Restart or Stop Local Hub (Human UI Only)',
+    description: 'App-only confirmed human action scheduling a graceful restart or stop of the headless Local Hub daemon.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['restart', 'stop'] },
+        confirm: { type: 'boolean', const: true },
+      },
+      required: ['action', 'confirm'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_hub_sync_now',
+    title: 'Trigger E2EE Hub State Sync (Human UI Only)',
+    description: 'App-only human action triggering an immediate E2EE Hub-to-Hub state sync with the configured AuthBroker.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        force: { type: 'boolean' },
+        direction: { type: 'string', enum: ['auto', 'pull', 'push'] },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_hub_set_sync_enabled',
+    title: 'Toggle Local Hub State Sync (Human UI Only)',
+    description: 'App-only human action enabling or disabling automatic E2EE Hub-to-Hub state sync locally (flag is never synced).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        enabled: { type: 'boolean' },
+      },
+      required: ['enabled'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_get_remote_hub_status',
+    title: 'Get Remote Hub (Broker & Relay) Status (Human UI Only)',
+    description: 'App-only read-only UI helper probing AuthBroker GET /v1/status and RelayGateway /health RTT.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_get_hub_metrics',
+    title: 'Get Hub 5-Minute Time-Series Metrics (Human UI Only)',
+    description: 'App-only read-only UI helper returning merged Firestore and live in-memory 5-minute metric buckets.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        range: { type: 'string', enum: ['1h', '24h', '7d', '14d'] },
+        sourceId: { type: 'string', minLength: 1, maxLength: 64 },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_remote_relay_disconnect',
+    title: 'Force-Disconnect Relay Session (Human UI Only)',
+    description: 'App-only confirmed human action disconnecting a host or caller from RelayGateway without revoking its attestation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', minLength: 1, maxLength: 128 },
+        connIdHex: { type: 'string', pattern: '^[a-fA-F0-9]{32}$' },
+        reason: { type: 'string', maxLength: 256 },
+      },
+      required: ['hostId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_remote_deregister_host',
+    title: 'Deregister Host from AuthBroker (Human UI Only)',
+    description: 'App-only confirmed human action deleting a stale registered host entry from AuthBroker.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', minLength: 1, maxLength: 128 },
+      },
+      required: ['hostId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_remote_remove_revocation',
+    title: 'Remove Broker Device Revocation (Human UI Only)',
+    description: 'App-only confirmed human action removing a revocation entry from AuthBroker.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        targetId: { type: 'string', minLength: 1, maxLength: 128 },
+      },
+      required: ['targetId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_remote_prune_swarm',
+    title: 'Prune Remote Swarm Board & Registry (Human UI Only)',
+    description: 'App-only confirmed human action pruning a swarm registry entry and distributed board from AuthBroker/Firestore.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        swarmId: { type: 'string', minLength: 1, maxLength: 128 },
+      },
+      required: ['swarmId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_get_headscale_overview',
+    title: 'Get Headscale Mesh Overview (Human UI Only)',
+    description: 'App-only read-only UI helper proxying AuthBroker GET /v1/headscale/overview (returns configured=false cleanly when unset).',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_headscale_node_action',
+    title: 'Expire or Delete Headscale Node (Human UI Only)',
+    description: 'App-only confirmed human action expiring or deleting a Headscale node via AuthBroker admin proxy.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        nodeId: { type: 'string', pattern: '^[0-9]{1,20}$' },
+        action: { type: 'string', enum: ['expire', 'delete'] },
+      },
+      required: ['nodeId', 'action'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_headscale_route_action',
+    title: 'Enable or Disable Headscale Route (Human UI Only)',
+    description: 'App-only confirmed human action enabling or disabling an advertised Headscale route via AuthBroker admin proxy.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        routeId: { type: 'string', pattern: '^[0-9]{1,20}$' },
+        action: { type: 'string', enum: ['enable', 'disable'] },
+      },
+      required: ['routeId', 'action'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_headscale_create_preauth_key',
+    title: 'Create Headscale Pre-Auth Key (Human UI Only)',
+    description: 'App-only human action creating a new Headscale pre-auth key (returned once).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        user: { type: 'string', minLength: 1, maxLength: 128 },
+        reusable: { type: 'boolean' },
+        ephemeral: { type: 'boolean' },
+        expiration: { type: 'string', minLength: 10, maxLength: 64 },
+        aclTags: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 64 }, maxItems: 32 },
+      },
+      required: ['user'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_headscale_expire_preauth_key',
+    title: 'Expire Headscale Pre-Auth Key (Human UI Only)',
+    description: 'App-only confirmed human action expiring an existing Headscale pre-auth key.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        user: { type: 'string', minLength: 1, maxLength: 128 },
+        key: { type: 'string', minLength: 1, maxLength: 256 },
+      },
+      required: ['user', 'key'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     _meta: { ui: { visibility: ['app'] } },
   },
 ];

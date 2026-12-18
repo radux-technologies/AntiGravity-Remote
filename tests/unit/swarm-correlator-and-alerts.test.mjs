@@ -1189,10 +1189,19 @@ describe('LocalHubService.computeHealthAlerts() Proactive Health & Redaction', (
     service.pairHost({ pairingToken: encodePairingToken(token) });
 
     const nowMs = Date.now();
-    // 1. Healthy 20-day attestation -> zero alerts
+    // 1. Healthy 20-day attestation: manually paired host without ownerSub triggers legacy_peer_missing_owner_identity once signed in
     store.saveAuthSession(
       makeLocalAuthSession(service.identity, new Date(nowMs + 20 * 86_400_000).toISOString()),
     );
+    const legacyAlerts = service.computeHealthAlerts({ nowMs });
+    assert.equal(legacyAlerts.length, 1);
+    assert.equal(legacyAlerts[0].kind, 'legacy_peer_missing_owner_identity');
+    assert.equal(legacyAlerts[0].hostId, remoteKp.hostId);
+
+    // Attach verified ownerSub to the known host -> zero alerts
+    const pairedHost = store.loadKnownHosts().find((h) => h.hostId === remoteKp.hostId);
+    assert.ok(pairedHost);
+    store.upsertKnownHost({ ...pairedHost, ownerSub: 'user-sub-123' });
     const healthyAlerts = service.computeHealthAlerts({ nowMs });
     assert.equal(healthyAlerts.length, 0);
 

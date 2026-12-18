@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -292,8 +293,21 @@ export function computeAg2PluginDrift(opts: {
       try {
         const rs = statSync(repoFile);
         const is = statSync(instFile);
-        if (rs.mtimeMs > is.mtimeMs + 1000 || rs.size !== is.size) {
-          staleFiles.push(rel);
+        const MAX_HASH_BYTES = 20 * 1024 * 1024;
+        if (rs.size > MAX_HASH_BYTES || is.size > MAX_HASH_BYTES) {
+          if (rs.size !== is.size) {
+            staleFiles.push(rel);
+          }
+        } else {
+          const normalizeBuf = (buf: Buffer): Buffer => {
+            if (buf.includes(0)) return buf;
+            return Buffer.from(buf.toString('utf8').replace(/\r\n/g, '\n'), 'utf8');
+          };
+          const repoHash = createHash('sha256').update(normalizeBuf(readFileSync(repoFile))).digest('hex');
+          const instHash = createHash('sha256').update(normalizeBuf(readFileSync(instFile))).digest('hex');
+          if (repoHash !== instHash) {
+            staleFiles.push(rel);
+          }
         }
       } catch {
         staleFiles.push(rel);

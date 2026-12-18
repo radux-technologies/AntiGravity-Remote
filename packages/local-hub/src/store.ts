@@ -39,6 +39,7 @@ import {
   validateX25519PrivateKeyPem,
   validateX25519PublicKeyPem,
   writeFileAtomic,
+  type A2aProtocolBinding,
   type AgentControlPolicy,
   type AuditLogEntry,
   type CapabilityLease,
@@ -165,6 +166,7 @@ export class LocalHubStore {
   readonly leasesPath: string;
   readonly sessionsCachePath: string;
   readonly endpointPath: string;
+  readonly logFilePath: string;
   readonly auditFilePath: string;
 
   #lastAuditHash = '0'.repeat(64);
@@ -189,6 +191,7 @@ export class LocalHubStore {
     this.leasesPath = join(this.configDir, 'leases.json');
     this.sessionsCachePath = join(this.configDir, 'sessions-cache.json');
     this.endpointPath = join(this.configDir, 'hub-endpoint.json');
+    this.logFilePath = join(this.configDir, 'local-hub.log');
     this.auditFilePath = join(this.auditDir, 'hub.jsonl');
   }
 
@@ -376,6 +379,21 @@ export class LocalHubStore {
         ...(failbackMs !== undefined ? { failbackProbeIntervalMs: failbackMs } : {}),
         ...(allowedIdentitiesByHost !== undefined ? { allowedIdentitiesByHost } : {}),
         ...(mirrorToDesktopConversations !== undefined ? { mirrorToDesktopConversations } : {}),
+        ...(typeof raw['syncEnabled'] === 'boolean' ? { syncEnabled: raw['syncEnabled'] } : {}),
+        ...(parsePath(raw['autoRolloutHubId']) !== undefined
+          ? { autoRolloutHubId: parsePath(raw['autoRolloutHubId']) }
+          : {}),
+        ...(() => {
+          if (!Array.isArray(raw['preferredA2aBindings'])) return {};
+          const bindings: A2aProtocolBinding[] = [];
+          for (const item of raw['preferredA2aBindings']) {
+            const parsedBinding = A2aProtocolBindingSchema.safeParse(item);
+            if (parsedBinding.success && !bindings.includes(parsedBinding.data)) {
+              bindings.push(parsedBinding.data);
+            }
+          }
+          return bindings.length > 0 ? { preferredA2aBindings: bindings.slice(0, 3) } : {};
+        })(),
       };
     } catch {
       return {};
@@ -392,7 +410,21 @@ export class LocalHubStore {
     updatedFields: string[];
     warnings: string[];
   } {
-    const validated = HubConfigPatchSchema.parse(patch);
+    const rawPatch =
+      patch && typeof patch === 'object' && !Array.isArray(patch)
+        ? { ...(patch as Record<string, unknown>) }
+        : {};
+    const clearedKeys: string[] = [];
+    for (const clearable of ['defaultBrokerUrl', 'autoRolloutHubId'] as const) {
+      if (
+        Object.prototype.hasOwnProperty.call(rawPatch, clearable) &&
+        (rawPatch[clearable] === null || rawPatch[clearable] === '')
+      ) {
+        delete rawPatch[clearable];
+        clearedKeys.push(clearable);
+      }
+    }
+    const validated = HubConfigPatchSchema.parse(rawPatch);
     const current = this.loadHubConfig();
 
     const dedupeTransportOrder = (order: readonly TransportKind[]): TransportKind[] => {
@@ -416,11 +448,24 @@ export class LocalHubStore {
     const merged: Record<string, unknown> = { ...current };
     const updatedFields: string[] = [];
 
+    for (const clearable of clearedKeys) {
+      if (merged[clearable] !== undefined) {
+        delete merged[clearable];
+        updatedFields.push(clearable);
+      }
+    }
+
     for (const [key, rawValue] of Object.entries(validated)) {
       if (rawValue === undefined) continue;
       let nextValue: unknown = rawValue;
       if (key === 'defaultTransportOrder' && Array.isArray(rawValue)) {
         nextValue = dedupeTransportOrder(rawValue as readonly TransportKind[]);
+      } else if (key === 'preferredA2aBindings' && Array.isArray(rawValue)) {
+        const seenBindings: A2aProtocolBinding[] = [];
+        for (const item of rawValue as readonly A2aProtocolBinding[]) {
+          if (!seenBindings.includes(item)) seenBindings.push(item);
+        }
+        nextValue = seenBindings.slice(0, 3);
       } else if (
         key === 'allowedIdentitiesByHost' &&
         rawValue &&
@@ -963,6 +1008,39 @@ export class LocalHubStore {
     this.#lastAuditHash = entryHash;
     appendFileSync(this.auditFilePath, JSON.stringify(full) + '\n', { encoding: 'utf8', mode: 0o600 });
     return full;
+  }
+
+  readHubLogTail(maxLines = 200): {
+    readonly ok: true;
+    readonly lines: string[];
+    readonly path: string;
+    readonly truncated: boolean;
+  } {
+    const clamped = Math.max(1, Math.min(1000, Math.floor(Number.isFinite(maxLines) ? maxLines : 200)));
+    if (!existsSync(this.logFilePath)) {
+      return { ok: true, lines: [], path: this.logFilePath, truncated: false };
+    }
+    let truncatedByBytes = false;
+    try {
+      const fd = openSync(this.logFilePath, 'r');
+      try {
+        const st = fstatSync(fd);
+        truncatedByBytes = st.isFile() && st.size > MAX_AUDIT_TAIL_READ_BYTES;
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      return { ok: true, lines: [], path: this.logFilePath, truncated: false };
+    }
+    const allLines = readTailLinesFromFile(this.logFilePath, MAX_AUDIT_TAIL_READ_BYTES);
+    const truncatedByLines = allLines.length > clamped;
+    const lines = truncatedByLines ? allLines.slice(allLines.length - clamped) : allLines;
+    return {
+      ok: true,
+      lines,
+      path: this.logFilePath,
+      truncated: truncatedByBytes || truncatedByLines,
+    };
   }
 
   readAuditTail(limit = 100): AuditLogEntry[] {

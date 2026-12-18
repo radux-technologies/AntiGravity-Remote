@@ -320,10 +320,10 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
                   ? (params['_meta'] as Record<string, unknown>)
                   : undefined;
               const providedNonce =
-                typeof argsObj?.['_uiSessionNonce'] === 'string'
-                  ? argsObj['_uiSessionNonce']
-                  : typeof metaObj?.['uiSessionNonce'] === 'string'
-                    ? metaObj['uiSessionNonce']
+                typeof metaObj?.['uiSessionNonce'] === 'string'
+                  ? metaObj['uiSessionNonce']
+                  : typeof argsObj?.['_uiSessionNonce'] === 'string'
+                    ? argsObj['_uiSessionNonce']
                     : '';
               if (!providedNonce || !timingSafeEqualStrings(providedNonce, uiSessionNonce)) {
                 return fail(
