@@ -15,6 +15,7 @@ import {
   canonicalJson,
   deriveHostIdFromPem,
   sha256Hex,
+  truncateWsCloseReason,
 } from '../src/shared/crypto.js';
 import { InMemoryBrokerStore } from '../src/shared/firestore-store.js';
 import { StaticInternalTokenAuth } from '../src/shared/gcp-iam-auth.js';
@@ -344,7 +345,7 @@ describe('Remote Hub v8.0.0 Telemetry, Management, E2EE Hub State, Metrics & Hea
     });
     await env.store.upsertAttestedDevice({
       deviceHostId: aliceCaller.hostId,
-      ownerIss: alicePrincipal.iss,
+      ownerIss: 'accounts.google.com', // legacy bare issuer (must still match canonical https://accounts.google.com)
       ownerSub: alicePrincipal.sub,
       ownerEmail: alicePrincipal.email,
       publicKeyPem: aliceCaller.publicKeyPem,
@@ -557,6 +558,9 @@ describe('Remote Hub v8.0.0 Telemetry, Management, E2EE Hub State, Metrics & Hea
     assert.equal(relayInfo['service'], 'relay-gateway');
     const relayHosts = relayInfo['hosts'] as Array<Record<string, unknown>>;
     assert.equal(relayHosts.length, 1); // Bob's hostId is NOT leaked to Alice!
+    assert.equal(relayInfo['activeHosts'], 1); // owner-scoped (excludes Bob's connected host)
+    assert.equal(relayInfo['activeCallers'], 1);
+    assert.equal(relayInfo['activeSwarmSockets'], 0);
     assert.equal(relayHosts[0]?.['hostId'], aliceHost.hostId);
     assert.equal(relayHosts[0]?.['framesRelayed'], 1);
     assert.equal(relayHosts[0]?.['bytesRelayed'], RELAY_HEADER_BYTES + 5);
@@ -575,9 +579,11 @@ describe('Remote Hub v8.0.0 Telemetry, Management, E2EE Hub State, Metrics & Hea
       '/v1/metrics?range=1h&sourceId=relay-gateway',
     );
     assert.equal(autoMetrics.status, 200);
-    const autoBuckets = autoMetrics.json['buckets'] as Array<Record<string, unknown>>;
+    const autoBuckets = autoMetrics.json['buckets'] as Array<{ sourceKind: string; metrics: Record<string, number> }>;
     assert.equal(autoBuckets.length, 1);
-    assert.equal(autoBuckets[0]?.['sourceKind'], 'relay');
+    assert.equal(autoBuckets[0]?.sourceKind, 'relay');
+    assert.equal(autoBuckets[0]?.metrics['activeHosts'], 1);
+    assert.equal(autoBuckets[0]?.metrics['activeCallers'], 1);
 
     // Cross-owner disconnect & delete host must fail with 403
     assert.equal(
@@ -586,16 +592,21 @@ describe('Remote Hub v8.0.0 Telemetry, Management, E2EE Hub State, Metrics & Hea
     );
     assert.equal((await env.callBroker(bobHost, bobHostAtt, 'DELETE', `/v1/hosts/${aliceStale.hostId}`)).status, 403);
 
-    // Disconnect single caller connIdHex (non-revocation: WS 4002, host stays connected!)
+    // Disconnect single caller connIdHex with multi-byte UTF-8 reason > 123 bytes (RFC 6455 §5.5 safe clamp!)
+    const longEmojiReason = '🛑'.repeat(60); // 120 UTF-16 code units, 240 UTF-8 bytes
+    assert.ok(Buffer.byteLength(truncateWsCloseReason(longEmojiReason, 123), 'utf8') <= 123);
+    assert.equal(truncateWsCloseReason(longEmojiReason, 123), '🛑'.repeat(30)); // 120 bytes, no split surrogate
     const callerCloseP = waitWsClose(callerWs);
     const discConn = await env.callBroker(aliceHost, aliceHostAtt, 'POST', '/v1/relay/disconnect', {
       hostId: aliceHost.hostId,
       connIdHex,
-      reason: 'idle_cleanup',
+      reason: longEmojiReason,
     });
     assert.equal(discConn.status, 200);
     assert.equal(discConn.json['disconnected'], 1);
-    assert.equal((await callerCloseP).code, WS_CLOSE_DISCONNECTED);
+    const callerClosed = await callerCloseP;
+    assert.equal(callerClosed.code, WS_CLOSE_DISCONNECTED);
+    assert.ok(Buffer.byteLength(callerClosed.reason, 'utf8') <= 123);
     assert.equal(hostWs.readyState, WebSocket.OPEN);
     assert.equal(await env.store.getRevocation(aliceCaller.hostId), null);
 
@@ -801,8 +812,10 @@ describe('Remote Hub v8.0.0 Telemetry, Management, E2EE Hub State, Metrics & Hea
     });
     assert.equal(p2.status, 200);
 
-    // Invalid range, sourceKind, and non-finite metric
+    // Invalid range (including Object.prototype keys), sourceKind, and non-finite metric
     assert.equal((await env.callBroker(alice, aliceAtt, 'GET', '/v1/metrics?range=99d')).status, 400);
+    assert.equal((await env.callBroker(alice, aliceAtt, 'GET', '/v1/metrics?range=constructor')).status, 400);
+    assert.equal((await env.callBroker(alice, aliceAtt, 'GET', '/v1/metrics?range=toString')).status, 400);
     assert.equal(
       (
         await env.callBroker(alice, aliceAtt, 'POST', '/v1/metrics', {
@@ -827,9 +840,11 @@ describe('Remote Hub v8.0.0 Telemetry, Management, E2EE Hub State, Metrics & Hea
     assert.equal(buckets[1]!.bucketStartMs, currentBucket);
   });
 
-  it('proxies Headscale v0.25.1 Admin API, redacts keys in overview, rejects redirects & bad IDs', async () => {
+  it('proxies Headscale v0.25.1 Admin API, redacts keys in overview/nodes/routes/expire, defaults expiration, rejects redirects & bad IDs', async () => {
     const apiKey = 'hs-admin-secret-value-never-leak';
+    const embeddedNodePakSecret = 'reusable-node-preauth-secret-999988887777';
     const seenRequests: string[] = [];
+    const createdPayloads: Array<Record<string, unknown>> = [];
 
     const env = await startEnv({
       headscaleUrl: 'https://mock-headscale.test',
@@ -844,15 +859,47 @@ describe('Remote Hub v8.0.0 Telemetry, Management, E2EE Hub State, Metrics & Hea
           return new Response(JSON.stringify({ databaseConnectivity: true }), { status: 200 });
         }
         if (url.pathname === '/api/v1/node' && method === 'GET') {
-          return new Response(JSON.stringify({ nodes: [{ id: '1', givenName: 'svr2', online: true }] }), { status: 200 });
+          return new Response(
+            JSON.stringify({
+              nodes: [
+                {
+                  id: '1',
+                  givenName: 'svr2',
+                  online: true,
+                  preAuthKey: {
+                    id: '5',
+                    user: 'alice',
+                    key: embeddedNodePakSecret,
+                    reusable: true,
+                    ephemeral: false,
+                    used: true,
+                  },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
         }
         if (url.pathname === '/api/v1/user' && method === 'GET') {
           return new Response(JSON.stringify({ users: [{ id: '1', name: 'alice' }] }), { status: 200 });
         }
         if (url.pathname === '/api/v1/routes' && method === 'GET') {
-          return new Response(JSON.stringify({ routes: [{ id: '7', prefix: '10.0.0.0/24', enabled: false }] }), {
-            status: 200,
-          });
+          return new Response(
+            JSON.stringify({
+              routes: [
+                {
+                  id: '7',
+                  prefix: '10.0.0.0/24',
+                  enabled: false,
+                  node: {
+                    id: '1',
+                    preAuthKey: { id: '5', user: 'alice', key: embeddedNodePakSecret, reusable: true },
+                  },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
         }
         if (url.pathname === '/api/v1/apikey' && method === 'GET') {
           return new Response(
@@ -884,7 +931,15 @@ describe('Remote Hub v8.0.0 Telemetry, Management, E2EE Hub State, Metrics & Hea
           );
         }
         if (url.pathname === '/api/v1/node/1/expire' && method === 'POST') {
-          return new Response(JSON.stringify({ node: { id: '1' } }), { status: 200 });
+          return new Response(
+            JSON.stringify({
+              node: {
+                id: '1',
+                pre_auth_key: { id: '5', user: 'alice', key: embeddedNodePakSecret, reusable: true },
+              },
+            }),
+            { status: 200 },
+          );
         }
         if (url.pathname === '/api/v1/node/1' && method === 'DELETE') {
           return new Response('{}', { status: 200 });
@@ -899,6 +954,9 @@ describe('Remote Hub v8.0.0 Telemetry, Management, E2EE Hub State, Metrics & Hea
           return new Response('{}', { status: 200 });
         }
         if (url.pathname === '/api/v1/preauthkey' && method === 'POST') {
+          if (typeof init?.body === 'string') {
+            createdPayloads.push(JSON.parse(init.body) as Record<string, unknown>);
+          }
           return new Response(
             JSON.stringify({ preAuthKey: { id: '10', user: 'alice', key: 'fresh-minted-key-once' } }),
             { status: 200 },
@@ -928,10 +986,17 @@ describe('Remote Hub v8.0.0 Telemetry, Management, E2EE Hub State, Metrics & Hea
     assert.equal(rawOv.includes(apiKey), false);
     assert.equal(rawOv.includes('SUPER_SECRET_HASH'), false);
     assert.equal(rawOv.includes('deadbeefcafebabe1234567890abcdef'), false);
+    assert.equal(rawOv.includes(embeddedNodePakSecret), false);
     const preauthKeys = ov.json['preauthKeys'] as Array<Record<string, unknown>>;
     assert.equal(preauthKeys.length, 1);
     assert.equal(preauthKeys[0]?.['prefix'], 'deadbeef');
     assert.equal('key' in preauthKeys[0]!, false);
+    const ovNode = (ov.json['nodes'] as Array<Record<string, unknown>>)[0]!;
+    assert.equal((ovNode['preAuthKey'] as Record<string, unknown>)['prefix'], 'reusable');
+    assert.equal('key' in (ovNode['preAuthKey'] as Record<string, unknown>), false);
+    const ovRoute = (ov.json['routes'] as Array<Record<string, unknown>>)[0]!;
+    const ovRouteNode = ovRoute['node'] as Record<string, unknown>;
+    assert.equal('key' in (ovRouteNode['preAuthKey'] as Record<string, unknown>), false);
 
     // Invalid IDs -> 400
     assert.equal((await env.callBroker(alice, aliceAtt, 'POST', '/v1/headscale/nodes/abc/expire')).status, 400);
@@ -943,17 +1008,37 @@ describe('Remote Hub v8.0.0 Telemetry, Management, E2EE Hub State, Metrics & Hea
     assert.equal(redir.status, 502);
     assert.equal(redir.json['error'], 'headscale_redirect_rejected');
 
-    // Valid node/route/preauthkey mutations
-    assert.equal((await env.callBroker(alice, aliceAtt, 'POST', '/v1/headscale/nodes/1/expire')).status, 200);
+    // Valid node expire also redacts embedded pre_auth_key.key
+    const expiredNode = await env.callBroker(alice, aliceAtt, 'POST', '/v1/headscale/nodes/1/expire');
+    assert.equal(expiredNode.status, 200);
+    assert.equal(JSON.stringify(expiredNode.json).includes(embeddedNodePakSecret), false);
+    assert.equal((expiredNode.json['node'] as { pre_auth_key: { prefix: string } }).pre_auth_key.prefix, 'reusable');
     assert.equal((await env.callBroker(alice, aliceAtt, 'DELETE', '/v1/headscale/nodes/1')).status, 200);
     assert.equal((await env.callBroker(alice, aliceAtt, 'POST', '/v1/headscale/routes/7/enable')).status, 200);
     assert.equal((await env.callBroker(alice, aliceAtt, 'POST', '/v1/headscale/routes/7/disable')).status, 200);
 
+    // Reject past expiration on preauthkey create
+    const pastExp = await env.callBroker(alice, aliceAtt, 'POST', '/v1/headscale/preauthkeys', {
+      user: 'alice',
+      expiration: '2020-01-01T00:00:00Z',
+    });
+    assert.equal(pastExp.status, 400);
+
+    // Omitted expiration defaults to ~+1h in the future (avoids Headscale v0.25.1 zero-time expiry bug)
+    const beforeDefaultMs = Date.now();
+    const createdDefault = await env.callBroker(alice, aliceAtt, 'POST', '/v1/headscale/preauthkeys', {
+      user: 'alice',
+    });
+    assert.equal(createdDefault.status, 200);
+    const defaultExpMs = Date.parse(String(createdPayloads[0]?.['expiration'] ?? ''));
+    assert.ok(defaultExpMs >= beforeDefaultMs + 3_500_000 && defaultExpMs <= beforeDefaultMs + 3_700_000);
+
+    const futureIso = new Date(Date.now() + 86_400_000).toISOString();
     const created = await env.callBroker(alice, aliceAtt, 'POST', '/v1/headscale/preauthkeys', {
       user: 'alice',
       reusable: false,
       ephemeral: true,
-      expiration: '2027-01-01T00:00:00Z',
+      expiration: futureIso,
       aclTags: ['tag:ag-host'],
     });
     assert.equal(created.status, 200);

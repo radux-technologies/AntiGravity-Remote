@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { getHeaderValue, normalizeOrigin, readBoundedNodeRequestBody } from '../shared/crypto.js';
+import { getHeaderValue, normalizeOrigin, readBoundedNodeRequestBody, truncateWsCloseReason } from '../shared/crypto.js';
 import type { BrokerDataStore } from '../shared/firestore-store.js';
 import type { InternalAuthVerifier } from '../shared/gcp-iam-auth.js';
 import {
@@ -209,7 +209,7 @@ export function createRelayGatewayServers(opts: RelayGatewayServerOptions): Rela
       const isRevoked = body.revoked !== false;
       const reason =
         typeof body.reason === 'string' && body.reason.trim()
-          ? body.reason.trim().slice(0, 100)
+          ? truncateWsCloseReason(body.reason.trim(), 123)
           : isRevoked
             ? 'Device revoked'
             : 'Disconnected by owner';

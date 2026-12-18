@@ -5,6 +5,7 @@ import {
   base64UrlDecode,
   getHeaderValue,
   readBoundedNodeRequestBody,
+  truncateWsCloseReason,
   verifySwarmConnectTicket,
 } from '../shared/crypto.js';
 import type { BrokerDataStore } from '../shared/firestore-store.js';
@@ -571,7 +572,7 @@ export class SwarmBoardManager {
     opts?: { readonly closeCode?: number | undefined; readonly reason?: string | undefined },
   ): number {
     const closeCode = opts?.closeCode ?? WS_CLOSE_REVOKED;
-    const reason = (opts?.reason ?? 'device_revoked').slice(0, 100);
+    const reason = truncateWsCloseReason(opts?.reason ?? 'device_revoked', 123);
     let disconnected = 0;
     for (const [scope, set] of [...this.#socketsByScope.entries()]) {
       for (const sock of [...set]) {
@@ -580,7 +581,15 @@ export class SwarmBoardManager {
         try {
           sock.ws.close(closeCode, reason);
         } catch {
-          // ignore
+          try {
+            sock.ws.close(closeCode);
+          } catch {
+            try {
+              sock.ws.terminate();
+            } catch {
+              // ignore
+            }
+          }
         }
         disconnected += 1;
       }

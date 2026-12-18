@@ -305,6 +305,45 @@ export function sanitizeHeadscalePreAuthKey(
   };
 }
 
+/**
+ * Redacts embedded `preAuthKey` / `pre_auth_key` secret values on Headscale v0.25.1 `Node`
+ * objects (`node.proto:33`, populated via `node.AuthKey.Proto()` with plaintext `key`).
+ */
+export function sanitizeHeadscaleNode(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const out: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
+  if ('preAuthKey' in out) {
+    if (out['preAuthKey'] === undefined) {
+      delete out['preAuthKey'];
+    } else {
+      out['preAuthKey'] = sanitizeHeadscalePreAuthKey(out['preAuthKey']);
+    }
+  }
+  if ('pre_auth_key' in out) {
+    if (out['pre_auth_key'] === undefined) {
+      delete out['pre_auth_key'];
+    } else {
+      out['pre_auth_key'] = sanitizeHeadscalePreAuthKey(out['pre_auth_key']);
+    }
+  }
+  return out;
+}
+
+/**
+ * Redacts embedded `Node` (and legacy `machine`) pre-auth key secrets on Headscale `Route` objects.
+ */
+export function sanitizeHeadscaleRoute(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const out: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
+  if ('node' in out && out['node'] !== null && out['node'] !== undefined) {
+    out['node'] = sanitizeHeadscaleNode(out['node']);
+  }
+  if ('machine' in out && out['machine'] !== null && out['machine'] !== undefined) {
+    out['machine'] = sanitizeHeadscaleNode(out['machine']);
+  }
+  return out;
+}
+
 export async function fetchHeadscaleOverview(opts: {
   readonly baseUrl: string;
   readonly apiKey: string;
@@ -338,13 +377,19 @@ export async function fetchHeadscaleOverview(opts: {
     healthRes.data['database_connectivity'] !== false;
   if (!healthRes.ok) warnings.push(`health: ${healthRes.message}`);
 
-  const nodes = nodesRes.ok && Array.isArray(nodesRes.data['nodes']) ? nodesRes.data['nodes'] : [];
+  const nodes =
+    nodesRes.ok && Array.isArray(nodesRes.data['nodes'])
+      ? nodesRes.data['nodes'].map((n) => sanitizeHeadscaleNode(n))
+      : [];
   if (!nodesRes.ok) warnings.push(`nodes: ${nodesRes.message}`);
 
   const users = usersRes.ok && Array.isArray(usersRes.data['users']) ? usersRes.data['users'] : [];
   if (!usersRes.ok) warnings.push(`users: ${usersRes.message}`);
 
-  const routes = routesRes.ok && Array.isArray(routesRes.data['routes']) ? routesRes.data['routes'] : [];
+  const routes =
+    routesRes.ok && Array.isArray(routesRes.data['routes'])
+      ? routesRes.data['routes'].map((r) => sanitizeHeadscaleRoute(r))
+      : [];
   if (!routesRes.ok) warnings.push(`routes: ${routesRes.message}`);
 
   const rawApiKeys = apiKeysRes.ok ? (apiKeysRes.data['apiKeys'] ?? apiKeysRes.data['api_keys']) : [];

@@ -1,7 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
-import { generateRandomHex, verifyRelayConnectTicket } from '../shared/crypto.js';
+import { generateRandomHex, truncateWsCloseReason, verifyRelayConnectTicket } from '../shared/crypto.js';
 import {
   DEFAULT_MAX_CALLERS_PER_HOST,
   HOST_ID_REGEX,
@@ -37,6 +37,23 @@ interface CallerConnection {
   readonly connIdHex: string;
   readonly connIdBytes: Buffer;
   readonly connectedAtMs: number;
+}
+
+function safeCloseWs(ws: WebSocket, code: number, reason: string): void {
+  const safeReason = truncateWsCloseReason(reason, 123);
+  try {
+    ws.close(code, safeReason);
+  } catch {
+    try {
+      ws.close(code);
+    } catch {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 function encodeControlFrame(connIdHex: string, msg: RelayControlMessage): Buffer {
@@ -465,7 +482,7 @@ export class HostRelayManager {
   disconnectCallerConnection(targetHostId: string, connIdHex: string, reason = 'Disconnected by owner'): number {
     const caller = this.#callersByConnId.get(connIdHex);
     if (!caller || caller.targetHostId !== targetHostId) return 0;
-    const safeReason = reason.slice(0, 100);
+    const safeReason = truncateWsCloseReason(reason, 123);
     this.#callersByConnId.delete(connIdHex);
 
     const host = this.#hostsByHostId.get(caller.targetHostId);
@@ -487,11 +504,7 @@ export class HostRelayManager {
       }
     }
     if (caller.ws.readyState === WebSocket.OPEN) {
-      try {
-        caller.ws.close(WS_CLOSE_DISCONNECTED, safeReason);
-      } catch {
-        // ignore
-      }
+      safeCloseWs(caller.ws, WS_CLOSE_DISCONNECTED, safeReason);
     }
     return 1;
   }
@@ -508,7 +521,7 @@ export class HostRelayManager {
   ): number {
     const isRevoked = opts?.revoked !== false;
     const closeCode = isRevoked ? WS_CLOSE_REVOKED : WS_CLOSE_DISCONNECTED;
-    const safeReason = (isRevoked ? 'Device revoked' : reason).slice(0, 100);
+    const safeReason = truncateWsCloseReason(isRevoked ? 'Device revoked' : reason, 123);
     let disconnected = 0;
 
     // 1. Sever any caller sockets belonging to deviceHostId
@@ -550,11 +563,7 @@ export class HostRelayManager {
             // ignore
           }
         }
-        try {
-          caller.ws.close(closeCode, safeReason);
-        } catch {
-          // ignore
-        }
+        safeCloseWs(caller.ws, closeCode, safeReason);
       }
       disconnected += 1;
     }
@@ -580,11 +589,7 @@ export class HostRelayManager {
             // ignore
           }
         }
-        try {
-          host.ws.close(closeCode, safeReason);
-        } catch {
-          // ignore
-        }
+        safeCloseWs(host.ws, closeCode, safeReason);
       }
       disconnected += 1;
 

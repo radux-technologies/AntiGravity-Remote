@@ -27,6 +27,7 @@ import {
   readBoundedNodeRequestBody,
   sha256Hex,
   toWsOrigin,
+  truncateWsCloseReason,
   validateAllowedIdentities,
   validateEncryptionPublicKeyPem,
   validateSupportedInterfaces,
@@ -104,6 +105,7 @@ import {
   HEADSCALE_NOT_CONFIGURED_ERROR,
   HEADSCALE_NUMERIC_ID_REGEX,
   headscaleRequest,
+  sanitizeHeadscaleNode,
   validateHeadscaleUrl,
 } from './headscale-proxy.js';
 
@@ -117,12 +119,13 @@ const RELAY_STATUS_TIMEOUT_MS = 2_500;
 const RELAY_DISCONNECT_TIMEOUT_MS = 5_000;
 const HOST_VERSION_REGEX = /^[0-9A-Za-z._+-]{1,64}$/;
 const HUB_STATE_ENVELOPE_ALLOWED_KEYS = new Set(['alg', 'ivB64u', 'ciphertextB64u', 'wrappedKeys', 'aad']);
-const METRICS_RANGE_WINDOWS_MS: Readonly<Record<string, number>> = {
-  '1h': 3_600_000,
-  '24h': 24 * 3_600_000,
-  '7d': 7 * 86_400_000,
-  '14d': 14 * 86_400_000,
-};
+const METRICS_RANGE_WINDOWS_MS = new Map<string, number>([
+  ['1h', 3_600_000],
+  ['24h', 24 * 3_600_000],
+  ['7d', 7 * 86_400_000],
+  ['14d', 14 * 86_400_000],
+]);
+const DEFAULT_HEADSCALE_PREAUTH_TTL_MS = 3_600_000; // 1 hour (matches Headscale CLI default)
 
 function validateHubStateEnvelope(
   raw: unknown,
@@ -621,7 +624,8 @@ export class AuthBrokerHandler {
         signal: AbortSignal.timeout(opts.timeoutMs),
       });
       if (!resp.ok) {
-        return { ok: false, status: resp.status >= 500 ? 502 : resp.status, error: `relay_http_${resp.status}` };
+        const mappedStatus = resp.status >= 400 && resp.status < 500 ? resp.status : 502;
+        return { ok: false, status: mappedStatus, error: `relay_http_${resp.status}` };
       }
       const data = (await resp.json()) as unknown;
       if (!data || typeof data !== 'object' || Array.isArray(data)) {
@@ -2266,10 +2270,19 @@ export class AuthBrokerHandler {
           scopedSwarmSockets[scope] = count;
         }
       }
+      const scopedActiveHosts = scopedRelayHosts.length;
+      const scopedActiveCallers = scopedRelayHosts.reduce(
+        (sum, rh) => sum + (typeof rh.callerCount === 'number' && Number.isFinite(rh.callerCount) ? rh.callerCount : 0),
+        0,
+      );
+      const scopedActiveSwarmSockets = Object.values(scopedSwarmSockets).reduce((sum, n) => sum + n, 0);
       relayPayload = {
         ...rawRelay,
         hosts: scopedRelayHosts,
         swarmSocketsByScope: scopedSwarmSockets,
+        activeHosts: scopedActiveHosts,
+        activeCallers: scopedActiveCallers,
+        activeSwarmSockets: scopedActiveSwarmSockets,
       };
 
       // Deduplicated 5-minute Relay telemetry snapshot (<= 288 writes/day/owner, zero extra IAM on Relay).
@@ -2289,9 +2302,9 @@ export class AuthBrokerHandler {
             sourceId: 'relay-gateway',
             bucketStartMs,
             metrics: {
-              activeHosts: Number(rawRelay.activeHosts ?? 0),
-              activeCallers: Number(rawRelay.activeCallers ?? 0),
-              activeSwarmSockets: Number(rawRelay.activeSwarmSockets ?? 0),
+              activeHosts: scopedActiveHosts,
+              activeCallers: scopedActiveCallers,
+              activeSwarmSockets: scopedActiveSwarmSockets,
               framesRelayed: Number(c?.framesRelayed ?? 0),
               bytesRelayed: Number(c?.bytesRelayed ?? 0),
               hostConnects: Number(c?.hostConnects ?? 0),
@@ -2405,7 +2418,7 @@ export class AuthBrokerHandler {
     }
     const reason =
       typeof auth.body['reason'] === 'string' && auth.body['reason'].trim()
-        ? auth.body['reason'].trim().slice(0, 100)
+        ? truncateWsCloseReason(auth.body['reason'].trim(), 123)
         : 'disconnected_by_owner';
 
     if (hostId !== auth.attestation.deviceHostId) {
@@ -2552,7 +2565,13 @@ export class AuthBrokerHandler {
     ]);
     await this.#store.deleteSwarmScope(auth.ownerSub, boardScope);
 
-    if (!deletedRegistry && !boardRes.deletedBoard && boardRes.deletedPosts === 0 && boardRes.deletedMembers === 0) {
+    if (
+      !deletedRegistry &&
+      !boardRes.deletedBoard &&
+      boardRes.deletedPosts === 0 &&
+      boardRes.deletedMembers === 0 &&
+      boardRes.deletedIdempotency === 0
+    ) {
       sendJson(res, 404, { ok: false, error: 'swarm_not_found' });
       return;
     }
@@ -2720,7 +2739,7 @@ export class AuthBrokerHandler {
     if (!auth) return;
 
     const range = url.searchParams.get('range')?.trim() || '1h';
-    const windowMs = METRICS_RANGE_WINDOWS_MS[range];
+    const windowMs = METRICS_RANGE_WINDOWS_MS.get(range);
     if (windowMs === undefined) {
       sendJson(res, 400, { ok: false, error: 'invalid_range', message: 'Expected one of: 1h, 24h, 7d, 14d.' });
       return;
@@ -2819,7 +2838,10 @@ export class AuthBrokerHandler {
       sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
       return;
     }
-    sendJson(res, 200, { ok: true, ...(result.data['node'] !== undefined ? { node: result.data['node'] } : {}) });
+    sendJson(res, 200, {
+      ok: true,
+      ...(result.data['node'] !== undefined ? { node: sanitizeHeadscaleNode(result.data['node']) } : {}),
+    });
   }
 
   async #handleHeadscaleNodeDelete(
@@ -2923,13 +2945,26 @@ export class AuthBrokerHandler {
       sendJson(res, 400, { ok: false, error: 'invalid_ephemeral' });
       return;
     }
-    let expiration: string | undefined;
+    let expiration: string;
     if (auth.body['expiration'] !== undefined) {
-      if (typeof auth.body['expiration'] !== 'string' || !Number.isFinite(Date.parse(auth.body['expiration'].trim()))) {
+      if (typeof auth.body['expiration'] !== 'string') {
         sendJson(res, 400, { ok: false, error: 'invalid_expiration' });
         return;
       }
-      expiration = new Date(Date.parse(auth.body['expiration'].trim())).toISOString();
+      const parsedMs = Date.parse(auth.body['expiration'].trim());
+      if (!Number.isFinite(parsedMs) || parsedMs <= Date.now()) {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_expiration',
+          message: 'expiration must be a valid future ISO-8601 timestamp.',
+        });
+        return;
+      }
+      expiration = new Date(parsedMs).toISOString();
+    } else {
+      // Headscale v0.25.1 treats an omitted expiration as zero-time (0001-01-01T00:00:00Z,
+      // immediately expired); default to +1h to match the Headscale CLI.
+      expiration = new Date(Date.now() + DEFAULT_HEADSCALE_PREAUTH_TTL_MS).toISOString();
     }
     let aclTags: string[] | undefined;
     if (auth.body['aclTags'] !== undefined) {

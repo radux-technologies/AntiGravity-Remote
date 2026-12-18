@@ -1234,3 +1234,24 @@ export function escapeHtml(str: string): string {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 }
+
+/**
+ * Clamps a WebSocket close reason to at most `maxBytes` UTF-8 bytes (RFC 6455 §5.5 caps at 123)
+ * without splitting multi-byte code points or UTF-16 surrogate pairs.
+ */
+export function truncateWsCloseReason(reason: string, maxBytes = 123): string {
+  if (!reason || maxBytes <= 0) return '';
+  if (Buffer.byteLength(reason, 'utf8') <= maxBytes) return reason;
+  let bytes = 0;
+  let endIdx = 0;
+  for (let i = 0; i < reason.length; ) {
+    const cp = reason.codePointAt(i)!;
+    const charLen = cp > 0xffff ? 2 : 1;
+    const byteLen = Buffer.byteLength(reason.slice(i, i + charLen), 'utf8');
+    if (bytes + byteLen > maxBytes) break;
+    bytes += byteLen;
+    i += charLen;
+    endIdx = i;
+  }
+  return reason.slice(0, endIdx);
+}

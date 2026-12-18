@@ -18,7 +18,7 @@ import {
   type SwarmConnectTicketPayload,
   type SwarmRegistryEntry,
 } from './types.js';
-import { sha256Hex } from './crypto.js';
+import { canonicalizeIssuer, sha256Hex } from './crypto.js';
 
 export interface OAuthSessionRecord {
   readonly sessionId: string;
@@ -449,13 +449,20 @@ export class FirestoreBrokerStore implements BrokerDataStore {
   }
 
   async listAttestedDeviceIdsByOwner(ownerIss: string, ownerSub: string): Promise<readonly string[]> {
+    const targetIss = canonicalizeIssuer(ownerIss);
     const q = await this.#db
       .collection('attested_devices')
-      .where('ownerIss', '==', ownerIss)
       .where('ownerSub', '==', ownerSub)
-      .select()
+      .select('ownerIss')
       .get();
-    return q.docs.map((doc) => doc.id);
+    const out: string[] = [];
+    for (const doc of q.docs) {
+      const storedIss = doc.get('ownerIss');
+      if (typeof storedIss === 'string' && canonicalizeIssuer(storedIss) === targetIss) {
+        out.push(doc.id);
+      }
+    }
+    return out;
   }
 
   async upsertHost(rec: HostRecord): Promise<void> {
@@ -1194,9 +1201,10 @@ export class InMemoryBrokerStore implements BrokerDataStore {
   }
 
   async listAttestedDeviceIdsByOwner(ownerIss: string, ownerSub: string): Promise<readonly string[]> {
+    const targetIss = canonicalizeIssuer(ownerIss);
     const out: string[] = [];
     for (const rec of this.#attestedDevices.values()) {
-      if (rec.ownerIss === ownerIss && rec.ownerSub === ownerSub) {
+      if (rec.ownerSub === ownerSub && canonicalizeIssuer(rec.ownerIss) === targetIss) {
         out.push(rec.deviceHostId);
       }
     }
