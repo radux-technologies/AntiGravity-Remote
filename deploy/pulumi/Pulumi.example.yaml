@@ -20,6 +20,10 @@ config:
   antigravity-remote-infra:enableLitestreamBackup: "true"
   antigravity-remote-infra:headscaleVersion: "0.25.1"
   antigravity-remote-infra:headscaleMagicDnsBaseDomain: tailnet.example.internal
+  antigravity-remote-infra:headscaleAllowGrpc: "true"
+  # Optional Headscale Admin API key mounted into AuthBroker via Secret Manager (`/v1/headscale/*`):
+  # antigravity-remote-infra:headscaleApiKey:
+  #   secure: <set via `pulumi config set --secret headscaleApiKey ...`>
 
   # Fail-closed identity allowlist (at least one email or Workspace domain required)
   antigravity-remote-infra:allowedEmails:

@@ -39,6 +39,8 @@ async function main(): Promise<void> {
       brokerPublicOrigin: process.env['BROKER_PUBLIC_ORIGIN']?.trim(),
       relayPublicOrigin,
       relayInternalUrl: process.env['RELAY_INTERNAL_URL']?.trim(),
+      headscaleUrl: process.env['HEADSCALE_URL']?.trim(),
+      headscaleApiKey: process.env['HEADSCALE_API_KEY']?.trim(),
       googleClientId: process.env['GOOGLE_CLIENT_ID']?.trim(),
       googleClientSecret: process.env['GOOGLE_CLIENT_SECRET']?.trim(),
       googleAuthUrl: process.env['GOOGLE_AUTH_URL']?.trim(),

@@ -210,6 +210,10 @@ export function toWsOrigin(httpOrigin: string): string {
   return u.origin;
 }
 
+export function deriveOwnerScopeHash(ownerIss: string, ownerSub: string): string {
+  return sha256Hex(`${canonicalizeIssuer(ownerIss)}\n${ownerSub}`);
+}
+
 export function deriveSwarmBoardScope(ownerIss: string, ownerSub: string, swarmId: string): string {
   return sha256Hex(`${canonicalizeIssuer(ownerIss)}\0${ownerSub}\0${swarmId}`);
 }
@@ -1088,7 +1092,7 @@ export function validateTransports(raw: unknown): readonly HostTransportDescript
 
 const VALID_A2A_BINDINGS = new Set<A2aProtocolBinding>(['JSONRPC', 'HTTP+JSON', 'GRPC']);
 const VALID_A2A_URL_PROTOCOLS = new Set(['https:', 'grpcs:', 'wss:']);
-const A2A_PROTOCOL_VERSION_RE = /^[0-9]+(?:\.[0-9]+){1,2}(?:-[0-9A-Za-z.-]{1,32})?$/;
+export const A2A_PROTOCOL_VERSION_RE = /^(?:1\.\d+(?:\.\d+)?)$/;
 const A2A_HOST_PORT_RE =
   /^(?:([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)|\[([0-9a-fA-F:]+)\]):(\d{1,5})$/;
 const A2A_INTERFACE_ALLOWED_KEYS = new Set(['url', 'protocolBinding', 'protocolVersion', 'tenant']);

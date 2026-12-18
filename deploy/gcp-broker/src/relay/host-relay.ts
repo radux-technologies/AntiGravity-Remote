@@ -9,11 +9,14 @@ import {
   RELAY_HEADER_BYTES,
   RELAY_MAX_FRAME_BYTES,
   RelayFrameKind,
+  WS_CLOSE_DISCONNECTED,
   WS_CLOSE_HOST_OFFLINE,
   WS_CLOSE_REPLACED,
   WS_CLOSE_REVOKED,
   type RelayControlMessage,
+  type RelayHostTelemetry,
   type RelayRole,
+  type RelayTelemetryCounters,
 } from '../shared/types.js';
 import type { BrokerJwksCache } from './jwks-cache.js';
 
@@ -22,6 +25,9 @@ interface HostConnection {
   readonly hostId: string;
   readonly peerHostId: string;
   readonly connectedAtMs: number;
+  lastActivityAtMs: number;
+  framesRelayed: number;
+  bytesRelayed: number;
 }
 
 interface CallerConnection {
@@ -84,6 +90,14 @@ export class HostRelayManager {
   readonly #callersByConnId = new Map<string, CallerConnection>();
   readonly #usedTicketJtis = new Map<string, number>();
 
+  #framesRelayed = 0;
+  #bytesRelayed = 0;
+  #hostConnects = 0;
+  #callerConnects = 0;
+  #ticketRejects = 0;
+  #ticketReplays = 0;
+  #authErrors = 0;
+
   constructor(opts: {
     readonly jwksCache: BrokerJwksCache;
     readonly relayOrigin: string;
@@ -104,6 +118,45 @@ export class HostRelayManager {
 
   get activeCallerCount(): number {
     return this.#callersByConnId.size;
+  }
+
+  get maxCallersPerHost(): number {
+    return this.#maxCallersPerHost;
+  }
+
+  getStatusSnapshot(): {
+    readonly counters: RelayTelemetryCounters;
+    readonly hosts: readonly RelayHostTelemetry[];
+  } {
+    const callerCounts = new Map<string, number>();
+    for (const c of this.#callersByConnId.values()) {
+      if (c.ws.readyState === WebSocket.OPEN) {
+        callerCounts.set(c.targetHostId, (callerCounts.get(c.targetHostId) ?? 0) + 1);
+      }
+    }
+    const hosts: RelayHostTelemetry[] = [];
+    for (const h of this.#hostsByHostId.values()) {
+      hosts.push({
+        hostId: h.hostId,
+        connectedAtMs: h.connectedAtMs,
+        lastActivityAtMs: h.lastActivityAtMs,
+        callerCount: callerCounts.get(h.hostId) ?? 0,
+        framesRelayed: h.framesRelayed,
+        bytesRelayed: h.bytesRelayed,
+      });
+    }
+    return {
+      counters: {
+        framesRelayed: this.#framesRelayed,
+        bytesRelayed: this.#bytesRelayed,
+        hostConnects: this.#hostConnects,
+        callerConnects: this.#callerConnects,
+        ticketRejects: this.#ticketRejects,
+        ticketReplays: this.#ticketReplays,
+        authErrors: this.#authErrors,
+      },
+      hosts,
+    };
   }
 
   #consumeTicketJti(jti: string, expSec: number, nowSec: number): boolean {
@@ -139,6 +192,7 @@ export class HostRelayManager {
       return;
     }
     if (!ticket) {
+      this.#authErrors += 1;
       writeHttpReject(socket, 401, 'Unauthorized', { error: 'missing_ticket' });
       return;
     }
@@ -148,6 +202,7 @@ export class HostRelayManager {
     try {
       keys = await this.#jwksCache.getKeys(false);
     } catch {
+      this.#authErrors += 1;
       writeHttpReject(socket, 503, 'Service Unavailable', { error: 'broker_jwks_unavailable' });
       return;
     }
@@ -172,16 +227,21 @@ export class HostRelayManager {
           nowSec,
         });
       } catch {
+        this.#authErrors += 1;
         writeHttpReject(socket, 503, 'Service Unavailable', { error: 'broker_jwks_unavailable' });
         return;
       }
     }
 
     if (!check.valid) {
+      this.#ticketRejects += 1;
+      this.#authErrors += 1;
       writeHttpReject(socket, 401, 'Unauthorized', { error: 'invalid_ticket', message: check.reason });
       return;
     }
     if (!this.#consumeTicketJti(check.payload.jti, check.payload.exp, nowSec)) {
+      this.#ticketReplays += 1;
+      this.#authErrors += 1;
       writeHttpReject(socket, 401, 'Unauthorized', { error: 'ticket_replayed', message: 'RelayConnectTicket already used.' });
       return;
     }
@@ -220,12 +280,23 @@ export class HostRelayManager {
       }
     }
 
-    const entry: HostConnection = { ws, hostId, peerHostId, connectedAtMs: Date.now() };
+    const nowMs = Date.now();
+    const entry: HostConnection = {
+      ws,
+      hostId,
+      peerHostId,
+      connectedAtMs: nowMs,
+      lastActivityAtMs: nowMs,
+      framesRelayed: 0,
+      bytesRelayed: 0,
+    };
     this.#hostsByHostId.set(hostId, entry);
+    this.#hostConnects += 1;
 
     ws.on('message', (data, isBinary) => {
       if (!isBinary) {
         if (data.toString() === 'ping' && ws.readyState === WebSocket.OPEN) {
+          entry.lastActivityAtMs = Date.now();
           ws.send('pong');
         }
         return;
@@ -244,6 +315,12 @@ export class HostRelayManager {
       if (caller && caller.targetHostId === hostId && caller.ws.readyState === WebSocket.OPEN) {
         try {
           caller.ws.send(buf, { binary: true });
+          const bytes = buf.byteLength;
+          entry.lastActivityAtMs = Date.now();
+          entry.framesRelayed += 1;
+          entry.bytesRelayed += bytes;
+          this.#framesRelayed += 1;
+          this.#bytesRelayed += bytes;
         } catch {
           // caller dropped mid-flight; host stays alive
         }
@@ -295,6 +372,7 @@ export class HostRelayManager {
       connectedAtMs: Date.now(),
     };
     this.#callersByConnId.set(connIdHex, entry);
+    this.#callerConnects += 1;
 
     ws.on('message', (data, isBinary) => {
       if (!isBinary) {
@@ -341,6 +419,12 @@ export class HostRelayManager {
       connIdBytes.copy(stamped, 2);
       try {
         host.ws.send(stamped, { binary: true });
+        const bytes = stamped.byteLength;
+        host.lastActivityAtMs = Date.now();
+        host.framesRelayed += 1;
+        host.bytesRelayed += bytes;
+        this.#framesRelayed += 1;
+        this.#bytesRelayed += bytes;
       } catch {
         ws.close(WS_CLOSE_HOST_OFFLINE, 'Host unreachable');
       }
@@ -374,9 +458,57 @@ export class HostRelayManager {
   }
 
   /**
-   * Immediately severs all active host AND caller sockets belonging to `deviceHostId` (WS 4003).
+   * Immediately severs a single caller connection (`connIdHex`) attached to `targetHostId`.
+   * Uses `WS_CLOSE_DISCONNECTED` (4002) by default so non-revocation disconnects do not
+   * signal permanent device revocation.
    */
-  disconnectDevice(deviceHostId: string, reason = 'Device revoked'): number {
+  disconnectCallerConnection(targetHostId: string, connIdHex: string, reason = 'Disconnected by owner'): number {
+    const caller = this.#callersByConnId.get(connIdHex);
+    if (!caller || caller.targetHostId !== targetHostId) return 0;
+    const safeReason = reason.slice(0, 100);
+    this.#callersByConnId.delete(connIdHex);
+
+    const host = this.#hostsByHostId.get(caller.targetHostId);
+    if (host && host.ws.readyState === WebSocket.OPEN) {
+      try {
+        host.ws.send(
+          encodeControlFrame(connIdHex, {
+            v: 1,
+            type: 'peer_closed',
+            connIdHex,
+            peerHostId: caller.peerHostId,
+            closeCode: WS_CLOSE_DISCONNECTED,
+            reason: safeReason,
+          }),
+          { binary: true },
+        );
+      } catch {
+        // ignore
+      }
+    }
+    if (caller.ws.readyState === WebSocket.OPEN) {
+      try {
+        caller.ws.close(WS_CLOSE_DISCONNECTED, safeReason);
+      } catch {
+        // ignore
+      }
+    }
+    return 1;
+  }
+
+  /**
+   * Immediately severs all active host AND caller sockets belonging to `deviceHostId`.
+   * Defaults to `revoked: true` (WS 4003 + `device_revoked` control frame); pass
+   * `revoked: false` for transient operator-initiated disconnects (WS 4002, no `device_revoked`).
+   */
+  disconnectDevice(
+    deviceHostId: string,
+    reason = 'Device revoked',
+    opts?: { readonly revoked?: boolean | undefined },
+  ): number {
+    const isRevoked = opts?.revoked !== false;
+    const closeCode = isRevoked ? WS_CLOSE_REVOKED : WS_CLOSE_DISCONNECTED;
+    const safeReason = (isRevoked ? 'Device revoked' : reason).slice(0, 100);
     let disconnected = 0;
 
     // 1. Sever any caller sockets belonging to deviceHostId
@@ -392,8 +524,8 @@ export class HostRelayManager {
               type: 'peer_closed',
               connIdHex: cid,
               peerHostId: caller.peerHostId,
-              closeCode: WS_CLOSE_REVOKED,
-              reason: 'Device revoked',
+              closeCode,
+              reason: safeReason,
             }),
             { binary: true },
           );
@@ -402,22 +534,24 @@ export class HostRelayManager {
         }
       }
       if (caller.ws.readyState === WebSocket.OPEN) {
-        try {
-          caller.ws.send(
-            encodeControlFrame(cid, {
-              v: 1,
-              type: 'device_revoked',
-              code: 'device_revoked',
-              deviceHostId,
-              reason,
-            }),
-            { binary: true },
-          );
-        } catch {
-          // ignore
+        if (isRevoked) {
+          try {
+            caller.ws.send(
+              encodeControlFrame(cid, {
+                v: 1,
+                type: 'device_revoked',
+                code: 'device_revoked',
+                deviceHostId,
+                reason,
+              }),
+              { binary: true },
+            );
+          } catch {
+            // ignore
+          }
         }
         try {
-          caller.ws.close(WS_CLOSE_REVOKED, 'Device revoked');
+          caller.ws.close(closeCode, safeReason);
         } catch {
           // ignore
         }
@@ -425,27 +559,29 @@ export class HostRelayManager {
       disconnected += 1;
     }
 
-    // 2. If the host itself was revoked, sever host socket AND all callers connected to it
+    // 2. Sever host socket AND all callers connected to it
     const host = this.#hostsByHostId.get(deviceHostId);
     if (host) {
       this.#hostsByHostId.delete(deviceHostId);
       if (host.ws.readyState === WebSocket.OPEN) {
-        try {
-          host.ws.send(
-            encodeControlFrame('00000000000000000000000000000000', {
-              v: 1,
-              type: 'device_revoked',
-              code: 'device_revoked',
-              deviceHostId,
-              reason,
-            }),
-            { binary: true },
-          );
-        } catch {
-          // ignore
+        if (isRevoked) {
+          try {
+            host.ws.send(
+              encodeControlFrame('00000000000000000000000000000000', {
+                v: 1,
+                type: 'device_revoked',
+                code: 'device_revoked',
+                deviceHostId,
+                reason,
+              }),
+              { binary: true },
+            );
+          } catch {
+            // ignore
+          }
         }
         try {
-          host.ws.close(WS_CLOSE_REVOKED, 'Device revoked');
+          host.ws.close(closeCode, safeReason);
         } catch {
           // ignore
         }
@@ -462,7 +598,7 @@ export class HostRelayManager {
                 v: 1,
                 type: 'host_offline',
                 code: 'host_offline',
-                message: 'Target host revoked',
+                message: isRevoked ? 'Target host revoked' : 'Target host disconnected',
               }),
               { binary: true },
             );
@@ -470,7 +606,7 @@ export class HostRelayManager {
             // ignore
           }
           try {
-            caller.ws.close(WS_CLOSE_HOST_OFFLINE, 'Host revoked');
+            caller.ws.close(WS_CLOSE_HOST_OFFLINE, isRevoked ? 'Host revoked' : 'Host disconnected');
           } catch {
             // ignore
           }

@@ -50,9 +50,24 @@ export const SWARM_REGISTRY_MAX_PER_OWNER = 256;
 export const SWARM_REGISTRY_TTL_MS = 30 * 86_400_000;
 
 export const WS_CLOSE_REPLACED = 4001;
+export const WS_CLOSE_DISCONNECTED = 4002;
 export const WS_CLOSE_REVOKED = 4003;
 export const WS_CLOSE_HOST_OFFLINE = 4004;
 export const WS_CLOSE_TRY_AGAIN_LATER = 1013;
+
+export const CONN_ID_HEX_REGEX = /^[a-f0-9]{32}$/;
+export const STALE_HOST_THRESHOLD_MS = 24 * 3_600_000;
+
+export const HUB_STATE_MAX_CIPHERTEXT_BYTES = 512 * 1024; // 512 KiB decoded
+export const HUB_STATE_MAX_WRAPPED_KEYS = 64;
+export const HUB_STATE_MAX_BODY_BYTES = 1024 * 1024; // 1 MiB JSON envelope
+
+export const HUB_METRICS_BUCKET_MS = 300_000; // 5 minutes
+export const HUB_METRICS_TTL_MS = 14 * 86_400_000; // 14 days
+export const HUB_METRICS_MAX_BUCKETS = 4032; // 14d * 24h * 12/h
+export const HUB_METRICS_MAX_KEYS = 64;
+export const HUB_METRICS_SOURCE_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+export const HUB_METRICS_KEY_REGEX = /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/;
 
 export interface IdentityPrincipal {
   readonly iss: string;
@@ -189,6 +204,8 @@ export interface HostRegisterRequest {
   readonly allowedIdentities?: readonly IdentityMatchRule[] | undefined;
   readonly transports?: readonly HostTransportDescriptor[] | undefined;
   readonly supportedInterfaces?: readonly A2aSupportedInterface[] | undefined;
+  readonly a2aVersion?: string | undefined;
+  readonly version?: string | undefined;
   readonly autoEnrollMaxMode?: 'bridged' | 'sandbox_auto' | undefined;
 }
 
@@ -203,6 +220,8 @@ export interface DiscoveredHostEntry {
   readonly autoEnrollMaxMode: 'bridged' | 'sandbox_auto';
   readonly transports: readonly HostTransportDescriptor[];
   readonly supportedInterfaces?: readonly A2aSupportedInterface[] | undefined;
+  readonly a2aVersion?: string | undefined;
+  readonly version?: string | undefined;
   readonly relayEndpoint: string;
   readonly lastSeenAt: string;
 }
@@ -361,11 +380,70 @@ export interface LoadedBrokerPublicKey {
   readonly versionName?: string | undefined;
 }
 
+export interface HubStateEnvelope {
+  readonly alg: string;
+  readonly ivB64u: string;
+  readonly ciphertextB64u: string;
+  readonly wrappedKeys: Readonly<Record<string, string>>;
+  readonly aad?: string | undefined;
+}
+
+export type HubMetricsSourceKind = 'local_hub' | 'relay';
+
+export interface HubMetricsBucketRecord {
+  readonly sourceKind: HubMetricsSourceKind;
+  readonly sourceId: string;
+  readonly bucketStartMs: number;
+  readonly metrics: Readonly<Record<string, number>>;
+  readonly updatedAtMs: number;
+}
+
+export interface RelayTelemetryCounters {
+  readonly framesRelayed: number;
+  readonly bytesRelayed: number;
+  readonly hostConnects: number;
+  readonly callerConnects: number;
+  readonly ticketRejects: number;
+  readonly ticketReplays: number;
+  readonly authErrors: number;
+}
+
+export interface RelayHostTelemetry {
+  readonly hostId: string;
+  readonly connectedAtMs: number;
+  readonly lastActivityAtMs: number;
+  readonly callerCount: number;
+  readonly framesRelayed: number;
+  readonly bytesRelayed: number;
+}
+
+export interface RelayInternalStatusResponse {
+  readonly ok: true;
+  readonly service: 'relay-gateway';
+  readonly channel: string;
+  readonly version: string;
+  readonly relayOrigin: string;
+  readonly uptimeSec: number;
+  readonly startedAtMs: number;
+  readonly memoryRssBytes: number;
+  readonly heapUsedBytes: number;
+  readonly maxCallersPerHost: number;
+  readonly counters: RelayTelemetryCounters;
+  readonly hosts: readonly RelayHostTelemetry[];
+  readonly swarmSocketsByScope: Readonly<Record<string, number>>;
+  readonly activeHosts: number;
+  readonly activeCallers: number;
+  readonly activeSwarmSockets: number;
+  readonly timestamp: string;
+}
+
 export interface BrokerEnvConfig {
   readonly channel: string;
   readonly brokerPublicOrigin?: string | undefined;
   readonly relayPublicOrigin: string;
   readonly relayInternalUrl?: string | undefined;
+  readonly headscaleUrl?: string | undefined;
+  readonly headscaleApiKey?: string | undefined;
   readonly googleClientId?: string | undefined;
   readonly googleClientSecret?: string | undefined;
   readonly googleAuthUrl?: string | undefined;

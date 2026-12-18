@@ -1,12 +1,17 @@
 import { Firestore, Timestamp } from '@google-cloud/firestore';
 import {
   DEFAULT_POP_NONCE_TTL_MS,
+  HUB_METRICS_MAX_BUCKETS,
+  HUB_METRICS_TTL_MS,
   SWARM_BOARD_TTL_MS,
   SWARM_MAX_RETAINED_POSTS,
   SWARM_REGISTRY_MAX_PER_OWNER,
   SWARM_REGISTRY_TTL_MS,
   type A2aSupportedInterface,
   type HostTransportDescriptor,
+  type HubMetricsBucketRecord,
+  type HubMetricsSourceKind,
+  type HubStateEnvelope,
   type IdentityMatchRule,
   type SwarmBoardEncryptedEntry,
   type SwarmBoardMemberRecord,
@@ -52,6 +57,8 @@ export interface HostRecord {
   readonly allowedIdentities: readonly IdentityMatchRule[];
   readonly transports: readonly HostTransportDescriptor[];
   readonly supportedInterfaces?: readonly A2aSupportedInterface[] | undefined;
+  readonly a2aVersion?: string | undefined;
+  readonly version?: string | undefined;
   readonly autoEnrollMaxMode: 'bridged' | 'sandbox_auto';
   readonly lastSeenAtMs: number;
   readonly revoked: boolean;
@@ -95,6 +102,51 @@ export interface AppendSwarmPostResult {
   readonly duplicate: boolean;
 }
 
+export interface DeleteSwarmBoardResult {
+  readonly deletedBoard: boolean;
+  readonly deletedPosts: number;
+  readonly deletedMembers: number;
+  readonly deletedIdempotency: number;
+}
+
+export interface HubStateRecord {
+  readonly revision: number;
+  readonly updatedAtMs: number;
+  readonly updatedByHostId: string;
+  readonly envelope: HubStateEnvelope;
+}
+
+export interface PutHubStateInput {
+  readonly ownerScopeHash: string;
+  readonly ownerIss: string;
+  readonly ownerSub: string;
+  readonly expectedRevision: number;
+  readonly updatedByHostId: string;
+  readonly envelope: HubStateEnvelope;
+  readonly nowMs: number;
+}
+
+export type PutHubStateResult =
+  | { readonly ok: true; readonly revision: number; readonly updatedAtMs: number }
+  | {
+      readonly ok: false;
+      readonly currentRevision: number;
+      readonly updatedAtMs?: number | undefined;
+      readonly updatedByHostId?: string | undefined;
+      readonly envelope?: HubStateEnvelope | undefined;
+    };
+
+export interface UpsertHubMetricsBucketInput {
+  readonly ownerScopeHash: string;
+  readonly ownerIss: string;
+  readonly ownerSub: string;
+  readonly sourceKind: HubMetricsSourceKind;
+  readonly sourceId: string;
+  readonly bucketStartMs: number;
+  readonly metrics: Readonly<Record<string, number>>;
+  readonly nowMs: number;
+}
+
 const MAX_BOARD_MEMBERS = 256;
 const MAX_ALLOWED_HOSTS = 128;
 
@@ -118,6 +170,7 @@ export interface BrokerDataStore {
   // Attested devices
   upsertAttestedDevice(rec: AttestedDeviceRecord): Promise<void>;
   getAttestedDevice(deviceHostId: string): Promise<AttestedDeviceRecord | null>;
+  listAttestedDeviceIdsByOwner(ownerIss: string, ownerSub: string): Promise<readonly string[]>;
 
   // Hosts
   upsertHost(rec: HostRecord): Promise<void>;
@@ -125,16 +178,20 @@ export interface BrokerDataStore {
   listActiveHosts(): Promise<readonly HostRecord[]>;
   listOwnerHostIds(ownerSub: string): Promise<readonly string[]>;
   markHostRevoked(hostId: string): Promise<void>;
+  clearHostRevoked(hostId: string): Promise<void>;
+  deleteHost(hostId: string): Promise<boolean>;
 
   // Revocations
   upsertRevocation(rec: StoredRevocationRecord): Promise<void>;
   getRevocation(deviceHostId: string): Promise<StoredRevocationRecord | null>;
   listRevocationsByOwnerSince(ownerSub: string, sinceMs: number): Promise<readonly StoredRevocationRecord[]>;
+  deleteRevocation(deviceHostId: string): Promise<boolean>;
   countRevocations(): Promise<number>;
 
   // Swarm scopes
   upsertSwarmScope(ownerSub: string, boardScope: string, nowMs: number): Promise<void>;
   listSwarmScopesByOwner(ownerSub: string): Promise<readonly string[]>;
+  deleteSwarmScope(ownerSub: string, boardScope: string): Promise<void>;
 
   // Swarm registry
   getSwarmRegistryEntry(ownerIss: string, ownerSub: string, swarmId: string, nowMs: number): Promise<SwarmRegistryEntry | null>;
@@ -146,9 +203,12 @@ export interface BrokerDataStore {
     nowMs: number,
   ): Promise<void>;
   listSwarmRegistryEntries(ownerIss: string, ownerSub: string, nowMs: number): Promise<readonly SwarmRegistryEntry[]>;
+  deleteSwarmRegistryEntry(ownerIss: string, ownerSub: string, swarmId: string): Promise<boolean>;
 
-  // Swarm boards (used by Relay / SwarmBoard Gateway)
+  // Swarm boards (used by Relay / SwarmBoard Gateway & broker prune)
   getSwarmBoardMeta(boardScope: string): Promise<SwarmBoardMetaRecord | null>;
+  countActiveSwarmBoardsByOwner(ownerIss: string, ownerSub: string, nowMs: number): Promise<number>;
+  deleteSwarmBoard(boardScope: string, maxDocsPerSubcollection?: number): Promise<DeleteSwarmBoardResult>;
   ensureSwarmBoardMeta(ticket: SwarmConnectTicketPayload, nowMs: number): Promise<SwarmBoardMetaRecord>;
   appendSwarmBoardPost(input: AppendSwarmPostInput): Promise<AppendSwarmPostResult>;
   listSwarmBoardPosts(
@@ -164,6 +224,19 @@ export interface BrokerDataStore {
   ): Promise<string>;
   listSwarmBoardMembers(boardScope: string): Promise<readonly SwarmBoardMemberRecord[]>;
   consumeSwarmWsTicketJti(boardScope: string, jti: string, expSec: number, nowSec: number): Promise<boolean>;
+
+  // E2EE Hub state sync (non-TTL, optimistic concurrency via revision)
+  getHubState(ownerScopeHash: string): Promise<HubStateRecord | null>;
+  putHubState(input: PutHubStateInput): Promise<PutHubStateResult>;
+
+  // 5-minute TTL hub/relay metrics buckets (14-day retention via Firestore TTL on `expiresAt`)
+  upsertHubMetricsBucket(input: UpsertHubMetricsBucketInput): Promise<void>;
+  queryHubMetricsBuckets(input: {
+    readonly ownerScopeHash: string;
+    readonly sinceBucketStartMs: number;
+    readonly sourceId?: string | undefined;
+    readonly limit?: number | undefined;
+  }): Promise<readonly HubMetricsBucketRecord[]>;
 }
 
 function ownerRegistryDocId(ownerIss: string, ownerSub: string, swarmId: string): string {
@@ -176,6 +249,15 @@ function swarmScopeDocId(ownerSub: string, boardScope: string): string {
 
 function postIdempotencyDocId(senderHostId: string, clientPostId: string): string {
   return sha256Hex(`${senderHostId}\0${clientPostId}`);
+}
+
+function hubMetricsDocId(
+  ownerScopeHash: string,
+  sourceKind: HubMetricsSourceKind,
+  sourceId: string,
+  bucketStartMs: number,
+): string {
+  return `${ownerScopeHash}_${sourceKind}_${sourceId}_${bucketStartMs}`;
 }
 
 function padSeq(seq: number): string {
@@ -366,6 +448,16 @@ export class FirestoreBrokerStore implements BrokerDataStore {
     };
   }
 
+  async listAttestedDeviceIdsByOwner(ownerIss: string, ownerSub: string): Promise<readonly string[]> {
+    const q = await this.#db
+      .collection('attested_devices')
+      .where('ownerIss', '==', ownerIss)
+      .where('ownerSub', '==', ownerSub)
+      .select()
+      .get();
+    return q.docs.map((doc) => doc.id);
+  }
+
   async upsertHost(rec: HostRecord): Promise<void> {
     const ref = this.#db.collection('hosts').doc(rec.hostId);
     await this.#db.runTransaction(async (tx) => {
@@ -394,6 +486,8 @@ export class FirestoreBrokerStore implements BrokerDataStore {
       ...(Array.isArray(d['supportedInterfaces'])
         ? { supportedInterfaces: d['supportedInterfaces'] as A2aSupportedInterface[] }
         : {}),
+      ...(typeof d['a2aVersion'] === 'string' ? { a2aVersion: d['a2aVersion'] } : {}),
+      ...(typeof d['version'] === 'string' ? { version: d['version'] } : {}),
       autoEnrollMaxMode: d['autoEnrollMaxMode'] === 'bridged' ? 'bridged' : 'sandbox_auto',
       lastSeenAtMs: Number(d['lastSeenAtMs']),
       revoked: d['revoked'] === true,
@@ -426,6 +520,22 @@ export class FirestoreBrokerStore implements BrokerDataStore {
     if (snap.exists) {
       await ref.update({ revoked: true });
     }
+  }
+
+  async clearHostRevoked(hostId: string): Promise<void> {
+    const ref = this.#db.collection('hosts').doc(hostId);
+    const snap = await ref.get();
+    if (snap.exists && snap.get('revoked') === true) {
+      await ref.update({ revoked: false });
+    }
+  }
+
+  async deleteHost(hostId: string): Promise<boolean> {
+    const ref = this.#db.collection('hosts').doc(hostId);
+    const snap = await ref.get();
+    if (!snap.exists) return false;
+    await ref.delete();
+    return true;
   }
 
   async upsertRevocation(rec: StoredRevocationRecord): Promise<void> {
@@ -469,6 +579,14 @@ export class FirestoreBrokerStore implements BrokerDataStore {
     return agg.data().count;
   }
 
+  async deleteRevocation(deviceHostId: string): Promise<boolean> {
+    const ref = this.#db.collection('revocations').doc(deviceHostId);
+    const snap = await ref.get();
+    if (!snap.exists) return false;
+    await ref.delete();
+    return true;
+  }
+
   async upsertSwarmScope(ownerSub: string, boardScope: string, nowMs: number): Promise<void> {
     await this.#db
       .collection('swarm_scopes')
@@ -479,6 +597,10 @@ export class FirestoreBrokerStore implements BrokerDataStore {
   async listSwarmScopesByOwner(ownerSub: string): Promise<readonly string[]> {
     const q = await this.#db.collection('swarm_scopes').where('ownerSub', '==', ownerSub).get();
     return q.docs.map((d) => String(d.get('boardScope')));
+  }
+
+  async deleteSwarmScope(ownerSub: string, boardScope: string): Promise<void> {
+    await this.#db.collection('swarm_scopes').doc(swarmScopeDocId(ownerSub, boardScope)).delete();
   }
 
   async getSwarmRegistryEntry(
@@ -559,6 +681,14 @@ export class FirestoreBrokerStore implements BrokerDataStore {
     return items.sort((a, b) => b.updatedAtMs - a.updatedAtMs).map((i) => i.entry);
   }
 
+  async deleteSwarmRegistryEntry(ownerIss: string, ownerSub: string, swarmId: string): Promise<boolean> {
+    const ref = this.#db.collection('swarm_registry').doc(ownerRegistryDocId(ownerIss, ownerSub, swarmId));
+    const snap = await ref.get();
+    if (!snap.exists) return false;
+    await ref.delete();
+    return true;
+  }
+
   #boardDocRef(boardScope: string) {
     return this.#db.collection('swarm_boards').doc(boardScope);
   }
@@ -578,6 +708,54 @@ export class FirestoreBrokerStore implements BrokerDataStore {
       createdAtMs: Number(d['createdAtMs']),
       expiresAtMs: Number(d['expiresAtMs']),
     };
+  }
+
+  async countActiveSwarmBoardsByOwner(ownerIss: string, ownerSub: string, nowMs: number): Promise<number> {
+    const q = await this.#db
+      .collection('swarm_boards')
+      .where('ownerIss', '==', ownerIss)
+      .where('ownerSub', '==', ownerSub)
+      .get();
+    let active = 0;
+    for (const doc of q.docs) {
+      if (Number(doc.get('expiresAtMs') ?? 0) > nowMs) active += 1;
+    }
+    return active;
+  }
+
+  async #deleteSubcollectionBounded(
+    parentRef: FirebaseFirestore.DocumentReference,
+    subcollectionName: string,
+    maxDocs: number,
+  ): Promise<number> {
+    let deleted = 0;
+    while (deleted < maxDocs) {
+      const remaining = maxDocs - deleted;
+      const batchSize = Math.min(400, remaining);
+      const snap = await parentRef.collection(subcollectionName).select().limit(batchSize).get();
+      if (snap.empty) break;
+      const batch = this.#db.batch();
+      for (const doc of snap.docs) batch.delete(doc.ref);
+      await batch.commit();
+      deleted += snap.size;
+      if (snap.size < batchSize) break;
+    }
+    return deleted;
+  }
+
+  async deleteSwarmBoard(boardScope: string, maxDocsPerSubcollection = 2500): Promise<DeleteSwarmBoardResult> {
+    const boardRef = this.#boardDocRef(boardScope);
+    const snap = await boardRef.get();
+    const cap = Math.max(1, Math.min(5000, Math.floor(maxDocsPerSubcollection)));
+    const deletedPosts = await this.#deleteSubcollectionBounded(boardRef, 'posts', cap);
+    const deletedMembers = await this.#deleteSubcollectionBounded(boardRef, 'members', cap);
+    const deletedIdempotency = await this.#deleteSubcollectionBounded(boardRef, 'post_idempotency', cap);
+    let deletedBoard = false;
+    if (snap.exists) {
+      await boardRef.delete();
+      deletedBoard = true;
+    }
+    return { deletedBoard, deletedPosts, deletedMembers, deletedIdempotency };
   }
 
   async ensureSwarmBoardMeta(ticket: SwarmConnectTicketPayload, nowMs: number): Promise<SwarmBoardMetaRecord> {
@@ -809,6 +987,99 @@ export class FirestoreBrokerStore implements BrokerDataStore {
       return true;
     });
   }
+
+  async getHubState(ownerScopeHash: string): Promise<HubStateRecord | null> {
+    const snap = await this.#db.collection('hub_state').doc(ownerScopeHash).get();
+    if (!snap.exists) return null;
+    const d = snap.data()!;
+    return {
+      revision: Number(d['revision'] ?? 0),
+      updatedAtMs: Number(d['updatedAtMs'] ?? 0),
+      updatedByHostId: String(d['updatedByHostId'] ?? ''),
+      envelope: d['envelope'] as HubStateEnvelope,
+    };
+  }
+
+  async putHubState(input: PutHubStateInput): Promise<PutHubStateResult> {
+    const ref = this.#db.collection('hub_state').doc(input.ownerScopeHash);
+    return this.#db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const currentRevision = snap.exists ? Number(snap.get('revision') ?? 0) : 0;
+      if (input.expectedRevision !== currentRevision) {
+        if (!snap.exists) {
+          return { ok: false as const, currentRevision };
+        }
+        const d = snap.data()!;
+        return {
+          ok: false as const,
+          currentRevision,
+          updatedAtMs: Number(d['updatedAtMs'] ?? 0),
+          updatedByHostId: String(d['updatedByHostId'] ?? ''),
+          envelope: d['envelope'] as HubStateEnvelope,
+        };
+      }
+      const nextRevision = input.expectedRevision + 1;
+      tx.set(ref, {
+        ownerIss: input.ownerIss,
+        ownerSub: input.ownerSub,
+        revision: nextRevision,
+        updatedAtMs: input.nowMs,
+        updatedByHostId: input.updatedByHostId,
+        envelope: input.envelope,
+      });
+      return { ok: true as const, revision: nextRevision, updatedAtMs: input.nowMs };
+    });
+  }
+
+  async upsertHubMetricsBucket(input: UpsertHubMetricsBucketInput): Promise<void> {
+    const docId = hubMetricsDocId(input.ownerScopeHash, input.sourceKind, input.sourceId, input.bucketStartMs);
+    await this.#db
+      .collection('hub_metrics')
+      .doc(docId)
+      .set({
+        ownerScopeHash: input.ownerScopeHash,
+        ownerIss: input.ownerIss,
+        ownerSub: input.ownerSub,
+        sourceKind: input.sourceKind,
+        sourceId: input.sourceId,
+        bucketStartMs: input.bucketStartMs,
+        metrics: input.metrics,
+        updatedAtMs: input.nowMs,
+        expiresAt: Timestamp.fromMillis(input.bucketStartMs + HUB_METRICS_TTL_MS),
+      });
+  }
+
+  async queryHubMetricsBuckets(input: {
+    readonly ownerScopeHash: string;
+    readonly sinceBucketStartMs: number;
+    readonly sourceId?: string | undefined;
+    readonly limit?: number | undefined;
+  }): Promise<readonly HubMetricsBucketRecord[]> {
+    const limit = Math.max(1, Math.min(HUB_METRICS_MAX_BUCKETS, input.limit ?? HUB_METRICS_MAX_BUCKETS));
+    let query: FirebaseFirestore.Query = this.#db
+      .collection('hub_metrics')
+      .where('ownerScopeHash', '==', input.ownerScopeHash);
+    if (input.sourceId) {
+      query = query.where('sourceId', '==', input.sourceId);
+    }
+    const snap = await query
+      .where('bucketStartMs', '>=', input.sinceBucketStartMs)
+      .orderBy('bucketStartMs', 'asc')
+      .limit(limit)
+      .get();
+    const out: HubMetricsBucketRecord[] = [];
+    for (const doc of snap.docs) {
+      const d = doc.data();
+      out.push({
+        sourceKind: d['sourceKind'] === 'relay' ? 'relay' : 'local_hub',
+        sourceId: String(d['sourceId']),
+        bucketStartMs: Number(d['bucketStartMs']),
+        metrics: (d['metrics'] ?? {}) as Record<string, number>,
+        updatedAtMs: Number(d['updatedAtMs'] ?? d['bucketStartMs']),
+      });
+    }
+    return out;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -832,6 +1103,8 @@ export class InMemoryBrokerStore implements BrokerDataStore {
   readonly #swarmRegistry = new Map<string, { readonly entry: SwarmRegistryEntry; readonly updatedAtMs: number; readonly expiresAtMs: number }>();
   readonly #boards = new Map<string, InMemoryBoardState>();
   readonly #wsTicketJtis = new Map<string, number>();
+  readonly #hubStates = new Map<string, HubStateRecord>();
+  readonly #hubMetrics = new Map<string, HubMetricsBucketRecord & { readonly ownerScopeHash: string }>();
 
   async consumePopNonce(
     peerHostId: string,
@@ -920,6 +1193,16 @@ export class InMemoryBrokerStore implements BrokerDataStore {
     return this.#attestedDevices.get(deviceHostId) ?? null;
   }
 
+  async listAttestedDeviceIdsByOwner(ownerIss: string, ownerSub: string): Promise<readonly string[]> {
+    const out: string[] = [];
+    for (const rec of this.#attestedDevices.values()) {
+      if (rec.ownerIss === ownerIss && rec.ownerSub === ownerSub) {
+        out.push(rec.deviceHostId);
+      }
+    }
+    return out;
+  }
+
   async upsertHost(rec: HostRecord): Promise<void> {
     const prev = this.#hosts.get(rec.hostId);
     this.#hosts.set(rec.hostId, {
@@ -948,6 +1231,15 @@ export class InMemoryBrokerStore implements BrokerDataStore {
     if (h) this.#hosts.set(hostId, { ...h, revoked: true });
   }
 
+  async clearHostRevoked(hostId: string): Promise<void> {
+    const h = this.#hosts.get(hostId);
+    if (h && h.revoked) this.#hosts.set(hostId, { ...h, revoked: false });
+  }
+
+  async deleteHost(hostId: string): Promise<boolean> {
+    return this.#hosts.delete(hostId);
+  }
+
   async upsertRevocation(rec: StoredRevocationRecord): Promise<void> {
     this.#revocations.set(rec.deviceHostId, { ...rec });
   }
@@ -966,6 +1258,10 @@ export class InMemoryBrokerStore implements BrokerDataStore {
     return this.#revocations.size;
   }
 
+  async deleteRevocation(deviceHostId: string): Promise<boolean> {
+    return this.#revocations.delete(deviceHostId);
+  }
+
   async upsertSwarmScope(ownerSub: string, boardScope: string): Promise<void> {
     let set = this.#swarmScopes.get(ownerSub);
     if (!set) {
@@ -977,6 +1273,14 @@ export class InMemoryBrokerStore implements BrokerDataStore {
 
   async listSwarmScopesByOwner(ownerSub: string): Promise<readonly string[]> {
     return [...(this.#swarmScopes.get(ownerSub) ?? [])];
+  }
+
+  async deleteSwarmScope(ownerSub: string, boardScope: string): Promise<void> {
+    const set = this.#swarmScopes.get(ownerSub);
+    if (set) {
+      set.delete(boardScope);
+      if (set.size === 0) this.#swarmScopes.delete(ownerSub);
+    }
   }
 
   async getSwarmRegistryEntry(
@@ -1035,8 +1339,38 @@ export class InMemoryBrokerStore implements BrokerDataStore {
     return out.sort((a, b) => b.updatedAtMs - a.updatedAtMs).map((i) => i.entry);
   }
 
+  async deleteSwarmRegistryEntry(ownerIss: string, ownerSub: string, swarmId: string): Promise<boolean> {
+    return this.#swarmRegistry.delete(ownerRegistryDocId(ownerIss, ownerSub, swarmId));
+  }
+
   async getSwarmBoardMeta(boardScope: string): Promise<SwarmBoardMetaRecord | null> {
     return this.#boards.get(boardScope)?.meta ?? null;
+  }
+
+  async countActiveSwarmBoardsByOwner(ownerIss: string, ownerSub: string, nowMs: number): Promise<number> {
+    let count = 0;
+    for (const board of this.#boards.values()) {
+      if (
+        board.meta.ownerIss === ownerIss &&
+        board.meta.ownerSub === ownerSub &&
+        board.meta.expiresAtMs > nowMs
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  async deleteSwarmBoard(boardScope: string): Promise<DeleteSwarmBoardResult> {
+    const board = this.#boards.get(boardScope);
+    if (!board) {
+      return { deletedBoard: false, deletedPosts: 0, deletedMembers: 0, deletedIdempotency: 0 };
+    }
+    const deletedPosts = board.posts.length;
+    const deletedMembers = board.members.size;
+    const deletedIdempotency = board.idempotency.size;
+    this.#boards.delete(boardScope);
+    return { deletedBoard: true, deletedPosts, deletedMembers, deletedIdempotency };
   }
 
   async ensureSwarmBoardMeta(ticket: SwarmConnectTicketPayload, nowMs: number): Promise<SwarmBoardMetaRecord> {
@@ -1153,5 +1487,74 @@ export class InMemoryBrokerStore implements BrokerDataStore {
     if (existing !== undefined && existing > nowSec) return false;
     this.#wsTicketJtis.set(key, expSec);
     return true;
+  }
+
+  async getHubState(ownerScopeHash: string): Promise<HubStateRecord | null> {
+    return this.#hubStates.get(ownerScopeHash) ?? null;
+  }
+
+  async putHubState(input: PutHubStateInput): Promise<PutHubStateResult> {
+    const existing = this.#hubStates.get(input.ownerScopeHash);
+    const currentRevision = existing ? existing.revision : 0;
+    if (input.expectedRevision !== currentRevision) {
+      if (!existing) return { ok: false, currentRevision };
+      return {
+        ok: false,
+        currentRevision,
+        updatedAtMs: existing.updatedAtMs,
+        updatedByHostId: existing.updatedByHostId,
+        envelope: existing.envelope,
+      };
+    }
+    const nextRevision = input.expectedRevision + 1;
+    this.#hubStates.set(input.ownerScopeHash, {
+      revision: nextRevision,
+      updatedAtMs: input.nowMs,
+      updatedByHostId: input.updatedByHostId,
+      envelope: input.envelope,
+    });
+    return { ok: true, revision: nextRevision, updatedAtMs: input.nowMs };
+  }
+
+  async upsertHubMetricsBucket(input: UpsertHubMetricsBucketInput): Promise<void> {
+    const docId = hubMetricsDocId(input.ownerScopeHash, input.sourceKind, input.sourceId, input.bucketStartMs);
+    this.#hubMetrics.set(docId, {
+      ownerScopeHash: input.ownerScopeHash,
+      sourceKind: input.sourceKind,
+      sourceId: input.sourceId,
+      bucketStartMs: input.bucketStartMs,
+      metrics: { ...input.metrics },
+      updatedAtMs: input.nowMs,
+    });
+  }
+
+  async queryHubMetricsBuckets(input: {
+    readonly ownerScopeHash: string;
+    readonly sinceBucketStartMs: number;
+    readonly sourceId?: string | undefined;
+    readonly limit?: number | undefined;
+  }): Promise<readonly HubMetricsBucketRecord[]> {
+    const limit = Math.max(1, Math.min(HUB_METRICS_MAX_BUCKETS, input.limit ?? HUB_METRICS_MAX_BUCKETS));
+    const nowMs = Date.now();
+    const out: HubMetricsBucketRecord[] = [];
+    for (const [key, rec] of this.#hubMetrics.entries()) {
+      if (rec.bucketStartMs + HUB_METRICS_TTL_MS <= nowMs) {
+        this.#hubMetrics.delete(key);
+        continue;
+      }
+      if (rec.ownerScopeHash !== input.ownerScopeHash) continue;
+      if (rec.bucketStartMs < input.sinceBucketStartMs) continue;
+      if (input.sourceId && rec.sourceId !== input.sourceId) continue;
+      out.push({
+        sourceKind: rec.sourceKind,
+        sourceId: rec.sourceId,
+        bucketStartMs: rec.bucketStartMs,
+        metrics: rec.metrics,
+        updatedAtMs: rec.updatedAtMs,
+      });
+    }
+    return out
+      .sort((a, b) => a.bucketStartMs - b.bucketStartMs || a.sourceId.localeCompare(b.sourceId))
+      .slice(0, limit);
   }
 }

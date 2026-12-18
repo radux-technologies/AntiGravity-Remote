@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import {
+  A2A_PROTOCOL_VERSION_RE,
   base64UrlDecode,
   base64UrlEncode,
   buildBrokerAttestationSigningPayload,
@@ -9,6 +10,7 @@ import {
   computePkceChallengeS256,
   constantTimeEqualStrings,
   deriveHostIdFromPem,
+  deriveOwnerScopeHash,
   deriveSwarmBoardScope,
   escapeHtml,
   evaluateBrokerEdgeAllowlist,
@@ -21,6 +23,7 @@ import {
   matchPrincipalAgainstHost,
   normalizeOrigin,
   normalizeUserCode,
+  parseEdgeAllowlistCsv,
   readBoundedNodeRequestBody,
   sha256Hex,
   toWsOrigin,
@@ -37,6 +40,7 @@ import type { BrokerDataStore, OAuthSessionRecord } from '../shared/firestore-st
 import type { InternalAuthHeaderProvider } from '../shared/gcp-iam-auth.js';
 import type { BrokerKeySigner } from '../shared/kms-signer.js';
 import {
+  CONN_ID_HEX_REGEX,
   DEFAULT_ATTESTATION_TTL_SEC,
   DEFAULT_GOOGLE_AUTH_URL,
   DEFAULT_GOOGLE_JWKS_URL,
@@ -45,11 +49,21 @@ import {
   GCP_BROKER_VERSION,
   GOOGLE_OAUTH_SCOPE,
   HOST_ID_REGEX,
+  HUB_METRICS_BUCKET_MS,
+  HUB_METRICS_KEY_REGEX,
+  HUB_METRICS_MAX_BUCKETS,
+  HUB_METRICS_MAX_KEYS,
+  HUB_METRICS_SOURCE_ID_REGEX,
+  HUB_METRICS_TTL_MS,
+  HUB_STATE_MAX_BODY_BYTES,
+  HUB_STATE_MAX_CIPHERTEXT_BYTES,
+  HUB_STATE_MAX_WRAPPED_KEYS,
   MAX_AUTH_BODY_BYTES,
   OAUTH_SESSION_TTL_SEC,
   POP_HEADER_ATTESTATION,
   POP_HEADER_PEER_ID,
   RELAY_TICKET_PREFIX,
+  STALE_HOST_THRESHOLD_MS,
   SWARM_ID_REGEX,
   SWARM_REGISTRY_MAX_BODY_BYTES,
   SWARM_REGISTRY_MAX_PER_OWNER,
@@ -67,7 +81,11 @@ import {
   type GoogleJwksKey,
   type GoogleOidcBrokerAttestation,
   type HostRegisterRequest,
+  type HubMetricsSourceKind,
+  type HubStateEnvelope,
   type RelayConnectTicketPayload,
+  type RelayHostTelemetry,
+  type RelayInternalStatusResponse,
   type RelayTicketRequest,
   type RelayTicketResponse,
   type RevocationRecord,
@@ -80,12 +98,132 @@ import {
   type SwarmTicketResponse,
   type WrappedSwarmBoardKey,
 } from '../shared/types.js';
+import {
+  fetchHeadscaleOverview,
+  HEADSCALE_ACL_TAG_REGEX,
+  HEADSCALE_NOT_CONFIGURED_ERROR,
+  HEADSCALE_NUMERIC_ID_REGEX,
+  headscaleRequest,
+  validateHeadscaleUrl,
+} from './headscale-proxy.js';
 
 const DEVICE_FORM_ACTION_CSP = "'self' https://accounts.google.com";
 const MAX_ACTIVE_OAUTH_SESSIONS = 1000;
 const MAX_PENDING_SESSIONS_PER_HOST = 5;
 const DEVICE_CODE_FAILURE_WINDOW_MS = 5 * 60 * 1000;
 const MAX_DEVICE_CODE_FAILURES_PER_WINDOW = 10;
+const MAX_ATTESTATION_HEADER_BYTES = 32 * 1024;
+const RELAY_STATUS_TIMEOUT_MS = 2_500;
+const RELAY_DISCONNECT_TIMEOUT_MS = 5_000;
+const HOST_VERSION_REGEX = /^[0-9A-Za-z._+-]{1,64}$/;
+const HUB_STATE_ENVELOPE_ALLOWED_KEYS = new Set(['alg', 'ivB64u', 'ciphertextB64u', 'wrappedKeys', 'aad']);
+const METRICS_RANGE_WINDOWS_MS: Readonly<Record<string, number>> = {
+  '1h': 3_600_000,
+  '24h': 24 * 3_600_000,
+  '7d': 7 * 86_400_000,
+  '14d': 14 * 86_400_000,
+};
+
+function validateHubStateEnvelope(
+  raw: unknown,
+):
+  | { readonly ok: true; readonly envelope: HubStateEnvelope }
+  | { readonly ok: false; readonly status: number; readonly error: string; readonly message?: string | undefined } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, status: 400, error: 'invalid_envelope', message: 'envelope must be a JSON object.' };
+  }
+  const rec = raw as Record<string, unknown>;
+  for (const key of Object.keys(rec)) {
+    if (FORBIDDEN_RECORD_KEYS.has(key) || !HUB_STATE_ENVELOPE_ALLOWED_KEYS.has(key)) {
+      return { ok: false, status: 400, error: 'invalid_envelope', message: `Unsupported envelope field "${key}".` };
+    }
+  }
+  const alg = typeof rec['alg'] === 'string' ? rec['alg'].trim() : '';
+  if (!alg || alg.length > 64 || /[\x00-\x1f\x7f\s]/.test(alg)) {
+    return { ok: false, status: 400, error: 'invalid_envelope_alg' };
+  }
+  const ivB64u = typeof rec['ivB64u'] === 'string' ? rec['ivB64u'].trim() : '';
+  if (!ivB64u || ivB64u.length > 64) {
+    return { ok: false, status: 400, error: 'invalid_envelope_iv' };
+  }
+  const ciphertextB64u = typeof rec['ciphertextB64u'] === 'string' ? rec['ciphertextB64u'].trim() : '';
+  if (!ciphertextB64u) {
+    return { ok: false, status: 400, error: 'invalid_envelope_ciphertext' };
+  }
+  let ivBytes: Buffer;
+  let ctBytes: Buffer;
+  try {
+    ivBytes = base64UrlDecode(ivB64u);
+    ctBytes = base64UrlDecode(ciphertextB64u);
+  } catch {
+    return { ok: false, status: 400, error: 'invalid_envelope_encoding' };
+  }
+  if (ivBytes.byteLength < 1 || ivBytes.byteLength > 48) {
+    return { ok: false, status: 400, error: 'invalid_envelope_iv' };
+  }
+  if (ctBytes.byteLength < 1 || ctBytes.byteLength > HUB_STATE_MAX_CIPHERTEXT_BYTES) {
+    return {
+      ok: false,
+      status: 413,
+      error: 'hub_state_ciphertext_too_large',
+      message: `Decoded ciphertext must not exceed ${HUB_STATE_MAX_CIPHERTEXT_BYTES} bytes.`,
+    };
+  }
+  const rawWrapped = rec['wrappedKeys'];
+  if (!rawWrapped || typeof rawWrapped !== 'object' || Array.isArray(rawWrapped)) {
+    return { ok: false, status: 400, error: 'invalid_wrapped_keys' };
+  }
+  const wrappedEntries = Object.entries(rawWrapped as Record<string, unknown>);
+  if (wrappedEntries.length > HUB_STATE_MAX_WRAPPED_KEYS) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'too_many_wrapped_keys',
+      message: `wrappedKeys cannot exceed ${HUB_STATE_MAX_WRAPPED_KEYS} entries.`,
+    };
+  }
+  // Use a plain object (never Object.create(null)) because Firestore rejects null-prototype maps.
+  const wrappedKeys: Record<string, string> = {};
+  for (const [k, v] of wrappedEntries) {
+    if (FORBIDDEN_RECORD_KEYS.has(k) || k.length < 1 || k.length > 128 || /[\x00-\x1f\x7f\s]/.test(k)) {
+      return { ok: false, status: 400, error: 'invalid_wrapped_keys' };
+    }
+    if (typeof v !== 'string' || v.length < 1 || v.length > 2048 || /[\x00-\x1f\x7f]/.test(v)) {
+      return { ok: false, status: 400, error: 'invalid_wrapped_keys' };
+    }
+    wrappedKeys[k] = v;
+  }
+  let aad: string | undefined;
+  if (rec['aad'] !== undefined) {
+    if (typeof rec['aad'] !== 'string' || rec['aad'].length > 4096 || /[\x00-\x1f\x7f]/.test(rec['aad'])) {
+      return { ok: false, status: 400, error: 'invalid_envelope_aad' };
+    }
+    aad = rec['aad'];
+  }
+  return {
+    ok: true,
+    envelope: {
+      alg,
+      ivB64u,
+      ciphertextB64u,
+      wrappedKeys,
+      ...(aad !== undefined ? { aad } : {}),
+    },
+  };
+}
+
+function validateHubMetricsMap(raw: unknown): Record<string, number> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length === 0 || entries.length > HUB_METRICS_MAX_KEYS) return null;
+  const out: Record<string, number> = {};
+  for (const [k, v] of entries) {
+    if (FORBIDDEN_RECORD_KEYS.has(k) || !HUB_METRICS_KEY_REGEX.test(k)) return null;
+    if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+    out[k] = v;
+  }
+  return out;
+}
 
 function sendJson(
   res: ServerResponse,
@@ -182,9 +320,13 @@ export class AuthBrokerHandler {
   readonly #fetchImpl: typeof fetch;
   readonly #relayOrigin: string;
   readonly #relayWsOrigin: string;
+  readonly #headscaleUrl: string | undefined;
+  readonly #headscaleApiKey: string | undefined;
+  readonly #startedAtMs = Date.now();
 
   #deviceCodeFailureState = { windowStartMs: 0, count: 0 };
   #googleJwksCache: { readonly keys: readonly GoogleJwksKey[]; readonly expiresAtMs: number } | null = null;
+  readonly #lastRelayMetricBucketByOwner = new Map<string, number>();
 
   constructor(opts: AuthBrokerServerOptions) {
     this.#config = opts.config;
@@ -194,6 +336,8 @@ export class AuthBrokerHandler {
     this.#fetchImpl = opts.config.fetchImpl ?? globalThis.fetch;
     this.#relayOrigin = normalizeOrigin(opts.config.relayPublicOrigin);
     this.#relayWsOrigin = toWsOrigin(this.#relayOrigin);
+    this.#headscaleUrl = validateHeadscaleUrl(opts.config.headscaleUrl);
+    this.#headscaleApiKey = opts.config.headscaleApiKey?.trim() || undefined;
   }
 
   #resolveBrokerOrigin(req: IncomingMessage): string {
@@ -331,6 +475,168 @@ export class AuthBrokerHandler {
     return { ok: true, attestation, brokerOrigin };
   }
 
+  #decodeAttestationHeader(
+    req: IncomingMessage,
+  ):
+    | { readonly present: false }
+    | { readonly present: true; readonly ok: true; readonly attestation: GoogleOidcBrokerAttestation }
+    | { readonly present: true; readonly ok: false; readonly status: number; readonly error: string } {
+    const attHeader = getHeaderValue(req.headers, POP_HEADER_ATTESTATION);
+    if (!attHeader) return { present: false };
+    if (attHeader.length > MAX_ATTESTATION_HEADER_BYTES) {
+      return { present: true, ok: false, status: 400, error: 'attestation_header_too_large' };
+    }
+    try {
+      const parsed = JSON.parse(base64UrlDecode(attHeader).toString('utf8')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { present: true, ok: false, status: 400, error: 'invalid_attestation_header' };
+      }
+      return { present: true, ok: true, attestation: parsed as GoogleOidcBrokerAttestation };
+    } catch {
+      return { present: true, ok: false, status: 400, error: 'invalid_attestation_header' };
+    }
+  }
+
+  async #authenticateEmptyBodyRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    brokerOrigin: string,
+  ): Promise<{ readonly attestation: GoogleOidcBrokerAttestation; readonly ownerIss: string; readonly ownerSub: string } | null> {
+    const decoded = this.#decodeAttestationHeader(req);
+    if (!decoded.present) {
+      sendJson(res, 401, { ok: false, error: 'missing_attestation_header' });
+      return null;
+    }
+    if (!decoded.ok) {
+      sendJson(res, decoded.status, { ok: false, error: decoded.error });
+      return null;
+    }
+    const auth = await this.#authenticateWithAttestation(req, url, brokerOrigin, Buffer.alloc(0), decoded.attestation);
+    if (!auth.ok) {
+      sendJson(res, auth.status, auth.body);
+      return null;
+    }
+    return {
+      attestation: auth.attestation,
+      ownerIss: canonicalizeIssuer(auth.attestation.principal.iss),
+      ownerSub: auth.attestation.principal.sub,
+    };
+  }
+
+  async #authenticateJsonBodyRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    brokerOrigin: string,
+    maxBytes: number,
+    opts?: { readonly allowEmptyBody?: boolean | undefined },
+  ): Promise<{
+    readonly attestation: GoogleOidcBrokerAttestation;
+    readonly ownerIss: string;
+    readonly ownerSub: string;
+    readonly body: Record<string, unknown>;
+  } | null> {
+    const bodyRes = await readBoundedNodeRequestBody(req, maxBytes);
+    if (!bodyRes.ok) {
+      sendJson(res, 413, { ok: false, error: 'payload_too_large' });
+      return null;
+    }
+    let body: Record<string, unknown> = {};
+    if (bodyRes.bytes.byteLength === 0) {
+      if (!opts?.allowEmptyBody) {
+        sendJson(res, 400, { ok: false, error: 'invalid_json' });
+        return null;
+      }
+    } else {
+      try {
+        const parsed = JSON.parse(bodyRes.bytes.toString('utf8')) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          sendJson(res, 400, { ok: false, error: 'invalid_json' });
+          return null;
+        }
+        body = parsed as Record<string, unknown>;
+      } catch {
+        sendJson(res, 400, { ok: false, error: 'invalid_json' });
+        return null;
+      }
+    }
+
+    let attestation: GoogleOidcBrokerAttestation | undefined;
+    const headerDecoded = this.#decodeAttestationHeader(req);
+    if (headerDecoded.present) {
+      if (!headerDecoded.ok) {
+        sendJson(res, headerDecoded.status, { ok: false, error: headerDecoded.error });
+        return null;
+      }
+      attestation = headerDecoded.attestation;
+    } else if (body['attestation'] && typeof body['attestation'] === 'object' && !Array.isArray(body['attestation'])) {
+      attestation = body['attestation'] as GoogleOidcBrokerAttestation;
+    }
+    if (!attestation) {
+      sendJson(res, 401, { ok: false, error: 'missing_attestation' });
+      return null;
+    }
+
+    const auth = await this.#authenticateWithAttestation(req, url, brokerOrigin, bodyRes.bytes, attestation);
+    if (!auth.ok) {
+      sendJson(res, auth.status, auth.body);
+      return null;
+    }
+    return {
+      attestation: auth.attestation,
+      ownerIss: canonicalizeIssuer(auth.attestation.principal.iss),
+      ownerSub: auth.attestation.principal.sub,
+      body,
+    };
+  }
+
+  async #callRelayInternal(
+    path: string,
+    opts: { readonly method: 'GET' | 'POST'; readonly body?: unknown | undefined; readonly timeoutMs: number },
+  ): Promise<
+    | { readonly ok: true; readonly data: Record<string, unknown> }
+    | { readonly ok: false; readonly status: number; readonly error: string }
+  > {
+    const relayInternalUrl = this.#config.relayInternalUrl?.trim();
+    if (!relayInternalUrl) {
+      return { ok: false, status: 503, error: 'relay_internal_url_not_configured' };
+    }
+    try {
+      const endpoint = `${relayInternalUrl.replace(/\/+$/, '')}${path}`;
+      const headers: Record<string, string> = { accept: 'application/json' };
+      let serializedBody: string | undefined;
+      if (opts.body !== undefined) {
+        headers['content-type'] = 'application/json; charset=utf-8';
+        serializedBody = JSON.stringify(opts.body);
+      }
+      if (this.#internalAuth) {
+        headers['authorization'] = await this.#internalAuth.getAuthorizationHeader(relayInternalUrl);
+      }
+      const resp = await this.#fetchImpl(endpoint, {
+        method: opts.method,
+        headers,
+        ...(serializedBody !== undefined ? { body: serializedBody } : {}),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(opts.timeoutMs),
+      });
+      if (!resp.ok) {
+        return { ok: false, status: resp.status >= 500 ? 502 : resp.status, error: `relay_http_${resp.status}` };
+      }
+      const data = (await resp.json()) as unknown;
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        return { ok: false, status: 502, error: 'relay_invalid_json' };
+      }
+      return { ok: true, data: data as Record<string, unknown> };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 502,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
   async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
       const brokerOrigin = this.#resolveBrokerOrigin(req);
@@ -408,6 +714,77 @@ export class AuthBrokerHandler {
       }
       if (pathname === '/v1/revocations' && method === 'GET') {
         await this.#handleGetRevocations(req, res, url, brokerOrigin);
+        return;
+      }
+      if (pathname === '/v1/status' && method === 'GET') {
+        await this.#handleGetStatus(req, res, url, brokerOrigin);
+        return;
+      }
+      if (pathname === '/v1/relay/disconnect' && method === 'POST') {
+        await this.#handleRelayDisconnect(req, res, url, brokerOrigin);
+        return;
+      }
+      const deleteHostMatch = method === 'DELETE' ? /^\/v1\/hosts\/([^/]+)$/.exec(pathname) : null;
+      if (deleteHostMatch) {
+        await this.#handleDeleteHost(req, res, url, brokerOrigin, deleteHostMatch[1]!);
+        return;
+      }
+      if (pathname === '/v1/revocations/remove' && method === 'POST') {
+        await this.#handleRemoveRevocation(req, res, url, brokerOrigin);
+        return;
+      }
+      if (pathname === '/v1/swarms/prune' && method === 'POST') {
+        await this.#handlePruneSwarm(req, res, url, brokerOrigin);
+        return;
+      }
+      if (pathname === '/v1/hub-state' && method === 'GET') {
+        await this.#handleGetHubState(req, res, url, brokerOrigin);
+        return;
+      }
+      if (pathname === '/v1/hub-state' && method === 'PUT') {
+        await this.#handlePutHubState(req, res, url, brokerOrigin);
+        return;
+      }
+      if (pathname === '/v1/metrics' && method === 'GET') {
+        await this.#handleGetMetrics(req, res, url, brokerOrigin);
+        return;
+      }
+      if (pathname === '/v1/metrics' && method === 'POST') {
+        await this.#handlePostMetrics(req, res, url, brokerOrigin);
+        return;
+      }
+      if (pathname === '/v1/headscale/overview' && method === 'GET') {
+        await this.#handleHeadscaleOverview(req, res, url, brokerOrigin);
+        return;
+      }
+      const hsExpireNodeMatch = method === 'POST' ? /^\/v1\/headscale\/nodes\/([^/]+)\/expire$/.exec(pathname) : null;
+      if (hsExpireNodeMatch) {
+        await this.#handleHeadscaleNodeExpire(req, res, url, brokerOrigin, hsExpireNodeMatch[1]!);
+        return;
+      }
+      const hsDeleteNodeMatch = method === 'DELETE' ? /^\/v1\/headscale\/nodes\/([^/]+)$/.exec(pathname) : null;
+      if (hsDeleteNodeMatch) {
+        await this.#handleHeadscaleNodeDelete(req, res, url, brokerOrigin, hsDeleteNodeMatch[1]!);
+        return;
+      }
+      const hsRouteMatch = method === 'POST' ? /^\/v1\/headscale\/routes\/([^/]+)\/(enable|disable)$/.exec(pathname) : null;
+      if (hsRouteMatch) {
+        await this.#handleHeadscaleRouteToggle(
+          req,
+          res,
+          url,
+          brokerOrigin,
+          hsRouteMatch[1]!,
+          hsRouteMatch[2]! as 'enable' | 'disable',
+        );
+        return;
+      }
+      if (pathname === '/v1/headscale/preauthkeys' && method === 'POST') {
+        await this.#handleHeadscaleCreatePreAuthKey(req, res, url, brokerOrigin);
+        return;
+      }
+      if (pathname === '/v1/headscale/preauthkeys/expire' && method === 'POST') {
+        await this.#handleHeadscaleExpirePreAuthKey(req, res, url, brokerOrigin);
         return;
       }
 
@@ -999,7 +1376,7 @@ export class AuthBrokerHandler {
 
     await this.#store.upsertAttestedDevice({
       deviceHostId: session.hostId,
-      ownerIss: verified.principal.iss,
+      ownerIss: canonicalizeIssuer(verified.principal.iss),
       ownerSub: verified.principal.sub,
       ownerEmail: verified.principal.email ?? null,
       publicKeyPem: session.publicKeyPem,
@@ -1172,6 +1549,32 @@ export class AuthBrokerHandler {
       sendJson(res, 400, { error: 'invalid_supported_interfaces' });
       return;
     }
+    let a2aVersion: string | undefined;
+    if (body.a2aVersion !== undefined) {
+      if (typeof body.a2aVersion !== 'string') {
+        sendJson(res, 400, { error: 'invalid_a2a_version' });
+        return;
+      }
+      const trimmedA2a = body.a2aVersion.trim();
+      if (!A2A_PROTOCOL_VERSION_RE.test(trimmedA2a)) {
+        sendJson(res, 400, { error: 'invalid_a2a_version', message: 'a2aVersion must be a 1.x A2A version (e.g. 1.0).' });
+        return;
+      }
+      a2aVersion = trimmedA2a;
+    }
+    let version: string | undefined;
+    if (body.version !== undefined) {
+      if (typeof body.version !== 'string') {
+        sendJson(res, 400, { error: 'invalid_version' });
+        return;
+      }
+      const trimmedVer = body.version.trim();
+      if (!HOST_VERSION_REGEX.test(trimmedVer)) {
+        sendJson(res, 400, { error: 'invalid_version' });
+        return;
+      }
+      version = trimmedVer;
+    }
     const encryptionPublicKeyPem = validateEncryptionPublicKeyPem(body.encryptionPublicKeyPem);
     if (encryptionPublicKeyPem === null) {
       sendJson(res, 400, { error: 'invalid_encryption_public_key_pem' });
@@ -1190,6 +1593,8 @@ export class AuthBrokerHandler {
       allowedIdentities,
       transports,
       ...(supportedInterfaces !== undefined ? { supportedInterfaces } : {}),
+      ...(a2aVersion !== undefined ? { a2aVersion } : {}),
+      ...(version !== undefined ? { version } : {}),
       autoEnrollMaxMode,
       lastSeenAtMs: nowMs,
       revoked: false,
@@ -1253,6 +1658,8 @@ export class AuthBrokerHandler {
         ...(row.supportedInterfaces && row.supportedInterfaces.length > 0
           ? { supportedInterfaces: row.supportedInterfaces }
           : {}),
+        ...(row.a2aVersion ? { a2aVersion: row.a2aVersion } : {}),
+        ...(row.version ? { version: row.version } : {}),
         relayEndpoint: `${this.#relayWsOrigin}/v1/relay/ws?hostId=${row.hostId}`,
         lastSeenAt: new Date(row.lastSeenAtMs).toISOString(),
       });
@@ -1790,6 +2197,814 @@ export class AuthBrokerHandler {
       serverTime: new Date().toISOString(),
     };
     sendJson(res, 200, payload);
+  }
+
+  async #handleGetStatus(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    brokerOrigin: string,
+  ): Promise<void> {
+    const auth = await this.#authenticateEmptyBodyRequest(req, res, url, brokerOrigin);
+    if (!auth) return;
+
+    const { ownerIss, ownerSub, attestation } = auth;
+    const ownerScopeHash = deriveOwnerScopeHash(ownerIss, ownerSub);
+    const nowMs = Date.now();
+
+    const [
+      keysBundle,
+      allActiveHosts,
+      attestedDeviceIds,
+      swarmRegistryCount,
+      swarmBoardsCount,
+      revocationsCount,
+      pendingOauth,
+      ownerSwarmScopes,
+      relayCall,
+    ] = await Promise.all([
+      this.#signer.getKeys(false),
+      this.#store.listActiveHosts(),
+      this.#store.listAttestedDeviceIdsByOwner(ownerIss, ownerSub),
+      this.#store.countActiveSwarmRegistryEntries(ownerIss, ownerSub, nowMs),
+      this.#store.countActiveSwarmBoardsByOwner(ownerIss, ownerSub, nowMs),
+      this.#store.countRevocations(),
+      this.#store.countPendingOAuthSessions(attestation.deviceHostId, nowMs),
+      this.#store.listSwarmScopesByOwner(ownerSub),
+      this.#callRelayInternal('/internal/status', { method: 'GET', timeoutMs: RELAY_STATUS_TIMEOUT_MS }),
+    ]);
+
+    const ownerHosts = allActiveHosts.filter(
+      (h) => canonicalizeIssuer(h.ownerIss) === ownerIss && h.ownerSub === ownerSub,
+    );
+    const ownerDeviceIds = new Set<string>([
+      attestation.deviceHostId,
+      ...ownerHosts.map((h) => h.hostId),
+      ...attestedDeviceIds,
+    ]);
+    const ownerScopeSet = new Set<string>(ownerSwarmScopes);
+
+    const liveRelayHostById = new Map<string, RelayHostTelemetry>();
+    let relayPayload: Record<string, unknown>;
+    if (relayCall.ok && relayCall.data['ok'] === true) {
+      const rawRelay = relayCall.data as unknown as RelayInternalStatusResponse;
+      const rawHosts = Array.isArray(rawRelay.hosts) ? rawRelay.hosts : [];
+      const scopedRelayHosts: RelayHostTelemetry[] = [];
+      for (const rh of rawHosts) {
+        if (rh && typeof rh.hostId === 'string' && ownerDeviceIds.has(rh.hostId)) {
+          scopedRelayHosts.push(rh);
+          liveRelayHostById.set(rh.hostId, rh);
+        }
+      }
+      const rawScopes =
+        rawRelay.swarmSocketsByScope && typeof rawRelay.swarmSocketsByScope === 'object'
+          ? rawRelay.swarmSocketsByScope
+          : {};
+      const scopedSwarmSockets: Record<string, number> = {};
+      for (const [scope, count] of Object.entries(rawScopes)) {
+        if (ownerScopeSet.has(scope) && typeof count === 'number') {
+          scopedSwarmSockets[scope] = count;
+        }
+      }
+      relayPayload = {
+        ...rawRelay,
+        hosts: scopedRelayHosts,
+        swarmSocketsByScope: scopedSwarmSockets,
+      };
+
+      // Deduplicated 5-minute Relay telemetry snapshot (<= 288 writes/day/owner, zero extra IAM on Relay).
+      const bucketStartMs = Math.floor(nowMs / HUB_METRICS_BUCKET_MS) * HUB_METRICS_BUCKET_MS;
+      if (this.#lastRelayMetricBucketByOwner.get(ownerScopeHash) !== bucketStartMs) {
+        if (this.#lastRelayMetricBucketByOwner.size >= 1000) {
+          this.#lastRelayMetricBucketByOwner.clear();
+        }
+        this.#lastRelayMetricBucketByOwner.set(ownerScopeHash, bucketStartMs);
+        try {
+          const c = rawRelay.counters;
+          await this.#store.upsertHubMetricsBucket({
+            ownerScopeHash,
+            ownerIss,
+            ownerSub,
+            sourceKind: 'relay',
+            sourceId: 'relay-gateway',
+            bucketStartMs,
+            metrics: {
+              activeHosts: Number(rawRelay.activeHosts ?? 0),
+              activeCallers: Number(rawRelay.activeCallers ?? 0),
+              activeSwarmSockets: Number(rawRelay.activeSwarmSockets ?? 0),
+              framesRelayed: Number(c?.framesRelayed ?? 0),
+              bytesRelayed: Number(c?.bytesRelayed ?? 0),
+              hostConnects: Number(c?.hostConnects ?? 0),
+              callerConnects: Number(c?.callerConnects ?? 0),
+              ticketRejects: Number(c?.ticketRejects ?? 0),
+              ticketReplays: Number(c?.ticketReplays ?? 0),
+              authErrors: Number(c?.authErrors ?? 0),
+              memoryRssBytes: Number(rawRelay.memoryRssBytes ?? 0),
+            },
+            nowMs,
+          });
+        } catch (err) {
+          console.warn('[AuthBroker] Best-effort relay metrics snapshot failed:', err);
+        }
+      }
+    } else {
+      relayPayload = {
+        ok: false,
+        error: relayCall.ok ? 'relay_status_unhealthy' : relayCall.error,
+      };
+    }
+
+    let onlineHosts = 0;
+    let staleHosts = 0;
+    const hosts = [];
+    for (const h of ownerHosts) {
+      if (await this.#store.getRevocation(h.hostId)) continue;
+      const live = liveRelayHostById.get(h.hostId);
+      const online = Boolean(live);
+      if (online) {
+        onlineHosts += 1;
+      } else if (nowMs - h.lastSeenAtMs > STALE_HOST_THRESHOLD_MS) {
+        staleHosts += 1;
+      }
+      hosts.push({
+        hostId: h.hostId,
+        label: h.displayName,
+        ...(h.ownerEmail ? { ownerEmail: h.ownerEmail } : {}),
+        lastSeenAtMs: h.lastSeenAtMs,
+        online,
+        ...(live ? { connectedAtMs: live.connectedAtMs, callerCount: live.callerCount } : {}),
+        ...(h.supportedInterfaces && h.supportedInterfaces.length > 0
+          ? { supportedInterfaces: h.supportedInterfaces }
+          : {}),
+        ...(h.a2aVersion ? { a2aVersion: h.a2aVersion } : {}),
+        ...(h.version ? { version: h.version } : {}),
+      });
+    }
+
+    const headscaleConfigured = Boolean(this.#headscaleUrl && this.#headscaleApiKey);
+    sendJson(res, 200, {
+      ok: true,
+      broker: {
+        service: 'auth-broker',
+        channel: this.#config.channel,
+        version: GCP_BROKER_VERSION,
+        activeKeyId: keysBundle.active.kid,
+        relayOrigin: this.#relayOrigin,
+        uptimeSec: Math.max(0, Math.floor((nowMs - this.#startedAtMs) / 1000)),
+        startedAtMs: this.#startedAtMs,
+        memoryRssBytes: process.memoryUsage().rss,
+        allowedEmails: [...parseEdgeAllowlistCsv(this.#config.allowedEmails)].sort(),
+        allowedDomains: [...parseEdgeAllowlistCsv(this.#config.allowedDomains, { stripTrailingDots: true })].sort(),
+        timestamp: new Date(nowMs).toISOString(),
+      },
+      jwksKeys: keysBundle.all.map((k) => ({
+        kid: k.kid,
+        kty: 'OKP' as const,
+        crv: 'Ed25519' as const,
+        active: k.status === 'active',
+        status: k.status,
+      })),
+      counts: {
+        registeredHosts: hosts.length,
+        onlineHosts,
+        staleHosts,
+        attestedDevices: attestedDeviceIds.length,
+        swarmRegistry: swarmRegistryCount,
+        swarmBoards: swarmBoardsCount,
+        revocations: revocationsCount,
+        pendingOauthSessions: pendingOauth.total,
+      },
+      hosts,
+      relay: relayPayload,
+      headscaleConfigured,
+      ...(this.#headscaleUrl ? { headscaleUrl: this.#headscaleUrl } : {}),
+    });
+  }
+
+  async #handleRelayDisconnect(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    brokerOrigin: string,
+  ): Promise<void> {
+    const auth = await this.#authenticateJsonBodyRequest(req, res, url, brokerOrigin, MAX_AUTH_BODY_BYTES);
+    if (!auth) return;
+
+    const hostId = typeof auth.body['hostId'] === 'string' ? auth.body['hostId'].trim() : '';
+    if (!HOST_ID_REGEX.test(hostId)) {
+      sendJson(res, 400, { ok: false, error: 'invalid_host_id' });
+      return;
+    }
+    let connIdHex: string | undefined;
+    if (auth.body['connIdHex'] !== undefined) {
+      if (typeof auth.body['connIdHex'] !== 'string' || !CONN_ID_HEX_REGEX.test(auth.body['connIdHex'].trim().toLowerCase())) {
+        sendJson(res, 400, { ok: false, error: 'invalid_conn_id_hex' });
+        return;
+      }
+      connIdHex = auth.body['connIdHex'].trim().toLowerCase();
+    }
+    const reason =
+      typeof auth.body['reason'] === 'string' && auth.body['reason'].trim()
+        ? auth.body['reason'].trim().slice(0, 100)
+        : 'disconnected_by_owner';
+
+    if (hostId !== auth.attestation.deviceHostId) {
+      const [targetHost, targetDevice] = await Promise.all([
+        this.#store.getHost(hostId),
+        this.#store.getAttestedDevice(hostId),
+      ]);
+      const ownedByCaller =
+        (targetHost && canonicalizeIssuer(targetHost.ownerIss) === auth.ownerIss && targetHost.ownerSub === auth.ownerSub) ||
+        (targetDevice && canonicalizeIssuer(targetDevice.ownerIss) === auth.ownerIss && targetDevice.ownerSub === auth.ownerSub);
+      if (!ownedByCaller) {
+        sendJson(res, 403, { ok: false, error: 'forbidden', message: 'Target host is unknown or owned by a different account.' });
+        return;
+      }
+    }
+
+    const result = await this.#callRelayInternal('/internal/disconnect', {
+      method: 'POST',
+      body: {
+        deviceHostId: hostId,
+        ...(connIdHex !== undefined ? { connIdHex } : {}),
+        reason,
+        revoked: false,
+      },
+      timeoutMs: RELAY_DISCONNECT_TIMEOUT_MS,
+    });
+    if (!result.ok) {
+      sendJson(res, result.status, { ok: false, error: result.error });
+      return;
+    }
+    sendJson(res, 200, {
+      ok: true,
+      hostId,
+      ...(connIdHex !== undefined ? { connIdHex } : {}),
+      disconnected: Number(result.data['disconnected'] ?? 0),
+      relayDisconnected: Number(result.data['relayDisconnected'] ?? 0),
+      swarmDisconnected: Number(result.data['swarmDisconnected'] ?? 0),
+    });
+  }
+
+  async #handleDeleteHost(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    brokerOrigin: string,
+    rawHostId: string,
+  ): Promise<void> {
+    const auth = await this.#authenticateEmptyBodyRequest(req, res, url, brokerOrigin);
+    if (!auth) return;
+
+    let hostId: string;
+    try {
+      hostId = decodeURIComponent(rawHostId).trim();
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'invalid_host_id' });
+      return;
+    }
+    if (!HOST_ID_REGEX.test(hostId)) {
+      sendJson(res, 400, { ok: false, error: 'invalid_host_id' });
+      return;
+    }
+    const host = await this.#store.getHost(hostId);
+    if (!host) {
+      sendJson(res, 404, { ok: false, error: 'host_not_found' });
+      return;
+    }
+    if (canonicalizeIssuer(host.ownerIss) !== auth.ownerIss || host.ownerSub !== auth.ownerSub) {
+      sendJson(res, 403, { ok: false, error: 'forbidden', message: 'Host is owned by a different account.' });
+      return;
+    }
+    await this.#store.deleteHost(hostId);
+    sendJson(res, 200, { ok: true, deleted: true, hostId });
+  }
+
+  async #handleRemoveRevocation(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    brokerOrigin: string,
+  ): Promise<void> {
+    const auth = await this.#authenticateJsonBodyRequest(req, res, url, brokerOrigin, MAX_AUTH_BODY_BYTES);
+    if (!auth) return;
+
+    const targetId = typeof auth.body['targetId'] === 'string' ? auth.body['targetId'].trim() : '';
+    if (!HOST_ID_REGEX.test(targetId)) {
+      sendJson(res, 400, { ok: false, error: 'invalid_target_id' });
+      return;
+    }
+    const revocation = await this.#store.getRevocation(targetId);
+    if (!revocation) {
+      sendJson(res, 404, { ok: false, error: 'revocation_not_found' });
+      return;
+    }
+    if (revocation.ownerSub !== auth.ownerSub) {
+      sendJson(res, 403, { ok: false, error: 'forbidden', message: 'Revocation is owned by a different account.' });
+      return;
+    }
+    const [host, device] = await Promise.all([
+      this.#store.getHost(targetId),
+      this.#store.getAttestedDevice(targetId),
+    ]);
+    if (
+      (host && (canonicalizeIssuer(host.ownerIss) !== auth.ownerIss || host.ownerSub !== auth.ownerSub)) ||
+      (device && (canonicalizeIssuer(device.ownerIss) !== auth.ownerIss || device.ownerSub !== auth.ownerSub))
+    ) {
+      sendJson(res, 403, { ok: false, error: 'forbidden', message: 'Revocation is owned by a different account.' });
+      return;
+    }
+
+    await this.#store.deleteRevocation(targetId);
+    if (host && host.revoked) {
+      await this.#store.clearHostRevoked(targetId);
+    }
+    sendJson(res, 200, { ok: true, removed: true, targetId });
+  }
+
+  async #handlePruneSwarm(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    brokerOrigin: string,
+  ): Promise<void> {
+    const auth = await this.#authenticateJsonBodyRequest(req, res, url, brokerOrigin, MAX_AUTH_BODY_BYTES);
+    if (!auth) return;
+
+    const swarmId = typeof auth.body['swarmId'] === 'string' ? auth.body['swarmId'].trim() : '';
+    if (!SWARM_ID_REGEX.test(swarmId) || swarmId.includes('..')) {
+      sendJson(res, 400, { ok: false, error: 'invalid_swarm_id' });
+      return;
+    }
+    const boardScope = deriveSwarmBoardScope(auth.ownerIss, auth.ownerSub, swarmId);
+    const boardMeta = await this.#store.getSwarmBoardMeta(boardScope);
+    if (
+      boardMeta &&
+      (canonicalizeIssuer(boardMeta.ownerIss) !== auth.ownerIss || boardMeta.ownerSub !== auth.ownerSub)
+    ) {
+      sendJson(res, 403, { ok: false, error: 'forbidden', message: 'Swarm board is owned by a different account.' });
+      return;
+    }
+
+    const [deletedRegistry, boardRes] = await Promise.all([
+      this.#store.deleteSwarmRegistryEntry(auth.ownerIss, auth.ownerSub, swarmId),
+      this.#store.deleteSwarmBoard(boardScope),
+    ]);
+    await this.#store.deleteSwarmScope(auth.ownerSub, boardScope);
+
+    if (!deletedRegistry && !boardRes.deletedBoard && boardRes.deletedPosts === 0 && boardRes.deletedMembers === 0) {
+      sendJson(res, 404, { ok: false, error: 'swarm_not_found' });
+      return;
+    }
+    sendJson(res, 200, {
+      ok: true,
+      swarmId,
+      boardScope,
+      deletedRegistry,
+      ...boardRes,
+    });
+  }
+
+  async #handleGetHubState(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    brokerOrigin: string,
+  ): Promise<void> {
+    const auth = await this.#authenticateEmptyBodyRequest(req, res, url, brokerOrigin);
+    if (!auth) return;
+
+    const ownerScopeHash = deriveOwnerScopeHash(auth.ownerIss, auth.ownerSub);
+    const state = await this.#store.getHubState(ownerScopeHash);
+    if (!state) {
+      sendJson(res, 200, { exists: false, revision: 0 });
+      return;
+    }
+    sendJson(res, 200, {
+      exists: true,
+      revision: state.revision,
+      updatedAtMs: state.updatedAtMs,
+      updatedByHostId: state.updatedByHostId,
+      envelope: state.envelope,
+    });
+  }
+
+  async #handlePutHubState(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    brokerOrigin: string,
+  ): Promise<void> {
+    const auth = await this.#authenticateJsonBodyRequest(req, res, url, brokerOrigin, HUB_STATE_MAX_BODY_BYTES);
+    if (!auth) return;
+
+    const expectedRevision = auth.body['expectedRevision'];
+    if (typeof expectedRevision !== 'number' || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+      sendJson(res, 400, { ok: false, error: 'invalid_expected_revision' });
+      return;
+    }
+    const updatedByHostId =
+      typeof auth.body['updatedByHostId'] === 'string' ? auth.body['updatedByHostId'].trim() : '';
+    if (!HOST_ID_REGEX.test(updatedByHostId) || updatedByHostId !== auth.attestation.deviceHostId) {
+      sendJson(res, 403, {
+        ok: false,
+        error: 'updated_by_host_mismatch',
+        message: 'updatedByHostId must match the authenticated deviceHostId.',
+      });
+      return;
+    }
+    const envCheck = validateHubStateEnvelope(auth.body['envelope']);
+    if (!envCheck.ok) {
+      sendJson(res, envCheck.status, {
+        ok: false,
+        error: envCheck.error,
+        ...(envCheck.message ? { message: envCheck.message } : {}),
+      });
+      return;
+    }
+
+    const ownerScopeHash = deriveOwnerScopeHash(auth.ownerIss, auth.ownerSub);
+    const result = await this.#store.putHubState({
+      ownerScopeHash,
+      ownerIss: auth.ownerIss,
+      ownerSub: auth.ownerSub,
+      expectedRevision,
+      updatedByHostId,
+      envelope: envCheck.envelope,
+      nowMs: Date.now(),
+    });
+    if (!result.ok) {
+      sendJson(res, 409, {
+        ok: false,
+        error: 'HUB_STATE_CONFLICT',
+        currentRevision: result.currentRevision,
+        ...(result.updatedAtMs !== undefined ? { updatedAtMs: result.updatedAtMs } : {}),
+        ...(result.updatedByHostId !== undefined ? { updatedByHostId: result.updatedByHostId } : {}),
+        ...(result.envelope !== undefined ? { envelope: result.envelope } : {}),
+      });
+      return;
+    }
+    sendJson(res, 200, {
+      ok: true,
+      revision: result.revision,
+      updatedAtMs: result.updatedAtMs,
+    });
+  }
+
+  async #handlePostMetrics(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    brokerOrigin: string,
+  ): Promise<void> {
+    const auth = await this.#authenticateJsonBodyRequest(req, res, url, brokerOrigin, MAX_AUTH_BODY_BYTES);
+    if (!auth) return;
+
+    const rawKind = auth.body['sourceKind'];
+    if (rawKind !== 'local_hub' && rawKind !== 'relay') {
+      sendJson(res, 400, { ok: false, error: 'invalid_source_kind', message: 'Expected local_hub or relay.' });
+      return;
+    }
+    const sourceKind: HubMetricsSourceKind = rawKind;
+    const sourceId = typeof auth.body['sourceId'] === 'string' ? auth.body['sourceId'].trim() : '';
+    if (!HUB_METRICS_SOURCE_ID_REGEX.test(sourceId)) {
+      sendJson(res, 400, { ok: false, error: 'invalid_source_id' });
+      return;
+    }
+    const nowMs = Date.now();
+    const rawBucket = auth.body['bucketStartMs'];
+    let targetMs = nowMs;
+    if (rawBucket !== undefined) {
+      if (typeof rawBucket !== 'number' || !Number.isFinite(rawBucket)) {
+        sendJson(res, 400, { ok: false, error: 'invalid_bucket_start_ms' });
+        return;
+      }
+      if (rawBucket < nowMs - HUB_METRICS_TTL_MS || rawBucket > nowMs + HUB_METRICS_BUCKET_MS) {
+        sendJson(res, 400, { ok: false, error: 'bucket_start_out_of_range' });
+        return;
+      }
+      targetMs = rawBucket;
+    }
+    const bucketStartMs = Math.floor(targetMs / HUB_METRICS_BUCKET_MS) * HUB_METRICS_BUCKET_MS;
+    const metrics = validateHubMetricsMap(auth.body['metrics']);
+    if (!metrics) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'invalid_metrics',
+        message: `metrics must be a non-empty object of up to ${HUB_METRICS_MAX_KEYS} finite numbers.`,
+      });
+      return;
+    }
+
+    const ownerScopeHash = deriveOwnerScopeHash(auth.ownerIss, auth.ownerSub);
+    await this.#store.upsertHubMetricsBucket({
+      ownerScopeHash,
+      ownerIss: auth.ownerIss,
+      ownerSub: auth.ownerSub,
+      sourceKind,
+      sourceId,
+      bucketStartMs,
+      metrics,
+      nowMs,
+    });
+    sendJson(res, 200, { ok: true, bucketStartMs });
+  }
+
+  async #handleGetMetrics(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    brokerOrigin: string,
+  ): Promise<void> {
+    const auth = await this.#authenticateEmptyBodyRequest(req, res, url, brokerOrigin);
+    if (!auth) return;
+
+    const range = url.searchParams.get('range')?.trim() || '1h';
+    const windowMs = METRICS_RANGE_WINDOWS_MS[range];
+    if (windowMs === undefined) {
+      sendJson(res, 400, { ok: false, error: 'invalid_range', message: 'Expected one of: 1h, 24h, 7d, 14d.' });
+      return;
+    }
+    const rawSourceId = url.searchParams.get('sourceId')?.trim();
+    let sourceId: string | undefined;
+    if (rawSourceId) {
+      if (!HUB_METRICS_SOURCE_ID_REGEX.test(rawSourceId)) {
+        sendJson(res, 400, { ok: false, error: 'invalid_source_id' });
+        return;
+      }
+      sourceId = rawSourceId;
+    }
+
+    const ownerScopeHash = deriveOwnerScopeHash(auth.ownerIss, auth.ownerSub);
+    const sinceBucketStartMs = Math.floor((Date.now() - windowMs) / HUB_METRICS_BUCKET_MS) * HUB_METRICS_BUCKET_MS;
+    const buckets = await this.#store.queryHubMetricsBuckets({
+      ownerScopeHash,
+      sinceBucketStartMs,
+      sourceId,
+      limit: HUB_METRICS_MAX_BUCKETS,
+    });
+    sendJson(res, 200, {
+      ok: true,
+      range,
+      bucketMs: HUB_METRICS_BUCKET_MS,
+      buckets,
+    });
+  }
+
+  #requireHeadscaleConfig(res: ServerResponse): { readonly baseUrl: string; readonly apiKey: string } | null {
+    if (!this.#headscaleUrl || !this.#headscaleApiKey) {
+      sendJson(res, 503, {
+        ok: false,
+        configured: false,
+        error: HEADSCALE_NOT_CONFIGURED_ERROR,
+      });
+      return null;
+    }
+    return { baseUrl: this.#headscaleUrl, apiKey: this.#headscaleApiKey };
+  }
+
+  async #handleHeadscaleOverview(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    brokerOrigin: string,
+  ): Promise<void> {
+    // Allowlisted broker operators (verified OIDC + PoP + edge allowlist) share the single Headscale Admin API key.
+    const auth = await this.#authenticateEmptyBodyRequest(req, res, url, brokerOrigin);
+    if (!auth) return;
+    const hs = this.#requireHeadscaleConfig(res);
+    if (!hs) return;
+
+    const overview = await fetchHeadscaleOverview({
+      baseUrl: hs.baseUrl,
+      apiKey: hs.apiKey,
+      fetchImpl: this.#fetchImpl,
+    });
+    sendJson(res, 200, overview);
+  }
+
+  async #handleHeadscaleNodeExpire(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    brokerOrigin: string,
+    rawId: string,
+  ): Promise<void> {
+    const auth = await this.#authenticateJsonBodyRequest(req, res, url, brokerOrigin, MAX_AUTH_BODY_BYTES, {
+      allowEmptyBody: true,
+    });
+    if (!auth) return;
+    const hs = this.#requireHeadscaleConfig(res);
+    if (!hs) return;
+
+    let nodeId: string;
+    try {
+      nodeId = decodeURIComponent(rawId).trim();
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'invalid_node_id' });
+      return;
+    }
+    if (!HEADSCALE_NUMERIC_ID_REGEX.test(nodeId)) {
+      sendJson(res, 400, { ok: false, error: 'invalid_node_id' });
+      return;
+    }
+    const result = await headscaleRequest({
+      baseUrl: hs.baseUrl,
+      apiKey: hs.apiKey,
+      fetchImpl: this.#fetchImpl,
+      pathAndQuery: `/api/v1/node/${nodeId}/expire`,
+      method: 'POST',
+    });
+    if (!result.ok) {
+      sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
+      return;
+    }
+    sendJson(res, 200, { ok: true, ...(result.data['node'] !== undefined ? { node: result.data['node'] } : {}) });
+  }
+
+  async #handleHeadscaleNodeDelete(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    brokerOrigin: string,
+    rawId: string,
+  ): Promise<void> {
+    const auth = await this.#authenticateEmptyBodyRequest(req, res, url, brokerOrigin);
+    if (!auth) return;
+    const hs = this.#requireHeadscaleConfig(res);
+    if (!hs) return;
+
+    let nodeId: string;
+    try {
+      nodeId = decodeURIComponent(rawId).trim();
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'invalid_node_id' });
+      return;
+    }
+    if (!HEADSCALE_NUMERIC_ID_REGEX.test(nodeId)) {
+      sendJson(res, 400, { ok: false, error: 'invalid_node_id' });
+      return;
+    }
+    const result = await headscaleRequest({
+      baseUrl: hs.baseUrl,
+      apiKey: hs.apiKey,
+      fetchImpl: this.#fetchImpl,
+      pathAndQuery: `/api/v1/node/${nodeId}`,
+      method: 'DELETE',
+    });
+    if (!result.ok) {
+      sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
+      return;
+    }
+    sendJson(res, 200, { ok: true, deleted: true, nodeId });
+  }
+
+  async #handleHeadscaleRouteToggle(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    brokerOrigin: string,
+    rawId: string,
+    action: 'enable' | 'disable',
+  ): Promise<void> {
+    const auth = await this.#authenticateJsonBodyRequest(req, res, url, brokerOrigin, MAX_AUTH_BODY_BYTES, {
+      allowEmptyBody: true,
+    });
+    if (!auth) return;
+    const hs = this.#requireHeadscaleConfig(res);
+    if (!hs) return;
+
+    let routeId: string;
+    try {
+      routeId = decodeURIComponent(rawId).trim();
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'invalid_route_id' });
+      return;
+    }
+    if (!HEADSCALE_NUMERIC_ID_REGEX.test(routeId)) {
+      sendJson(res, 400, { ok: false, error: 'invalid_route_id' });
+      return;
+    }
+    const result = await headscaleRequest({
+      baseUrl: hs.baseUrl,
+      apiKey: hs.apiKey,
+      fetchImpl: this.#fetchImpl,
+      pathAndQuery: `/api/v1/routes/${routeId}/${action}`,
+      method: 'POST',
+    });
+    if (!result.ok) {
+      sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
+      return;
+    }
+    sendJson(res, 200, { ok: true, routeId, enabled: action === 'enable' });
+  }
+
+  async #handleHeadscaleCreatePreAuthKey(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    brokerOrigin: string,
+  ): Promise<void> {
+    const auth = await this.#authenticateJsonBodyRequest(req, res, url, brokerOrigin, MAX_AUTH_BODY_BYTES);
+    if (!auth) return;
+    const hs = this.#requireHeadscaleConfig(res);
+    if (!hs) return;
+
+    const user = typeof auth.body['user'] === 'string' ? auth.body['user'].trim() : '';
+    if (!user || user.length > 128 || /[\x00-\x1f\x7f]/.test(user)) {
+      sendJson(res, 400, { ok: false, error: 'invalid_user' });
+      return;
+    }
+    if (auth.body['reusable'] !== undefined && typeof auth.body['reusable'] !== 'boolean') {
+      sendJson(res, 400, { ok: false, error: 'invalid_reusable' });
+      return;
+    }
+    if (auth.body['ephemeral'] !== undefined && typeof auth.body['ephemeral'] !== 'boolean') {
+      sendJson(res, 400, { ok: false, error: 'invalid_ephemeral' });
+      return;
+    }
+    let expiration: string | undefined;
+    if (auth.body['expiration'] !== undefined) {
+      if (typeof auth.body['expiration'] !== 'string' || !Number.isFinite(Date.parse(auth.body['expiration'].trim()))) {
+        sendJson(res, 400, { ok: false, error: 'invalid_expiration' });
+        return;
+      }
+      expiration = new Date(Date.parse(auth.body['expiration'].trim())).toISOString();
+    }
+    let aclTags: string[] | undefined;
+    if (auth.body['aclTags'] !== undefined) {
+      if (!Array.isArray(auth.body['aclTags']) || auth.body['aclTags'].length > 32) {
+        sendJson(res, 400, { ok: false, error: 'invalid_acl_tags' });
+        return;
+      }
+      aclTags = [];
+      for (const t of auth.body['aclTags']) {
+        if (typeof t !== 'string' || !HEADSCALE_ACL_TAG_REGEX.test(t.trim())) {
+          sendJson(res, 400, { ok: false, error: 'invalid_acl_tags' });
+          return;
+        }
+        aclTags.push(t.trim());
+      }
+    }
+
+    const result = await headscaleRequest({
+      baseUrl: hs.baseUrl,
+      apiKey: hs.apiKey,
+      fetchImpl: this.#fetchImpl,
+      pathAndQuery: '/api/v1/preauthkey',
+      method: 'POST',
+      body: {
+        user,
+        reusable: auth.body['reusable'] === true,
+        ephemeral: auth.body['ephemeral'] === true,
+        ...(expiration !== undefined ? { expiration } : {}),
+        ...(aclTags !== undefined ? { aclTags } : {}),
+      },
+    });
+    if (!result.ok) {
+      sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
+      return;
+    }
+    sendJson(res, 200, {
+      ok: true,
+      preAuthKey: result.data['preAuthKey'] ?? result.data['pre_auth_key'] ?? result.data,
+    });
+  }
+
+  async #handleHeadscaleExpirePreAuthKey(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    brokerOrigin: string,
+  ): Promise<void> {
+    const auth = await this.#authenticateJsonBodyRequest(req, res, url, brokerOrigin, MAX_AUTH_BODY_BYTES);
+    if (!auth) return;
+    const hs = this.#requireHeadscaleConfig(res);
+    if (!hs) return;
+
+    const user = typeof auth.body['user'] === 'string' ? auth.body['user'].trim() : '';
+    const key = typeof auth.body['key'] === 'string' ? auth.body['key'].trim() : '';
+    if (!user || user.length > 128 || /[\x00-\x1f\x7f]/.test(user)) {
+      sendJson(res, 400, { ok: false, error: 'invalid_user' });
+      return;
+    }
+    if (!key || key.length > 256 || /[\x00-\x1f\x7f\s]/.test(key)) {
+      sendJson(res, 400, { ok: false, error: 'invalid_key' });
+      return;
+    }
+    const result = await headscaleRequest({
+      baseUrl: hs.baseUrl,
+      apiKey: hs.apiKey,
+      fetchImpl: this.#fetchImpl,
+      pathAndQuery: '/api/v1/preauthkey/expire',
+      method: 'POST',
+      body: { user, key },
+    });
+    if (!result.ok) {
+      sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
+      return;
+    }
+    sendJson(res, 200, { ok: true, expired: true });
   }
 
   #renderPage(title: string, message: string): string {

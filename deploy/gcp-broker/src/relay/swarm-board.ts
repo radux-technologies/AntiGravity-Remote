@@ -98,6 +98,9 @@ export class SwarmBoardManager {
   readonly #relayOrigin: string;
   readonly #wss: WebSocketServer;
   readonly #socketsByScope = new Map<string, Set<SwarmSocketEntry>>();
+  #ticketRejects = 0;
+  #ticketReplays = 0;
+  #authErrors = 0;
 
   constructor(opts: {
     readonly jwksCache: BrokerJwksCache;
@@ -114,6 +117,26 @@ export class SwarmBoardManager {
     let total = 0;
     for (const set of this.#socketsByScope.values()) total += set.size;
     return total;
+  }
+
+  getSocketsByScope(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const [scope, set] of this.#socketsByScope.entries()) {
+      if (set.size > 0) out[scope] = set.size;
+    }
+    return out;
+  }
+
+  getCounters(): {
+    readonly ticketRejects: number;
+    readonly ticketReplays: number;
+    readonly authErrors: number;
+  } {
+    return {
+      ticketRejects: this.#ticketRejects,
+      ticketReplays: this.#ticketReplays,
+      authErrors: this.#authErrors,
+    };
   }
 
   #parseSwarmRoute(pathname: string): { readonly swarmId: string; readonly action: 'posts' | 'members' | 'roster' | 'ws' } | { readonly error: string; readonly status: number } | null {
@@ -147,6 +170,7 @@ export class SwarmBoardManager {
   > {
     const rawTicket = extractTicket(req, url);
     if (!rawTicket) {
+      this.#authErrors += 1;
       return {
         ok: false,
         status: 401,
@@ -158,6 +182,7 @@ export class SwarmBoardManager {
     try {
       keys = await this.#jwksCache.getKeys(false);
     } catch {
+      this.#authErrors += 1;
       return { ok: false, status: 503, body: { error: 'broker_jwks_unavailable' } };
     }
 
@@ -177,15 +202,19 @@ export class SwarmBoardManager {
           expectedRelayOrigin: this.#relayOrigin,
         });
       } catch {
+        this.#authErrors += 1;
         return { ok: false, status: 503, body: { error: 'broker_jwks_unavailable' } };
       }
     }
     if (!check.valid) {
+      this.#ticketRejects += 1;
+      this.#authErrors += 1;
       return { ok: false, status: 401, body: { error: 'invalid_ticket', message: check.reason } };
     }
 
     const headerPeerId = getHeaderValue(req.headers, POP_HEADER_PEER_ID);
     if (headerPeerId && headerPeerId !== check.payload.peerHostId) {
+      this.#authErrors += 1;
       return {
         ok: false,
         status: 403,
@@ -202,6 +231,8 @@ export class SwarmBoardManager {
         nowSec,
       );
       if (!fresh) {
+        this.#ticketReplays += 1;
+        this.#authErrors += 1;
         return {
           ok: false,
           status: 401,
@@ -535,14 +566,19 @@ export class SwarmBoardManager {
     sendJson(res, 200, { ok: true, memberKey, updatedAt });
   }
 
-  disconnectDevice(deviceHostId: string): number {
+  disconnectDevice(
+    deviceHostId: string,
+    opts?: { readonly closeCode?: number | undefined; readonly reason?: string | undefined },
+  ): number {
+    const closeCode = opts?.closeCode ?? WS_CLOSE_REVOKED;
+    const reason = (opts?.reason ?? 'device_revoked').slice(0, 100);
     let disconnected = 0;
     for (const [scope, set] of [...this.#socketsByScope.entries()]) {
       for (const sock of [...set]) {
         if (sock.peerHostId !== deviceHostId) continue;
         set.delete(sock);
         try {
-          sock.ws.close(WS_CLOSE_REVOKED, 'device_revoked');
+          sock.ws.close(closeCode, reason);
         } catch {
           // ignore
         }

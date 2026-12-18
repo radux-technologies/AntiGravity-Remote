@@ -52,36 +52,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Detect infrastructure changes since previous release tag
-        id: infra_diff
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          DEPLOY_INFRA: ${{ inputs.deploy_infra }}
-          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/') }}
-        run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            if [ "$DEPLOY_INFRA" = "true" ]; then
-              echo "changed=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "changed=false" >> "$GITHUB_OUTPUT"
-            fi
-            exit 0
-          fi
-          if [ "$IS_TAG" = "true" ]; then
-            PREV_TAG="$(git tag -l 'v*.*.*' --sort=-v:refname | grep -v '-' | grep -Fxv "${GITHUB_REF_NAME}" | head -n 1 || true)"
-          else
-            PREV_TAG="$(git tag -l 'v*.*.*' --sort=-v:refname | grep -v '-' | head -n 1 || true)"
-          fi
-          echo "Previous stable tag: ${PREV_TAG:-<none>}"
-          if [ -z "$PREV_TAG" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          elif git diff --name-only "$PREV_TAG" HEAD -- deploy/gcp-broker deploy/pulumi | grep -q .; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Setup Node.js 26
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -123,6 +93,38 @@ jobs:
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Detect infrastructure or version changes since previous release tag
+        id: infra_diff
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DEPLOY_INFRA: ${{ inputs.deploy_infra }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$DEPLOY_INFRA" = "true" ]; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+          if [ "$IS_TAG" = "true" ]; then
+            PREV_TAG="$(git tag -l 'v*.*.*' --sort=-v:refname | grep -v '-' | grep -Fxv "${GITHUB_REF_NAME}" | head -n 1 || true)"
+          else
+            PREV_TAG="$(git tag -l 'v*.*.*' --sort=-v:refname | grep -v '-' | head -n 1 || true)"
+          fi
+          echo "Previous stable tag: ${PREV_TAG:-<none>}"
+          # Compare previous stable tag against the working tree (after bump-version.mjs)
+          # so deploy/gcp-broker & deploy/pulumi version bumps also rebuild and deploy images.
+          if [ -z "$PREV_TAG" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only "$PREV_TAG" -- deploy/gcp-broker deploy/pulumi deploy/headscale | grep -q .; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Run full workspace verification suite
         env:

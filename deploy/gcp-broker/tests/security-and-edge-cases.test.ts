@@ -227,6 +227,22 @@ describe('GCP Broker & Relay Security Invariants', () => {
       null,
     );
     assert.equal(
+      validateSupportedInterfaces([{ url: 'https://host.example:8443/a2a', protocolBinding: 'JSONRPC', protocolVersion: '0.3' }]),
+      null,
+    );
+    assert.equal(
+      validateSupportedInterfaces([{ url: 'https://host.example:8443/a2a', protocolBinding: 'JSONRPC', protocolVersion: '0.3.0' }]),
+      null,
+    );
+    assert.equal(
+      validateSupportedInterfaces([{ url: 'https://host.example:8443/a2a', protocolBinding: 'JSONRPC', protocolVersion: '2.0' }]),
+      null,
+    );
+    assert.equal(
+      validateSupportedInterfaces([{ url: 'https://host.example:8443/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0-alpha' }]),
+      null,
+    );
+    assert.equal(
       validateSupportedInterfaces([{ url: 'http://insecure.example:8443/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0' }]),
       null,
     );

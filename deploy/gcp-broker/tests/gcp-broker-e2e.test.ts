@@ -425,14 +425,13 @@ describe('GCP-Native Split-Origin AuthBroker + COS Relay / SwarmBoard Gateway E2
     assert.equal(brokerHealth.version, GCP_BROKER_VERSION);
     assert.equal(brokerHealth.relayOrigin, stack.relayOrigin);
 
-    const relayHealth = (await (await fetch(`${stack.relayOrigin}/health`)).json()) as {
-      ok: boolean;
-      service: string;
-      version: string;
-    };
-    assert.equal(relayHealth.ok, true);
-    assert.equal(relayHealth.service, 'ag-remote-relay');
-    assert.equal(relayHealth.version, GCP_BROKER_VERSION);
+    const relayHealth = (await (await fetch(`${stack.relayOrigin}/health`)).json()) as Record<string, unknown>;
+    assert.equal(relayHealth['ok'], true);
+    assert.equal(relayHealth['service'], 'relay-gateway');
+    assert.equal(relayHealth['version'], GCP_BROKER_VERSION);
+    assert.equal('activeHosts' in relayHealth, false);
+    assert.equal('activeCallers' in relayHealth, false);
+    assert.equal('activeSwarmSockets' in relayHealth, false);
 
     // Public relay MUST never expose /internal/*
     const leakedInternal = await fetch(`${stack.relayOrigin}/internal/disconnect`, { method: 'POST' });

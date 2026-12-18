@@ -22,6 +22,8 @@ export interface AgRemoteAuthBrokerArgs {
   readonly googleClientSecret?: pulumi.Output<string>;
   readonly allowedEmails: readonly string[];
   readonly allowedDomains: readonly string[];
+  readonly headscaleUrl?: pulumi.Input<string>;
+  readonly headscaleApiKey?: pulumi.Output<string>;
   readonly apiDependencies: readonly pulumi.Resource[];
 }
 
@@ -31,7 +33,8 @@ export interface AgRemoteAuthBrokerArgs {
  * Provisions:
  * - Firestore (Native Mode) database (`(default)`)
  *   plus native Firestore TTL policies on ephemeral collections (`oauth_sessions`, `pop_nonces`,
- *   `swarm_registry`, `swarm_boards`, `posts`, `ws_ticket_jtis`).
+ *   `swarm_registry`, `swarm_boards`, `posts`, `post_idempotency`, `members`, `ws_ticket_jtis`,
+ *   `hub_metrics`).
  * - Dedicated Cloud KMS KeyRing + asymmetric `EC_SIGN_ED25519` (`ASYMMETRIC_SIGN`, `SOFTWARE`)
  *   CryptoKey (`protect: true`, `deletionPolicy: "PREVENT"`).
  * - Secret Manager storage for `googleClientSecret` (never passed as plaintext env var).
@@ -45,6 +48,7 @@ export class AgRemoteAuthBroker extends pulumi.ComponentResource {
   public readonly service: gcp.cloudrunv2.Service;
   public readonly runServiceUrl: pulumi.Output<string>;
   public readonly effectiveBrokerUrl: pulumi.Output<string>;
+  public readonly headscaleApiKeySecretName?: pulumi.Output<string>;
 
   constructor(
     name: string,
@@ -79,6 +83,7 @@ export class AgRemoteAuthBroker extends pulumi.ComponentResource {
       "post_idempotency",
       "members",
       "ws_ticket_jtis",
+      "hub_metrics",
     ] as const;
 
     const ttlFields = ttlCollections.map(
@@ -129,6 +134,36 @@ export class AgRemoteAuthBroker extends pulumi.ComponentResource {
           { fieldPath: "hostId", order: "ASCENDING" },
           { fieldPath: "status", order: "ASCENDING" },
           { fieldPath: "expiresAt", order: "ASCENDING" },
+        ],
+      },
+      { ...childOpts, dependsOn: [this.firestoreDatabase, ...ttlFields] },
+    );
+
+    // Composite indexes required by `GET /v1/metrics` owner-scoped 5-minute bucket range queries
+    const hubMetricsOwnerIdx = new gcp.firestore.Index(
+      `ag-remote-idx-hub-metrics-owner${sfx}`,
+      {
+        project: args.gcpProjectId,
+        database: this.firestoreDatabase.name,
+        collection: "hub_metrics",
+        fields: [
+          { fieldPath: "ownerScopeHash", order: "ASCENDING" },
+          { fieldPath: "bucketStartMs", order: "ASCENDING" },
+        ],
+      },
+      { ...childOpts, dependsOn: [this.firestoreDatabase, ...ttlFields] },
+    );
+
+    const hubMetricsOwnerSourceIdx = new gcp.firestore.Index(
+      `ag-remote-idx-hub-metrics-owner-source${sfx}`,
+      {
+        project: args.gcpProjectId,
+        database: this.firestoreDatabase.name,
+        collection: "hub_metrics",
+        fields: [
+          { fieldPath: "ownerScopeHash", order: "ASCENDING" },
+          { fieldPath: "sourceId", order: "ASCENDING" },
+          { fieldPath: "bucketStartMs", order: "ASCENDING" },
         ],
       },
       { ...childOpts, dependsOn: [this.firestoreDatabase, ...ttlFields] },
@@ -223,6 +258,8 @@ export class AgRemoteAuthBroker extends pulumi.ComponentResource {
       ...ttlFields,
       oauthPendingIdx,
       oauthHostPendingIdx,
+      hubMetricsOwnerIdx,
+      hubMetricsOwnerSourceIdx,
       brokerFirestoreIam,
       kmsSignerIam,
       kmsViewerIam,
@@ -243,6 +280,13 @@ export class AgRemoteAuthBroker extends pulumi.ComponentResource {
       containerEnvs.push({
         name: "BROKER_PUBLIC_ORIGIN",
         value: `https://${args.customBrokerDomain}`,
+      });
+    }
+
+    if (args.headscaleUrl) {
+      containerEnvs.push({
+        name: "HEADSCALE_URL",
+        value: args.headscaleUrl,
       });
     }
 
@@ -290,6 +334,51 @@ export class AgRemoteAuthBroker extends pulumi.ComponentResource {
           },
         },
       );
+    }
+
+    // Optional Secret Manager secret for Headscale Admin API proxy (`/v1/headscale/*`)
+    if (args.headscaleApiKey) {
+      const hsApiKeySecret = new gcp.secretmanager.Secret(
+        `ag-remote-broker-headscale-api-key${sfx}`,
+        {
+          project: args.gcpProjectId,
+          secretId: `ag-remote-broker-headscale-api-key${sfx}`,
+          replication: { auto: {} },
+        },
+        { ...childOpts, dependsOn: [...args.apiDependencies] },
+      );
+
+      const hsApiKeySecretVersion = new gcp.secretmanager.SecretVersion(
+        `ag-remote-broker-headscale-api-key-v1${sfx}`,
+        {
+          secret: hsApiKeySecret.id,
+          secretData: args.headscaleApiKey,
+        },
+        { ...childOpts, dependsOn: [hsApiKeySecret] },
+      );
+
+      const hsApiKeySecretIam = new gcp.secretmanager.SecretIamMember(
+        `ag-remote-broker-headscale-api-key-accessor${sfx}`,
+        {
+          project: args.gcpProjectId,
+          secretId: hsApiKeySecret.secretId,
+          role: "roles/secretmanager.secretAccessor",
+          member: args.brokerServiceAccount.member,
+        },
+        { ...childOpts, dependsOn: [hsApiKeySecret, args.brokerServiceAccount] },
+      );
+
+      serviceDeps.push(hsApiKeySecret, hsApiKeySecretVersion, hsApiKeySecretIam);
+      this.headscaleApiKeySecretName = pulumi.interpolate`projects/${args.gcpProjectId}/secrets/${hsApiKeySecret.secretId}`;
+      containerEnvs.push({
+        name: "HEADSCALE_API_KEY",
+        valueSource: {
+          secretKeyRef: {
+            secret: hsApiKeySecret.secretId,
+            version: "latest",
+          },
+        },
+      });
     }
 
     // 4. Cloud Run v2 Service with Direct VPC Egress (PRIVATE_RANGES_ONLY -> $0 fixed connector fee)
@@ -380,6 +469,7 @@ export class AgRemoteAuthBroker extends pulumi.ComponentResource {
       kmsKeyName: this.kmsCryptoKey.id,
       runServiceUrl: this.runServiceUrl,
       effectiveBrokerUrl: this.effectiveBrokerUrl,
+      headscaleApiKeySecretName: this.headscaleApiKeySecretName,
     });
   }
 }

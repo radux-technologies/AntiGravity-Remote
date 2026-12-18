@@ -23,26 +23,27 @@
   },
   "acls": [
     // Operator workstations (untagged user-owned) can reach tagged headless hosts
-    // and peer workstations on 8443 (overlay-https).
+    // and peer workstations on 8443 (overlay-https A2A JSON-RPC/REST) and 8444 (optional A2A gRPC).
     {
       "action": "accept",
       "src": [
         "group:ag-operators"
       ],
       "dst": [
-        "tag:ag-host:8443",
-        "group:ag-operators:8443"
+        "tag:ag-host:8443,8444",
+        "group:ag-operators:8443,8444"
       ]
     },
-    // Optional: allow tagged headless hosts to delegate peer-to-peer over overlay-https (8443).
-    // Authenticated via Broker OIDC attestations or pinned `trustedPeers[]` (NEVER email whois).
+    // Optional: allow tagged headless hosts to delegate peer-to-peer over overlay-https (8443)
+    // and optional A2A gRPC (8444). Authenticated via Broker OIDC attestations or pinned
+    // `trustedPeers[]` (NEVER email whois).
     {
       "action": "accept",
       "src": [
         "tag:ag-host"
       ],
       "dst": [
-        "tag:ag-host:8443"
+        "tag:ag-host:8443,8444"
       ]
     }
   ]

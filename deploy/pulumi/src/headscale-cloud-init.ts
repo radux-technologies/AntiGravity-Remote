@@ -27,6 +27,8 @@ export interface HeadscaleConfigRenderParams {
   readonly googleClientSecretDigest?: string;
   readonly allowedEmails: readonly string[];
   readonly allowedDomains: readonly string[];
+  /** Permit TCP 8444 alongside 8443 for optional A2A gRPC over Tailnet (default: true). */
+  readonly allowGrpc?: boolean;
 }
 
 export interface CaddyfileRenderParams {
@@ -202,10 +204,23 @@ export function renderHeadscaleConfigYaml(params: HeadscaleConfigRenderParams): 
   return lines.join("\n");
 }
 
+export interface HeadscalePolicyRenderOptions {
+  /** Permit TCP 8444 alongside 8443 for optional A2A gRPC over Tailnet (default: true). */
+  readonly allowGrpc?: boolean;
+}
+
 /**
  * Renders `/etc/headscale/policy.hujson`, matching `deploy/headscale/policy.hujson.example`.
+ *
+ * Legacy TCP 22 (SSH) is intentionally omitted. TCP 8443 carries `overlay-https`
+ * (A2A JSON-RPC/REST); TCP 8444 carries optional A2A gRPC over Tailnet.
  */
-export function renderHeadscalePolicyHujson(allowedEmails: readonly string[]): string {
+export function renderHeadscalePolicyHujson(
+  allowedEmails: readonly string[],
+  opts?: HeadscalePolicyRenderOptions,
+): string {
+  const allowGrpc = opts?.allowGrpc ?? true;
+  const ports = allowGrpc ? "8443,8444" : "8443";
   const policy = {
     groups: {
       "group:ag-operators": [...allowedEmails],
@@ -217,12 +232,12 @@ export function renderHeadscalePolicyHujson(allowedEmails: readonly string[]): s
       {
         action: "accept",
         src: ["group:ag-operators"],
-        dst: ["tag:ag-host:8443,22", "group:ag-operators:8443,22"],
+        dst: [`tag:ag-host:${ports}`, `group:ag-operators:${ports}`],
       },
       {
         action: "accept",
         src: ["tag:ag-host"],
-        dst: ["tag:ag-host:8443"],
+        dst: [`tag:ag-host:${ports}`],
       },
     ],
   };
@@ -286,7 +301,9 @@ export function buildHeadscaleConfigBundle(
 ): HeadscaleConfigBundle {
   const payload = JSON.stringify({
     configYaml: renderHeadscaleConfigYaml(configParams),
-    policyHujson: renderHeadscalePolicyHujson(configParams.allowedEmails),
+    policyHujson: renderHeadscalePolicyHujson(configParams.allowedEmails, {
+      allowGrpc: configParams.allowGrpc,
+    }),
     caddyfile: renderCaddyfile(caddyParams),
     litestreamYaml: litestreamBucketName
       ? renderLitestreamConfigYaml({ gcsBucketName: litestreamBucketName })

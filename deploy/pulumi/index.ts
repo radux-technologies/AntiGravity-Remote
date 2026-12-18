@@ -53,7 +53,42 @@ const plannedRelayPublicOrigin = cfg.customRelayDomain
   : relaySslipOrigin;
 const plannedRelayInternalUrl = pulumi.interpolate`http://${foundation.relayInternalIp.address}:8089`;
 
-// 2. Track A Control Plane: Cloud Run v2 AuthBroker + Firestore Native + Cloud KMS Ed25519
+// 2. Track B Overlay Mesh: Self-Hosted Headscale + Embedded DERP + Litestream GCS WAL Backup
+//    Instantiated before AuthBroker so `headscale.headscaleUrl` can be passed cleanly into
+//    AuthBroker's optional `/v1/headscale/*` Admin API proxy (zero circular dependency).
+//    Preserves live Headscale VM in-place on `stable` (set deployHeadscale=false to omit).
+let headscale: AgRemoteHeadscale | undefined;
+if (cfg.deployHeadscale) {
+  headscale = new AgRemoteHeadscale(
+    "headscale",
+    {
+      channel: cfg.channel,
+      gcpProjectId: cfg.gcpProjectId,
+      gcpRegion: cfg.gcpRegion,
+      gcpZone: cfg.gcpZone,
+      gcpMachineType: cfg.gcpMachineType,
+      gcpDiskType: cfg.gcpDiskType,
+      gcpDiskSizeGb: cfg.gcpDiskSizeGb,
+      headscaleVersion: cfg.headscaleVersion,
+      headscaleMagicDnsBaseDomain: cfg.headscaleMagicDnsBaseDomain,
+      allowGrpc: cfg.headscaleAllowGrpc,
+      enableLitestreamBackup: cfg.enableLitestreamBackup,
+      vpcId: foundation.vpcId,
+      subnetworkId: foundation.subnetworkId,
+      enableOidc: cfg.enableOidc,
+      googleClientId: cfg.googleClientId,
+      googleClientSecret: cfg.googleClientSecret,
+      allowedEmails: cfg.allowedEmails,
+      allowedDomains: cfg.allowedDomains,
+      customHeadscaleDomain: cfg.customHeadscaleDomain,
+      acmeEmail: cfg.acmeEmail,
+      apiDependencies: foundation.apis,
+    },
+    providerOpts,
+  );
+}
+
+// 3. Track A Control Plane: Cloud Run v2 AuthBroker + Firestore Native + Cloud KMS Ed25519
 const authBroker = new AgRemoteAuthBroker(
   `auth-broker${cfg.resourceSuffix}`,
   {
@@ -76,12 +111,14 @@ const authBroker = new AgRemoteAuthBroker(
     googleClientSecret: cfg.googleClientSecret,
     allowedEmails: cfg.allowedEmails,
     allowedDomains: cfg.allowedDomains,
+    headscaleUrl: headscale?.headscaleUrl,
+    headscaleApiKey: cfg.headscaleApiKey,
     apiDependencies: foundation.apis,
   },
   providerOpts,
 );
 
-// 3. Track A Data Plane: Auto-Healed COS Managed Instance Group (HostRelay + SwarmBoard + Caddy Auto-TLS)
+// 4. Track A Data Plane: Auto-Healed COS Managed Instance Group (HostRelay + SwarmBoard + Caddy Auto-TLS)
 const relayGateway = new AgRemoteRelayGateway(
   `relay-gateway${cfg.resourceSuffix}`,
   {
@@ -109,38 +146,6 @@ const relayGateway = new AgRemoteRelayGateway(
   },
   providerOpts,
 );
-
-// 4. Track B Overlay Mesh: Self-Hosted Headscale + Embedded DERP + Litestream GCS WAL Backup
-//    Preserves live Headscale VM in-place on `stable` (set deployHeadscale=false to omit).
-let headscale: AgRemoteHeadscale | undefined;
-if (cfg.deployHeadscale) {
-  headscale = new AgRemoteHeadscale(
-    "headscale",
-    {
-      channel: cfg.channel,
-      gcpProjectId: cfg.gcpProjectId,
-      gcpRegion: cfg.gcpRegion,
-      gcpZone: cfg.gcpZone,
-      gcpMachineType: cfg.gcpMachineType,
-      gcpDiskType: cfg.gcpDiskType,
-      gcpDiskSizeGb: cfg.gcpDiskSizeGb,
-      headscaleVersion: cfg.headscaleVersion,
-      headscaleMagicDnsBaseDomain: cfg.headscaleMagicDnsBaseDomain,
-      enableLitestreamBackup: cfg.enableLitestreamBackup,
-      vpcId: foundation.vpcId,
-      subnetworkId: foundation.subnetworkId,
-      enableOidc: cfg.enableOidc,
-      googleClientId: cfg.googleClientId,
-      googleClientSecret: cfg.googleClientSecret,
-      allowedEmails: cfg.allowedEmails,
-      allowedDomains: cfg.allowedDomains,
-      customHeadscaleDomain: cfg.customHeadscaleDomain,
-      acmeEmail: cfg.acmeEmail,
-      apiDependencies: foundation.apis,
-    },
-    providerOpts,
-  );
-}
 
 // 5. Optional Declarative Keyless GitHub Actions WIF (default enabled on `stable`)
 let githubCi: AgRemoteGithubCi | undefined;
@@ -233,6 +238,7 @@ export const artifactRegistryUrl = foundation.artifactRegistryUrl;
 export const headscaleIp = headscale ? headscale.headscaleIp : null;
 export const headscaleSslipUrl = headscale ? headscale.sslipUrl : null;
 export const headscaleUrl = headscale ? headscale.headscaleUrl : null;
+export const headscaleApiKeySecretName = authBroker.headscaleApiKeySecretName ?? null;
 export const headscaleBackupBucket = headscale?.backupBucket ? headscale.backupBucket.name : null;
 
 export const githubWorkloadIdentityProvider = githubCi

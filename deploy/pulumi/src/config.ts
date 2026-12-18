@@ -62,6 +62,8 @@ export interface InfraConfig {
   readonly gcpDiskSizeGb: number;
   readonly headscaleVersion: string;
   readonly headscaleMagicDnsBaseDomain: string;
+  readonly headscaleAllowGrpc: boolean;
+  readonly headscaleApiKey?: pulumi.Output<string>;
   readonly enableLitestreamBackup: boolean;
   readonly acmeEmail?: string;
 
@@ -216,6 +218,8 @@ export function loadInfraConfig(): InfraConfig {
     cfg.get("headscaleMagicDnsBaseDomain") ?? DEFAULT_MAGIC_DNS_BASE_DOMAIN,
     "headscaleMagicDnsBaseDomain",
   );
+  const headscaleAllowGrpc = cfg.getBoolean("headscaleAllowGrpc") ?? true;
+  const headscaleApiKey = cfg.getSecret("headscaleApiKey");
   const enableLitestreamBackup = cfg.getBoolean("enableLitestreamBackup") ?? true;
 
   const allowedEmails = normalizeStringList(cfg.getObject<string[]>("allowedEmails") ?? [], (email) => {
@@ -319,6 +323,8 @@ export function loadInfraConfig(): InfraConfig {
     gcpDiskSizeGb,
     headscaleVersion,
     headscaleMagicDnsBaseDomain,
+    headscaleAllowGrpc,
+    headscaleApiKey,
     enableLitestreamBackup,
     acmeEmail,
     enableOidc,

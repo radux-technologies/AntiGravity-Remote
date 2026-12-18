@@ -9,7 +9,7 @@ import { AgRemoteGithubCi } from "../src/components/github-ci";
 import { AgRemoteHeadscale } from "../src/components/headscale";
 import { AgRemoteRelayGateway } from "../src/components/relay-gateway";
 import { buildSslipHostname, loadInfraConfig } from "../src/config";
-import { renderLitestreamConfigYaml } from "../src/headscale-cloud-init";
+import { renderHeadscalePolicyHujson, renderLitestreamConfigYaml } from "../src/headscale-cloud-init";
 
 interface RecordedResource {
   readonly type: string;
@@ -215,16 +215,18 @@ describe("Pure-GCP v5.0.0 London (europe-west2) Pulumi ComponentResources", () =
     assert.equal((kmsKey.inputs["versionTemplate"] as Record<string, unknown>)["algorithm"], "EC_SIGN_ED25519");
     assert.equal(kmsKey.inputs["deletionPolicy"], "PREVENT");
 
-    // 3. Firestore Native in europe-west2 + all 8 TTL fields + 2 oauth_sessions composite indexes
+    // 3. Firestore Native in europe-west2 + all 9 TTL fields + 4 composite indexes (oauth_sessions + hub_metrics)
     const fsDb = recordedResources.find((r) => r.type === "gcp:firestore/database:Database");
     assert.ok(fsDb);
     assert.equal(fsDb.inputs["type"], "FIRESTORE_NATIVE");
     assert.equal(fsDb.inputs["locationId"], "europe-west2");
     assert.equal(fsDb.inputs["name"], "(default)");
     const ttlFields = recordedResources.filter((r) => r.type === "gcp:firestore/field:Field");
-    assert.equal(ttlFields.length, 8);
+    assert.equal(ttlFields.length, 9);
+    assert.ok(ttlFields.some((f) => f.inputs["collection"] === "hub_metrics" && f.inputs["field"] === "expiresAt"));
     const fsIndexes = recordedResources.filter((r) => r.type === "gcp:firestore/index:Index");
-    assert.equal(fsIndexes.length, 2);
+    assert.equal(fsIndexes.length, 4);
+    assert.equal(fsIndexes.filter((i) => i.inputs["collection"] === "hub_metrics").length, 2);
 
     // 4. Cloud Run v2 uses Direct VPC Egress (PRIVATE_RANGES_ONLY) and Secret Manager ref
     const runSvc = recordedResources.find((r) => r.type === "gcp:cloudrunv2/service:Service");
@@ -303,11 +305,92 @@ describe("Pure-GCP v5.0.0 London (europe-west2) Pulumi ComponentResources", () =
     assert.equal(cfg.enableGithubWif, true);
     assert.equal(cfg.relayMachineType, "e2-small");
     assert.equal(cfg.relayInternalIp, "10.240.2.10");
+    assert.equal(cfg.headscaleAllowGrpc, true);
+    assert.equal(cfg.headscaleApiKey, undefined);
 
     pulumi.runtime.setAllConfig({
       ...baseConfig,
       "antigravity-remote-infra:channel": "canary",
     });
     assert.throws(() => loadInfraConfig(), /Invalid channel "canary"/);
+  });
+
+  it("renders Headscale ACL without TCP 22 and permits TCP 8444 gated by allowGrpc", () => {
+    const stripComments = (hujson: string) =>
+      hujson
+        .split("\n")
+        .filter((line) => !line.trimStart().startsWith("//"))
+        .join("\n");
+
+    const defaultRaw = renderHeadscalePolicyHujson(["ops@radux.example"]);
+    assert.equal(defaultRaw.includes(":22"), false);
+    assert.equal(defaultRaw.includes(",22"), false);
+    const defaultPolicy = JSON.parse(stripComments(defaultRaw)) as {
+      acls: Array<{ src: string[]; dst: string[] }>;
+    };
+    assert.deepEqual(defaultPolicy.acls[0]?.dst, ["tag:ag-host:8443,8444", "group:ag-operators:8443,8444"]);
+    assert.deepEqual(defaultPolicy.acls[1]?.dst, ["tag:ag-host:8443,8444"]);
+
+    const noGrpcPolicy = JSON.parse(
+      stripComments(renderHeadscalePolicyHujson(["ops@radux.example"], { allowGrpc: false })),
+    ) as { acls: Array<{ src: string[]; dst: string[] }> };
+    assert.deepEqual(noGrpcPolicy.acls[0]?.dst, ["tag:ag-host:8443", "group:ag-operators:8443"]);
+    assert.deepEqual(noGrpcPolicy.acls[1]?.dst, ["tag:ag-host:8443"]);
+  });
+
+  it("wires HEADSCALE_URL and optional Secret Manager headscaleApiKey safely on AuthBroker", async () => {
+    recordedResources.length = 0;
+    const foundation = new AgRemoteFoundation("foundation-hs", {
+      channel: "stable",
+      resourceSuffix: "",
+      gcpProjectId: "test-project",
+      gcpRegion: "europe-west2",
+      sharedVpcName: "ag-remote-headscale-vpc",
+      sharedSubnetName: "ag-remote-subnet-euw2",
+      sharedSubnetCidr: "10.240.2.0/24",
+      artifactRepoId: "ag-remote-images",
+      relayInternalIp: "10.240.2.10",
+      enableCloudDnsApi: false,
+    });
+
+    const broker = new AgRemoteAuthBroker("auth-broker-hs", {
+      channel: "stable",
+      resourceSuffix: "",
+      gcpProjectId: "test-project",
+      gcpRegion: "europe-west2",
+      firestoreLocation: "europe-west2",
+      firestoreDatabaseId: "(default)",
+      brokerImageDigest: "europe-west2-docker.pkg.dev/test-project/ag-remote-images/auth-broker@sha256:" + "c".repeat(64),
+      relayPublicOrigin: "https://relay-34-120-10-20.sslip.io",
+      relayInternalUrl: "http://10.240.2.10:8089",
+      vpcName: foundation.vpcName,
+      subnetworkName: foundation.subnetworkName,
+      brokerServiceAccount: foundation.brokerServiceAccount,
+      relayServiceAccount: foundation.relayServiceAccount,
+      enableOidc: false,
+      allowedEmails: ["ops@radux.example"],
+      allowedDomains: [],
+      headscaleUrl: "https://hs-34-120-10-30.sslip.io",
+      headscaleApiKey: pulumi.secret("hs-super-secret-api-key-12345"),
+      apiDependencies: foundation.apis,
+    });
+
+    assert.ok(broker.headscaleApiKeySecretName);
+    const secretName = await toPromise(broker.headscaleApiKeySecretName);
+    assert.equal(secretName, "projects/test-project/secrets/ag-remote-broker-headscale-api-key");
+    await toPromise(broker.service.id);
+
+    const runSvc = recordedResources.find((r) => r.type === "gcp:cloudrunv2/service:Service");
+    assert.ok(runSvc);
+    const serialized = JSON.stringify(runSvc.inputs);
+    assert.equal(serialized.includes("hs-super-secret-api-key-12345"), false);
+    assert.equal(serialized.includes("HEADSCALE_URL"), true);
+    assert.equal(serialized.includes("HEADSCALE_API_KEY"), true);
+    assert.equal(serialized.includes("https://hs-34-120-10-30.sslip.io"), true);
+    assert.ok(
+      recordedResources.some(
+        (r) => r.type === "gcp:secretmanager/secretIamMember:SecretIamMember" && r.inputs["role"] === "roles/secretmanager.secretAccessor",
+      ),
+    );
   });
 });
