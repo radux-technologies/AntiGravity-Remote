@@ -1,6 +1,6 @@
 {
   "name": "@ag-remote/local-hub",
-  "version": "9.0.1",
+  "version": "9.0.2",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -16,7 +16,7 @@
     }
   },
   "dependencies": {
-    "@ag-remote/protocol": "9.0.1",
-    "@ag-remote/transport": "9.0.1"
+    "@ag-remote/protocol": "9.0.2",
+    "@ag-remote/transport": "9.0.2"
   }
 }

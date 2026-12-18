@@ -2,7 +2,7 @@
   "name": "antigravity-remote",
   "displayName": "Remote Fleet",
   "description": "Orchestrate remote agent sessions across Windows, Linux, and macOS hosts with global Overlay/E2EE Relay failover, sovereign approvals, and live UI.",
-  "version": "9.0.1",
+  "version": "9.0.2",
   "author": "Radux Technologies",
   "repository": "https://github.com/radux-technologies/AntiGravity-Remote",
   "logo": "assets/logo.svg",

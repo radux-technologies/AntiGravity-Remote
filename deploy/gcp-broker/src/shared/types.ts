@@ -1,4 +1,4 @@
-export const GCP_BROKER_VERSION = '9.0.1';
+export const GCP_BROKER_VERSION = '9.0.2';
 
 export const HOST_ID_REGEX = /^[a-f0-9]{16}$/;
 

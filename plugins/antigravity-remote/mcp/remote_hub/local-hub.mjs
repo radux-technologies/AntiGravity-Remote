@@ -84626,17 +84626,18 @@ function mergeNestedDaemonConfigPatch(base, patch, diffOut, prefix = "") {
   }
   return next;
 }
-async function tryInvokeLocalHostAttachRpc(configDir, method, params, expectedPublicKeyPem) {
+async function tryInvokeLocalHostAttachRpc(configDir, method, params, expectedPublicKeyPem, timeoutMs) {
   const client = new LocalHostAttachClient(configDir, () => {
   }, {
-    expectedPublicKeyPem: expectedPublicKeyPem ?? readLocalHostDaemonPublicKeyPem(configDir)
+    expectedPublicKeyPem: expectedPublicKeyPem ?? readLocalHostDaemonPublicKeyPem(configDir),
+    ...timeoutMs !== void 0 ? { timeoutMs } : {}
   });
   try {
     const connected = await client.connect();
     if (!connected) {
       return { handled: false };
     }
-    const result = await client.invoke(method, params);
+    const result = await client.invoke(method, params, timeoutMs);
     return { handled: true, result };
   } catch (err) {
     if (err?.code === "LOCAL_HOST_UNAVAILABLE") {
@@ -84869,7 +84870,7 @@ var LocalHubService = class {
     this.store = opts.store ?? new LocalHubStore();
     this.identity = this.store.loadOrCreateIdentity();
     this.x25519Identity = this.store.loadOrCreateX25519KeyPair();
-    this.hubVersion = opts.hubVersion ?? "9.0.1";
+    this.hubVersion = opts.hubVersion ?? "9.0.2";
     this.#transportFactory = opts.transportFactory ?? createTransportAdapter;
     this.#fetchImpl = opts.fetchImpl;
     this.#trustedDelegationSignerPublicKeys = [...opts.trustedDelegationSignerPublicKeys ?? []];
@@ -89512,17 +89513,18 @@ var LocalHubService = class {
       this.#lastObservedActiveTransport.delete(id);
     }
   }
-  async #invokeHostAdminRpc(hostId, method, params) {
+  async #invokeHostAdminRpc(hostId, method, params, opts) {
     if (this.#isLocalHostId(hostId)) {
       if (this.#localAttachClient?.isConnected()) {
-        const result = await this.#localAttachClient.invoke(method, params);
+        const result = await this.#localAttachClient.invoke(method, params, opts?.timeoutMs);
         return { handled: true, result };
       }
       const localAttach = await tryInvokeLocalHostAttachRpc(
         this.store.configDir,
         method,
         params,
-        readLocalHostDaemonPublicKeyPem(this.store.configDir) ?? this.identity.publicKeyPem
+        readLocalHostDaemonPublicKeyPem(this.store.configDir) ?? this.identity.publicKeyPem,
+        opts?.timeoutMs
       );
       if (localAttach.handled) {
         return localAttach;
@@ -89539,7 +89541,8 @@ var LocalHubService = class {
       const result = await adapter.invoke({
         method,
         requestId: randomUUID9(),
-        params
+        params,
+        ...opts?.timeoutMs !== void 0 ? { timeoutMs: opts.timeoutMs } : {}
       });
       this.#recordTransportOutcome(
         hostId,
@@ -89913,7 +89916,7 @@ var LocalHubService = class {
       }
       return [...merged.values()];
     };
-    const rpc = await this.#invokeHostAdminRpc(params.hostId, "host/diagnostics", {});
+    const rpc = await this.#invokeHostAdminRpc(params.hostId, "host/diagnostics", {}, { timeoutMs: 45e3 });
     if (rpc.handled) {
       const mergedDiag = {
         ...rpc.result,
@@ -90780,7 +90783,7 @@ var LocalHubService = class {
       ...params.includeWireGuard !== void 0 ? { includeWireGuard: params.includeWireGuard } : {}
     };
     let res;
-    const rpc = await this.#invokeHostAdminRpc(targetHostId, "host/reconcileFirewall", rpcParams);
+    const rpc = await this.#invokeHostAdminRpc(targetHostId, "host/reconcileFirewall", rpcParams, { timeoutMs: 9e4 });
     if (rpc.handled) {
       res = rpc.result;
       const existingDiag = this.#cachedHostDiagnostics.get(targetHostId);

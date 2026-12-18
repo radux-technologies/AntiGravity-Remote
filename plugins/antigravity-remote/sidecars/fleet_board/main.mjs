@@ -24471,7 +24471,7 @@ function redactHubLogText(raw) {
 }
 
 // packages/local-hub/src/launcher.ts
-var DEFAULT_LOCAL_HUB_VERSION = "9.0.1";
+var DEFAULT_LOCAL_HUB_VERSION = "9.0.2";
 var LOCAL_HUB_LOG_FILENAME = "local-hub.log";
 var LOCAL_HUB_PREV_LOG_FILENAME = "local-hub.prev.log";
 var MAX_LOCAL_HUB_LOG_BYTES = 256 * 1024;
@@ -25803,13 +25803,13 @@ function createLocalIpcHubBridge(opts = {}) {
       return callHub("hub/reloadOrRestartHost", { ...input2, actor: "human_sidecar" }, 3e4);
     },
     getHostDiagnostics(input2) {
-      return callHub("hub/getHostDiagnostics", { ...input2 }, 3e4);
+      return callHub("hub/getHostDiagnostics", { ...input2 }, 5e4);
     },
     getHostDaemonLogs(input2) {
       return callHub("hub/getHostDaemonLogs", { ...input2 }, 3e4);
     },
     reconcileHostFirewall(input2) {
-      return callHub("hub/reconcileHostFirewall", { ...input2 }, 6e4);
+      return callHub("hub/reconcileHostFirewall", { ...input2 }, 95e3);
     },
     getMcpRuntimeStatus() {
       return callHub("hub/getMcpRuntimeStatus", {}, 15e3);

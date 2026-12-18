@@ -24,7 +24,7 @@ import {
 } from '@ag-remote/protocol';
 import { getDefaultConfigDir, LocalHubStore } from './store.js';
 
-export const DEFAULT_LOCAL_HUB_VERSION = '9.0.1';
+export const DEFAULT_LOCAL_HUB_VERSION = '9.0.2';
 export const LOCAL_HUB_LOG_FILENAME = 'local-hub.log';
 export const LOCAL_HUB_PREV_LOG_FILENAME = 'local-hub.prev.log';
 const MAX_LOCAL_HUB_LOG_BYTES = 256 * 1024; // 256 KiB per rotated log file
