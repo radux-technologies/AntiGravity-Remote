@@ -99,6 +99,7 @@ interface ActiveRelayPeerSession {
   readonly abortController: AbortController;
   readonly activeStreams: Map<string, AbortController>;
   activeEventStreamId: string | null;
+  eventStreamEpoch: number;
   pendingAttestation: GoogleOidcBrokerAttestation | null;
   pendingPeerLabel: string | undefined;
   handshakeTimer: NodeJS.Timeout | null;
@@ -1296,6 +1297,7 @@ export class HostRelayConnector {
       handshakeComplete: false,
       activeStreams: new Map<string, AbortController>(),
       activeEventStreamId: null,
+      eventStreamEpoch: 0,
     };
     session.handshakeTimer = setTimeout(() => {
       const current = this.#sessions.get(connIdHex);
@@ -1630,14 +1632,19 @@ export class HostRelayConnector {
       } else {
         session.abortController.signal.addEventListener('abort', onSessionAbort, { once: true });
       }
-      if (isEventSubscribe && session.activeEventStreamId !== null) {
-        const priorId = session.activeEventStreamId;
-        session.activeEventStreamId = null;
-        const priorAc = session.activeStreams.get(priorId);
-        if (priorAc) {
-          session.activeStreams.delete(priorId);
+      const eventEpoch = isEventSubscribe ? (session.eventStreamEpoch += 1) : 0;
+      const abortExistingStreamById = (streamId: string) => {
+        const priorAc = session.activeStreams.get(streamId);
+        if (priorAc && priorAc !== streamAbort) {
+          session.activeStreams.delete(streamId);
+          if (session.activeEventStreamId === streamId) {
+            session.activeEventStreamId = null;
+          }
           priorAc.abort();
         }
+      };
+      if (isEventSubscribe && session.activeEventStreamId !== null) {
+        abortExistingStreamById(session.activeEventStreamId);
       }
       const context = a2aServer.createCallContext({
         caller: {
@@ -1675,6 +1682,21 @@ export class HostRelayConnector {
           typeof (outcome as AsyncGenerator<unknown>)[Symbol.asyncIterator] === 'function'
         ) {
           const gen = outcome as AsyncGenerator<unknown>;
+          if (
+            streamAbort.signal.aborted ||
+            !this.#sessions.has(session.connIdHex) ||
+            (isEventSubscribe && session.eventStreamEpoch !== eventEpoch)
+          ) {
+            streamAbort.abort();
+            detachStreamAbort();
+            await gen.return?.(undefined).catch(() => {});
+            return;
+          }
+          // Re-check for duplicate stream ID or interleaved prior ag.events/subscribe after await.
+          abortExistingStreamById(msg.id);
+          if (isEventSubscribe && session.activeEventStreamId !== null && session.activeEventStreamId !== msg.id) {
+            abortExistingStreamById(session.activeEventStreamId);
+          }
           session.activeStreams.set(msg.id, streamAbort);
           if (isEventSubscribe) {
             session.activeEventStreamId = msg.id;

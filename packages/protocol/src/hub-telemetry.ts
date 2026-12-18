@@ -156,7 +156,7 @@ export const RemoteHubHostEntrySchema = z
     online: z.boolean(),
     connectedAtMs: NonNegInt.optional(),
     callerCount: NonNegInt.optional(),
-    supportedInterfaces: z.array(A2aSupportedInterfaceSchema).max(16).optional(),
+    supportedInterfaces: z.array(A2aSupportedInterfaceSchema).max(8).optional(),
     a2aVersion: z.string().regex(A2A_PROTOCOL_VERSION_RE).optional(),
     version: z.string().min(1).max(64).optional(),
   })
@@ -209,7 +209,7 @@ export const HubSyncEnvelopeSchema = z
       .refine((rec) => Object.keys(rec).length <= HUB_SYNC_MAX_WRAPPED_KEYS, {
         message: `wrappedKeys may contain at most ${HUB_SYNC_MAX_WRAPPED_KEYS} entries.`,
       }),
-    aad: z.string().max(1024).optional(),
+    aad: z.string().max(4096).optional(),
   })
   .strict();
 export type HubSyncEnvelope = z.infer<typeof HubSyncEnvelopeSchema>;
@@ -291,9 +291,9 @@ export const HubStateConflictResponseSchema = z
     ok: z.literal(false),
     error: z.literal('HUB_STATE_CONFLICT'),
     currentRevision: NonNegInt,
-    updatedAtMs: NonNegInt,
-    updatedByHostId: NonEmptyId,
-    envelope: HubSyncEnvelopeSchema,
+    updatedAtMs: NonNegInt.optional(),
+    updatedByHostId: NonEmptyId.optional(),
+    envelope: HubSyncEnvelopeSchema.optional(),
   })
   .strict();
 export type HubStateConflictResponse = z.infer<typeof HubStateConflictResponseSchema>;
@@ -322,44 +322,48 @@ export const HubMetricsValuesSchema = z
     sessionsFailed: NonNegInt.optional(),
     framesRelayed: NonNegInt.optional(),
     bytesRelayed: NonNegInt.optional(),
+    hostConnects: NonNegInt.optional(),
+    callerConnects: NonNegInt.optional(),
     ticketRejects: NonNegInt.optional(),
+    ticketReplays: NonNegInt.optional(),
+    authErrors: NonNegInt.optional(),
     activeHosts: NonNegInt.optional(),
     activeCallers: NonNegInt.optional(),
     activeSwarmSockets: NonNegInt.optional(),
     eventCount: NonNegInt.optional(),
     memoryRssBytes: NonNegInt.optional(),
   })
-  .strict();
+  .catchall(z.number().finite());
 export type HubMetricsValues = z.infer<typeof HubMetricsValuesSchema>;
 
 export const HubMetricsBucketSchema = z
   .object({
     sourceKind: HubMetricsSourceKindSchema,
-    sourceId: NonEmptyId,
+    sourceId: z.string().min(1).max(64),
     bucketStartMs: NonNegInt,
     metrics: HubMetricsValuesSchema,
+    updatedAtMs: NonNegInt.optional(),
   })
   .strict();
 export type HubMetricsBucket = z.infer<typeof HubMetricsBucketSchema>;
 
 export const HubMetricsPostRequestSchema = z
   .object({
-    sourceKind: HubMetricsSourceKindSchema.optional(),
-    sourceId: NonEmptyId.optional(),
+    sourceKind: HubMetricsSourceKindSchema,
+    sourceId: z.string().min(1).max(64),
     bucketStartMs: NonNegInt.optional(),
-    metrics: HubMetricsValuesSchema.optional(),
-    buckets: z.array(HubMetricsBucketSchema).min(1).max(288).optional(),
+    metrics: HubMetricsValuesSchema,
   })
-  .refine(
-    (v) =>
-      (v.buckets !== undefined && v.buckets.length > 0) ||
-      (v.sourceKind !== undefined &&
-        v.sourceId !== undefined &&
-        v.bucketStartMs !== undefined &&
-        v.metrics !== undefined),
-    { message: 'Provide either `buckets` or a single bucket (`sourceKind`, `sourceId`, `bucketStartMs`, `metrics`).' },
-  );
+  .strict();
 export type HubMetricsPostRequest = z.infer<typeof HubMetricsPostRequestSchema>;
+
+export const HubMetricsPostResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    bucketStartMs: NonNegInt,
+  })
+  .strict();
+export type HubMetricsPostResponse = z.infer<typeof HubMetricsPostResponseSchema>;
 
 export const HubMetricsQueryResponseSchema = z
   .object({
@@ -461,8 +465,9 @@ export const HeadscaleOverviewSchema = z.union([
     .loose(),
   z
     .object({
-      ok: z.literal(true),
+      ok: z.literal(false),
       configured: z.literal(false),
+      error: z.string().min(1).max(1024),
     })
     .strict(),
 ]);
@@ -470,14 +475,14 @@ export type HeadscaleOverview = z.infer<typeof HeadscaleOverviewSchema>;
 
 export const HeadscaleNodeActionRequestSchema = z
   .object({
-    nodeId: z.string().regex(/^[0-9]{1,32}$/),
+    nodeId: z.string().regex(/^[0-9]{1,20}$/),
   })
   .strict();
 export type HeadscaleNodeActionRequest = z.infer<typeof HeadscaleNodeActionRequestSchema>;
 
 export const HeadscaleRouteActionRequestSchema = z
   .object({
-    routeId: z.string().regex(/^[0-9]{1,32}$/),
+    routeId: z.string().regex(/^[0-9]{1,20}$/),
     enabled: z.boolean(),
   })
   .strict();
@@ -489,8 +494,7 @@ export const HeadscaleCreatePreauthKeyRequestSchema = z
     reusable: z.boolean().optional(),
     ephemeral: z.boolean().optional(),
     expiration: IsoTimestamp.optional(),
-    ttlSec: z.number().int().min(60).max(90 * 24 * 3600).optional(),
-    aclTags: z.array(z.string().min(1).max(64)).max(16).optional(),
+    aclTags: z.array(z.string().min(1).max(64)).max(32).optional(),
   })
   .strict();
 export type HeadscaleCreatePreauthKeyRequest = z.infer<typeof HeadscaleCreatePreauthKeyRequestSchema>;
@@ -498,8 +502,9 @@ export type HeadscaleCreatePreauthKeyRequest = z.infer<typeof HeadscaleCreatePre
 export const HeadscaleCreatePreauthKeyResponseSchema = z
   .object({
     ok: z.literal(true),
-    key: z.string().min(1).max(512),
-    preauthKey: HeadscalePreauthKeySummarySchema.optional(),
+    preAuthKey: HeadscalePreauthKeySummarySchema.extend({
+      key: z.string().min(1).max(512).optional(),
+    }).loose(),
   })
   .loose();
 export type HeadscaleCreatePreauthKeyResponse = z.infer<typeof HeadscaleCreatePreauthKeyResponseSchema>;
@@ -507,12 +512,9 @@ export type HeadscaleCreatePreauthKeyResponse = z.infer<typeof HeadscaleCreatePr
 export const HeadscaleExpirePreauthKeyRequestSchema = z
   .object({
     user: z.string().min(1).max(128),
-    key: z.string().min(1).max(512).optional(),
-    prefix: z.string().min(1).max(64).optional(),
+    key: z.string().min(1).max(256),
   })
-  .refine((v) => v.key !== undefined || v.prefix !== undefined, {
-    message: 'Either `key` or `prefix` is required.',
-  });
+  .strict();
 export type HeadscaleExpirePreauthKeyRequest = z.infer<typeof HeadscaleExpirePreauthKeyRequestSchema>;
 
 // ---------------------------------------------------------------------------
@@ -522,16 +524,15 @@ export type HeadscaleExpirePreauthKeyRequest = z.infer<typeof HeadscaleExpirePre
 export const RelayDisconnectRequestSchema = z
   .object({
     hostId: NonEmptyId,
-    role: z.enum(['host', 'caller', 'all']).optional(),
     connIdHex: z.string().regex(/^[a-fA-F0-9]{32}$/).optional(),
-    revoked: z.boolean().optional(),
+    reason: z.string().max(256).optional(),
   })
   .strict();
 export type RelayDisconnectRequest = z.infer<typeof RelayDisconnectRequestSchema>;
 
 export const RemoveRevocationRequestSchema = z
   .object({
-    deviceHostId: NonEmptyId,
+    targetId: NonEmptyId,
   })
   .strict();
 export type RemoveRevocationRequest = z.infer<typeof RemoveRevocationRequestSchema>;

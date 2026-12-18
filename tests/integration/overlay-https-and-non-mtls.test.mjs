@@ -464,7 +464,7 @@ describe('Plan 3 Integration: overlay-https, Non-mTLS TLS Modes, Brokerless /who
       });
       assert.equal(legacyEventsRes.statusCode, 404);
 
-      // Security checks on POST /a2a ag.events/subscribe: unauthenticated -> 401/404, tampered sig -> 403, replayed nonce -> 401
+      // Security checks on POST /a2a ag.events/subscribe: unauthenticated -> 401/404, tampered sig -> 401, replayed nonce -> 401
       const subBody = JSON.stringify({
         jsonrpc: '2.0',
         id: 'sec-ev-sub',
@@ -500,7 +500,7 @@ describe('Plan 3 Integration: overlay-https, Non-mTLS TLS Modes, Brokerless /who
         headers: { ...subHeaders, ...validPop, 'x-ag-signature': 'AAAA' + validPop['x-ag-signature'].slice(4) },
         body: subBody,
       });
-      assert.ok(tamperedSse.statusCode === 401 || tamperedSse.statusCode === 403);
+      assert.equal(tamperedSse.statusCode, 401);
 
       // Consume the nonce once via a real POST /a2a ag.events/subscribe request, then replay -> 401!
       await new Promise((resolvePromise, rejectPromise) => {

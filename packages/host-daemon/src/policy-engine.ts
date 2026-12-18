@@ -132,10 +132,14 @@ export function isSameOwnerPeer(peer: TrustedPeerPolicy, policy: HostPolicy): bo
   if (peer.sameOwner === false) return false;
   const owner = policy.enrollment?.ownerIdentity;
   if (!owner) return false;
-  const peerHasSub = Boolean(peer.identityIss?.trim() && peer.identitySub?.trim());
-  const ownerHasSub = Boolean(owner.iss?.trim() && owner.sub?.trim());
-  if (peerHasSub && ownerHasSub) {
-    return isSameOwnerPrincipal({ iss: peer.identityIss, sub: peer.identitySub }, owner);
+  const peerIss = normalizeIssuerForOwnership(peer.identityIss);
+  const ownerIss = normalizeIssuerForOwnership(owner.iss);
+  const peerSub = peer.identitySub?.trim() ?? '';
+  const ownerSub = owner.sub?.trim() ?? '';
+  if (peerSub && ownerSub && peerSub !== ownerSub) return false;
+  if (peerIss && ownerIss && peerIss !== ownerIss) return false;
+  if (peerIss && ownerIss && peerSub && ownerSub) {
+    return true;
   }
   const attestedProvider =
     peer.identityProvider === 'google-oidc-broker' || peer.identityProvider === 'overlay-whois';

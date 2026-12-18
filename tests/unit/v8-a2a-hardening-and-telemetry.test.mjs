@@ -22,12 +22,17 @@ import {
   generateFleetCaCert,
   generateSelfSignedTlsCert,
   GOOGLE_OIDC_ISSUER,
+  HeadscaleCreatePreauthKeyResponseSchema,
+  HeadscaleExpirePreauthKeyRequestSchema,
+  HeadscaleNodeActionRequestSchema,
   HeadscaleOverviewSchema,
   HealthAlertCodeSchema,
   HUB_METRICS_BUCKET_MS,
   HUB_SYNC_MAX_WRAPPED_KEYS,
   HubConfigSchema,
+  HubMetricsBucketSchema,
   HubMetricsPostRequestSchema,
+  HubMetricsPostResponseSchema,
   HubMetricsQueryResponseSchema,
   HubStateConflictResponseSchema,
   HubStateGetResponseSchema,
@@ -40,8 +45,10 @@ import {
   LocalHubStatusSchema,
   PeerLocalHubStatusSchema,
   processServerHelloAndCreateClientFinish,
+  RelayDisconnectRequestSchema,
   RelayInternalStatusSchema,
   RemoteHubStatusSchema,
+  RemoveRevocationRequestSchema,
   signBrokerAttestationPayload,
   attachDeviceSignatureToAttestation,
   signHttpPopHeaders,
@@ -490,7 +497,95 @@ describe('v8.0.0 Protocol Schemas, E2EE Inner Frames & Version Regex', () => {
       }).success,
       true,
     );
-    assert.equal(HeadscaleOverviewSchema.safeParse({ ok: true, configured: false }).success, true);
+    assert.equal(
+      HubStateConflictResponseSchema.safeParse({
+        ok: false,
+        error: 'HUB_STATE_CONFLICT',
+        currentRevision: 0,
+      }).success,
+      true,
+    );
+    assert.equal(
+      HubSyncEnvelopeSchema.safeParse({ ...envelope, aad: 'a'.repeat(4096) }).success,
+      true,
+    );
+    assert.equal(
+      HubMetricsBucketSchema.safeParse({
+        sourceKind: 'relay',
+        sourceId: 'relay-primary',
+        bucketStartMs: 1_700_000_000_000,
+        updatedAtMs: 1_700_000_001_000,
+        metrics: {
+          hostConnects: 1,
+          callerConnects: 2,
+          ticketReplays: 0,
+          authErrors: 0,
+          customMetric: 3.14,
+        },
+      }).success,
+      true,
+    );
+    assert.equal(
+      HubMetricsPostRequestSchema.safeParse({
+        buckets: [{ sourceKind: 'local_hub', sourceId: 'h1', bucketStartMs: 0, metrics: {} }],
+      }).success,
+      false,
+    );
+    assert.equal(
+      HubMetricsPostRequestSchema.safeParse({
+        sourceKind: 'local_hub',
+        sourceId: 'x'.repeat(65),
+        metrics: {},
+      }).success,
+      false,
+    );
+    assert.equal(
+      HubMetricsPostResponseSchema.safeParse({ ok: true, bucketStartMs: 1_700_000_000_000 }).success,
+      true,
+    );
+    assert.equal(
+      HeadscaleOverviewSchema.safeParse({
+        ok: false,
+        configured: false,
+        error: 'headscale_not_configured',
+      }).success,
+      true,
+    );
+    assert.equal(
+      HeadscaleCreatePreauthKeyResponseSchema.safeParse({
+        ok: true,
+        preAuthKey: { id: '1', key: 'hskey-123', user: 'alice' },
+      }).success,
+      true,
+    );
+    assert.equal(
+      HeadscaleExpirePreauthKeyRequestSchema.safeParse({ user: 'alice', prefix: 'hskey' }).success,
+      false,
+    );
+    assert.equal(
+      HeadscaleExpirePreauthKeyRequestSchema.safeParse({ user: 'alice', key: 'hskey-123' }).success,
+      true,
+    );
+    assert.equal(
+      HeadscaleNodeActionRequestSchema.safeParse({ nodeId: '1'.repeat(21) }).success,
+      false,
+    );
+    assert.equal(
+      RemoveRevocationRequestSchema.safeParse({ targetId: '0123456789abcdef' }).success,
+      true,
+    );
+    assert.equal(
+      RemoveRevocationRequestSchema.safeParse({ deviceHostId: '0123456789abcdef' }).success,
+      false,
+    );
+    assert.equal(
+      RelayDisconnectRequestSchema.safeParse({ hostId: '0123456789abcdef', reason: 'maintenance' }).success,
+      true,
+    );
+    assert.equal(
+      RelayDisconnectRequestSchema.safeParse({ hostId: '0123456789abcdef', role: 'host' }).success,
+      false,
+    );
     assert.equal(
       PeerLocalHubStatusSchema.safeParse({ running: true, pid: 1234, version: '8.0.0', syncEnabled: true }).success,
       true,
@@ -929,6 +1024,34 @@ describe('v8.0.0 A1/A3/A4/P2 A2aServer Hardening, Diagnostics, Policy & Orphan R
           identityProvider: 'google-oidc-broker',
           identityIss: GOOGLE_OIDC_ISSUER,
           identitySub: 'sub-attacker',
+          identityEmail: 'owner@example.com',
+        },
+        basePolicy,
+      ),
+      false,
+    );
+
+    // Mismatched sub even WITHOUT identityIss -> NEVER falls back to email
+    assert.equal(
+      isSameOwnerPeer(
+        {
+          ...basePolicy.trustedPeers[0],
+          identityProvider: 'google-oidc-broker',
+          identitySub: 'sub-attacker',
+          identityEmail: 'owner@example.com',
+        },
+        basePolicy,
+      ),
+      false,
+    );
+
+    // Mismatched iss even WITHOUT identitySub -> NEVER falls back to email
+    assert.equal(
+      isSameOwnerPeer(
+        {
+          ...basePolicy.trustedPeers[0],
+          identityProvider: 'google-oidc-broker',
+          identityIss: 'https://other-idp.example.com',
           identityEmail: 'owner@example.com',
         },
         basePolicy,

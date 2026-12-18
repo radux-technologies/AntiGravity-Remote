@@ -70,7 +70,8 @@ const TERMINAL_TASK_STATES = [
 
 /**
  * Exact idempotent SQLite schema matching `@a2a-js/sdk@1.3.0` `DatabaseTaskStore`
- * and `DatabasePushNotificationStore`.
+ * (the legacy `push_notification_configs` table is retained for backwards schema compatibility;
+ * push notifications are unconditionally disabled at the server layer).
  */
 export const A2A_SQLITE_SCHEMA_DDL = `
 create table if not exists "tasks" (

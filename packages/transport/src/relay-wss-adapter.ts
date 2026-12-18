@@ -29,6 +29,7 @@ import {
   type TunnelInnerMessage,
 } from '@ag-remote/protocol';
 import {
+  computeBackoffDelay,
   QuotaExhaustedTransportError,
   RemoteRpcError,
   type HostConnectionConfig,
@@ -186,6 +187,8 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
   #agentCardJson: Record<string, unknown> | undefined = undefined;
   #activeA2aBinding: A2aProtocolBinding | undefined = undefined;
   #eventStreamAbort: AbortController | null = null;
+  #eventStreamReconnectTimer: NodeJS.Timeout | null = null;
+  #eventStreamAttempt = 0;
 
   constructor(config: HostConnectionConfig, opts: RelayWssTransportAdapterOptions = {}) {
     this.#config = config;
@@ -888,6 +891,7 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
   }
 
   #cleanupSocket(rejectReason: Error, sendClose: boolean): void {
+    this.#eventStreamAttempt = 0;
     this.#stopEventStream();
     this.#stopKeepalive();
     this.#connected = false;
@@ -951,11 +955,36 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
   }
 
   #stopEventStream(): void {
+    if (this.#eventStreamReconnectTimer) {
+      clearTimeout(this.#eventStreamReconnectTimer);
+      this.#eventStreamReconnectTimer = null;
+    }
     if (this.#eventStreamAbort) {
       const ac = this.#eventStreamAbort;
       this.#eventStreamAbort = null;
       ac.abort();
     }
+  }
+
+  #scheduleEventStreamReconnect(): void {
+    if (
+      this.#closed ||
+      this.#eventStreamReconnectTimer ||
+      !this.isConnected() ||
+      !this.#a2aClient ||
+      this.#subs.size === 0
+    ) {
+      return;
+    }
+    const delay = computeBackoffDelay(this.#eventStreamAttempt);
+    this.#eventStreamAttempt += 1;
+    this.#eventStreamReconnectTimer = setTimeout(() => {
+      this.#eventStreamReconnectTimer = null;
+      if (!this.#closed && this.isConnected() && this.#a2aClient && this.#subs.size > 0) {
+        void this.#startEventStream(this.#computeLowestSubSeq());
+      }
+    }, delay);
+    this.#eventStreamReconnectTimer.unref();
   }
 
   #dispatchEventStreamFrame(frame: unknown): void {
@@ -1015,15 +1044,19 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
             },
           )) {
             if (ac.signal.aborted || this.#closed) return;
+            this.#eventStreamAttempt = 0;
             this.#dispatchEventStreamFrame(frame);
           }
         } catch {
-          // Stream closed, aborted, or errored; transport-level drops trigger onTransportDrop and reconnect.
+          // Stream closed, aborted, or errored; retry with backoff while the WS stays connected.
         } finally {
           markReady();
           if (this.#eventStreamAbort === ac) {
             this.#eventStreamAbort = null;
           }
+        }
+        if (!ac.signal.aborted && !this.#closed && this.isConnected() && this.#subs.size > 0) {
+          this.#scheduleEventStreamReconnect();
         }
       })();
     });
@@ -1032,6 +1065,7 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
   async disconnect(): Promise<void> {
     this.#closed = true;
     this.#subs.clear();
+    this.#eventStreamAttempt = 0;
     this.#stopEventStream();
     this.#cleanupSocket(new Error(`Relay transport for ${this.hostId} disconnected.`), true);
   }

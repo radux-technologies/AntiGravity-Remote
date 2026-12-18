@@ -263,7 +263,15 @@ function parseGrpcPeerAddress(peer: string): { readonly remoteIp: string; readon
     : trimmed.startsWith('ipv6:')
       ? trimmed.slice(5)
       : trimmed;
-  const decoded = stripped.includes('%') ? decodeURIComponent(stripped) : stripped;
+  let decoded = stripped;
+  if (stripped.includes('%')) {
+    try {
+      decoded = decodeURIComponent(stripped);
+    } catch {
+      // Preserve unescaped '%' (e.g. IPv6 zone IDs such as fe80::1%eth0)
+      decoded = stripped;
+    }
+  }
   const lastColon = decoded.lastIndexOf(':');
   if (lastColon <= 0) {
     return { remoteIp: decoded.replace(/^\[|\]$/g, ''), remotePort: 0 };
@@ -653,8 +661,8 @@ function synthesizeTaskFromSession(session: RemoteSessionState): Task {
 
 /**
  * Spec-compliant A2A v1.0 server (JSON-RPC 2.0, HTTP+JSON/REST, and pure `lf.a2a.v1.A2AService`
- * gRPC) backed by Kysely + Node 26 `node:sqlite` (`DatabaseTaskStore`,
- * `DatabasePushNotificationStore`) and an outer dispatcher for `ag.*` Method Extensions.
+ * gRPC) backed by Kysely + Node 26 `node:sqlite` (`DatabaseTaskStore`) and an outer dispatcher
+ * for `ag.*` Method Extensions. Push notifications are unconditionally disabled.
  *
  * Strict A2A v1.0 only — zero v0.3 compatibility layer.
  */
@@ -2271,8 +2279,8 @@ export class A2aServer {
   ): Promise<void> {
     const iterator = stream[Symbol.asyncIterator]();
     if (this.#countActiveStreams('sse') >= MAX_ACTIVE_SSE_STREAMS) {
-      await iterator.return?.().catch(() => {});
       abortController.abort();
+      await iterator.return?.().catch(() => {});
       if (!res.headersSent) {
         sendJson(res, 503, {
           jsonrpc: '2.0',
@@ -2287,32 +2295,8 @@ export class A2aServer {
       return;
     }
 
-    let first: IteratorResult<JSONRPCResponse, void> | null = null;
-    if (!flushImmediately) {
-      try {
-        first = await iterator.next();
-      } catch (err) {
-        if (!res.headersSent) {
-          sendJson(res, 200, {
-            jsonrpc: '2.0',
-            id: null,
-            error: toJsonRpcError(err),
-          });
-        }
-        return;
-      }
-    }
-
-    if (res.writableEnded || res.destroyed || this.#closed || abortController.signal.aborted) {
-      await iterator.return?.().catch(() => {});
-      return;
-    }
-
-    for (const [k, v] of Object.entries(SSE_HEADERS)) {
-      res.setHeader(k, v);
-    }
-    res.flushHeaders?.();
-
+    // Reserve the SSE slot synchronously before awaiting iterator.next() to prevent
+    // concurrent callers from bypassing MAX_ACTIVE_SSE_STREAMS via TOCTOU.
     let closed = false;
     let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
     const handle: ActiveStreamHandle = {
@@ -2338,14 +2322,40 @@ export class A2aServer {
     res.once('close', onClose);
     res.once('error', onClose);
 
-    keepaliveTimer = setInterval(() => {
-      if (!closed && !res.writableEnded && !res.destroyed) {
-        res.write(': keepalive\n\n');
-      }
-    }, this.#keepaliveIntervalMs);
-    keepaliveTimer.unref();
-
     try {
+      let first: IteratorResult<JSONRPCResponse, void> | null = null;
+      if (!flushImmediately) {
+        try {
+          first = await iterator.next();
+        } catch (err) {
+          if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+            sendJson(res, 200, {
+              jsonrpc: '2.0',
+              id: null,
+              error: toJsonRpcError(err),
+            });
+          }
+          return;
+        }
+      }
+
+      if (closed || res.writableEnded || res.destroyed || this.#closed || abortController.signal.aborted) {
+        abortController.abort();
+        return;
+      }
+
+      for (const [k, v] of Object.entries(SSE_HEADERS)) {
+        res.setHeader(k, v);
+      }
+      res.flushHeaders?.();
+
+      keepaliveTimer = setInterval(() => {
+        if (!closed && !res.writableEnded && !res.destroyed) {
+          res.write(': keepalive\n\n');
+        }
+      }, this.#keepaliveIntervalMs);
+      keepaliveTimer.unref();
+
       if (first && !first.done && !closed) {
         res.write(formatSSEEvent(mapChunk(first.value)));
       }
