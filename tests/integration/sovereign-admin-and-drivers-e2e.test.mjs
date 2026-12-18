@@ -977,7 +977,8 @@ describe('Stage 4.5 E2E: Sovereign Remote Admin, Local Attach IPC, Telemetry, Tu
       { patch: { maxConcurrentSessions: 7 }, actor: 'human_sidecar' },
     );
     assert.equal(blockedTier1.statusCode, 403);
-    assert.equal(blockedTier1.json.error.code, 403);
+    assert.equal(blockedTier1.json.error.code, -32003);
+    assert.equal(blockedTier1.json.error.data.statusCode, 403);
 
     const blockedTier2 = await postHttpsRpcWithPop(
       baseUrl,
@@ -991,7 +992,8 @@ describe('Stage 4.5 E2E: Sovereign Remote Admin, Local Attach IPC, Telemetry, Tu
       },
     );
     assert.equal(blockedTier2.statusCode, 403);
-    assert.equal(blockedTier2.json.error.code, 403);
+    assert.equal(blockedTier2.json.error.code, -32003);
+    assert.equal(blockedTier2.json.error.data.statusCode, 403);
     assert.equal(blockedTier2.json.error.data.code, 'LOCAL_ONLY_ESCALATION');
     assert.match(blockedTier2.json.error.message, /antigravity-remote host policy/i);
 

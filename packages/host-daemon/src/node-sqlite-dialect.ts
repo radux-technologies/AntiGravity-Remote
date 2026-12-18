@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite';
@@ -32,6 +33,7 @@ export interface A2aTaskDatabase {
 export interface NodeSqliteDialectConfig {
   readonly database: DatabaseSync | (() => DatabaseSync | Promise<DatabaseSync>);
   readonly onCreateConnection?: ((connection: DatabaseConnection) => Promise<void>) | undefined;
+  readonly mutex?: ConnectionMutex | undefined;
 }
 
 export interface PruneTerminalTasksOptions {
@@ -40,10 +42,22 @@ export interface PruneTerminalTasksOptions {
   readonly nowMs?: number | undefined;
 }
 
+export interface ReconcileOrphanedTasksOptions {
+  readonly isLiveTask: (row: {
+    readonly id: string;
+    readonly contextId: string;
+    readonly metadata: string | null;
+  }) => boolean;
+  readonly reason: string;
+  readonly nowMs?: number | undefined;
+}
+
 export interface A2aSqliteDatabaseHandle {
   readonly db: Kysely<A2aTaskDatabase>;
   readonly rawDb: DatabaseSync;
-  pruneTerminalTasks(opts: PruneTerminalTasksOptions): number;
+  runExclusive<T>(fn: () => T | Promise<T>): Promise<T>;
+  pruneTerminalTasks(opts: PruneTerminalTasksOptions): Promise<number>;
+  reconcileOrphanedTasks(opts: ReconcileOrphanedTasksOptions): Promise<number>;
   close(): Promise<void>;
 }
 
@@ -117,7 +131,7 @@ function normalizeSqlParams(params: readonly unknown[]): SQLInputValue[] {
   return out;
 }
 
-class ConnectionMutex {
+export class ConnectionMutex {
   #locked = false;
   readonly #waiters: Array<() => void> = [];
 
@@ -190,13 +204,14 @@ class NodeSqliteConnection implements DatabaseConnection {
 
 class NodeSqliteDriver implements Driver {
   readonly #config: NodeSqliteDialectConfig;
-  readonly #mutex = new ConnectionMutex();
+  readonly #mutex: ConnectionMutex;
   #db: DatabaseSync | undefined;
   #connection: NodeSqliteConnection | undefined;
   #destroyed = false;
 
   constructor(config: NodeSqliteDialectConfig) {
     this.#config = config;
+    this.#mutex = config.mutex ?? new ConnectionMutex();
   }
 
   async init(): Promise<void> {
@@ -342,8 +357,18 @@ export function createA2aSqliteDatabase(dbPath: string): A2aSqliteDatabaseHandle
     }
   }
 
+  const mutex = new ConnectionMutex();
+  const runExclusive = async <T>(fn: () => T | Promise<T>): Promise<T> => {
+    await mutex.acquire();
+    try {
+      return await fn();
+    } finally {
+      mutex.release();
+    }
+  };
+
   const db = new Kysely<A2aTaskDatabase>({
-    dialect: new NodeSqliteDialect({ database: rawDb }),
+    dialect: new NodeSqliteDialect({ database: rawDb, mutex }),
   });
 
   const pruneByAgeStmt = rawDb.prepare(
@@ -367,35 +392,87 @@ export function createA2aSqliteDatabase(dbPath: string): A2aSqliteDatabaseHandle
      )`,
   );
 
+  const selectActiveTasksStmt = rawDb.prepare(
+    `SELECT rowid, "id", "context_id", "metadata" FROM "tasks"
+     WHERE "status_state" IN ('TASK_STATE_WORKING', 'TASK_STATE_INPUT_REQUIRED')`,
+  );
+  const markTaskFailedStmt = rawDb.prepare(
+    `UPDATE "tasks"
+     SET "status_state" = 'TASK_STATE_FAILED',
+         "status_last_updated" = ?,
+         "status" = ?
+     WHERE rowid = ?`,
+  );
+
   let closed = false;
 
-  const pruneTerminalTasks = (opts: PruneTerminalTasksOptions): number => {
-    if (closed || !rawDb.isOpen) return 0;
-    const nowMs = opts.nowMs ?? Date.now();
-    const retentionDays = Math.max(1, opts.retentionDays);
-    const maxStoredTasks = Math.max(0, Math.floor(opts.maxStoredTasks));
-    const cutoffMs = nowMs - retentionDays * 86_400_000;
+  const pruneTerminalTasks = (opts: PruneTerminalTasksOptions): Promise<number> =>
+    runExclusive(() => {
+      if (closed || !rawDb.isOpen) return 0;
+      const nowMs = opts.nowMs ?? Date.now();
+      const retentionDays = Math.max(1, opts.retentionDays);
+      const maxStoredTasks = Math.max(0, Math.floor(opts.maxStoredTasks));
+      const cutoffMs = nowMs - retentionDays * 86_400_000;
 
-    const ageRes = pruneByAgeStmt.run(
-      TERMINAL_TASK_STATES[0],
-      TERMINAL_TASK_STATES[1],
-      TERMINAL_TASK_STATES[2],
-      TERMINAL_TASK_STATES[3],
-      cutoffMs,
-    );
-    const countRes = pruneByCountStmt.run(
-      TERMINAL_TASK_STATES[0],
-      TERMINAL_TASK_STATES[1],
-      TERMINAL_TASK_STATES[2],
-      TERMINAL_TASK_STATES[3],
-      maxStoredTasks,
-    );
-    const totalDeleted = Number(ageRes.changes) + Number(countRes.changes);
-    if (totalDeleted > 0) {
-      pruneOrphanPushStmt.run();
-    }
-    return totalDeleted;
-  };
+      const ageRes = pruneByAgeStmt.run(
+        TERMINAL_TASK_STATES[0],
+        TERMINAL_TASK_STATES[1],
+        TERMINAL_TASK_STATES[2],
+        TERMINAL_TASK_STATES[3],
+        cutoffMs,
+      );
+      const countRes = pruneByCountStmt.run(
+        TERMINAL_TASK_STATES[0],
+        TERMINAL_TASK_STATES[1],
+        TERMINAL_TASK_STATES[2],
+        TERMINAL_TASK_STATES[3],
+        maxStoredTasks,
+      );
+      const totalDeleted = Number(ageRes.changes) + Number(countRes.changes);
+      if (totalDeleted > 0) {
+        pruneOrphanPushStmt.run();
+      }
+      return totalDeleted;
+    });
+
+  const reconcileOrphanedTasks = (opts: ReconcileOrphanedTasksOptions): Promise<number> =>
+    runExclusive(() => {
+      if (closed || !rawDb.isOpen) return 0;
+      const nowMs = opts.nowMs ?? Date.now();
+      const timestamp = new Date(nowMs).toISOString();
+      const rows = selectActiveTasksStmt.all() as Array<{
+        rowid: number | bigint;
+        id: string;
+        context_id: string;
+        metadata: string | null;
+      }>;
+      let updated = 0;
+      for (const row of rows) {
+        if (
+          opts.isLiveTask({
+            id: row.id,
+            contextId: row.context_id,
+            metadata: typeof row.metadata === 'string' ? row.metadata : null,
+          })
+        ) {
+          continue;
+        }
+        const statusJson = JSON.stringify({
+          state: 'TASK_STATE_FAILED',
+          timestamp,
+          message: {
+            messageId: randomUUID(),
+            role: 'ROLE_AGENT',
+            parts: [{ text: opts.reason }],
+            taskId: row.id,
+            contextId: row.context_id,
+          },
+        });
+        const res = markTaskFailedStmt.run(nowMs, statusJson, row.rowid);
+        updated += Number(res.changes);
+      }
+      return updated;
+    });
 
   const close = async (): Promise<void> => {
     if (closed) return;
@@ -409,7 +486,9 @@ export function createA2aSqliteDatabase(dbPath: string): A2aSqliteDatabaseHandle
   return {
     db,
     rawDb,
+    runExclusive,
     pruneTerminalTasks,
+    reconcileOrphanedTasks,
     close,
   };
 }

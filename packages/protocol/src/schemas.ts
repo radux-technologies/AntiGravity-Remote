@@ -40,7 +40,14 @@ export const AuthHealthWarningKindSchema = z.enum([
   'relay_quota_exhausted',
   'transport_degraded',
   'plugin_update_available',
+  'local_host_daemon_stopped',
+  'broker_version_mismatch',
+  'legacy_peer_missing_owner_identity',
+  'low_disk_space',
+  'competing_auto_rollout_hubs',
+  'hub_sync_conflict',
 ]);
+export const HealthAlertCodeSchema = AuthHealthWarningKindSchema;
 export const SessionStreamEntryTypeSchema = z.enum([
   'turn.delta',
   'turn.tool_call',
@@ -464,8 +471,20 @@ const CertFingerprintSha256Schema = z
 // A2A v1.0 Protocol & Configuration Schemas (re-exported by a2a-extensions.ts)
 // ---------------------------------------------------------------------------
 
+export const A2A_PROTOCOL_VERSION_RE = /^1\.\d+(?:\.\d+)?$/;
+
 export const A2aProtocolBindingSchema = z.enum(['JSONRPC', 'HTTP+JSON', 'GRPC']);
 export type A2aProtocolBinding = z.infer<typeof A2aProtocolBindingSchema>;
+
+export const A2aSupportedInterfaceSchema = z
+  .object({
+    url: z.string().min(1).max(512),
+    protocolBinding: A2aProtocolBindingSchema,
+    protocolVersion: z.string().regex(A2A_PROTOCOL_VERSION_RE),
+    tenant: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+export type A2aSupportedInterface = z.infer<typeof A2aSupportedInterfaceSchema>;
 
 export const A2aTargetAuthModeSchema = z.enum(['header', 'bearer', 'mtls', 'pop', 'oauth2']);
 export type A2aTargetAuthMode = z.infer<typeof A2aTargetAuthModeSchema>;
@@ -1138,6 +1157,7 @@ export const KnownHostEntrySchema = z
     cachedCard: HostCardSchema.optional(),
     agentCard: z.record(z.string(), z.unknown()).optional(),
     a2aBinding: A2aProtocolBindingSchema.optional(),
+    supportedInterfaces: z.array(A2aSupportedInterfaceSchema).max(16).optional(),
   })
   .strict();
 
@@ -1408,6 +1428,9 @@ export const HubConfigSchema = z
       .record(z.string().min(1).max(128), z.array(z.string().min(1).max(320)))
       .optional(),
     mirrorToDesktopConversations: DesktopBookmarkMirrorModeSchema.optional(),
+    syncEnabled: z.boolean().optional(),
+    autoRolloutHubId: z.string().min(1).max(128).optional(),
+    preferredA2aBindings: z.array(A2aProtocolBindingSchema).min(1).max(3).optional(),
   })
   .strict();
 
@@ -1627,7 +1650,7 @@ export const HostApplyUpdateParamsSchema = ApplyUpdateInputSchema.extend({
 export const UiToolInputSchemas = {
   open_remote_fleet: z
     .object({
-      tab: z.enum(['fleet', 'swarm', 'sessions', 'approvals', 'audit', 'setup']).optional(),
+      tab: z.enum(['fleet', 'swarm', 'sessions', 'approvals', 'audit', 'setup', 'hub']).optional(),
       hostId: NonEmptyId.optional(),
       sessionId: NonEmptyId.optional(),
     })
@@ -1782,6 +1805,9 @@ export const UiToolInputSchemas = {
     .object({
       swarmId: NonEmptyId.optional(),
       includeDisposed: z.boolean().optional(),
+      includePosts: z.boolean().optional(),
+      limit: z.number().int().min(1).max(500).optional(),
+      offset: z.number().int().nonnegative().optional(),
     })
     .strict(),
 

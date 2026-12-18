@@ -15,7 +15,7 @@ import {
 } from 'node:crypto';
 import { deriveHostId } from './crypto.js';
 import type { DeviceIdentityAttestation } from './identity.js';
-import type { CapabilityLease, EventEnvelope, HostCard } from './types.js';
+import type { CapabilityLease, HostCard } from './types.js';
 
 export const RELAY_FRAME_VERSION = 0x01 as const;
 export const RELAY_HEADER_BYTES = 18 as const;
@@ -162,9 +162,7 @@ export type TunnelInnerMessage =
       readonly id: string;
       readonly error?: TunnelRpcError | undefined;
     }
-  | { readonly t: 'ev_sub'; readonly afterEventSeq: number }
-  | { readonly t: 'ev'; readonly envelope: EventEnvelope }
-  | { readonly t: 'ev_gap'; readonly oldestAvailableSeq: number };
+  | { readonly t: 'rpc_stream_cancel'; readonly id: string };
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -310,25 +308,12 @@ export function validateTunnelInnerMessage(raw: unknown): TunnelInnerMessage {
         ...(error !== undefined ? { error } : {}),
       };
     }
-    case 'ev_sub': {
-      const afterEventSeq = raw['afterEventSeq'];
-      if (typeof afterEventSeq !== 'number' || !Number.isSafeInteger(afterEventSeq) || afterEventSeq < 0) {
-        throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'ev_sub.afterEventSeq must be a non-negative safe integer.');
+    case 'rpc_stream_cancel': {
+      const id = raw['id'];
+      if (typeof id !== 'string' || id.length === 0 || id.length > MAX_TUNNEL_RPC_ID_CHARS) {
+        throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'rpc_stream_cancel.id must be a non-empty bounded string.');
       }
-      return { t: 'ev_sub', afterEventSeq };
-    }
-    case 'ev': {
-      if (!isPlainRecord(raw['envelope'])) {
-        throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'ev requires an object "envelope".');
-      }
-      return { t: 'ev', envelope: raw['envelope'] as unknown as EventEnvelope };
-    }
-    case 'ev_gap': {
-      const oldestAvailableSeq = raw['oldestAvailableSeq'];
-      if (typeof oldestAvailableSeq !== 'number' || !Number.isSafeInteger(oldestAvailableSeq) || oldestAvailableSeq < 0) {
-        throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'ev_gap.oldestAvailableSeq must be a non-negative safe integer.');
-      }
-      return { t: 'ev_gap', oldestAvailableSeq };
+      return { t: 'rpc_stream_cancel', id };
     }
     default:
       throw new E2eeProtocolError('INVALID_INNER_MESSAGE', `Unsupported tunnel inner message type "${t.slice(0, 64)}".`);

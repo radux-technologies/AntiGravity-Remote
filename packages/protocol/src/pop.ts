@@ -19,7 +19,7 @@ export const DEFAULT_POP_NONCE_TTL_MS = 125_000;
 export const EMPTY_BODY_SHA256_HEX =
   'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
-export type PopHttpMethod = 'GET' | 'POST' | 'DELETE';
+export type PopHttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';
 
 export interface PopCanonicalInput {
   readonly method: PopHttpMethod;

@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  statSync,
   unlinkSync,
 } from 'node:fs';
 import { createServer, isIP, type Server, type Socket } from 'node:net';
@@ -60,6 +61,7 @@ import {
   isAgA2aExtensionMethod,
   isAllowedSwarmBoardEndpointUrl,
   isPeerAutoEnrolledWithoutTurboStepUp,
+  isProcessAlive,
   LandingModeSchema,
   NdjsonFramer,
   normalizeAgentControlPolicy,
@@ -115,6 +117,7 @@ import {
   type IsolationMode,
   type LandingMode,
   type LocalIpcServerHandle,
+  type PeerLocalHubStatus,
   type PermissionMode,
   type QueuedTurnSummary,
   type RedactedDaemonConfig,
@@ -589,6 +592,71 @@ function applyDaemonConfigPatch(
   return { nextConfig, diffSummary, restartRequired };
 }
 
+function readBoundedJsonRecord(filePath: string, maxBytes = 64 * 1024): Record<string, unknown> | null {
+  try {
+    if (!existsSync(filePath)) return null;
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Safely reads non-secret metadata about a co-located Local Hub from `dataDir`.
+ * NEVER exposes `bootToken`, `agentBootToken`, keys, or pipe credentials.
+ */
+function readCoLocatedLocalHubStatus(dataDir: string): PeerLocalHubStatus {
+  const endpoint = readBoundedJsonRecord(join(dataDir, 'hub-endpoint.json'));
+  const hubConfig = readBoundedJsonRecord(join(dataDir, 'hub-config.json'));
+  const updateConfig = readBoundedJsonRecord(join(dataDir, 'update-config.json'));
+  const syncState = readBoundedJsonRecord(join(dataDir, 'hub-sync-state.json'));
+
+  const pid =
+    typeof endpoint?.['pid'] === 'number' &&
+    Number.isInteger(endpoint['pid']) &&
+    endpoint['pid'] > 0
+      ? endpoint['pid']
+      : undefined;
+  const running = pid !== undefined ? isProcessAlive(pid) : false;
+  const version =
+    running && typeof endpoint?.['version'] === 'string' && endpoint['version'].trim().length > 0
+      ? endpoint['version'].trim().slice(0, 64)
+      : undefined;
+  const parsedStartedMs =
+    running && typeof endpoint?.['startedAt'] === 'string'
+      ? Date.parse(endpoint['startedAt'])
+      : Number.NaN;
+  const startedAtMs = Number.isFinite(parsedStartedMs) && parsedStartedMs >= 0 ? parsedStartedMs : undefined;
+  const uptimeSec =
+    startedAtMs !== undefined ? Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)) : undefined;
+
+  const autoRolloutFleet =
+    typeof updateConfig?.['autoRolloutFleet'] === 'boolean'
+      ? updateConfig['autoRolloutFleet']
+      : undefined;
+  const syncEnabled =
+    typeof hubConfig?.['syncEnabled'] === 'boolean' ? hubConfig['syncEnabled'] : undefined;
+  const rawRev = syncState?.['revision'];
+  const syncRevision =
+    typeof rawRev === 'number' && Number.isInteger(rawRev) && rawRev >= 0 ? rawRev : undefined;
+
+  return {
+    running,
+    ...(running && pid !== undefined ? { pid } : {}),
+    ...(version !== undefined ? { version } : {}),
+    ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+    ...(uptimeSec !== undefined ? { uptimeSec } : {}),
+    ...(autoRolloutFleet !== undefined ? { autoRolloutFleet } : {}),
+    ...(syncEnabled !== undefined ? { syncEnabled } : {}),
+    ...(syncRevision !== undefined ? { syncRevision } : {}),
+  };
+}
+
 function assertRemoteEnvVarAllowed(envVar: string | undefined, label: string): void {
   if (envVar !== undefined && !REMOTE_ENV_VAR_RE.test(envVar)) {
     throw new LocalOnlyEscalationError(
@@ -605,12 +673,12 @@ function validateRemoteDaemonConfigPatch(
   // Permanently forbidden via remote RPC even when allowRemoteSecurityEscalation=true
   if (patch.tlsCert !== undefined && canonicalJson(patch.tlsCert) !== canonicalJson(current.tlsCert ?? null)) {
     throw new LocalOnlyEscalationError(
-      'LOCAL_ONLY_ESCALATION: mutating tlsCert remotely is permanently forbidden. Update locally via CLI: antigravity-remote host config set',
+      'LOCAL_ONLY_ESCALATION: mutating tlsCert remotely is permanently forbidden. Edit daemon-config.json locally on the host and restart.',
     );
   }
   if (patch.tlsCa !== undefined && canonicalJson(patch.tlsCa) !== canonicalJson(current.tlsCa ?? null)) {
     throw new LocalOnlyEscalationError(
-      'LOCAL_ONLY_ESCALATION: mutating tlsCa remotely is permanently forbidden. Update locally via CLI: antigravity-remote host config set',
+      'LOCAL_ONLY_ESCALATION: mutating tlsCa remotely is permanently forbidden. Edit daemon-config.json locally on the host and restart.',
     );
   }
   if (
@@ -618,7 +686,7 @@ function validateRemoteDaemonConfigPatch(
     canonicalJson(patch.taskDbPath) !== canonicalJson(current.taskDbPath ?? null)
   ) {
     throw new LocalOnlyEscalationError(
-      'LOCAL_ONLY_ESCALATION: mutating taskDbPath remotely is permanently forbidden. Update locally via CLI: antigravity-remote host config set',
+      'LOCAL_ONLY_ESCALATION: mutating taskDbPath remotely is permanently forbidden. Edit daemon-config.json locally on the host and restart.',
     );
   }
   if (
@@ -627,7 +695,7 @@ function validateRemoteDaemonConfigPatch(
       canonicalJson(current.inboundA2a?.taskDbPath ?? null)
   ) {
     throw new LocalOnlyEscalationError(
-      'LOCAL_ONLY_ESCALATION: mutating inboundA2a.taskDbPath remotely is permanently forbidden. Update locally via CLI: antigravity-remote host config set',
+      'LOCAL_ONLY_ESCALATION: mutating inboundA2a.taskDbPath remotely is permanently forbidden. Edit daemon-config.json locally on the host and restart.',
     );
   }
   if (
@@ -635,7 +703,7 @@ function validateRemoteDaemonConfigPatch(
     canonicalJson(patch.overlaySocketPath) !== canonicalJson(current.overlaySocketPath ?? null)
   ) {
     throw new LocalOnlyEscalationError(
-      'LOCAL_ONLY_ESCALATION: mutating overlaySocketPath remotely is permanently forbidden. Update locally via CLI: antigravity-remote host config set',
+      'LOCAL_ONLY_ESCALATION: mutating overlaySocketPath remotely is permanently forbidden. Edit daemon-config.json locally on the host and restart.',
     );
   }
   if (
@@ -644,7 +712,7 @@ function validateRemoteDaemonConfigPatch(
       canonicalJson(current.drivers?.agySdk?.pythonPath ?? null)
   ) {
     throw new LocalOnlyEscalationError(
-      'LOCAL_ONLY_ESCALATION: mutating drivers.agySdk.pythonPath remotely is permanently forbidden. Update locally via CLI: antigravity-remote host config set',
+      'LOCAL_ONLY_ESCALATION: mutating drivers.agySdk.pythonPath remotely is permanently forbidden. Edit daemon-config.json locally on the host and restart.',
     );
   }
 
@@ -706,7 +774,7 @@ function validateRemoteDaemonConfigPatch(
     if (patchVal !== undefined && canonicalJson(patchVal) !== canonicalJson(curVal)) {
       if (!allowRemoteSecurityEscalation) {
         throw new LocalOnlyEscalationError(
-          `LOCAL_ONLY_ESCALATION: modifying ${label} remotely requires allowRemoteSecurityEscalation=true. Update locally via CLI: antigravity-remote host config set`,
+          `LOCAL_ONLY_ESCALATION: modifying ${label} remotely requires allowRemoteSecurityEscalation=true. Edit daemon-config.json locally on the host and restart.`,
         );
       }
     }
@@ -1367,6 +1435,10 @@ export class HostDaemon {
 
   get attachEndpointPath(): string | null {
     return this.#attachEndpointPath;
+  }
+
+  hasLiveSession(sessionId: string): boolean {
+    return this.#sessions.has(sessionId);
   }
 
   get attachBootToken(): string | null {
@@ -5017,6 +5089,7 @@ export class HostDaemon {
             },
           }
         : {}),
+      localHubStatus: readCoLocatedLocalHubStatus(this.dataDir),
       ...(warnings.length > 0 ? { warnings } : {}),
     };
   }

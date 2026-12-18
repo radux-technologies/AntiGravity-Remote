@@ -1,17 +1,7 @@
-import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { request as httpsRequest, type ClientRequest } from 'node:http';
-import { request as tlsHttpsRequest, type RequestOptions as HttpsRequestOptions } from 'node:https';
 import { join } from 'node:path';
 import {
-  checkServerIdentity as defaultCheckServerIdentity,
-  type PeerCertificate,
-  type TLSSocket,
-} from 'node:tls';
-import {
   EventEnvelopeSchema,
-  signHttpPopHeaders,
-  timingSafeEqualStrings,
   type A2aProtocolBinding,
   type EventEnvelope,
   type HostCard,
@@ -43,7 +33,11 @@ class HttpsRpcHttpError extends Error {
   }
 }
 
-const MAX_HTTPS_SSE_BUFFER_BYTES = 4 * 1024 * 1024; // 4 MiB
+const DEFAULT_PREFERRED_A2A_BINDINGS: readonly A2aProtocolBinding[] = [
+  'JSONRPC',
+  'HTTP+JSON',
+  'GRPC',
+];
 
 function normalizeFingerprint(hex: string): string {
   return hex.replace(/:/g, '').trim().toLowerCase();
@@ -57,21 +51,10 @@ function validateSha256Fingerprint(raw: string, contextLabel: string): string {
   return norm;
 }
 
-function getCertSha256(cert: PeerCertificate | undefined): string | null {
-  if (!cert) return null;
-  if (typeof cert.fingerprint256 === 'string' && cert.fingerprint256.length > 0) {
-    return normalizeFingerprint(cert.fingerprint256);
-  }
-  if (cert.raw && cert.raw.length > 0) {
-    return createHash('sha256').update(cert.raw).digest('hex').toLowerCase();
-  }
-  return null;
-}
-
 /**
  * Direct TLS 1.3 mTLS / PoP transport over LAN / Tailscale / WireGuard.
  * Uses strict A2A v1.0 (`POST /a2a` JSON-RPC 2.0, `/v1/*` REST, and optional `:8444` gRPC)
- * for RPCs and `GET /events` (`text/event-stream`) with `Last-Event-ID` automatic replay on disconnect.
+ * for RPCs and `ag.events/subscribe` over `POST /a2a` SSE with `afterEventSeq` automatic replay on disconnect.
  */
 export class HttpsMtlsTransportAdapter implements TransportAdapter {
   readonly kind = 'https-mtls' as const;
@@ -86,7 +69,7 @@ export class HttpsMtlsTransportAdapter implements TransportAdapter {
   #closed = false;
   #lastEventSeq = 0;
   #lastCard: HostCard | null = null;
-  #sseReq: ClientRequest | null = null;
+  #sseAbort: AbortController | null = null;
   #sseReconnectTimer: NodeJS.Timeout | null = null;
   #sseAttempt = 0;
   #clientCert: Buffer | undefined;
@@ -184,6 +167,7 @@ export class HttpsMtlsTransportAdapter implements TransportAdapter {
   }
 
   #resetA2aState(): void {
+    this.#a2aClient?.close();
     this.#useA2a = false;
     this.#a2aClient = null;
     this.#agentCardJson = undefined;
@@ -207,6 +191,10 @@ export class HttpsMtlsTransportAdapter implements TransportAdapter {
         ? { clientKeyPem: this.#clientKey }
         : {}),
       tlsMode: this.#tlsMode,
+      preferredBindings:
+        this.#config.preferredBindings && this.#config.preferredBindings.length > 0
+          ? [...this.#config.preferredBindings]
+          : [...DEFAULT_PREFERRED_A2A_BINDINGS],
       allowInsecureLoopbackHttp: this.#baseUrl.protocol === 'http:',
     });
     this.#a2aClient = client;
@@ -245,7 +233,10 @@ export class HttpsMtlsTransportAdapter implements TransportAdapter {
           err.statusCode === 403 &&
           /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(err.responseBody)) ||
         errDataCode === 'UNTRUSTED_PEER' ||
-        ((errEnvelopeCode === 403 || errEnvelopeCode === -32000 || errEnvelopeCode === -32004) &&
+        ((errEnvelopeCode === 403 ||
+          errEnvelopeCode === -32000 ||
+          errEnvelopeCode === -32003 ||
+          errEnvelopeCode === -32004) &&
           /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(errMsg)) ||
         /\bUNTRUSTED_PEER\b/.test(errMsg);
       if (isUntrustedPeer) {
@@ -289,7 +280,7 @@ export class HttpsMtlsTransportAdapter implements TransportAdapter {
     this.#useA2a = true;
     this.#connected = true;
     this.#lastCard = a2aRes.hostCard;
-    if (this.#subs.size > 0 && !this.#sseReq) {
+    if (this.#subs.size > 0 && !this.#sseAbort) {
       this.#openSseStream();
     }
     return a2aRes.hostCard;
@@ -303,9 +294,9 @@ export class HttpsMtlsTransportAdapter implements TransportAdapter {
       clearTimeout(this.#sseReconnectTimer);
       this.#sseReconnectTimer = null;
     }
-    if (this.#sseReq) {
-      this.#sseReq.destroy();
-      this.#sseReq = null;
+    if (this.#sseAbort) {
+      this.#sseAbort.abort();
+      this.#sseAbort = null;
     }
   }
 
@@ -352,291 +343,101 @@ export class HttpsMtlsTransportAdapter implements TransportAdapter {
       onGap,
     };
     this.#subs.add(sub);
-    if (!this.#closed && !this.#sseReq) {
+    if (!this.#closed && !this.#sseAbort) {
       this.#openSseStream();
     }
     return () => {
       this.#subs.delete(sub);
-      if (this.#subs.size === 0 && this.#sseReq) {
-        this.#sseReq.destroy();
-        this.#sseReq = null;
+      if (this.#subs.size === 0 && this.#sseAbort) {
+        this.#sseAbort.abort();
+        this.#sseAbort = null;
       }
     };
-  }
-
-  #buildPopHeaders(
-    method: 'GET' | 'POST',
-    pathAndQuery: string,
-    body?: string,
-  ): Record<string, string> {
-    const localId = this.#config.localIdentity;
-    if (localId) {
-      return signHttpPopHeaders({
-        method,
-        pathAndQuery,
-        targetHostId: this.hostId,
-        peerHostId: localId.hostId,
-        privateKeyPem: localId.privateKeyPem,
-        body,
-      });
-    }
-    if (this.#tlsMode !== 'mtls') {
-      throw new Error(
-        `HttpsMtlsTransportAdapter in tlsMode="${this.#tlsMode}" requires localIdentity for Ed25519 PoP.`,
-      );
-    }
-    return {};
-  }
-
-  #buildRequestOptions(
-    url: URL,
-    method: 'GET' | 'POST',
-    headers: Record<string, string>,
-  ): HttpsRequestOptions {
-    const isHttps = url.protocol === 'https:';
-    const expectedFp = this.#expectedFingerprint;
-
-    const rejectUnauthorized =
-      this.#tlsMode === 'system-ca-pop'
-        ? true
-        : this.#tlsMode === 'pinned-pop'
-          ? false
-          : this.#caCert
-            ? true
-            : !expectedFp;
-
-    return {
-      protocol: url.protocol,
-      hostname: url.hostname,
-      port: url.port ? Number(url.port) : isHttps ? 443 : 80,
-      path: `${url.pathname}${url.search}`,
-      method,
-      headers,
-      ...(isHttps
-        ? {
-            minVersion: 'TLSv1.3' as const,
-            // Never pool sockets through https.globalAgent when pinning with rejectUnauthorized=false
-            // so different pins/modes can never cross-reuse TLS sockets or cached sessions.
-            ...(expectedFp && !rejectUnauthorized ? { agent: false } : {}),
-            ...(this.#tlsMode === 'mtls' && this.#clientCert ? { cert: this.#clientCert } : {}),
-            ...(this.#tlsMode === 'mtls' && this.#clientKey ? { key: this.#clientKey } : {}),
-            ...(this.#caCert ? { ca: this.#caCert } : {}),
-            rejectUnauthorized,
-            ...(expectedFp
-              ? {
-                  checkServerIdentity: (hostname: string, cert: PeerCertificate) => {
-                    const actual = getCertSha256(cert);
-                    if (!actual || !timingSafeEqualStrings(actual, expectedFp)) {
-                      return new Error(
-                        `TLS certificate fingerprint mismatch for ${this.hostId}: expected ${expectedFp}, got ${actual ?? 'none'}`,
-                      );
-                    }
-                    if (this.#tlsMode === 'system-ca-pop' || this.#caCert) {
-                      return defaultCheckServerIdentity(hostname, cert);
-                    }
-                    return undefined;
-                  },
-                }
-              : {}),
-          }
-        : {}),
-    };
-  }
-
-  /**
-   * Enforces SHA-256 leaf certificate pinning on the live `TLSSocket` BEFORE any HTTP
-   * request bytes (headers, PoP signatures, or RPC bodies) can flush over the wire.
-   * Critical because Node.js `node:tls` skips `checkServerIdentity` whenever `rejectUnauthorized: false`
-   * (used by `tlsMode: 'pinned-pop'` and CA-less pinned `mtls`).
-   */
-  #attachPinCheck(req: ClientRequest): void {
-    if (this.#baseUrl.protocol !== 'https:') return;
-    const expectedFp = this.#expectedFingerprint;
-    if (!expectedFp) return;
-
-    req.on('socket', (rawSock) => {
-      const sock = rawSock as TLSSocket;
-      if (sock.destroyed) return;
-
-      // Cork the socket immediately so queued HTTP headers/body NEVER flush before pin verification.
-      sock.cork();
-      let settled = false;
-
-      const verifyAndRelease = () => {
-        if (settled) return;
-        settled = true;
-        if (sock.destroyed) return;
-
-        const peerCert =
-          typeof sock.getPeerCertificate === 'function' ? sock.getPeerCertificate(false) : undefined;
-        const actual = getCertSha256(peerCert);
-        if (!actual || !timingSafeEqualStrings(actual, expectedFp)) {
-          const err = new Error(
-            `TLS certificate fingerprint mismatch for ${this.hostId}: expected ${expectedFp}, got ${actual ?? 'none'}`,
-          );
-          sock.destroy(err);
-          return;
-        }
-        sock.uncork();
-      };
-
-      if (sock.encrypted && !sock.connecting) {
-        verifyAndRelease();
-      } else {
-        sock.prependOnceListener('secureConnect', verifyAndRelease);
-        sock.once('close', () => {
-          settled = true;
-        });
-      }
-    });
   }
 
   #computeLowestSubSeq(): number {
-    let minSeq = this.#lastEventSeq;
+    if (this.#subs.size === 0) return this.#lastEventSeq;
+    let minSeq = Number.POSITIVE_INFINITY;
     for (const s of this.#subs) {
       if (s.afterEventSeq < minSeq) minSeq = s.afterEventSeq;
     }
-    return minSeq;
+    return Number.isFinite(minSeq) ? minSeq : this.#lastEventSeq;
   }
 
   #openSseStream(): void {
-    if (this.#closed || this.#sseReq || this.#subs.size === 0) return;
+    if (this.#closed || this.#sseAbort || this.#subs.size === 0) return;
 
-    const eventsUrl = new URL('/events', this.#baseUrl);
+    const ac = new AbortController();
+    this.#sseAbort = ac;
     const cursor = this.#computeLowestSubSeq();
-    const pathAndQuery = `${eventsUrl.pathname}${eventsUrl.search}`;
-    const popHeaders = this.#buildPopHeaders('GET', pathAndQuery);
-    const headers: Record<string, string> = {
-      Accept: 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      ...popHeaders,
-    };
-    if (cursor > 0) {
-      headers['Last-Event-ID'] = `${this.hostId}:${cursor}`;
-    }
+    const client = this.#getOrCreateA2aClient();
 
-    const opts = this.#buildRequestOptions(eventsUrl, 'GET', headers);
-    const req =
-      eventsUrl.protocol === 'https:'
-        ? tlsHttpsRequest(opts, (res) => this.#consumeSseResponse(res))
-        : httpsRequest(opts, (res) => this.#consumeSseResponse(res));
-
-    this.#sseReq = req;
-    this.#attachPinCheck(req);
-
-    req.on('error', (err) => {
-      if (this.#sseReq === req) this.#sseReq = null;
-      this.#connected = false;
-      if (!this.#closed) {
-        this.#config.onTransportDrop?.(`HTTPS SSE error: ${err.message}`);
-        this.#scheduleSseReconnect();
+    void (async () => {
+      let dropReason: string | null = null;
+      try {
+        for await (const frame of client.streamExtension<unknown>(
+          'ag.events/subscribe',
+          { afterEventSeq: cursor },
+          {
+            signal: ac.signal,
+            onOpen: () => {
+              if (!ac.signal.aborted && !this.#closed) {
+                this.#sseAttempt = 0;
+                this.#connected = true;
+              }
+            },
+          },
+        )) {
+          if (ac.signal.aborted || this.#closed) return;
+          this.#dispatchEventStreamFrame(frame);
+        }
+        dropReason = 'HTTPS ag.events/subscribe stream closed';
+      } catch (err) {
+        if (ac.signal.aborted || this.#closed) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        dropReason = `HTTPS ag.events/subscribe error: ${msg}`;
+      } finally {
+        if (this.#sseAbort === ac) {
+          this.#sseAbort = null;
+        }
       }
-    });
-    req.end();
+
+      if (!ac.signal.aborted && !this.#closed) {
+        this.#connected = false;
+        if (this.#subs.size > 0) {
+          this.#config.onTransportDrop?.(dropReason ?? 'HTTPS ag.events/subscribe stream closed');
+          this.#scheduleSseReconnect();
+        }
+      }
+    })();
   }
 
-  #consumeSseResponse(res: import('node:http').IncomingMessage): void {
-    if ((res.statusCode ?? 500) >= 400) {
-      res.resume();
-      this.#sseReq = null;
-      this.#connected = false;
-      if (!this.#closed) {
-        this.#config.onTransportDrop?.(`HTTPS SSE HTTP ${res.statusCode ?? 500}`);
-        this.#scheduleSseReconnect();
+  #dispatchEventStreamFrame(frame: unknown): void {
+    if (!frame || typeof frame !== 'object' || Array.isArray(frame)) return;
+    const rec = frame as Record<string, unknown>;
+    const gap = rec['ev_gap'];
+    if (gap && typeof gap === 'object' && !Array.isArray(gap)) {
+      const oldestRaw = (gap as Record<string, unknown>)['oldestAvailableSeq'];
+      const oldest = typeof oldestRaw === 'number' && Number.isFinite(oldestRaw) ? oldestRaw : 0;
+      for (const sub of this.#subs) {
+        sub.onGap?.(oldest);
       }
       return;
     }
-
-    this.#sseAttempt = 0;
-    this.#connected = true;
-    let buf = '';
-    let eventName = 'message';
-    let dataLines: string[] = [];
-    let dataBytes = 0;
-
-    const flushEvent = () => {
-      if (dataLines.length === 0) {
-        eventName = 'message';
-        dataBytes = 0;
-        return;
+    const rawEnv = rec['envelope'];
+    if (rawEnv === undefined) return;
+    const parsedEv = EventEnvelopeSchema.safeParse(rawEnv);
+    if (!parsedEv.success) return;
+    const ev = parsedEv.data as EventEnvelope;
+    if (ev.eventSeq > this.#lastEventSeq) {
+      this.#lastEventSeq = ev.eventSeq;
+    }
+    for (const sub of this.#subs) {
+      if (ev.eventSeq > sub.afterEventSeq) {
+        sub.afterEventSeq = ev.eventSeq;
+        sub.onEvent(ev);
       }
-      const rawData = dataLines.join('\n');
-      dataLines = [];
-      dataBytes = 0;
-      const curName = eventName;
-      eventName = 'message';
-
-      try {
-        const parsedJson = JSON.parse(rawData) as Record<string, unknown>;
-        if (curName === 'gap') {
-          const oldest =
-            typeof parsedJson['oldestAvailableSeq'] === 'number'
-              ? parsedJson['oldestAvailableSeq']
-              : 0;
-          for (const sub of this.#subs) {
-            sub.onGap?.(oldest);
-          }
-          return;
-        }
-        const parsedEv = EventEnvelopeSchema.safeParse(parsedJson);
-        if (!parsedEv.success) return;
-        const ev = parsedEv.data as EventEnvelope;
-        if (ev.eventSeq > this.#lastEventSeq) {
-          this.#lastEventSeq = ev.eventSeq;
-        }
-        for (const sub of this.#subs) {
-          if (ev.eventSeq > sub.afterEventSeq) {
-            sub.afterEventSeq = ev.eventSeq;
-            sub.onEvent(ev);
-          }
-        }
-      } catch {
-        // ignore malformed SSE event frame
-      }
-    };
-
-    res.setEncoding('utf8');
-    res.on('data', (chunk: string) => {
-      buf += chunk;
-      if (Buffer.byteLength(buf, 'utf8') > MAX_HTTPS_SSE_BUFFER_BYTES) {
-        res.destroy(new Error(`HTTPS SSE buffer exceeded ${MAX_HTTPS_SSE_BUFFER_BYTES} byte limit.`));
-        return;
-      }
-      while (true) {
-        const idx = buf.indexOf('\n');
-        if (idx === -1) break;
-        const line = buf.slice(0, idx).replace(/\r$/, '');
-        buf = buf.slice(idx + 1);
-
-        if (line === '') {
-          flushEvent();
-        } else if (line.startsWith(':')) {
-          // keepalive comment
-        } else if (line.startsWith('event:')) {
-          eventName = line.slice('event:'.length).trim();
-        } else if (line.startsWith('data:')) {
-          const part = line.slice('data:'.length).trimStart();
-          dataBytes += Buffer.byteLength(part, 'utf8') + 1;
-          if (dataBytes > MAX_HTTPS_SSE_BUFFER_BYTES) {
-            res.destroy(new Error(`HTTPS SSE event exceeded ${MAX_HTTPS_SSE_BUFFER_BYTES} byte limit.`));
-            return;
-          }
-          dataLines.push(part);
-        }
-      }
-    });
-
-    const onClose = () => {
-      this.#sseReq = null;
-      this.#connected = false;
-      if (!this.#closed && this.#subs.size > 0) {
-        this.#config.onTransportDrop?.('HTTPS SSE stream closed');
-        this.#scheduleSseReconnect();
-      }
-    };
-
-    res.once('end', onClose);
-    res.once('error', onClose);
+    }
   }
 
   #scheduleSseReconnect(): void {

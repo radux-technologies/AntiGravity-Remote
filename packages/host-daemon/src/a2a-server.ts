@@ -34,6 +34,7 @@ import {
 import {
   A2A_ERROR_CODE,
   ExtensionSupportRequiredError,
+  PushNotificationNotSupportedError,
   RequestMalformedError,
   TaskNotFoundError,
   toJsonRpcError,
@@ -50,13 +51,11 @@ import {
   UnauthenticatedUser,
   type A2ARequestHandler,
   type OwnerResolver,
+  type PushNotificationSender,
   type ServerCallContextBuilder,
   type User,
 } from '@a2a-js/sdk/server';
-import {
-  DatabasePushNotificationStore,
-  DatabaseTaskStore,
-} from '@a2a-js/sdk/server/database';
+import { DatabaseTaskStore } from '@a2a-js/sdk/server/database';
 import {
   restHandler,
   type UserBuilder as ExpressUserBuilder,
@@ -88,7 +87,6 @@ import {
   isA2aCoreMethod,
   isAgA2aExtensionMethod,
   PopNonceReplayCache,
-  serializeAgentCardJson,
   signFleetAgentCard,
   signFleetAgentCardJson,
   SlidingWindowRateLimiter,
@@ -117,11 +115,21 @@ import {
   createA2aSqliteDatabase,
   type A2aSqliteDatabaseHandle,
 } from './node-sqlite-dialect.js';
+import {
+  isTailnetIp,
+  normalizeOverlayRemoteIp,
+  OverlayWhoisVerifier,
+  type OverlayWhoisVerifyFn,
+} from './overlay-whois.js';
 import { isHttpForbiddenAdminError } from './policy-engine.js';
 
 export const MAX_INBOUND_A2A_BODY_BYTES = 256 * 1024; // 256 KiB for bearer_token callers
 export const MAX_FLEET_A2A_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB for fleet_pop_mtls callers
 export const MAX_INBOUND_A2A_SSE_EVENT_BYTES = 512 * 1024;
+export const MAX_ACTIVE_SSE_STREAMS = 64;
+export const DEFAULT_ORPHAN_TASK_REASON =
+  'Task failed: HostDaemon restarted before execution completed.';
+const MAX_CACHED_SIGNED_CARDS = 64;
 const DEFAULT_MAX_STORED_TASKS = 5_000;
 const DEFAULT_TASK_RETENTION_DAYS = 30;
 const DEFAULT_PRUNE_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
@@ -150,6 +158,7 @@ export interface A2aServerOptions {
   readonly restEnabled?: boolean | undefined;
   readonly grpcEnabled?: boolean | undefined;
   readonly grpcPort?: number | undefined;
+  readonly tlsMode?: HttpsTlsMode | undefined;
   readonly defaultOrigin?: string | undefined;
   readonly grpcAdvertiseHost?: string | undefined;
   readonly env?: NodeJS.ProcessEnv | undefined;
@@ -166,6 +175,8 @@ export interface BuildFleetAgentCardOptions {
   readonly config: InboundA2aConfig;
   readonly restEnabled?: boolean | undefined;
   readonly grpcOrigin?: string | undefined;
+  readonly tlsMode?: HttpsTlsMode | undefined;
+  readonly extendedAgentCard?: boolean | undefined;
   readonly telemetry?: HostTelemetryMetadata | undefined;
 }
 
@@ -182,6 +193,8 @@ export interface StartA2aGrpcOptions {
   readonly popReplayCache?: PopNonceReplayCache | undefined;
   readonly allowedClientCertFingerprints?: readonly string[] | undefined;
   readonly advertiseHost?: string | undefined;
+  readonly overlayWhoisVerifier?: OverlayWhoisVerifyFn | OverlayWhoisVerifier | undefined;
+  readonly requireOverlayWhoisOnTailnet?: boolean | undefined;
 }
 
 export interface A2aHttpHandleOptions {
@@ -203,8 +216,61 @@ interface HttpRequestEnvelope {
 }
 
 interface ActiveStreamHandle {
+  readonly kind: 'sse' | 'events';
   readonly ownerActor: string;
   readonly close: (reason: string) => void;
+}
+
+/**
+ * Wraps `grpc.ServerCredentials.createSsl(..., true)` with `rejectUnauthorized: false`
+ * so `tlsMode === 'mtls'` + `bearer_token` mode still requests client certificates at
+ * the TLS handshake (matching `HostHttpsServer`'s `requestCert: true, rejectUnauthorized: false`).
+ * `grpc-js`'s `call.getAuthContext()` ONLY returns `sslPeerCertificate` when the underlying
+ * TLS socket is `authorized === true`, so `grpcUserBuilder` enforces CA-verified client
+ * certificates strictly on the `fleet_pop_mtls` path while permitting uncertified Bearer calls.
+ */
+class OptionalMtlsServerCredentials extends grpc.ServerCredentials {
+  readonly #inner: grpc.ServerCredentials;
+
+  constructor(inner: grpc.ServerCredentials) {
+    super(
+      { ...(inner._getConstructorOptions() ?? {}), requestCert: true, rejectUnauthorized: false },
+      inner._getSecureContextOptions() ?? undefined,
+    );
+    this.#inner = inner;
+  }
+
+  override _equals(other: grpc.ServerCredentials): boolean {
+    return other instanceof OptionalMtlsServerCredentials && this.#inner._equals(other.#inner);
+  }
+}
+
+const DISABLED_PUSH_NOTIFICATION_SENDER: PushNotificationSender = {
+  async send(): Promise<void> {
+    throw new PushNotificationNotSupportedError(
+      'Push notifications are disabled on AntiGravity Remote HostDaemon.',
+    );
+  },
+};
+
+function parseGrpcPeerAddress(peer: string): { readonly remoteIp: string; readonly remotePort: number } {
+  const trimmed = (peer ?? '').trim();
+  if (!trimmed || trimmed === 'unknown') {
+    return { remoteIp: '', remotePort: 0 };
+  }
+  const stripped = trimmed.startsWith('ipv4:')
+    ? trimmed.slice(5)
+    : trimmed.startsWith('ipv6:')
+      ? trimmed.slice(5)
+      : trimmed;
+  const decoded = stripped.includes('%') ? decodeURIComponent(stripped) : stripped;
+  const lastColon = decoded.lastIndexOf(':');
+  if (lastColon <= 0) {
+    return { remoteIp: decoded.replace(/^\[|\]$/g, ''), remotePort: 0 };
+  }
+  const port = Number.parseInt(decoded.slice(lastColon + 1), 10);
+  const host = decoded.slice(0, lastColon).replace(/^\[|\]$/g, '');
+  return { remoteIp: host, remotePort: Number.isInteger(port) && port >= 0 ? port : 0 };
 }
 
 class AuthenticatedA2aUser implements User {
@@ -314,6 +380,7 @@ function mapRpcErrorToRestStatus(error: unknown): number {
     case A2A_ERROR_CODE.EXTENSION_SUPPORT_REQUIRED:
     case A2A_ERROR_CODE.VERSION_NOT_SUPPORTED:
     case A2A_ERROR_CODE.UNSUPPORTED_OPERATION:
+    case A2A_ERROR_CODE.PUSH_NOTIFICATION_NOT_SUPPORTED:
       return 400;
     case A2A_ERROR_CODE.TASK_NOT_FOUND:
     case A2A_ERROR_CODE.METHOD_NOT_FOUND:
@@ -416,16 +483,29 @@ export function buildFleetAgentCard(opts: BuildFleetAgentCardOptions): AgentCard
   const restEnabled = opts.restEnabled !== false;
   const supportedInterfaces = buildSupportedInterfaces(opts.origin, restEnabled, opts.grpcOrigin);
 
+  const isPopOnlyTls = opts.tlsMode === 'pinned-pop' || opts.tlsMode === 'system-ca-pop';
   const securitySchemes: Record<string, SecurityScheme> = {
-    fleetPopMtls: {
-      scheme: {
-        $case: 'mtlsSecurityScheme',
-        value: {
-          description:
-            'Fleet mutual TLS and/or Ed25519 request proof-of-possession (ag-pop-v1).',
+    fleetPopMtls: isPopOnlyTls
+      ? {
+          scheme: {
+            $case: 'apiKeySecurityScheme',
+            value: {
+              description:
+                'Fleet Ed25519 request proof-of-possession signature (ag-pop-v1; no TLS client certificate).',
+              location: 'header',
+              name: 'X-AG-Signature',
+            },
+          },
+        }
+      : {
+          scheme: {
+            $case: 'mtlsSecurityScheme',
+            value: {
+              description:
+                'Fleet mutual TLS and Ed25519 request proof-of-possession (ag-pop-v1).',
+            },
+          },
         },
-      },
-    },
   };
   if (opts.config.enabled && opts.config.authModes.includes('bearer_token')) {
     securitySchemes['bearerAuth'] = {
@@ -465,22 +545,34 @@ export function buildFleetAgentCard(opts: BuildFleetAgentCardOptions): AgentCard
     version: opts.daemonVersion,
     capabilities: {
       streaming: true,
-      pushNotifications: true,
-      extendedAgentCard: true,
+      pushNotifications: false,
+      extendedAgentCard: opts.extendedAgentCard ?? opts.telemetry !== undefined,
       extensions,
     },
     securitySchemes,
     securityRequirements,
-    defaultInputModes: ['text/plain', 'text/markdown', 'application/json'],
-    defaultOutputModes: ['text/plain', 'text/markdown', 'text/x-diff', 'application/json'],
+    defaultInputModes: ['text/plain', 'text/markdown', 'application/json', 'application/octet-stream'],
+    defaultOutputModes: [
+      'text/plain',
+      'text/markdown',
+      'text/x-diff',
+      'application/json',
+      'application/octet-stream',
+    ],
     skills: opts.config.skills.map((s) => ({
       id: s.id,
       name: s.name,
       description: s.description,
       tags: s.tags ? [...s.tags] : [],
       examples: [],
-      inputModes: ['text/plain', 'text/markdown'],
-      outputModes: ['text/plain', 'text/markdown', 'text/x-diff'],
+      inputModes: ['text/plain', 'text/markdown', 'application/json', 'application/octet-stream'],
+      outputModes: [
+        'text/plain',
+        'text/markdown',
+        'text/x-diff',
+        'application/json',
+        'application/octet-stream',
+      ],
       securityRequirements: [],
     })),
     signatures: [],
@@ -573,12 +665,12 @@ export class A2aServer {
   readonly #restEnabled: boolean;
   readonly #grpcEnabled: boolean;
   readonly #configuredGrpcPort: number;
+  readonly #tlsMode: HttpsTlsMode | undefined;
   readonly #keepaliveIntervalMs: number;
   readonly #maxStoredTasks: number;
   readonly #taskRetentionDays: number;
   readonly #sqlite: A2aSqliteDatabaseHandle;
   readonly #taskStore: DatabaseTaskStore<unknown>;
-  readonly #pushStore: DatabasePushNotificationStore<unknown>;
   readonly #eventBusManager: DefaultExecutionEventBusManager;
   readonly #executor: A2aExecutor;
   readonly #baseAgentCard: AgentCard;
@@ -597,6 +689,10 @@ export class A2aServer {
   #grpcServer: grpc.Server | null = null;
   #boundGrpcPort: number | null = null;
   #cachedSignedMinimalCard: { readonly key: string; readonly card: AgentCard } | null = null;
+  readonly #cachedSignedMinimalCardJson = new Map<
+    string,
+    { readonly key: string; readonly json: Record<string, unknown> }
+  >();
   #pruneTimer: ReturnType<typeof setInterval> | null = null;
   #closed = false;
 
@@ -607,6 +703,7 @@ export class A2aServer {
     this.#restEnabled = opts.restEnabled ?? this.#config.restEnabled ?? true;
     this.#grpcEnabled = opts.grpcEnabled ?? this.#config.grpcEnabled ?? false;
     this.#configuredGrpcPort = opts.grpcPort ?? this.#config.grpcPort ?? DEFAULT_A2A_GRPC_PORT;
+    this.#tlsMode = opts.tlsMode;
     this.#defaultOrigin = (opts.defaultOrigin ?? 'https://localhost').replace(/\/+$/, '');
     this.#grpcAdvertiseHost = opts.grpcAdvertiseHost;
     this.#keepaliveIntervalMs = opts.keepaliveIntervalMs ?? DEFAULT_SSE_KEEPALIVE_MS;
@@ -618,7 +715,6 @@ export class A2aServer {
 
     const ownerResolver: OwnerResolver = (ctx) => ctx.user?.userName || 'unknown';
     this.#taskStore = new DatabaseTaskStore(this.#sqlite.db, { ownerResolver });
-    this.#pushStore = new DatabasePushNotificationStore(this.#sqlite.db, { ownerResolver });
     this.#eventBusManager = new DefaultExecutionEventBusManager(ownerResolver);
     this.#executor = new A2aExecutor({
       daemon: this.#daemon,
@@ -627,25 +723,22 @@ export class A2aServer {
       ...(opts.turnTimeoutMs !== undefined ? { turnTimeoutMs: opts.turnTimeoutMs } : {}),
     });
 
-    this.#baseAgentCard = this.buildMinimalAgentCard(
-      this.#defaultOrigin,
-      this.#resolveGrpcOrigin(this.#defaultOrigin),
-    );
+    // Keep extendedAgentCard: true on the internal base card solely so DefaultRequestHandler
+    // permits GetExtendedAgentCard for fleet_pop_mtls callers; all public/minimal cards
+    // served via GET /.well-known/agent-card.json and getAgentCard() set extendedAgentCard: false.
+    this.#baseAgentCard = buildFleetAgentCard({
+      hostId: this.#daemon.identity.hostId,
+      displayName: this.#daemon.identity.displayName,
+      daemonVersion: this.#daemon.daemonVersion,
+      origin: this.#defaultOrigin,
+      config: this.#config,
+      restEnabled: this.#restEnabled,
+      grpcOrigin: this.#resolveGrpcOrigin(this.#defaultOrigin),
+      tlsMode: this.#tlsMode,
+      extendedAgentCard: true,
+    });
 
     const signCard = async (card: AgentCard): Promise<AgentCard> => {
-      if (card === this.#baseAgentCard) {
-        const key = `${this.#defaultOrigin}|${this.#boundGrpcPort ?? this.#configuredGrpcPort}|${String(this.#grpcEnabled)}|${String(this.#restEnabled)}`;
-        if (this.#cachedSignedMinimalCard?.key === key) {
-          return this.#cachedSignedMinimalCard.card;
-        }
-        const signed = await signFleetAgentCard(
-          card,
-          this.#daemon.identity.privateKeyPem,
-          this.#daemon.identity.hostId,
-        );
-        this.#cachedSignedMinimalCard = { key, card: signed };
-        return signed;
-      }
       return signFleetAgentCard(
         card,
         this.#daemon.identity.privateKeyPem,
@@ -675,8 +768,8 @@ export class A2aServer {
       this.#taskStore,
       this.#executor,
       this.#eventBusManager,
-      this.#pushStore,
       undefined,
+      DISABLED_PUSH_NOTIFICATION_SENDER,
       extendedAgentCardProvider,
       signCard,
     );
@@ -688,11 +781,9 @@ export class A2aServer {
     const pruneMs = opts.pruneIntervalMs ?? DEFAULT_PRUNE_INTERVAL_MS;
     if (pruneMs > 0) {
       this.#pruneTimer = setInterval(() => {
-        try {
-          this.pruneNow();
-        } catch {
+        void this.pruneNow().catch(() => {
           // best-effort background pruning
-        }
+        });
       }, pruneMs);
       this.#pruneTimer.unref();
     }
@@ -739,10 +830,36 @@ export class A2aServer {
     this.#refreshBaseInterfaces();
   }
 
-  pruneNow(): number {
+  pruneNow(): Promise<number> {
     return this.#sqlite.pruneTerminalTasks({
       maxStoredTasks: this.#maxStoredTasks,
       retentionDays: this.#taskRetentionDays,
+    });
+  }
+
+  /**
+   * Transitions orphaned SQLite `WORKING` / `INPUT_REQUIRED` task rows that are not backed
+   * by an active in-memory execution or live `HostDaemon` session to `FAILED` so interrupted
+   * tasks from a prior daemon run do not remain stuck indefinitely.
+   */
+  reconcileOrphanedTasks(reason = DEFAULT_ORPHAN_TASK_REASON): Promise<number> {
+    return this.#sqlite.reconcileOrphanedTasks({
+      reason,
+      isLiveTask: (row) => {
+        if (this.#executor.hasActiveExecution(row.id)) return true;
+        let sessionId = this.#executor.resolveSessionIdForTask(row.id);
+        if (!sessionId && row.metadata) {
+          try {
+            const parsed = JSON.parse(row.metadata) as unknown;
+            if (isPlainRecord(parsed)) {
+              sessionId = readSessionIdFromTask({ metadata: parsed } as Task);
+            }
+          } catch {
+            // ignore malformed metadata JSON
+          }
+        }
+        return this.#daemon.hasLiveSession(sessionId ?? row.id);
+      },
     });
   }
 
@@ -768,6 +885,8 @@ export class A2aServer {
       config: this.#config,
       restEnabled: this.#restEnabled,
       grpcOrigin: grpcOrigin ?? this.#resolveGrpcOrigin(origin),
+      tlsMode: this.#tlsMode,
+      extendedAgentCard: false,
     });
   }
 
@@ -780,6 +899,8 @@ export class A2aServer {
       config: this.#config,
       restEnabled: this.#restEnabled,
       grpcOrigin: grpcOrigin ?? this.#resolveGrpcOrigin(origin),
+      tlsMode: this.#tlsMode,
+      extendedAgentCard: true,
       telemetry: buildHostTelemetryMetadata(this.#daemon),
     });
   }
@@ -810,6 +931,58 @@ export class A2aServer {
       ...next,
     );
     this.#cachedSignedMinimalCard = null;
+    this.#cachedSignedMinimalCardJson.clear();
+  }
+
+  #cardCacheKey(origin: string): string {
+    return `${origin}|${this.#boundGrpcPort ?? this.#configuredGrpcPort}|${String(this.#grpcEnabled)}|${String(this.#restEnabled)}|${this.#tlsMode ?? 'mtls'}`;
+  }
+
+  async #getSignedMinimalCard(origin: string): Promise<AgentCard> {
+    const key = this.#cardCacheKey(origin);
+    if (origin === this.#defaultOrigin && this.#cachedSignedMinimalCard?.key === key) {
+      return this.#cachedSignedMinimalCard.card;
+    }
+    const card = this.buildMinimalAgentCard(origin, this.#resolveGrpcOrigin(origin));
+    const signed = await signFleetAgentCard(
+      card,
+      this.#daemon.identity.privateKeyPem,
+      this.#daemon.identity.hostId,
+    );
+    if (origin === this.#defaultOrigin) {
+      this.#cachedSignedMinimalCard = { key, card: signed };
+    }
+    return signed;
+  }
+
+  async #getSignedMinimalCardJson(origin: string): Promise<Record<string, unknown>> {
+    const key = this.#cardCacheKey(origin);
+    const cached = this.#cachedSignedMinimalCardJson.get(origin);
+    if (cached && cached.key === key) {
+      return cached.json;
+    }
+    const card = this.buildMinimalAgentCard(origin, this.#resolveGrpcOrigin(origin));
+    const signedJson = await signFleetAgentCardJson(
+      card,
+      this.#daemon.identity.privateKeyPem,
+      this.#daemon.identity.hostId,
+    );
+    if (this.#cachedSignedMinimalCardJson.size >= MAX_CACHED_SIGNED_CARDS) {
+      const oldest = this.#cachedSignedMinimalCardJson.keys().next().value;
+      if (oldest !== undefined) {
+        this.#cachedSignedMinimalCardJson.delete(oldest);
+      }
+    }
+    this.#cachedSignedMinimalCardJson.set(origin, { key, json: signedJson });
+    return signedJson;
+  }
+
+  #countActiveStreams(kind: 'sse' | 'events'): number {
+    let count = 0;
+    for (const handle of this.#activeStreams) {
+      if (handle.kind === kind) count += 1;
+    }
+    return count;
   }
 
   // -------------------------------------------------------------------------
@@ -997,19 +1170,39 @@ export class A2aServer {
       if (!incomingId || !params.message) return params;
 
       const reqMeta = isPlainRecord(params.metadata) ? params.metadata : undefined;
+      const wsMeta =
+        reqMeta && isPlainRecord(reqMeta[AG_A2A_EXT.WORKSPACE_ISOLATION])
+          ? (reqMeta[AG_A2A_EXT.WORKSPACE_ISOLATION] as Record<string, unknown>)
+          : undefined;
       const scMeta =
         reqMeta && isPlainRecord(reqMeta[AG_A2A_EXT.SESSION_CONTROL])
           ? (reqMeta[AG_A2A_EXT.SESSION_CONTROL] as Record<string, unknown>)
           : undefined;
+      const explicitAction = typeof wsMeta?.['action'] === 'string' ? wsMeta['action'] : undefined;
+      const hasScSessionId =
+        typeof scMeta?.['sessionId'] === 'string' && scMeta['sessionId'].trim().length > 0;
+      const isFleetCreate = explicitAction === 'create_session';
+      // Matches A2aExecutor.execute() Path A `isFleetMessage` classification exactly.
       const isFleetMsg =
-        scMeta?.['requestId'] !== undefined || scMeta?.['mode'] !== undefined;
+        caller.authKind === 'fleet_pop_mtls' &&
+        !isFleetCreate &&
+        ((typeof scMeta?.['requestId'] === 'string' && scMeta['requestId'].trim().length > 0) ||
+          (hasScSessionId && (scMeta?.['mode'] === 'queue' || scMeta?.['mode'] === 'steer')));
       const isTerminal = (s: TaskState | undefined): boolean =>
         s === TaskState.TASK_STATE_COMPLETED ||
         s === TaskState.TASK_STATE_FAILED ||
         s === TaskState.TASK_STATE_CANCELED ||
         s === TaskState.TASK_STATE_REJECTED;
+      /**
+       * Explicit Path A fleet-extension invariant: internal fleet sessions are long-lived
+       * and reuse a single taskId across follow-up `session/message` turns even after a prior
+       * turn finishes. External/standard Path B A2A tasks remain strictly immutable once
+       * terminal (enforced by `@a2a-js/sdk` `DefaultRequestHandler`).
+       */
       const reopenIfTerminalFleetTask = async (task: Task): Promise<void> => {
-        if (!isFleetMsg || !isTerminal(task.status?.state)) return;
+        if (caller.authKind !== 'fleet_pop_mtls' || !isFleetMsg || !isTerminal(task.status?.state)) {
+          return;
+        }
         await this.#taskStore.save(
           {
             ...task,
@@ -1092,8 +1285,22 @@ export class A2aServer {
       return caller;
     };
 
+    const assertNoInlinePushConfig = (params: SendMessageRequest): void => {
+      const cfg = params.configuration as
+        | { taskPushNotificationConfig?: unknown; pushNotificationConfig?: unknown }
+        | undefined;
+      if (
+        cfg &&
+        (cfg.taskPushNotificationConfig !== undefined || cfg.pushNotificationConfig !== undefined)
+      ) {
+        throw new PushNotificationNotSupportedError(
+          'Push notifications are disabled on AntiGravity Remote HostDaemon.',
+        );
+      }
+    };
+
     return {
-      getAgentCard: () => this.#defaultHandler.getAgentCard(),
+      getAgentCard: () => this.#getSignedMinimalCard(this.#defaultOrigin),
 
       getAuthenticatedExtendedAgentCard: (
         params: GetExtendedAgentCardRequest,
@@ -1108,6 +1315,7 @@ export class A2aServer {
         context: ServerCallContext,
       ): Promise<Message | Task> => {
         const caller = assertCoreCallerAuthorized(context);
+        assertNoInlinePushConfig(params);
         const normalized =
           caller.authKind === 'fleet_pop_mtls'
             ? await ensureFleetSeedTask(params, context, caller)
@@ -1121,6 +1329,7 @@ export class A2aServer {
         context: ServerCallContext,
       ): AsyncGenerator<StreamResponse, void, undefined> {
         const caller = assertCoreCallerAuthorized(context);
+        assertNoInlinePushConfig(params);
         const normalized =
           caller.authKind === 'fleet_pop_mtls'
             ? await ensureFleetSeedTask(params, context, caller)
@@ -1269,11 +1478,26 @@ export class A2aServer {
           }
         }
 
+        const totalSize =
+          !params.pageToken && !response.nextPageToken
+            ? enrichedTasks.length
+            : Math.max(enrichedTasks.length, response.totalSize - filteredOutCount + extraCount);
+        const effectivePageSize =
+          typeof params.pageSize === 'number' && params.pageSize > 0
+            ? params.pageSize
+            : response.pageSize > 0
+              ? response.pageSize
+              : enrichedTasks.length;
+        const pagedTasks =
+          effectivePageSize > 0 && enrichedTasks.length > effectivePageSize
+            ? enrichedTasks.slice(0, effectivePageSize)
+            : enrichedTasks;
+
         return {
-          tasks: enrichedTasks,
+          tasks: pagedTasks,
           nextPageToken: response.nextPageToken,
-          pageSize: response.pageSize,
-          totalSize: Math.max(enrichedTasks.length, response.totalSize - filteredOutCount + extraCount),
+          pageSize: effectivePageSize,
+          totalSize,
         };
       },
 
@@ -1341,36 +1565,44 @@ export class A2aServer {
         }
       },
 
-      createTaskPushNotificationConfig: (
-        params: TaskPushNotificationConfig,
+      createTaskPushNotificationConfig: async (
+        _params: TaskPushNotificationConfig,
         context: ServerCallContext,
       ) => {
         assertCoreCallerAuthorized(context);
-        return this.#defaultHandler.createTaskPushNotificationConfig(params, context);
+        throw new PushNotificationNotSupportedError(
+          'Push notifications are disabled on AntiGravity Remote HostDaemon.',
+        );
       },
 
-      getTaskPushNotificationConfig: (
-        params: GetTaskPushNotificationConfigRequest,
+      getTaskPushNotificationConfig: async (
+        _params: GetTaskPushNotificationConfigRequest,
         context: ServerCallContext,
       ) => {
         assertCoreCallerAuthorized(context);
-        return this.#defaultHandler.getTaskPushNotificationConfig(params, context);
+        throw new PushNotificationNotSupportedError(
+          'Push notifications are disabled on AntiGravity Remote HostDaemon.',
+        );
       },
 
-      listTaskPushNotificationConfigs: (
-        params: ListTaskPushNotificationConfigsRequest,
+      listTaskPushNotificationConfigs: async (
+        _params: ListTaskPushNotificationConfigsRequest,
         context: ServerCallContext,
       ): Promise<ListTaskPushNotificationConfigsResponse> => {
         assertCoreCallerAuthorized(context);
-        return this.#defaultHandler.listTaskPushNotificationConfigs(params, context);
+        throw new PushNotificationNotSupportedError(
+          'Push notifications are disabled on AntiGravity Remote HostDaemon.',
+        );
       },
 
-      deleteTaskPushNotificationConfig: (
-        params: DeleteTaskPushNotificationConfigRequest,
+      deleteTaskPushNotificationConfig: async (
+        _params: DeleteTaskPushNotificationConfigRequest,
         context: ServerCallContext,
       ) => {
         assertCoreCallerAuthorized(context);
-        return this.#defaultHandler.deleteTaskPushNotificationConfig(params, context);
+        throw new PushNotificationNotSupportedError(
+          'Push notifications are disabled on AntiGravity Remote HostDaemon.',
+        );
       },
 
       resubscribe: async function* (
@@ -1467,7 +1699,7 @@ export class A2aServer {
           jsonrpc: '2.0',
           id,
           error: {
-            code: 403,
+            code: -32003,
             message: 'UNTRUSTED_PEER: unseen peer may only invoke ag.peer/enroll.',
             data: { statusCode: 403, code: 'UNTRUSTED_PEER' },
           },
@@ -1519,7 +1751,7 @@ export class A2aServer {
           jsonrpc: '2.0',
           id,
           error: {
-            code: 403,
+            code: -32003,
             message: `UNTRUSTED_PEER: unseen peer may only invoke ag.peer/enroll.`,
             data: { statusCode: 403, code: 'UNTRUSTED_PEER' },
           },
@@ -1558,9 +1790,49 @@ export class A2aServer {
     context.addActivatedExtension(desc.extensionUri);
 
     if (method === 'ag.events/subscribe') {
+      if (this.#countActiveStreams('events') >= MAX_ACTIVE_SSE_STREAMS) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32000,
+            message: `Too many active event streams (limit ${MAX_ACTIVE_SSE_STREAMS}).`,
+            data: { statusCode: 503, code: 'TOO_MANY_STREAMS' },
+          },
+        };
+      }
       const afterEventSeq = (validated.data as { afterEventSeq: number }).afterEventSeq;
       context.state.set('agFlushSseImmediately', true);
-      return this.#createEventsSubscribeStream(id, afterEventSeq, caller, context);
+      const signal = context.state.get('agAbortSignal') as AbortSignal | undefined;
+      let onCloseHook: (() => void) | null = null;
+      let reservationClosed = false;
+      const onReservationAbort = () => {
+        reservationHandle.close('Aborted');
+      };
+      const reservationHandle: ActiveStreamHandle = {
+        kind: 'events',
+        ownerActor: caller.actor,
+        close: () => {
+          if (reservationClosed) return;
+          reservationClosed = true;
+          this.#activeStreams.delete(reservationHandle);
+          signal?.removeEventListener('abort', onReservationAbort);
+          onCloseHook?.();
+        },
+      };
+      if (!this.#closed && !signal?.aborted) {
+        this.#activeStreams.add(reservationHandle);
+        signal?.addEventListener('abort', onReservationAbort, { once: true });
+      } else {
+        reservationClosed = true;
+      }
+      return this.#createEventsSubscribeStream(id, afterEventSeq, caller, {
+        isClosed: () => reservationClosed,
+        setOnClose: (fn) => {
+          onCloseHook = fn;
+        },
+        close: () => reservationHandle.close('Stream closed'),
+      });
     }
 
     try {
@@ -1576,7 +1848,7 @@ export class A2aServer {
           jsonrpc: '2.0',
           id,
           error: {
-            code: 403,
+            code: -32003,
             message: err.message,
             data: { code: err.code, statusCode: 403 },
           },
@@ -1597,12 +1869,15 @@ export class A2aServer {
     id: string | number | null,
     rawAfterSeq: number,
     caller: A2aAuthenticatedCaller,
-    context: ServerCallContext,
+    reservation: {
+      readonly isClosed: () => boolean;
+      readonly setOnClose: (fn: () => void) => void;
+      readonly close: () => void;
+    },
   ): AsyncGenerator<JSONRPCResponse, void, undefined> {
     const afterEventSeq =
       Number.isFinite(rawAfterSeq) && rawAfterSeq > 0 ? Math.floor(rawAfterSeq) : 0;
     const peerHostId = caller.peerHostId;
-    const signal = context.state.get('agAbortSignal') as AbortSignal | undefined;
 
     const queue: JSONRPCResponse[] = [];
     let closed = false;
@@ -1620,23 +1895,16 @@ export class A2aServer {
       closed = true;
       unsub?.();
       unsub = null;
-      this.#activeStreams.delete(streamHandle);
-      signal?.removeEventListener('abort', onAbort);
+      reservation.close();
       wake();
     };
 
-    const onAbort = () => closeStream();
-    const streamHandle: ActiveStreamHandle = {
-      ownerActor: caller.actor,
-      close: closeStream,
-    };
+    reservation.setOnClose(closeStream);
 
-    if (this.#closed || signal?.aborted) {
+    if (this.#closed || reservation.isClosed()) {
+      closeStream();
       return;
     }
-
-    this.#activeStreams.add(streamHandle);
-    signal?.addEventListener('abort', onAbort, { once: true });
 
     let lastSentSeq = afterEventSeq;
     const pushEvent = (env: EventEnvelope) => {
@@ -1698,22 +1966,24 @@ export class A2aServer {
     const app = express();
     app.disable('x-powered-by');
 
-    // GET /.well-known/agent-card.json — JWS-signed ProtoJSON minimal AgentCard
+    // GET /.well-known/agent-card.json — JWS-signed ProtoJSON minimal AgentCard (fail-closed)
     app.get(`/${AGENT_CARD_PATH}`, async (req: ExpressRequest, res: ExpressResponse) => {
       const env = this.#httpEnvelopes.get(req);
       const fallback = env?.fallbackOrigin ?? this.#defaultOrigin;
       const origin = deriveSafeRequestOrigin(req.headers.host, fallback);
       try {
-        const card = this.buildMinimalAgentCard(origin, this.#resolveGrpcOrigin(origin));
-        const signedJson = await signFleetAgentCardJson(
-          card,
-          this.#daemon.identity.privateKeyPem,
-          this.#daemon.identity.hostId,
-        );
+        const signedJson = await this.#getSignedMinimalCardJson(origin);
         sendJson(res, 200, signedJson);
-      } catch {
-        const card = this.buildMinimalAgentCard(origin, this.#resolveGrpcOrigin(origin));
-        sendJson(res, 200, serializeAgentCardJson(card));
+      } catch (err) {
+        this.#daemon.auditLog.append({
+          event: 'a2a.agent_card_sign_failed',
+          decision: 'deny',
+          details: {
+            origin,
+            reason: err instanceof Error ? err.message : String(err),
+          },
+        });
+        sendJson(res, 500, { error: 'Failed to sign AgentCard.' });
       }
     });
 
@@ -2000,6 +2270,23 @@ export class A2aServer {
     flushImmediately = false,
   ): Promise<void> {
     const iterator = stream[Symbol.asyncIterator]();
+    if (this.#countActiveStreams('sse') >= MAX_ACTIVE_SSE_STREAMS) {
+      await iterator.return?.().catch(() => {});
+      abortController.abort();
+      if (!res.headersSent) {
+        sendJson(res, 503, {
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: -32000,
+            message: `Too many active SSE streams (limit ${MAX_ACTIVE_SSE_STREAMS}).`,
+            data: { statusCode: 503, code: 'TOO_MANY_STREAMS' },
+          },
+        });
+      }
+      return;
+    }
+
     let first: IteratorResult<JSONRPCResponse, void> | null = null;
     if (!flushImmediately) {
       try {
@@ -2029,6 +2316,7 @@ export class A2aServer {
     let closed = false;
     let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
     const handle: ActiveStreamHandle = {
+      kind: 'sse',
       ownerActor,
       close: () => {
         if (closed) return;
@@ -2148,12 +2436,39 @@ export class A2aServer {
         : Array.isArray(opts.ca)
           ? Buffer.concat((opts.ca as readonly (string | Buffer)[]).map(toBuffer))
           : toBuffer(opts.ca as string | Buffer);
-    const requireClientCert = opts.tlsMode === 'mtls' && !this.isBearerEnabled;
-    const creds = grpc.ServerCredentials.createSsl(
+    const isMtls = opts.tlsMode === 'mtls';
+    const allowUncertifiedBearer = isMtls && this.isBearerEnabled;
+    const baseCreds = grpc.ServerCredentials.createSsl(
       caBuf,
       [{ private_key: keyBuf, cert_chain: certBuf }],
-      requireClientCert,
+      isMtls,
     );
+    const creds = allowUncertifiedBearer ? new OptionalMtlsServerCredentials(baseCreds) : baseCreds;
+
+    const whoisInstance =
+      opts.overlayWhoisVerifier instanceof OverlayWhoisVerifier
+        ? opts.overlayWhoisVerifier
+        : undefined;
+    const whoisFn: OverlayWhoisVerifyFn | undefined =
+      typeof opts.overlayWhoisVerifier === 'function' ? opts.overlayWhoisVerifier : undefined;
+    const requireOverlayWhoisOnTailnet =
+      opts.requireOverlayWhoisOnTailnet ?? (opts.overlayWhoisVerifier !== undefined && !isMtls);
+    const decodedPayloadBytes = new WeakMap<object, number>();
+    const instrumentedService = Object.fromEntries(
+      Object.entries(A2AService).map(([methodName, def]) => [
+        methodName,
+        {
+          ...def,
+          requestDeserialize: (value: Buffer) => {
+            const decoded = def.requestDeserialize(value);
+            if (decoded && typeof decoded === 'object') {
+              decodedPayloadBytes.set(decoded as object, value.byteLength);
+            }
+            return decoded;
+          },
+        },
+      ]),
+    ) as typeof A2AService;
 
     const replayCache = opts.popReplayCache ?? new PopNonceReplayCache(DEFAULT_POP_NONCE_TTL_MS);
     const clockSkewMs = opts.popClockSkewMs ?? DEFAULT_POP_CLOCK_SKEW_MS;
@@ -2178,12 +2493,27 @@ export class A2aServer {
             status: GRPC_STATUS_CODE.UNAUTHENTICATED,
           });
         }
+        if (!this.checkRateLimit(bearerRes.caller)) {
+          throw new GrpcUnsupportedOperationError({
+            message: `Rate limit exceeded (${this.#config.rateLimitPerHour} requests/hour).`,
+            status: GRPC_STATUS_CODE.RESOURCE_EXHAUSTED,
+          });
+        }
+        const reqObj = (call as { request?: unknown }).request;
+        const reqBytes =
+          reqObj && typeof reqObj === 'object' ? decodedPayloadBytes.get(reqObj) : undefined;
+        if (reqBytes !== undefined && reqBytes > MAX_INBOUND_A2A_BODY_BYTES) {
+          throw new GrpcUnsupportedOperationError({
+            message: `Request payload (${reqBytes} bytes) exceeds ${MAX_INBOUND_A2A_BODY_BYTES} byte Bearer limit.`,
+            status: GRPC_STATUS_CODE.RESOURCE_EXHAUSTED,
+          });
+        }
         return this.#wrapCallerAsUser(bearerRes.caller, false);
       }
 
       // Fleet PoP / mTLS authentication path
       let clientCertFp: string | undefined;
-      if (opts.tlsMode === 'mtls') {
+      if (isMtls) {
         const authCtx = call.getAuthContext() as unknown as Record<string, unknown> | undefined;
         const rawCert = authCtx?.['x509_pem_cert'] ?? authCtx?.['sslPeerCertificate'];
         const certEntry = Array.isArray(rawCert) ? rawCert[0] : rawCert;
@@ -2200,37 +2530,29 @@ export class A2aServer {
         ) {
           certMaterial = (certEntry as { raw: Buffer }).raw;
         }
-        const hasCert = certMaterial !== undefined;
-        if (!hasCert && requireClientCert) {
-          throw new GrpcUnsupportedOperationError({
-            message: 'mTLS client certificate is required for fleet gRPC calls.',
-            status: GRPC_STATUS_CODE.UNAUTHENTICATED,
-          });
-        }
-        if (hasCert) {
-          try {
-            clientCertFp = new X509Certificate(certMaterial!).fingerprint256
-              .replace(/:/g, '')
-              .toLowerCase();
-          } catch {
-            throw new GrpcUnsupportedOperationError({
-              message: 'Invalid mTLS client certificate presented on gRPC connection.',
-              status: GRPC_STATUS_CODE.UNAUTHENTICATED,
-            });
-          }
-          if (
-            allowedFps.length > 0 &&
-            !allowedFps.some((fp) => timingSafeEqualStrings(clientCertFp!, fp))
-          ) {
-            throw new GrpcUnsupportedOperationError({
-              message: 'mTLS client certificate fingerprint is not allowlisted.',
-              status: GRPC_STATUS_CODE.PERMISSION_DENIED,
-            });
-          }
-        } else if (!this.isBearerEnabled || hasPeerId) {
+        if (certMaterial === undefined) {
           throw new GrpcUnsupportedOperationError({
             message: 'mTLS client certificate is required for fleet_pop_mtls gRPC authentication.',
             status: GRPC_STATUS_CODE.UNAUTHENTICATED,
+          });
+        }
+        try {
+          clientCertFp = new X509Certificate(certMaterial).fingerprint256
+            .replace(/:/g, '')
+            .toLowerCase();
+        } catch {
+          throw new GrpcUnsupportedOperationError({
+            message: 'Invalid mTLS client certificate presented on gRPC connection.',
+            status: GRPC_STATUS_CODE.UNAUTHENTICATED,
+          });
+        }
+        if (
+          allowedFps.length > 0 &&
+          !allowedFps.some((fp) => timingSafeEqualStrings(clientCertFp!, fp))
+        ) {
+          throw new GrpcUnsupportedOperationError({
+            message: 'mTLS client certificate fingerprint is not allowlisted.',
+            status: GRPC_STATUS_CODE.PERMISSION_DENIED,
           });
         }
       }
@@ -2355,6 +2677,86 @@ export class A2aServer {
         });
       }
 
+      if (knownPeer?.overlayNodeStableId && (whoisInstance || whoisFn)) {
+        const peerStr =
+          typeof (call as { getPeer?: () => string }).getPeer === 'function'
+            ? (call as { getPeer: () => string }).getPeer()
+            : '';
+        const { remoteIp, remotePort } = parseGrpcPeerAddress(peerStr);
+        const normIp = normalizeOverlayRemoteIp(remoteIp);
+        const callPath =
+          typeof (call as { getPath?: () => string }).getPath === 'function'
+            ? (call as { getPath: () => string }).getPath()
+            : '/lf.a2a.v1.A2AService';
+        let resolvedStableId: string | null = null;
+        try {
+          if (whoisInstance) {
+            const identity = await whoisInstance.resolveRemotePeer(remoteIp, remotePort);
+            resolvedStableId = identity?.overlayNodeStableId ?? null;
+          } else if (whoisFn) {
+            const att = await whoisFn(
+              remoteIp,
+              remotePort,
+              knownPeer.peerHostId,
+              knownPeer.publicKeyPem,
+            );
+            resolvedStableId = att?.overlayNodeStableId ?? null;
+          }
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          this.#daemon.auditLog.append({
+            event: 'overlay.whois_failed',
+            decision: 'deny',
+            actor: knownPeer.peerHostId,
+            details: {
+              expectedOverlayNodeStableId: knownPeer.overlayNodeStableId,
+              remoteIp: normIp,
+              pathname: callPath,
+              reason,
+            },
+          });
+          throw new GrpcUnsupportedOperationError({
+            message: `Overlay whois verification failed: ${reason}`,
+            status: GRPC_STATUS_CODE.PERMISSION_DENIED,
+          });
+        }
+        if (resolvedStableId !== null) {
+          if (resolvedStableId !== knownPeer.overlayNodeStableId) {
+            this.#daemon.auditLog.append({
+              event: 'overlay.node_id_mismatch',
+              decision: 'deny',
+              actor: knownPeer.peerHostId,
+              details: {
+                expectedOverlayNodeStableId: knownPeer.overlayNodeStableId,
+                actualOverlayNodeStableId: resolvedStableId,
+                remoteIp: normIp,
+                pathname: callPath,
+              },
+            });
+            throw new GrpcUnsupportedOperationError({
+              message: `OVERLAY_NODE_MISMATCH: overlay node "${resolvedStableId}" does not match pinned peer node "${knownPeer.overlayNodeStableId}".`,
+              status: GRPC_STATUS_CODE.PERMISSION_DENIED,
+            });
+          }
+        } else if (isTailnetIp(normIp) && requireOverlayWhoisOnTailnet) {
+          this.#daemon.auditLog.append({
+            event: 'overlay.whois_rejected',
+            decision: 'deny',
+            actor: knownPeer.peerHostId,
+            details: {
+              expectedOverlayNodeStableId: knownPeer.overlayNodeStableId,
+              remoteIp: normIp,
+              pathname: callPath,
+              reason: 'tailnet_whois_unavailable_or_tagged',
+            },
+          });
+          throw new GrpcUnsupportedOperationError({
+            message: 'Overlay whois verification failed on Tailnet socket.',
+            status: GRPC_STATUS_CODE.PERMISSION_DENIED,
+          });
+        }
+      }
+
       const caller: A2aAuthenticatedCaller = {
         authKind: 'fleet_pop_mtls',
         actor: peerHostId ? `peer:${peerHostId}` : `mtls:${clientCertFp!.slice(0, 16)}`,
@@ -2365,10 +2767,12 @@ export class A2aServer {
       return this.#wrapCallerAsUser(caller, false);
     };
 
-    const server = new grpc.Server();
+    const server = new grpc.Server({
+      'grpc.max_receive_message_length': MAX_FLEET_A2A_BODY_BYTES,
+    });
     // STRICT: Register ONLY pure `lf.a2a.v1.A2AService` (NO custom gRPC service for ag.*!)
     server.addService(
-      A2AService,
+      instrumentedService,
       grpcService({
         requestHandler: this.#requestHandler,
         userBuilder: grpcUserBuilder,

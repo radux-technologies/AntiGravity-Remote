@@ -26,7 +26,6 @@ import {
   timingSafeEqualStrings,
   verifyPopSignature,
   type CapabilityLease,
-  type EventEnvelope,
   type HttpsTlsMode,
   type InboundA2aConfig,
   type OverlayWhoisAttestation,
@@ -125,10 +124,6 @@ export function parseLastEventId(raw: string | undefined): number {
   const seqStr = colonIdx >= 0 ? trimmed.slice(colonIdx + 1) : trimmed;
   const parsed = Number.parseInt(seqStr, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
-}
-
-function formatSseEvent(envelope: EventEnvelope): string {
-  return `id: ${envelope.eventId}\nevent: ${envelope.type}\ndata: ${JSON.stringify(envelope)}\n\n`;
 }
 
 function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<string> {
@@ -299,6 +294,7 @@ export class HostHttpsServer {
         ...(opts.restEnabled !== undefined ? { restEnabled: opts.restEnabled } : {}),
         grpcEnabled: this.#grpcEnabled,
         ...(this.#grpcPortConfig !== undefined ? { grpcPort: this.#grpcPortConfig } : {}),
+        tlsMode: this.#tlsMode,
         ...(opts.httpsAdvertiseHost !== undefined
           ? { grpcAdvertiseHost: opts.httpsAdvertiseHost }
           : {}),
@@ -307,9 +303,7 @@ export class HostHttpsServer {
       });
       this.#ownsA2aServer = true;
     }
-    if (this.#a2aServer.enabled || this.#a2aServer.grpcEnabled) {
-      this.#daemon.setInboundA2aSummary(this.#a2aServer.getSanitizedHostCardSummary());
-    }
+    this.#daemon.setInboundA2aSummary(this.#a2aServer.getSanitizedHostCardSummary());
 
     try {
       this.#certFingerprintSha256 = computeCertFingerprintSha256(opts.cert);
@@ -397,6 +391,9 @@ export class HostHttpsServer {
   }
 
   async start(): Promise<AddressInfo> {
+    if (this.#ownsA2aServer) {
+      await this.#a2aServer.reconcileOrphanedTasks();
+    }
     await new Promise<void>((resolvePromise, rejectPromise) => {
       this.#server.once('error', rejectPromise);
       this.#server.listen(this.#port, this.#host, () => {
@@ -432,10 +429,15 @@ export class HostHttpsServer {
           ...(this.#httpsAdvertiseHost !== undefined
             ? { advertiseHost: this.#httpsAdvertiseHost }
             : {}),
+          ...((this.#overlayWhoisInstance ?? this.#overlayWhoisVerifierFn) !== undefined
+            ? {
+                overlayWhoisVerifier:
+                  this.#overlayWhoisInstance ?? this.#overlayWhoisVerifierFn,
+                requireOverlayWhoisOnTailnet: this.#requireOverlayWhoisOnTailnet,
+              }
+            : {}),
         });
-        if (this.#a2aServer.enabled || this.#a2aServer.grpcEnabled) {
-          this.#daemon.setInboundA2aSummary(this.#a2aServer.getSanitizedHostCardSummary());
-        }
+        this.#daemon.setInboundA2aSummary(this.#a2aServer.getSanitizedHostCardSummary());
       } catch (err) {
         await this.stop();
         throw err;
@@ -463,6 +465,7 @@ export class HostHttpsServer {
     if (this.#server.listening) {
       await new Promise<void>((resolvePromise) => {
         this.#server.close(() => resolvePromise());
+        this.#server.closeAllConnections?.();
       });
     }
     this.#boundAddress = null;
@@ -971,165 +974,12 @@ export class HostHttpsServer {
       return;
     }
 
-    if (parsedUrl.pathname !== '/events') {
-      const auth = this.#authenticatePhase1(req, parsedUrl);
-      if (!auth.ok) {
-        sendJson(res, auth.status, { error: auth.error });
-        return;
-      }
-      sendJson(res, 404, { error: `Not Found: ${parsedUrl.pathname}` });
-      return;
-    }
-
-    if (req.method !== 'GET') {
-      sendJson(res, 405, { error: 'Method Not Allowed; use GET /events.' });
-      return;
-    }
-
     const auth = this.#authenticatePhase1(req, parsedUrl);
     if (!auth.ok) {
       sendJson(res, auth.status, { error: auth.error });
       return;
     }
-
-    await this.#handleSseEvents(req, res, parsedUrl, auth);
-  }
-
-  async #handleSseEvents(
-    req: IncomingMessage,
-    res: ServerResponse,
-    parsedUrl: URL,
-    auth: Phase1AuthOk,
-  ): Promise<void> {
-    // Phase 2 PoP verification for GET /events (empty body hash)
-    if (auth.pop) {
-      if (!auth.knownPeer) {
-        this.#auditPopRejection(auth.pop.peerHostId, 'untrusted_peer_sse', parsedUrl.pathname);
-        sendJson(res, 403, { error: `UNTRUSTED_PEER: peer "${auth.pop.peerHostId}" is not trusted.` });
-        return;
-      }
-      const pathAndQuery = `${parsedUrl.pathname}${parsedUrl.search}`;
-      const sigOk = verifyPopSignature(
-        {
-          method: 'GET',
-          pathAndQuery,
-          targetHostId: this.#daemon.identity.hostId,
-          peerHostId: auth.pop.peerHostId,
-          timestampMs: auth.pop.timestampMs,
-          nonce: auth.pop.nonce,
-          bodySha256Hex: EMPTY_BODY_SHA256_HEX,
-        },
-        auth.pop.signature,
-        auth.knownPeer.publicKeyPem,
-      );
-      if (!sigOk) {
-        this.#auditPopRejection(auth.pop.peerHostId, 'invalid_pop_signature_sse', parsedUrl.pathname);
-        sendJson(res, 403, { error: 'Invalid Ed25519 PoP signature.' });
-        return;
-      }
-
-      // Record nonce ONLY after Ed25519 signature verification succeeds.
-      if (!this.#popReplayCache.checkAndRemember(auth.pop.peerHostId, auth.pop.nonce, Date.now())) {
-        this.#auditPopRejection(auth.pop.peerHostId, 'nonce_replay', parsedUrl.pathname);
-        sendJson(res, 401, { error: 'PoP nonce replay detected.' });
-        return;
-      }
-
-      const pinCheck = await this.#verifyPinnedOverlayPeer(req, auth.knownPeer, parsedUrl.pathname);
-      if (!pinCheck.ok) {
-        sendJson(res, pinCheck.status, { error: pinCheck.error });
-        return;
-      }
-    }
-
-    const headerVal = req.headers['last-event-id'];
-    const lastEventHeader = Array.isArray(headerVal) ? headerVal[0] : headerVal;
-    const queryAfter = parsedUrl.searchParams.get('afterEventSeq') ?? undefined;
-    const afterEventSeq = lastEventHeader
-      ? parseLastEventId(lastEventHeader)
-      : parseLastEventId(queryAfter);
-
-    if (this.#activeSseStreams.size >= MAX_ACTIVE_SSE_STREAMS) {
-      sendJson(res, 503, { error: 'Too many active SSE streams.' });
-      return;
-    }
-
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
-    });
-    res.flushHeaders();
-
-    let closed = false;
-    let unsub: () => void = () => {};
-    let keepaliveTimer: NodeJS.Timeout | undefined;
-    const streamEntry: ActiveSseStream = {
-      peerHostId: auth.authedPeerHostId,
-      close: () => {
-        if (closed) return;
-        closed = true;
-        if (keepaliveTimer) clearInterval(keepaliveTimer);
-        unsub();
-        this.#activeSseStreams.delete(streamEntry);
-        if (!res.writableEnded && !res.destroyed) {
-          res.end();
-        }
-        if (!res.socket?.destroyed) {
-          res.socket?.destroy();
-        }
-      },
-    };
-    this.#activeSseStreams.add(streamEntry);
-    req.once('close', streamEntry.close);
-    res.once('close', streamEntry.close);
-    res.once('error', streamEntry.close);
-
-    let lastSentSeq = afterEventSeq;
-    const replay = this.#daemon.getEventsSince(afterEventSeq);
-    if (
-      afterEventSeq > 0 &&
-      replay.oldestAvailableSeq > 0 &&
-      afterEventSeq < replay.oldestAvailableSeq - 1
-    ) {
-      res.write(
-        `event: gap\ndata: ${JSON.stringify({ oldestAvailableSeq: replay.oldestAvailableSeq })}\n\n`,
-      );
-    }
-    for (const env of replay.events) {
-      if (auth.authedPeerHostId && !this.#daemon.canPeerAccessEvent(auth.authedPeerHostId, env)) {
-        continue;
-      }
-      if (env.eventSeq > lastSentSeq) {
-        lastSentSeq = env.eventSeq;
-        res.write(formatSseEvent(env));
-      }
-    }
-
-    unsub = this.#daemon.onEvent((env) => {
-      if (closed || res.writableEnded || res.destroyed) return;
-      if (auth.authedPeerHostId) {
-        if (this.#daemon.policyEngine.isPeerRevoked(auth.authedPeerHostId)) {
-          streamEntry.close();
-          return;
-        }
-        if (!this.#daemon.canPeerAccessEvent(auth.authedPeerHostId, env)) {
-          return;
-        }
-      }
-      if (env.eventSeq > lastSentSeq) {
-        lastSentSeq = env.eventSeq;
-        res.write(formatSseEvent(env));
-      }
-    });
-
-    keepaliveTimer = setInterval(() => {
-      if (!res.writableEnded && !res.destroyed) {
-        res.write(': keepalive\n\n');
-      }
-    }, this.#keepaliveIntervalMs);
-    keepaliveTimer.unref();
+    sendJson(res, 404, { error: `Not Found: ${parsedUrl.pathname}` });
   }
 
   #verifySwarmPeerHeaders(

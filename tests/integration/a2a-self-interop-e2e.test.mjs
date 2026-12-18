@@ -202,7 +202,7 @@ function createInteropBackendDriver() {
               options: [{ optionId: 'confirm', label: 'Confirm', kind: 'allow_once' }],
             });
           } else {
-            // Turn 2: slow streaming turn that will be canceled via A2A tasks/cancel!
+            // Turn 2: slow streaming turn that will be canceled via A2A CancelTask!
             emitEvent({
               type: 'turn.delta',
               driverSessionId: opts.driverSessionId,
@@ -252,7 +252,7 @@ async function waitFor(predicate, timeoutMs = 5000) {
 }
 
 describe('Stage 3 E2E Self-Interop: Outbound A2aV1Driver <-> Inbound A2A v1.0 HostHttpsServer (TLS 1.3)', () => {
-  it('completes discovery, SSE streaming, elicitation input-required roundtrip, text/x-diff artifact, and tasks/cancel', async () => {
+  it('completes discovery, SSE streaming, elicitation input-required roundtrip, text/x-diff artifact, and CancelTask', async () => {
     const hostBDir = makeTmpDir('ag-s3-interop-b-');
     const wsB = makeTmpDir('ag-s3-interop-ws-');
     writeFileSync(join(wsB, 'index.ts'), 'export const v = 1;\n', 'utf8');
@@ -385,7 +385,7 @@ describe('Stage 3 E2E Self-Interop: Outbound A2aV1Driver <-> Inbound A2A v1.0 Ho
         (perms[0].argumentsPreview || perms[0].toolSummary).includes('Confirm version bump to v2?'),
       );
 
-      // Answer elicitation -> triggers follow-up message/stream -> text/x-diff artifact + completed!
+      // Answer elicitation -> triggers follow-up SendStreamingMessage -> text/x-diff artifact + completed!
       await driverA.respondPermission(perms[0].promptId, {
         outcome: 'allow',
         answerText: 'yes-v2',
@@ -401,7 +401,7 @@ describe('Stage 3 E2E Self-Interop: Outbound A2aV1Driver <-> Inbound A2A v1.0 Ho
       assert.ok(completedEv.text.includes('Analyzing repository...'));
       assert.ok(completedEv.text.includes('Applying change (yes-v2)!'));
 
-      // 4. Turn 2: Start slow streaming turn and cancel via A2A tasks/cancel!
+      // 4. Turn 2: Start slow streaming turn and cancel via A2A CancelTask!
       await driverA.sendPrompt({
         driverSessionId: created.driverSessionId,
         turnId: 'turn-2',

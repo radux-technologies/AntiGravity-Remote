@@ -8,7 +8,8 @@ import {
   type IdentityMatchRule,
   type TrustedBrokerKey,
 } from './identity.js';
-import { POP_HEADER_ATTESTATION, signHttpPopHeaders } from './pop.js';
+import { POP_HEADER_ATTESTATION, signHttpPopHeaders, type PopHttpMethod } from './pop.js';
+import type { A2aSupportedInterface } from './schemas.js';
 import type { SwarmRegistryEntry } from './swarm-board.js';
 import type { HostTransportDescriptor } from './types.js';
 
@@ -84,6 +85,9 @@ export interface DiscoveredHostEntry {
   readonly autoEnrollMaxMode: 'bridged' | 'sandbox_auto';
   readonly transports: readonly HostTransportDescriptor[];
   readonly relayEndpoint: string;
+  readonly supportedInterfaces?: readonly A2aSupportedInterface[] | undefined;
+  readonly a2aVersion?: string | undefined;
+  readonly version?: string | undefined;
   readonly lastSeenAt: string;
 }
 
@@ -851,7 +855,7 @@ async function readBoundedResponseText(res: Response, maxBytes: number): Promise
 
 async function brokerRequest(opts: {
   readonly brokerUrl: string;
-  readonly method: 'GET' | 'POST';
+  readonly method: PopHttpMethod;
   readonly pathAndQuery: string;
   readonly identity?: Pick<Ed25519KeyPair, 'hostId' | 'privateKeyPem'> | undefined;
   readonly bodyObj?: unknown;
@@ -1059,6 +1063,9 @@ export interface RegisterHostOptions extends BrokerFetchOptions {
   readonly encryptionPublicKeyPem?: string | undefined;
   readonly allowedIdentities?: readonly IdentityMatchRule[] | undefined;
   readonly transports?: readonly HostTransportDescriptor[] | undefined;
+  readonly supportedInterfaces?: readonly A2aSupportedInterface[] | undefined;
+  readonly a2aVersion?: string | undefined;
+  readonly version?: string | undefined;
   /** Structurally capped at `'bridged' | 'sandbox_auto'` — NEVER `'turbo'`. */
   readonly autoEnrollMaxMode?: 'bridged' | 'sandbox_auto' | undefined;
 }
@@ -1083,6 +1090,11 @@ export async function registerHost(opts: RegisterHostOptions): Promise<RegisterH
         ? { allowedIdentities: opts.allowedIdentities }
         : {}),
       ...(opts.transports !== undefined ? { transports: opts.transports } : {}),
+      ...(opts.supportedInterfaces !== undefined
+        ? { supportedInterfaces: opts.supportedInterfaces }
+        : {}),
+      ...(opts.a2aVersion !== undefined ? { a2aVersion: opts.a2aVersion } : {}),
+      ...(opts.version !== undefined ? { version: opts.version } : {}),
       autoEnrollMaxMode,
     },
     fetchImpl: opts.fetchImpl,

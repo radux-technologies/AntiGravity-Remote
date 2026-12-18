@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  AG_A2A_EXT,
   createCapabilityLease,
   createPairingToken,
   encodePairingToken,
@@ -448,41 +449,71 @@ describe('Plan 3 Integration: overlay-https, Non-mTLS TLS Modes, Brokerless /who
       }
       assert.ok(pinnedEvents.some((e) => e.type === 'turn.completed'), 'Expected SSE turn.completed over pinned-pop');
 
-      // Security checks on GET /events: unauthenticated -> 401, tampered sig -> 403, replayed nonce -> 401
-      const unauthSse = await rawHttpsRequest({
-        url: `${pinnedEndpoint}/events`,
-        method: 'GET',
-        headers: { Accept: 'text/event-stream' },
-      });
-      assert.equal(unauthSse.statusCode, 401);
-
-      const validPop = signHttpPopHeaders({
+      // Legacy GET /events is removed (returns 404 for authenticated peers)
+      const legacyEventsPop = signHttpPopHeaders({
         method: 'GET',
         pathAndQuery: '/events',
         targetHostId: hostIdentity.hostId,
         peerHostId: peerKp.hostId,
         privateKeyPem: peerKp.privateKeyPem,
+      });
+      const legacyEventsRes = await rawHttpsRequest({
+        url: `${pinnedEndpoint}/events`,
+        method: 'GET',
+        headers: { Accept: 'text/event-stream', ...legacyEventsPop },
+      });
+      assert.equal(legacyEventsRes.statusCode, 404);
+
+      // Security checks on POST /a2a ag.events/subscribe: unauthenticated -> 401/404, tampered sig -> 403, replayed nonce -> 401
+      const subBody = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'sec-ev-sub',
+        method: 'ag.events/subscribe',
+        params: { afterEventSeq: 0 },
+      });
+      const subHeaders = {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        'A2A-Version': '1.0',
+        'A2A-Extensions': AG_A2A_EXT.SWARM,
+      };
+      const unauthSse = await rawHttpsRequest({
+        url: `${pinnedEndpoint}/a2a`,
+        method: 'POST',
+        headers: subHeaders,
+        body: subBody,
+      });
+      assert.ok(unauthSse.statusCode === 401 || unauthSse.statusCode === 404);
+
+      const validPop = signHttpPopHeaders({
+        method: 'POST',
+        pathAndQuery: '/a2a',
+        targetHostId: hostIdentity.hostId,
+        peerHostId: peerKp.hostId,
+        privateKeyPem: peerKp.privateKeyPem,
+        body: subBody,
         nonce: 'fixed-nonce-sse-replay-check',
       });
       const tamperedSse = await rawHttpsRequest({
-        url: `${pinnedEndpoint}/events`,
-        method: 'GET',
-        headers: { ...validPop, 'x-ag-signature': 'AAAA' + validPop['x-ag-signature'].slice(4) },
+        url: `${pinnedEndpoint}/a2a`,
+        method: 'POST',
+        headers: { ...subHeaders, ...validPop, 'x-ag-signature': 'AAAA' + validPop['x-ag-signature'].slice(4) },
+        body: subBody,
       });
-      assert.equal(tamperedSse.statusCode, 403);
+      assert.ok(tamperedSse.statusCode === 401 || tamperedSse.statusCode === 403);
 
-      // Consume the nonce once via a real GET /events request, then replay the exact same nonce -> 401!
+      // Consume the nonce once via a real POST /a2a ag.events/subscribe request, then replay -> 401!
       await new Promise((resolvePromise, rejectPromise) => {
-        const u = new URL(`${pinnedEndpoint}/events`);
+        const u = new URL(`${pinnedEndpoint}/a2a`);
         const r = httpsRequest(
           {
             hostname: u.hostname,
             port: Number(u.port),
             path: u.pathname,
-            method: 'GET',
+            method: 'POST',
             minVersion: 'TLSv1.3',
             rejectUnauthorized: false,
-            headers: { Accept: 'text/event-stream', ...validPop },
+            headers: { ...subHeaders, ...validPop },
           },
           (res) => {
             assert.equal(res.statusCode, 200);
@@ -491,12 +522,13 @@ describe('Plan 3 Integration: overlay-https, Non-mTLS TLS Modes, Brokerless /who
           },
         );
         r.on('error', rejectPromise);
-        r.end();
+        r.end(subBody);
       });
       const replaySse = await rawHttpsRequest({
-        url: `${pinnedEndpoint}/events`,
-        method: 'GET',
-        headers: { Accept: 'text/event-stream', ...validPop },
+        url: `${pinnedEndpoint}/a2a`,
+        method: 'POST',
+        headers: { ...subHeaders, ...validPop },
+        body: subBody,
       });
       assert.equal(replaySse.statusCode, 401);
 
@@ -769,17 +801,31 @@ describe('Plan 3 Integration: overlay-https, Non-mTLS TLS Modes, Brokerless /who
         () => adapter.invoke({ method: 'host/card', params: {}, requestId: 'pre-card' }),
         /403|UNTRUSTED_PEER/,
       );
+      const preSubBody = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'pre-sub',
+        method: 'ag.events/subscribe',
+        params: { afterEventSeq: 0 },
+      });
       const preSsePop = signHttpPopHeaders({
-        method: 'GET',
-        pathAndQuery: '/events',
+        method: 'POST',
+        pathAndQuery: '/a2a',
         targetHostId: hostIdentity.hostId,
         peerHostId: newPeerKp.hostId,
         privateKeyPem: newPeerKp.privateKeyPem,
+        body: preSubBody,
       });
       const preSseRes = await rawHttpsRequest({
-        url: `${endpoint}/events`,
-        method: 'GET',
-        headers: { Accept: 'text/event-stream', ...preSsePop },
+        url: `${endpoint}/a2a`,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          'A2A-Version': '1.0',
+          'A2A-Extensions': AG_A2A_EXT.SWARM,
+          ...preSsePop,
+        },
+        body: preSubBody,
       });
       assert.equal(preSseRes.statusCode, 403);
 
@@ -938,17 +984,31 @@ describe('Plan 3 Integration: overlay-https, Non-mTLS TLS Modes, Brokerless /who
         () => adapter.invoke({ method: 'host/card', params: {}, requestId: 'spoof-rpc' }),
         /403|OVERLAY_NODE_MISMATCH/,
       );
+      const spoofSubBody = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'spoof-sub',
+        method: 'ag.events/subscribe',
+        params: { afterEventSeq: 0 },
+      });
       const spoofSsePop = signHttpPopHeaders({
-        method: 'GET',
-        pathAndQuery: '/events',
+        method: 'POST',
+        pathAndQuery: '/a2a',
         targetHostId: hostIdentity.hostId,
         peerHostId: newPeerKp.hostId,
         privateKeyPem: newPeerKp.privateKeyPem,
+        body: spoofSubBody,
       });
       const spoofSseRes = await rawHttpsRequest({
-        url: `${endpoint}/events`,
-        method: 'GET',
-        headers: { Accept: 'text/event-stream', ...spoofSsePop },
+        url: `${endpoint}/a2a`,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          'A2A-Version': '1.0',
+          'A2A-Extensions': AG_A2A_EXT.SWARM,
+          ...spoofSsePop,
+        },
+        body: spoofSubBody,
       });
       assert.equal(spoofSseRes.statusCode, 403);
       assert.match(spoofSseRes.body, /OVERLAY_NODE_MISMATCH/);

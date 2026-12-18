@@ -13,6 +13,7 @@ import {
   RelayFrameKind,
   requestRelayTicket,
   resolveVerifiedSplitOriginWsUrl,
+  validateTunnelInnerMessage,
   WS_CLOSE_HOST_OFFLINE,
   WS_CLOSE_REVOKED,
   WS_CLOSE_TRY_AGAIN_LATER,
@@ -184,6 +185,7 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
   #a2aClient: A2aFleetClient | null = null;
   #agentCardJson: Record<string, unknown> | undefined = undefined;
   #activeA2aBinding: A2aProtocolBinding | undefined = undefined;
+  #eventStreamAbort: AbortController | null = null;
 
   constructor(config: HostConnectionConfig, opts: RelayWssTransportAdapterOptions = {}) {
     this.#config = config;
@@ -441,9 +443,6 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
         this.#quotaCooldownUntilMs = 0;
         this.#attachActiveHandlers(ws);
         this.#startKeepalive(ws);
-        if (this.#subs.size > 0) {
-          this.#sendEventSubscribe(this.#computeLowestSubSeq());
-        }
         resolveConnect(verifiedCard);
       };
 
@@ -623,6 +622,9 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
 
     const probedCard = await this.#probeA2aAfterHandshake(card, connectTimeoutMs);
     this.#lastCard = probedCard;
+    if (this.#subs.size > 0 && this.isConnected() && this.#a2aClient) {
+      await this.#startEventStream(this.#computeLowestSubSeq());
+    }
     return probedCard;
   }
 
@@ -733,7 +735,7 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
 
       let msg: TunnelInnerMessage;
       try {
-        msg = this.#cipher.decryptJson<TunnelInnerMessage>(frame);
+        msg = validateTunnelInnerMessage(this.#cipher.decryptJson(frame));
       } catch (err) {
         const decErr = err instanceof Error ? err : new Error(String(err));
         this.#handleActiveDrop(decErr, `Relay E2EE decryption error: ${decErr.message}`);
@@ -832,33 +834,6 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
       } else {
         pendingStream.end();
       }
-      return;
-    }
-
-    if (msg.t === 'ev') {
-      const parsed = EventEnvelopeSchema.safeParse(msg.envelope);
-      if (!parsed.success) return;
-      const ev = parsed.data as EventEnvelope;
-      if (ev.eventSeq > this.#lastEventSeq) {
-        this.#lastEventSeq = ev.eventSeq;
-      }
-      for (const sub of this.#subs) {
-        if (ev.eventSeq > sub.afterEventSeq) {
-          sub.afterEventSeq = ev.eventSeq;
-          sub.onEvent(ev);
-        }
-      }
-      return;
-    }
-
-    if (msg.t === 'ev_gap') {
-      const oldest =
-        typeof msg.oldestAvailableSeq === 'number' && Number.isFinite(msg.oldestAvailableSeq)
-          ? msg.oldestAvailableSeq
-          : 0;
-      for (const sub of this.#subs) {
-        sub.onGap?.(oldest);
-      }
     }
   }
 
@@ -913,6 +888,7 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
   }
 
   #cleanupSocket(rejectReason: Error, sendClose: boolean): void {
+    this.#stopEventStream();
     this.#stopKeepalive();
     this.#connected = false;
 
@@ -974,18 +950,89 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
     this.#ws.send(frame);
   }
 
-  #sendEventSubscribe(afterEventSeq: number): void {
-    if (!this.isConnected()) return;
-    try {
-      this.#sendEncrypted({ t: 'ev_sub', afterEventSeq: Math.max(0, afterEventSeq) });
-    } catch {
-      // will re-subscribe on next connect
+  #stopEventStream(): void {
+    if (this.#eventStreamAbort) {
+      const ac = this.#eventStreamAbort;
+      this.#eventStreamAbort = null;
+      ac.abort();
     }
+  }
+
+  #dispatchEventStreamFrame(frame: unknown): void {
+    if (!frame || typeof frame !== 'object' || Array.isArray(frame)) return;
+    const rec = frame as Record<string, unknown>;
+    const gap = rec['ev_gap'];
+    if (gap && typeof gap === 'object' && !Array.isArray(gap)) {
+      const oldestRaw = (gap as Record<string, unknown>)['oldestAvailableSeq'];
+      const oldest = typeof oldestRaw === 'number' && Number.isFinite(oldestRaw) ? oldestRaw : 0;
+      for (const sub of this.#subs) {
+        sub.onGap?.(oldest);
+      }
+      return;
+    }
+    const rawEnv = rec['envelope'];
+    if (rawEnv === undefined) return;
+    const parsed = EventEnvelopeSchema.safeParse(rawEnv);
+    if (!parsed.success) return;
+    const ev = parsed.data as EventEnvelope;
+    if (ev.eventSeq > this.#lastEventSeq) {
+      this.#lastEventSeq = ev.eventSeq;
+    }
+    for (const sub of this.#subs) {
+      if (ev.eventSeq > sub.afterEventSeq) {
+        sub.afterEventSeq = ev.eventSeq;
+        sub.onEvent(ev);
+      }
+    }
+  }
+
+  #startEventStream(afterEventSeq: number): Promise<void> {
+    this.#stopEventStream();
+    const client = this.#a2aClient;
+    if (!this.isConnected() || !client || this.#subs.size === 0) {
+      return Promise.resolve();
+    }
+    const ac = new AbortController();
+    this.#eventStreamAbort = ac;
+    const cursor = Math.max(0, afterEventSeq);
+
+    return new Promise<void>((resolveOpen) => {
+      let resolved = false;
+      const markReady = () => {
+        if (resolved) return;
+        resolved = true;
+        resolveOpen();
+      };
+
+      void (async () => {
+        try {
+          for await (const frame of client.streamExtension<unknown>(
+            'ag.events/subscribe',
+            { afterEventSeq: cursor },
+            {
+              signal: ac.signal,
+              onOpen: markReady,
+            },
+          )) {
+            if (ac.signal.aborted || this.#closed) return;
+            this.#dispatchEventStreamFrame(frame);
+          }
+        } catch {
+          // Stream closed, aborted, or errored; transport-level drops trigger onTransportDrop and reconnect.
+        } finally {
+          markReady();
+          if (this.#eventStreamAbort === ac) {
+            this.#eventStreamAbort = null;
+          }
+        }
+      })();
+    });
   }
 
   async disconnect(): Promise<void> {
     this.#closed = true;
     this.#subs.clear();
+    this.#stopEventStream();
     this.#cleanupSocket(new Error(`Relay transport for ${this.hostId} disconnected.`), true);
   }
 
@@ -1101,8 +1148,23 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
     const stream = new PendingRelayStream();
     this.#pendingStreams.set(id, stream);
 
+    let sentRequest = false;
+    let cancelSent = false;
+    const sendCancelIfNeeded = () => {
+      if (cancelSent || !sentRequest || !this.isConnected()) return;
+      cancelSent = true;
+      try {
+        this.#sendEncrypted({ t: 'rpc_stream_cancel', id });
+      } catch {
+        // ignore send failure during teardown
+      }
+    };
+
     const onAbort = () => {
-      this.#pendingStreams.delete(id);
+      const wasPending = this.#pendingStreams.delete(id);
+      if (wasPending) {
+        sendCancelIfNeeded();
+      }
       const reason = opts.signal?.reason;
       stream.end(
         reason instanceof Error
@@ -1123,6 +1185,8 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
         ...(opts.lease !== undefined ? { lease: opts.lease } : {}),
         ...(opts.headers !== undefined ? { headers: opts.headers } : {}),
       });
+      sentRequest = true;
+      opts.onOpen?.();
 
       while (true) {
         const next = await stream.next();
@@ -1130,9 +1194,12 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
         yield next.value;
       }
     } finally {
-      this.#pendingStreams.delete(id);
+      const wasPending = this.#pendingStreams.delete(id);
       if (opts.signal) {
         opts.signal.removeEventListener('abort', onAbort);
+      }
+      if (wasPending) {
+        sendCancelIfNeeded();
       }
     }
   }
@@ -1179,12 +1246,15 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
     };
     this.#subs.add(sub);
 
-    if (this.isConnected()) {
-      this.#sendEventSubscribe(sub.afterEventSeq);
+    if (this.isConnected() && this.#a2aClient) {
+      await this.#startEventStream(this.#computeLowestSubSeq());
     }
 
     return () => {
       this.#subs.delete(sub);
+      if (this.#subs.size === 0) {
+        this.#stopEventStream();
+      }
     };
   }
 }

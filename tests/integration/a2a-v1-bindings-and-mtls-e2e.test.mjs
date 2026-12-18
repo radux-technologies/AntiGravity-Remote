@@ -923,7 +923,7 @@ describe('Plan 3 M6 E2E: A2A v1.0 Bindings (JSON-RPC / REST / gRPC), Per-Route m
       const cardJson = cardRes.json;
       const bindings = cardJson.supportedInterfaces.map((i) => i.protocolBinding);
       assert.deepEqual(bindings, ['JSONRPC', 'HTTP+JSON', 'GRPC']);
-      assert.ok(cardJson.securitySchemes?.fleetPopMtls?.mtlsSecurityScheme, 'Expected mtlsSecurityScheme preserved');
+      assert.ok(cardJson.securitySchemes?.fleetPopMtls?.apiKeySecurityScheme, 'Expected apiKeySecurityScheme for system-ca-pop mode');
       assert.ok(cardJson.securitySchemes?.bearerAuth?.httpAuthSecurityScheme, 'Expected httpAuthSecurityScheme preserved');
       const cardVerify = await verifyFleetAgentCard(cardJson, hostKp.publicKeyPem, hostKp.hostId);
       assert.equal(cardVerify.valid, true, cardVerify.reason);
