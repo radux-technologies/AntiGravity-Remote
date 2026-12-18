@@ -1,8 +1,9 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, watch, type FSWatcher } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { connectToLocalHub } from '@ag-remote/local-hub';
+import { connectToLocalHub, isAutoUpdateDisabledByEnv } from '@ag-remote/local-hub';
 import {
   isLocalIpcTransportError,
   isPreTransmissionIpcError,
@@ -45,6 +46,15 @@ export interface McpSessionOptions {
   readonly uiHtmlPath?: string | undefined;
   readonly uiSessionNonce?: string | undefined;
   readonly agentControlPolicy?: AgentControlPolicy | undefined;
+  readonly onNotification?:
+    | ((msg: {
+        readonly jsonrpc: '2.0';
+        readonly method: string;
+        readonly params?: Record<string, unknown>;
+      }) => void)
+    | undefined;
+  readonly watchPluginDir?: boolean | undefined;
+  readonly onIdleRestartRequested?: (() => void) | undefined;
 }
 
 function readAgentControlPolicyFromConfigDir(configDir: string): AgentControlPolicy {
@@ -86,11 +96,49 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
     promise: Promise<LocalIpcClient> | null;
     client: LocalIpcClient | null;
     unsubClose: (() => void) | null;
+    unsubNotification: (() => void) | null;
+    reconnectTimer: ReturnType<typeof setTimeout> | null;
   }
 
-  const agentSlot: ManagedHubSlot = { promise: null, client: null, unsubClose: null };
-  const appSlot: ManagedHubSlot = { promise: null, client: null, unsubClose: null };
+  const agentSlot: ManagedHubSlot = {
+    promise: null,
+    client: null,
+    unsubClose: null,
+    unsubNotification: null,
+    reconnectTimer: null,
+  };
+  const appSlot: ManagedHubSlot = {
+    promise: null,
+    client: null,
+    unsubClose: null,
+    unsubNotification: null,
+    reconnectTimer: null,
+  };
   let sessionClosed = false;
+  let pluginWatchers: FSWatcher[] = [];
+  let pluginPollTimer: ReturnType<typeof setInterval> | null = null;
+  let pluginDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastNotifiedStaleVersion: string | null = null;
+
+  const emitNotification = (method: string, params?: Record<string, unknown>): void => {
+    if (sessionClosed) return;
+    try {
+      opts.onNotification?.({
+        jsonrpc: '2.0',
+        method,
+        ...(params !== undefined ? { params } : {}),
+      });
+    } catch {
+      // Isolate notification listener failures
+    }
+  };
+
+  const emitCatalogChanged = (includeResources: boolean): void => {
+    emitNotification('notifications/tools/list_changed');
+    if (includeResources && supportsUiExtension) {
+      emitNotification('notifications/resources/list_changed');
+    }
+  };
 
   const getSlot = (kind: LocalIpcClientKind): ManagedHubSlot =>
     kind === 'mcp_app_ui' ? appSlot : agentSlot;
@@ -103,11 +151,18 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
     if (matchPromise && slot.promise !== matchPromise) return;
     if (matchClient && slot.client !== matchClient && slot.promise !== null) return;
     const prevUnsub = slot.unsubClose;
+    const prevNotif = slot.unsubNotification;
     const prevClient = slot.client;
+    if (slot.reconnectTimer) {
+      clearTimeout(slot.reconnectTimer);
+      slot.reconnectTimer = null;
+    }
     slot.promise = null;
     slot.client = null;
     slot.unsubClose = null;
+    slot.unsubNotification = null;
     prevUnsub?.();
+    prevNotif?.();
     if (prevClient) {
       try {
         prevClient.close();
@@ -127,12 +182,17 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
     }
     if (slot.promise) return slot.promise;
 
+    const lsAddress = process.env['ANTIGRAVITY_LS_ADDRESS']?.trim() || undefined;
+    const csrfToken = process.env['ANTIGRAVITY_CSRF_TOKEN']?.trim() || undefined;
     const connectPromise = opts.hubFactory
       ? opts.hubFactory(kind)
       : connectToLocalHub(kind, {
           configDir: opts.configDir,
           expectedVersion: MCP_SERVER_INFO.version,
           restartOnVersionMismatch: true,
+          clientVersion: MCP_SERVER_INFO.version,
+          ...(lsAddress !== undefined ? { lsAddress } : {}),
+          ...(csrfToken !== undefined ? { csrfToken } : {}),
         });
 
     slot.promise = connectPromise;
@@ -147,9 +207,49 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
           return;
         }
         slot.client = connected;
+        if (opts.onNotification) {
+          slot.unsubNotification =
+            connected.onNotification?.((notifMethod, notifParams) => {
+              if (notifMethod !== 'ipc/event' || !notifParams || typeof notifParams !== 'object') {
+                return;
+              }
+              const ev = (notifParams as Record<string, unknown>)['event'];
+              if (!ev || typeof ev !== 'object') return;
+              const evType = (ev as Record<string, unknown>)['type'];
+              const evPayload = (ev as Record<string, unknown>)['payload'];
+              if (evType === 'plugin.updated') {
+                emitCatalogChanged(true);
+              } else if (
+                evType === 'host.config_updated' &&
+                evPayload &&
+                typeof evPayload === 'object' &&
+                ((evPayload as Record<string, unknown>)['scope'] === 'hub' ||
+                  (evPayload as Record<string, unknown>)['scope'] === 'hub_sync')
+              ) {
+                emitCatalogChanged(false);
+              }
+            }) ?? null;
+          if (typeof connected.request === 'function') {
+            void Promise.resolve(connected.request('hub/subscribeEvents', {})).catch(() => {});
+          }
+        }
         slot.unsubClose =
           connected.onClose?.(() => {
             clearSlotIfMatching(slot, connectPromise, connected);
+            if (
+              !sessionClosed &&
+              !opts.hubFactory &&
+              !isAutoUpdateDisabledByEnv() &&
+              !slot.reconnectTimer
+            ) {
+              slot.reconnectTimer = setTimeout(() => {
+                slot.reconnectTimer = null;
+                if (!sessionClosed) {
+                  void dialManagedHub(kind).catch(() => {});
+                }
+              }, 1_500);
+              slot.reconnectTimer.unref();
+            }
           }) ?? null;
       },
       () => {
@@ -273,8 +373,8 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
           return ok({
             protocolVersion,
             capabilities: {
-              tools: {},
-              ...(supportsUiExtension ? { resources: {} } : {}),
+              tools: { listChanged: true },
+              ...(supportsUiExtension ? { resources: { listChanged: true } } : {}),
             },
             serverInfo: MCP_SERVER_INFO,
           });
@@ -408,6 +508,101 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
     }
   }
 
+  const pluginManifestCandidates = [
+    ...(opts.pluginDataDir ? [resolve(opts.pluginDataDir, 'plugin.json')] : []),
+    resolve(__dirname, '..', '..', 'plugin.json'),
+    join(homedir(), '.gemini', 'config', 'plugins', 'antigravity-remote', 'plugin.json'),
+  ];
+
+  const checkDiskPluginStaleness = async (): Promise<void> => {
+    if (sessionClosed) return;
+    let detectedVersion: string | undefined;
+    for (const candidate of pluginManifestCandidates) {
+      if (!existsSync(candidate)) continue;
+      try {
+        const parsed = JSON.parse(readFileSync(candidate, 'utf8')) as { version?: unknown };
+        if (typeof parsed?.version === 'string' && parsed.version.trim()) {
+          detectedVersion = parsed.version.trim();
+          break;
+        }
+      } catch {
+        // ignore transient read during atomic swap
+      }
+    }
+    if (
+      !detectedVersion ||
+      detectedVersion === MCP_SERVER_INFO.version ||
+      detectedVersion === lastNotifiedStaleVersion
+    ) {
+      return;
+    }
+    lastNotifiedStaleVersion = detectedVersion;
+    emitCatalogChanged(true);
+
+    const statusClient =
+      opts.appHubClient ?? opts.agentHubClient ?? appSlot.client ?? agentSlot.client;
+    let shouldRestart =
+      !process.env['ANTIGRAVITY_LS_ADDRESS']?.trim() ||
+      !process.env['ANTIGRAVITY_CSRF_TOKEN']?.trim();
+    if (statusClient) {
+      try {
+        const rt = await statusClient.request<{
+          readonly autoRestartOnStalePlugin?: boolean;
+          readonly lsBridgeCount?: number;
+        }>('hub/getMcpRuntimeStatus', {}, 5_000);
+        shouldRestart = rt.autoRestartOnStalePlugin !== false && (rt.lsBridgeCount ?? 0) === 0;
+      } catch {
+        // Keep env heuristic when standard policy blocks admin RPC or hub is down
+      }
+    }
+    if (shouldRestart && !sessionClosed) {
+      opts.onIdleRestartRequested?.();
+    }
+  };
+
+  const schedulePluginStalenessCheck = (): void => {
+    if (sessionClosed) return;
+    if (pluginDebounceTimer) clearTimeout(pluginDebounceTimer);
+    pluginDebounceTimer = setTimeout(() => {
+      pluginDebounceTimer = null;
+      void checkDiskPluginStaleness().catch(() => {});
+    }, 2_000);
+    pluginDebounceTimer.unref();
+  };
+
+  const enableWatcher =
+    opts.watchPluginDir ??
+    (!isAutoUpdateDisabledByEnv() &&
+      !opts.agentHubClient &&
+      !opts.appHubClient &&
+      !opts.hubFactory);
+  if (enableWatcher) {
+    const watchDirs = new Set<string>([__dirname]);
+    for (const candidate of pluginManifestCandidates) {
+      const parent = dirname(candidate);
+      if (existsSync(parent)) watchDirs.add(parent);
+    }
+    for (const dir of watchDirs) {
+      if (!existsSync(dir)) continue;
+      try {
+        const watcher = watch(dir, (_ev, fname) => {
+          const name = typeof fname === 'string' ? fname : '';
+          if (!name || name === 'plugin.json' || name === 'server.mjs') {
+            schedulePluginStalenessCheck();
+          }
+        });
+        watcher.unref?.();
+        pluginWatchers.push(watcher);
+      } catch {
+        // Fall back cleanly to periodic stat timer
+      }
+    }
+    pluginPollTimer = setInterval(() => {
+      void checkDiskPluginStaleness().catch(() => {});
+    }, 60_000);
+    pluginPollTimer.unref();
+  }
+
   return {
     get supportsUiExtension() {
       return supportsUiExtension;
@@ -418,6 +613,22 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
     handleMessage,
     async close() {
       sessionClosed = true;
+      if (pluginDebounceTimer) {
+        clearTimeout(pluginDebounceTimer);
+        pluginDebounceTimer = null;
+      }
+      if (pluginPollTimer) {
+        clearInterval(pluginPollTimer);
+        pluginPollTimer = null;
+      }
+      for (const w of pluginWatchers) {
+        try {
+          w.close();
+        } catch {
+          // ignore
+        }
+      }
+      pluginWatchers = [];
       const pendingAgent = agentSlot.promise;
       const pendingApp = appSlot.promise;
       clearSlotIfMatching(agentSlot);
@@ -429,10 +640,10 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
 }
 
 export function startStdioMcpServer(opts: McpSessionOptions = {}): void {
-  const session = createMcpSession(opts);
   const framer = new NdjsonFramer();
   const inFlight = new Set<Promise<void>>();
   let closed = false;
+  let idleRestartPending = false;
 
   const finishShutdown = () => {
     if (closed) return;
@@ -441,6 +652,21 @@ export function startStdioMcpServer(opts: McpSessionOptions = {}): void {
       .then(() => session.close())
       .finally(() => process.exit(0));
   };
+
+  const session = createMcpSession({
+    ...opts,
+    onNotification: (msg) => {
+      if (!closed) {
+        process.stdout.write(JSON.stringify(msg) + '\n');
+      }
+    },
+    onIdleRestartRequested: () => {
+      idleRestartPending = true;
+      if (inFlight.size === 0) {
+        finishShutdown();
+      }
+    },
+  });
 
   process.stdin.on('data', (chunk: Buffer | string) => {
     let messages: unknown[];
@@ -470,6 +696,9 @@ export function startStdioMcpServer(opts: McpSessionOptions = {}): void {
         })
         .finally(() => {
           inFlight.delete(task);
+          if (idleRestartPending && inFlight.size === 0) {
+            finishShutdown();
+          }
         });
       inFlight.add(task);
     }

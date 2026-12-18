@@ -102,6 +102,7 @@ export const PRIVILEGED_CLI_COMMANDS: ReadonlySet<string> = new Set([
   'host pair-token',
   'host init --force',
   'host init --unrestricted-turbo',
+  'host firewall sync',
   'setup',
   'update apply',
   'update rollback',
@@ -1019,7 +1020,7 @@ function printHelp(): string {
     '  login [--broker <url>] [--headless] [--no-browser]',
     '  logout',
     '  whoami [--json]',
-    '  hub start|status|stop|logs [--lines <n>]|sync [--force] [--direction auto|pull|push]|remote-status|config [--agent-control standard|updates|admin|unrestricted] [--broker <url>] [--json]',
+    '  hub start|status|stop|logs [--lines <n>]|sync [--force] [--direction auto|pull|push]|remote-status|mcp-status|config [--agent-control standard|updates|admin|unrestricted] [--broker <url>] [--json]',
     '  hosts list|probe|discover [--broker <url>]|card <hostId> [--refresh]|drivers <hostId> [--refresh]|remove <hostId>|transport-order <hostId> <order|default>',
     '  hosts upgrade [--hosts <h1,h2|all> | --all] [--version <ver>] [--dry-run] [--skip-local] [--json]',
     '  swarm list [--refresh] [--include-posts] [--limit <n>] [--offset <n>] [--json]',
@@ -1037,7 +1038,7 @@ function printHelp(): string {
     '  doctor [core|relay|lan_mtls|overlay|all] [--json]',
     '  setup [core|relay|lan_mtls|overlay|all] [--dry-run] [--broker <url>] [--headscale <url>] [--https-port <port>] [--enable-grpc] [--grpc-port <port>] [--tls-mode mtls|pinned-pop|system-ca-pop] [--install-deps] [--admin-elevate] [--unrestricted-turbo] [--json]',
     '  update check [--force] [--json] | status [--json] | apply [--version <ver>] [--no-plugin] [--no-host] [--no-cli] [--fleet] [--json] | rollback [--version <ver>] [--json] | config [--repo <owner/repo>] [--interval-minutes <n>] [--auto-check true|false] [--auto-apply true|false] [--auto-rollout-fleet true|false] [--json]',
-    '  host init|enroll|promote-peer|revoke-peer|allow-identity|trust-peer|pair-token|serve|status|drivers|a2a-card',
+    '  host init|enroll|promote-peer|revoke-peer|allow-identity|trust-peer|pair-token|firewall <status|sync>|serve|status|drivers|a2a-card',
   ].join('\n');
 }
 
@@ -1098,6 +1099,8 @@ export async function runCli(
         (hostSubArg === 'add' || hostSubArg === 'remove' || hostSubArg === 'list')
       ) {
         privilegeKey = `host allow-identity ${hostSubArg}`;
+      } else if (hostSub === 'firewall') {
+        privilegeKey = hostSubArg === 'sync' && flags['dry-run'] !== true ? 'host firewall sync' : 'host firewall status';
       } else if (hostSub === 'init') {
         const initDangerFlags: string[] = [];
         if (flags['unrestricted-turbo'] === true) initDangerFlags.push('--unrestricted-turbo');
@@ -1299,6 +1302,33 @@ export async function runCli(
           hubClient.close();
         }
       }
+      if (sub === 'mcp-status') {
+        const hubClient = await connectToLocalHub('human_cli', { configDir });
+        try {
+          const res = await hubClient.request<LocalHubIpcMessages['hub/getMcpRuntimeStatus']['result']>(
+            'hub/getMcpRuntimeStatus',
+            {},
+            15_000,
+          );
+          if (jsonOut) {
+            return { exitCode: 0, stdout: JSON.stringify(res, null, 2) + '\n', stderr: '' };
+          }
+          const lines = [
+            `MCP Runtime v${res.currentVersion} (installed=${res.installedPluginVersion ?? 'unknown'}, latest=${res.latestVersion ?? 'unknown'})`,
+            `  AutoRefreshMcp: ${String(res.autoRefreshMcp)}  AutoRestartOnStalePlugin: ${String(res.autoRestartOnStalePlugin)}  ReloadRequired: ${String(res.reloadRequired)}`,
+            `  LS Bridges:     ${res.lsBridgeCount}  Connected Clients: ${res.connectedClients.length}  Stale Clients: ${res.staleClientCount}`,
+            ...(res.lastRefreshAt
+              ? [`  Last Refresh:   ${res.lastRefreshAt} (${res.lastRefreshOk ? 'ok' : 'failed'})${res.lastRefreshMessage ? ` — ${res.lastRefreshMessage}` : ''}`]
+              : []),
+            ...res.connectedClients.map(
+              (c) => `  - ${c.clientId}: kind=${c.kind} version=${c.clientVersion ?? '?'} lsBridge=${String(c.hasLsBridge)}`,
+            ),
+          ];
+          return { exitCode: 0, stdout: lines.join('\n') + '\n', stderr: '' };
+        } finally {
+          hubClient.close();
+        }
+      }
       if (sub === 'start') {
         const desc = await ensureLocalHubRunning({ configDir });
         return {
@@ -1390,7 +1420,6 @@ export async function runCli(
         flags['repo'] !== undefined ||
         flags['auto-check'] !== undefined ||
         flags['auto-apply'] !== undefined ||
-        flags['interval-hours'] !== undefined ||
         flags['interval-minutes'] !== undefined ||
         flags['auto-rollout-fleet'] !== undefined ||
         flags['update-plugin'] !== undefined ||
@@ -1574,27 +1603,6 @@ export async function runCli(
             : {}),
           ...(flags['auto-apply'] !== undefined
             ? { autoApply: parseBoolFlag(flags['auto-apply']) }
-            : {}),
-          ...(flags['interval-hours'] !== undefined
-            ? {
-                checkIntervalHours: (() => {
-                  if (
-                    typeof flags['interval-hours'] !== 'string' ||
-                    !/^\d+$/.test(flags['interval-hours'].trim())
-                  ) {
-                    throw new Error(
-                      `Invalid --interval-hours value: "${String(flags['interval-hours'])}". Expected an integer between 1 and 168.`,
-                    );
-                  }
-                  const parsedHours = Number.parseInt(flags['interval-hours'].trim(), 10);
-                  if (!Number.isInteger(parsedHours) || parsedHours < 1 || parsedHours > 168) {
-                    throw new Error(
-                      `Invalid --interval-hours value: ${parsedHours}. Expected an integer between 1 and 168.`,
-                    );
-                  }
-                  return parsedHours;
-                })(),
-              }
             : {}),
           ...(flags['interval-minutes'] !== undefined
             ? {

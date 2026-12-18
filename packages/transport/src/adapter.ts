@@ -152,6 +152,15 @@ export interface HostConnectionConfig {
   readonly failbackProbeIntervalMs?: number | undefined;
   readonly fastSkipProbeMs?: number | undefined;
   readonly onTransportDrop?: ((reason: string) => void) | undefined;
+  readonly onFailover?:
+    | ((event: {
+        readonly hostId: string;
+        readonly fromKind: TransportKind;
+        readonly toKind: TransportKind;
+        readonly reason: string;
+        readonly isFailback?: boolean | undefined;
+      }) => void)
+    | undefined;
 }
 
 export interface TransportAdapter {

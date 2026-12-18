@@ -371,7 +371,7 @@ export const AGENT_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
 ];
 
-export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
+const RAW_UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: 'open_remote_fleet',
     title: 'Remote Fleet',
@@ -912,9 +912,10 @@ export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         repo: { type: 'string' },
         autoCheck: { type: 'boolean' },
         autoApply: { type: 'boolean' },
-        checkIntervalHours: { type: 'integer', minimum: 1, maximum: 168 },
         checkIntervalMinutes: { type: 'integer', minimum: 5, maximum: 10080 },
         autoRolloutFleet: { type: 'boolean' },
+        autoRefreshMcp: { type: 'boolean' },
+        autoRestartOnStalePlugin: { type: 'boolean' },
         updatePlugin: { type: 'boolean' },
         updateHostDaemon: { type: 'boolean' },
         updateCli: { type: 'boolean' },
@@ -1606,7 +1607,62 @@ export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     _meta: { ui: { visibility: ['app'] } },
   },
+  {
+    name: 'app_reconcile_host_firewall',
+    title: 'Reconcile Host OS Firewall (Human UI Only)',
+    description:
+      'App-only human action checking or applying scoped OS firewall rules for AntiGravity Remote HTTPS, gRPC, and WireGuard.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', minLength: 1 },
+        dryRun: { type: 'boolean' },
+        includeWireGuard: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_get_mcp_runtime_status',
+    title: 'Get MCP Runtime & Auto-Refresh Status',
+    description:
+      'App-only helper returning connected MCP clients, disk plugin version, reloadRequired state, and Antigravity Language Server bridge count.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ['app'] } },
+  },
 ];
+
+const UI_SESSION_NONCE_PROPERTY: Readonly<Record<string, unknown>> = {
+  type: 'string',
+  description: 'Internal MCP App UI session nonce.',
+};
+
+export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = RAW_UI_TOOL_DEFINITIONS.map((tool) => {
+  if (!tool.name.startsWith('app_')) return tool;
+  const schemaProps =
+    tool.inputSchema['properties'] &&
+    typeof tool.inputSchema['properties'] === 'object' &&
+    !Array.isArray(tool.inputSchema['properties'])
+      ? (tool.inputSchema['properties'] as Record<string, unknown>)
+      : {};
+  return {
+    ...tool,
+    inputSchema: {
+      ...tool.inputSchema,
+      properties: {
+        ...schemaProps,
+        _uiSessionNonce: UI_SESSION_NONCE_PROPERTY,
+      },
+    },
+  };
+});
 
 export const MANAGE_FLEET_TOOL_DEFINITION: McpToolDefinition = {
   name: 'manage_fleet',

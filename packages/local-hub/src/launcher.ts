@@ -56,6 +56,9 @@ export interface EnsureLocalHubOptions {
    */
   readonly expectedVersion?: string | undefined;
   readonly restartOnVersionMismatch?: boolean | undefined;
+  readonly clientVersion?: string | undefined;
+  readonly lsAddress?: string | undefined;
+  readonly csrfToken?: string | undefined;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -329,6 +332,9 @@ export async function connectToLocalHub(
       endpointPath: desc.pipeOrSocket,
       bootToken: selectedToken,
       clientKind,
+      ...(opts.clientVersion !== undefined ? { clientVersion: opts.clientVersion } : {}),
+      ...(opts.lsAddress !== undefined ? { lsAddress: opts.lsAddress } : {}),
+      ...(opts.csrfToken !== undefined ? { csrfToken: opts.csrfToken } : {}),
     });
   };
 

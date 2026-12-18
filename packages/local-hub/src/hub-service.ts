@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
-import { createConnection } from 'node:net';
+import { existsSync, mkdirSync, readFileSync, statSync, watch, type FSWatcher } from 'node:fs';
 import { arch as osArch, cpus as osCpus, freemem as osFreemem, platform as osPlatform, totalmem as osTotalmem } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -21,7 +20,6 @@ import {
   deriveSasVerificationCode,
   discoverHosts,
   DriverProfileIdSchema,
-  encodeNdjsonLine,
   frameUntrustedRemoteOutput,
   GOOGLE_OIDC_ISSUER,
   GoogleOidcBrokerAttestationSchema,
@@ -32,7 +30,6 @@ import {
   HostPolicyUpdateParamsSchema,
   HostReloadOrRestartParamsSchema,
   HUB_METRICS_BUCKET_MS,
-  HubEndpointDescriptorSchema,
   HubMetricsRangeSchema,
   HumanApprovalActorSchema,
   isAllowedSwarmBoardEndpointUrl,
@@ -42,7 +39,6 @@ import {
   listBrokerSwarms,
   MAX_DELEGATION_DEPTH,
   MAX_FINITE_LEASE_TTL_SEC,
-  NdjsonFramer,
   normalizeAgentControlPolicy,
   normalizeBrokerOrigin,
   normalizeSasDigits,
@@ -119,9 +115,12 @@ import {
   type LocalAuthSession,
   type LocalHubDiagnostics,
   type LocalHubIpcMessages,
+  type McpConnectedClientInfo,
+  type McpRuntimeStatus,
   type PeerLocalHubStatus,
   type PendingHeadlessAuth,
   type PermissionMode,
+  type ReconcileFirewallResponse,
   type RedactedAuthStatus,
   type RedactedDaemonConfig,
   type RemoteAdminStatus,
@@ -341,145 +340,29 @@ async function tryInvokeLocalHostAttachRpc<M extends keyof RemoteRpcMethods>(
   configDir: string,
   method: M,
   params: RemoteRpcMethods[M]['params'],
+  expectedPublicKeyPem?: string,
 ): Promise<
   | { readonly handled: true; readonly result: RemoteRpcMethods[M]['result'] }
   | { readonly handled: false }
 > {
-  const descPath = join(configDir, 'host-endpoint.json');
-  if (!existsSync(descPath)) return { handled: false };
-  let rawJson: unknown;
-  try {
-    rawJson = JSON.parse(readFileSync(descPath, 'utf8'));
-  } catch {
-    return { handled: false };
-  }
-  const descRes = HubEndpointDescriptorSchema.safeParse(rawJson);
-  if (!descRes.success) return { handled: false };
-  const desc = descRes.data;
-  if (!isProcessAlive(desc.pid)) return { handled: false };
-  const targetEndpoint = desc.pipeOrSocket || deriveIpcEndpointPath('host', { configDir });
-
-  return new Promise((resolvePromise, rejectPromise) => {
-    const socket = createConnection(targetEndpoint);
-    const framer = new NdjsonFramer();
-    let authenticated = false;
-    let settled = false;
-    const helloId = randomUUID();
-    const rpcId = randomUUID();
-
-    const cleanup = () => {
-      try {
-        socket.end();
-        socket.destroy();
-      } catch {
-        // ignore close cleanup errors
-      }
-    };
-
-    const failUnhandled = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      cleanup();
-      resolvePromise({ handled: false });
-    };
-
-    const failRpc = (err: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      cleanup();
-      rejectPromise(err);
-    };
-
-    const succeed = (result: RemoteRpcMethods[M]['result']) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      cleanup();
-      resolvePromise({ handled: true, result });
-    };
-
-    const timer = setTimeout(() => {
-      if (!authenticated) {
-        failUnhandled();
-      } else {
-        failRpc(new Error(`Local Host attach RPC "${String(method)}" timed out.`));
-      }
-    }, 15_000);
-    timer.unref();
-
-    socket.on('error', () => {
-      if (!authenticated) {
-        failUnhandled();
-      } else {
-        failRpc(new Error(`Local Host attach IPC socket error during "${String(method)}".`));
-      }
-    });
-
-    socket.on('close', () => {
-      if (!settled) {
-        if (!authenticated) {
-          failUnhandled();
-        } else {
-          failRpc(new Error(`Local Host attach IPC connection closed during "${String(method)}".`));
-        }
-      }
-    });
-
-    socket.on('connect', () => {
-      socket.write(
-        encodeNdjsonLine({
-          jsonrpc: '2.0',
-          id: helloId,
-          method: 'attach/hello',
-          params: { bootToken: desc.bootToken },
-        }),
-      );
-    });
-
-    socket.on('data', (chunk) => {
-      let messages: unknown[];
-      try {
-        messages = framer.push(chunk);
-      } catch (err) {
-        failRpc(err instanceof Error ? err : new Error('Attach IPC framing error'));
-        return;
-      }
-      for (const raw of messages) {
-        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-        const msg = raw as { id?: unknown; result?: unknown; error?: { message?: unknown } };
-        if (msg.id === helloId) {
-          if (msg.error) {
-            failUnhandled();
-            return;
-          }
-          authenticated = true;
-          socket.write(
-            encodeNdjsonLine({
-              jsonrpc: '2.0',
-              id: rpcId,
-              method,
-              params,
-            }),
-          );
-        } else if (msg.id === rpcId) {
-          if (msg.error) {
-            failRpc(
-              new Error(
-                typeof msg.error.message === 'string'
-                  ? msg.error.message
-                  : `Local Host attach RPC "${String(method)}" failed.`,
-              ),
-            );
-          } else {
-            succeed(msg.result as RemoteRpcMethods[M]['result']);
-          }
-          return;
-        }
-      }
-    });
+  const client = new LocalHostAttachClient(configDir, () => {}, {
+    expectedPublicKeyPem: expectedPublicKeyPem ?? readLocalHostDaemonPublicKeyPem(configDir),
   });
+  try {
+    const connected = await client.connect();
+    if (!connected) {
+      return { handled: false };
+    }
+    const result = await client.invoke(method, params);
+    return { handled: true, result };
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code === 'LOCAL_HOST_UNAVAILABLE') {
+      return { handled: false };
+    }
+    throw err;
+  } finally {
+    client.close();
+  }
 }
 
 export function parseIdentityRuleSpec(raw: string): IdentityMatchRule {
@@ -836,6 +719,14 @@ export class LocalHubService {
         readonly sseSubscribers: number;
       })
     | undefined;
+  #getConnectedClientsProvider: (() => readonly McpConnectedClientInfo[]) | undefined;
+  #getLsTargetsProvider:
+    | (() => readonly { readonly lsAddress: string; readonly csrfToken: string }[])
+    | undefined;
+  #pluginDirWatcher: FSWatcher | null = null;
+  #pluginPollTimer?: NodeJS.Timeout | undefined;
+  #pluginDebounceTimer?: NodeJS.Timeout | undefined;
+  #lastSeenDiskPluginVersion: string | undefined;
 
   constructor(opts: LocalHubServiceOptions = {}) {
     this.store = opts.store ?? new LocalHubStore();
@@ -878,6 +769,14 @@ export class LocalHubService {
         currentVersion: this.hubVersion,
         fetchImpl: this.#fetchImpl,
         emitEvent: emitLocal,
+        getLsTargets: () => this.#getLsTargetsProvider?.() ?? [],
+        hasStaleMcpClient: (expectedVersion) =>
+          (this.#getConnectedClientsProvider?.() ?? []).some(
+            (c) =>
+              (c.kind === 'mcp_agent' || c.kind === 'mcp_app_ui') &&
+              c.clientVersion !== undefined &&
+              c.clientVersion !== expectedVersion,
+          ),
         onAutoRolloutFleet: async (version) => {
           const hubCfg = this.store.loadHubConfig();
           if (hubCfg.autoRolloutHubId && !this.#isLocalHostId(hubCfg.autoRolloutHubId)) {
@@ -931,19 +830,25 @@ export class LocalHubService {
         return {
           channel: cfg.channel,
           autoCheck: cfg.autoCheck,
-          checkIntervalHours: cfg.checkIntervalHours,
+          checkIntervalMinutes: cfg.checkIntervalMinutes,
           autoApply: cfg.autoApply,
           autoRolloutFleet: cfg.autoRolloutFleet,
+          autoRefreshMcp: cfg.autoRefreshMcp,
+          autoRestartOnStalePlugin: cfg.autoRestartOnStalePlugin,
         };
       },
       applySharedUpdateConfig: (cfg) => {
         this.updateEngine.setConfig({
           ...(cfg.autoCheck !== undefined ? { autoCheck: cfg.autoCheck } : {}),
-          ...(cfg.checkIntervalHours !== undefined
-            ? { checkIntervalHours: Math.max(1, Math.min(168, Math.floor(cfg.checkIntervalHours))) }
+          ...(cfg.checkIntervalMinutes !== undefined
+            ? { checkIntervalMinutes: Math.max(5, Math.min(10_080, Math.floor(cfg.checkIntervalMinutes))) }
             : {}),
           ...(cfg.autoApply !== undefined ? { autoApply: cfg.autoApply } : {}),
           ...(cfg.autoRolloutFleet !== undefined ? { autoRolloutFleet: cfg.autoRolloutFleet } : {}),
+          ...(cfg.autoRefreshMcp !== undefined ? { autoRefreshMcp: cfg.autoRefreshMcp } : {}),
+          ...(cfg.autoRestartOnStalePlugin !== undefined
+            ? { autoRestartOnStalePlugin: cfg.autoRestartOnStalePlugin }
+            : {}),
         });
         this.#scheduleAutoUpdateInterval();
       },
@@ -965,6 +870,15 @@ export class LocalHubService {
           hostId: this.identity.hostId,
           revision,
         });
+      },
+      getCanonicalRelayOrigin: (hostId) => {
+        const ep = this.#discoveredCache.get(hostId)?.relayEndpoint;
+        if (!ep) return undefined;
+        try {
+          return new URL(ep).origin;
+        } catch {
+          return undefined;
+        }
       },
       fetchImpl: this.#fetchImpl,
     });
@@ -992,7 +906,7 @@ export class LocalHubService {
       }
     }
 
-    // Passive background update check (strictly suppressed in tests or when disabled by env)
+    // Passive background update check & plugin disk watcher (suppressed in tests)
     if (this.#autoUpdateTimerEnabled) {
       this.#autoUpdateStartupTimer = setTimeout(() => {
         void this.updateEngine.runPassiveAutoUpdateTick();
@@ -1000,6 +914,7 @@ export class LocalHubService {
       this.#autoUpdateStartupTimer.unref();
 
       this.#scheduleAutoUpdateInterval();
+      this.#startPluginBundleWatcher();
     }
 
     if (opts.enableBackgroundSync !== false && this.#autoUpdateTimerEnabled) {
@@ -1032,6 +947,22 @@ export class LocalHubService {
     if (this.#autoUpdateIntervalTimer) {
       clearInterval(this.#autoUpdateIntervalTimer);
       this.#autoUpdateIntervalTimer = undefined;
+    }
+    if (this.#pluginDebounceTimer) {
+      clearTimeout(this.#pluginDebounceTimer);
+      this.#pluginDebounceTimer = undefined;
+    }
+    if (this.#pluginPollTimer) {
+      clearInterval(this.#pluginPollTimer);
+      this.#pluginPollTimer = undefined;
+    }
+    if (this.#pluginDirWatcher) {
+      try {
+        this.#pluginDirWatcher.close();
+      } catch {
+        // ignore watcher close failure
+      }
+      this.#pluginDirWatcher = null;
     }
     this.syncManager.stop();
     this.metrics.stop();
@@ -1176,6 +1107,15 @@ export class LocalHubService {
             fallbackTransports: remaining,
           }
         : {}),
+      onFailover: (ev) => {
+        if (ev.isFailback) {
+          this.#degradedTransports.delete(ev.hostId);
+          this.#recordTransportOutcome(ev.hostId, ev.toKind, true);
+        } else {
+          this.recordTransportFailover(ev.hostId, ev.fromKind, ev.toKind, ev.reason);
+          this.#recordTransportOutcome(ev.hostId, ev.fromKind, false, undefined, ev.reason);
+        }
+      },
     };
   }
 
@@ -1884,11 +1824,21 @@ export class LocalHubService {
         if (!this.#degradedTransports.has(hostId) || (prevKind && prevKind !== activeKind)) {
           this.metrics.recordTransportFailover();
         }
-        const reason = `active transport failed over from ${preferredKind} to ${activeKind}`;
+        const prevDegraded = this.#degradedTransports.get(hostId);
+        const prevDiagErr = byKind?.get(preferredKind)?.lastError;
+        const genericFallbackReason = `active transport failed over from ${preferredKind} to ${activeKind}`;
+        const preservedReason =
+          (prevDegraded?.reason && !prevDegraded.reason.startsWith('active transport failed over')
+            ? prevDegraded.reason
+            : undefined) ??
+          (prevDiagErr && !prevDiagErr.startsWith('active transport failed over')
+            ? prevDiagErr
+            : undefined);
+        const reason = preservedReason ?? genericFallbackReason;
         this.#degradedTransports.set(hostId, {
           fromKind: prevKind && prevKind !== activeKind ? prevKind : preferredKind,
           toKind: activeKind,
-          reason: 'active transport failed over from preferred transport',
+          reason,
           updatedAt: new Date().toISOString(),
         });
         this.#recordTransportOutcome(hostId, preferredKind, false, undefined, reason);
@@ -3017,6 +2967,26 @@ export class LocalHubService {
         kind: 'competing_auto_rollout_hubs',
         severity: 'warn',
         message: `Multiple Hubs have autoRolloutFleet enabled without an assigned autoRolloutHubId: ${competingHubs.join(', ')}.`,
+      });
+    }
+
+    // 8b. Host firewall rules missing or requiring OS elevation
+    for (const [diagHostId, diag] of this.#cachedHostDiagnostics.entries()) {
+      const fw = diag.firewallStatus;
+      if (!fw || (fw.status !== 'missing' && fw.status !== 'elevation_required')) continue;
+      const missingDesc = fw.rules
+        .filter((r) => !r.present)
+        .map((r) => `${r.protocol} ${r.port}`)
+        .join(', ');
+      const hostLabel = diag.displayName || diagHostId;
+      alerts.push({
+        kind: 'firewall_rule_missing',
+        severity: 'warn',
+        hostId: diagHostId,
+        message:
+          fw.status === 'elevation_required'
+            ? `Host ${hostLabel} needs administrator elevation to apply firewall rule(s): ${missingDesc || 'configured ports'}.`
+            : `Host ${hostLabel} is missing scoped firewall rule(s): ${missingDesc || 'configured ports'}.`,
       });
     }
 
@@ -5119,13 +5089,30 @@ export class LocalHubService {
           endpoint: item.relayEndpoint,
           brokerUrl: brokerOrigin,
         };
+        let canonicalRelayOrigin: string | undefined;
+        try {
+          canonicalRelayOrigin = new URL(item.relayEndpoint).origin;
+        } catch {
+          canonicalRelayOrigin = undefined;
+        }
 
-        const rawTransports: KnownHostTransport[] = [
-          ...(existing
+        const existingNonStaleTransports = (
+          existing
             ? existing.transports && existing.transports.length > 0
               ? existing.transports
               : [existing.transport, ...(existing.fallbackTransports ?? [])]
-            : []),
+            : []
+        ).filter((t) => {
+          if (!canonicalRelayOrigin || t.kind !== 'relay-wss-e2ee') return true;
+          try {
+            return new URL(t.endpoint).origin === canonicalRelayOrigin;
+          } catch {
+            return false;
+          }
+        });
+
+        const rawTransports: KnownHostTransport[] = [
+          ...existingNonStaleTransports,
           ...item.transports.map((t) => ({
             ...t,
             ...(t.kind === 'relay-wss-e2ee' && !t.brokerUrl ? { brokerUrl: brokerOrigin } : {}),
@@ -5942,7 +5929,22 @@ export class LocalHubService {
       });
     }
     if (existing) {
+      let discoveredRelayOrigin: string | undefined;
+      if (discovered?.relayEndpoint) {
+        try {
+          discoveredRelayOrigin = new URL(discovered.relayEndpoint).origin;
+        } catch {
+          discoveredRelayOrigin = undefined;
+        }
+      }
       for (const t of existing.transports ?? [existing.transport, ...(existing.fallbackTransports ?? [])]) {
+        if (discoveredRelayOrigin && t.kind === 'relay-wss-e2ee') {
+          try {
+            if (new URL(t.endpoint).origin !== discoveredRelayOrigin) continue;
+          } catch {
+            continue;
+          }
+        }
         addTransport(t);
       }
     }
@@ -6769,10 +6771,15 @@ export class LocalHubService {
     | { readonly handled: false }
   > {
     if (this.#isLocalHostId(hostId)) {
+      if (this.#localAttachClient?.isConnected()) {
+        const result = await this.#localAttachClient.invoke(method, params);
+        return { handled: true, result };
+      }
       const localAttach = await tryInvokeLocalHostAttachRpc(
         this.store.configDir,
         method,
         params,
+        readLocalHostDaemonPublicKeyPem(this.store.configDir) ?? this.identity.publicKeyPem,
       );
       if (localAttach.handled) {
         return localAttach;
@@ -7794,6 +7801,68 @@ export class LocalHubService {
     this.#ipcStatsProvider = provider;
   }
 
+  setMcpClientProviders(
+    providers:
+      | {
+          readonly getConnectedClients: () => readonly McpConnectedClientInfo[];
+          readonly getLsTargets: () => readonly { readonly lsAddress: string; readonly csrfToken: string }[];
+        }
+      | undefined,
+  ): void {
+    this.#getConnectedClientsProvider = providers?.getConnectedClients;
+    this.#getLsTargetsProvider = providers?.getLsTargets;
+  }
+
+  notifyIpcClientsChanged(): void {
+    this.updateEngine.clearReloadRequiredIfUpToDate({ emit: true });
+  }
+
+  #startPluginBundleWatcher(): void {
+    const pluginDir = this.updateEngine.getPluginInstallDir();
+    this.#lastSeenDiskPluginVersion = this.hubVersion;
+
+    const checkDiskPlugin = (): void => {
+      const installedVersion = this.updateEngine.getInstalledPluginVersion();
+      if (!installedVersion) return;
+      if (installedVersion === this.#lastSeenDiskPluginVersion) return;
+      this.#lastSeenDiskPluginVersion = installedVersion;
+      if (installedVersion === this.hubVersion) return;
+      this.#emitLocalEvent('plugin.updated', {
+        installedVersion,
+        runningVersion: this.hubVersion,
+      });
+      void this.updateEngine.refreshConnectedMcpServers().catch(() => {});
+    };
+
+    const scheduleCheck = (): void => {
+      if (this.#pluginDebounceTimer) clearTimeout(this.#pluginDebounceTimer);
+      this.#pluginDebounceTimer = setTimeout(() => {
+        this.#pluginDebounceTimer = undefined;
+        checkDiskPlugin();
+      }, 2_000);
+      this.#pluginDebounceTimer.unref();
+    };
+
+    if (existsSync(pluginDir)) {
+      try {
+        this.#pluginDirWatcher = watch(pluginDir, (_ev, fname) => {
+          const name = typeof fname === 'string' ? fname : '';
+          if (!name || name === 'plugin.json' || name.endsWith('.mjs')) {
+            scheduleCheck();
+          }
+        });
+        this.#pluginDirWatcher.unref?.();
+      } catch {
+        this.#pluginDirWatcher = null;
+      }
+    }
+
+    this.#pluginPollTimer = setInterval(() => {
+      checkDiskPlugin();
+    }, 60_000);
+    this.#pluginPollTimer.unref();
+  }
+
   #resolveSignedBrokerAuth(): {
     readonly brokerUrl: string;
     readonly identity: Pick<Ed25519KeyPair, 'hostId' | 'privateKeyPem'>;
@@ -8274,6 +8343,110 @@ export class LocalHubService {
       details: { user: params.user },
     });
     return res;
+  }
+
+  async reconcileHostFirewall(
+    params: LocalHubIpcMessages['hub/reconcileHostFirewall']['params'] = {},
+  ): Promise<LocalHubIpcMessages['hub/reconcileHostFirewall']['result']> {
+    const targetHostId = params.hostId?.trim() || this.identity.hostId;
+    const rpcParams = {
+      ...(params.dryRun !== undefined ? { dryRun: params.dryRun } : {}),
+      ...(params.includeWireGuard !== undefined
+        ? { includeWireGuard: params.includeWireGuard }
+        : {}),
+    };
+    let res: ReconcileFirewallResponse;
+    const rpc = await this.#invokeHostAdminRpc(targetHostId, 'host/reconcileFirewall', rpcParams);
+    if (rpc.handled) {
+      res = rpc.result;
+      const existingDiag = this.#cachedHostDiagnostics.get(targetHostId);
+      if (existingDiag) {
+        this.#cachedHostDiagnostics.set(targetHostId, {
+          ...existingDiag,
+          firewallStatus: res.status,
+        });
+      }
+    } else {
+      const plat: HostPlatform =
+        osPlatform() === 'win32' ? 'win32' : osPlatform() === 'darwin' ? 'darwin' : 'linux';
+      res = {
+        ok: false,
+        changed: false,
+        dryRun: Boolean(params.dryRun),
+        addedRules: [],
+        removedRules: [],
+        status: {
+          platform: plat,
+          backend: 'unsupported',
+          status: 'error',
+          autoManageFirewall: false,
+          elevated: false,
+          rules: [],
+          commandHint: 'antigravity-remote host firewall sync',
+        },
+        error: 'Co-located HostDaemon is not running; run `antigravity-remote host firewall sync` directly.',
+      };
+    }
+    this.store.appendAudit({
+      hostId: targetHostId,
+      event: 'host.firewall_reconciled',
+      details: {
+        dryRun: res.dryRun,
+        ok: res.ok,
+        status: res.status.status,
+        addedRules: res.addedRules,
+        removedRules: res.removedRules,
+      },
+    });
+    return {
+      ...res,
+      hostId: targetHostId,
+    };
+  }
+
+  getMcpRuntimeStatus(): McpRuntimeStatus {
+    this.updateEngine.clearReloadRequiredIfUpToDate({ emit: false });
+    const updateStatus = this.updateEngine.getUpdateStatus();
+    const updateCfg = this.updateEngine.getPublicConfig();
+    const installedPluginVersion = this.updateEngine.getInstalledPluginVersion();
+    const targetVersion = installedPluginVersion ?? this.hubVersion;
+    const connectedClients = [...(this.#getConnectedClientsProvider?.() ?? [])];
+    const staleClientCount = connectedClients.filter(
+      (c) =>
+        (c.kind === 'mcp_agent' || c.kind === 'mcp_app_ui') &&
+        c.clientVersion !== undefined &&
+        c.clientVersion !== targetVersion,
+    ).length;
+
+    const lsOrigins = new Set<string>();
+    for (const target of this.#getLsTargetsProvider?.() ?? []) {
+      const addr = target.lsAddress.trim();
+      if (!addr || !target.csrfToken.trim()) continue;
+      try {
+        const u = new URL(addr.startsWith('http://') || addr.startsWith('https://') ? addr : `http://${addr}`);
+        lsOrigins.add(u.origin);
+      } catch {
+        // ignore invalid origin
+      }
+    }
+    const lastRefresh = this.updateEngine.getLastRefreshInfo();
+
+    return {
+      currentVersion: this.hubVersion,
+      ...(installedPluginVersion !== undefined ? { installedPluginVersion } : {}),
+      ...(updateStatus.latestVersion !== undefined ? { latestVersion: updateStatus.latestVersion } : {}),
+      staleClientCount,
+      reloadRequired: updateStatus.reloadRequired,
+      autoRefreshMcp: updateCfg.autoRefreshMcp !== false,
+      autoRestartOnStalePlugin: updateCfg.autoRestartOnStalePlugin !== false,
+      lsBridgeCount: lsOrigins.size,
+      ...(lastRefresh.lastRefreshAt !== undefined ? { lastRefreshAt: lastRefresh.lastRefreshAt } : {}),
+      ...(lastRefresh.lastRefreshOk !== undefined ? { lastRefreshOk: lastRefresh.lastRefreshOk } : {}),
+      ...(lastRefresh.lastRefreshMessage !== undefined
+        ? { lastRefreshMessage: lastRefresh.lastRefreshMessage }
+        : {}),
+      connectedClients,
+    };
   }
 }
 

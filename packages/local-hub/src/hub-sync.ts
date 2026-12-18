@@ -20,6 +20,7 @@ import {
   type HubStateUpdateConfig,
   type HubSyncEnvelope,
   type KnownHostEntry,
+  type KnownHostTransport,
   type LocalHubSyncStatus,
   type X25519KeyPair,
 } from '@ag-remote/protocol';
@@ -243,15 +244,124 @@ function hostEntryTimestampMs(entry: KnownHostEntry): number {
 
 type HubStateKnownHost = HubStatePayload['knownHosts'][number];
 
-function stripEphemeralHostFields(entry: KnownHostEntry): HubStateKnownHost {
-  // Strip large volatile cached cards from the synced payload to stay well under 512 KiB.
-  const { cachedCard: _cachedCard, agentCard: _agentCard, fallbackTransports, ...rest } = entry;
+function stripLocalTransportFields(t: KnownHostTransport): KnownHostTransport {
+  const {
+    clientCertPath: _clientCertPath,
+    clientKeyPath: _clientKeyPath,
+    caCertPath: _caCertPath,
+    ...rest
+  } = t;
+  return rest;
+}
+
+function tryUrlOrigin(rawUrl: string): string | undefined {
+  try {
+    return new URL(rawUrl).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+function sanitizeSyncedKnownHost(
+  entry: HubStateKnownHost,
+  canonicalRelayOrigin?: string,
+): HubStateKnownHost {
+  const allRaw = [
+    entry.transport,
+    ...(entry.transports ?? []),
+    ...(entry.fallbackTransports ?? []),
+  ];
+  const hasCanonicalRelay =
+    Boolean(canonicalRelayOrigin) &&
+    allRaw.some(
+      (t) => t.kind === 'relay-wss-e2ee' && tryUrlOrigin(t.endpoint) === canonicalRelayOrigin,
+    );
+
+  const seen = new Set<string>();
+  const cleanTransports: KnownHostTransport[] = [];
+  for (const raw of allRaw) {
+    if (
+      hasCanonicalRelay &&
+      raw.kind === 'relay-wss-e2ee' &&
+      tryUrlOrigin(raw.endpoint) !== canonicalRelayOrigin
+    ) {
+      continue;
+    }
+    const cleaned = stripLocalTransportFields(raw);
+    const key = `${cleaned.kind}\0${cleaned.endpoint}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cleanTransports.push(cleaned);
+  }
+
+  const primary = cleanTransports[0] ?? stripLocalTransportFields(entry.transport);
+  const fallbacks = cleanTransports.slice(1);
+  const {
+    fallbackTransports: _dropFallbacks,
+    transports: _dropTransports,
+    ...rest
+  } = entry;
   return {
     ...rest,
-    ...(fallbackTransports !== undefined
-      ? { fallbackTransports: [...fallbackTransports] }
+    transport: primary,
+    ...(entry.transports !== undefined || cleanTransports.length > 0
+      ? { transports: cleanTransports }
       : {}),
+    ...(fallbacks.length > 0 ? { fallbackTransports: fallbacks } : {}),
   } as HubStateKnownHost;
+}
+
+function restoreLocalHostTransports(
+  entry: HubStateKnownHost,
+  existing: KnownHostEntry | undefined,
+): HubStateKnownHost {
+  if (!existing) return entry;
+  const localPool = [
+    existing.transport,
+    ...(existing.transports ?? []),
+    ...(existing.fallbackTransports ?? []),
+  ];
+  const restoreOne = (t: KnownHostTransport): KnownHostTransport => {
+    const match = localPool.find((x) => x.kind === t.kind && x.endpoint === t.endpoint);
+    if (!match) return t;
+    return {
+      ...t,
+      ...(t.clientCertPath === undefined && match.clientCertPath !== undefined
+        ? { clientCertPath: match.clientCertPath }
+        : {}),
+      ...(t.clientKeyPath === undefined && match.clientKeyPath !== undefined
+        ? { clientKeyPath: match.clientKeyPath }
+        : {}),
+      ...(t.caCertPath === undefined && match.caCertPath !== undefined
+        ? { caCertPath: match.caCertPath }
+        : {}),
+    };
+  };
+  const nextTransports = entry.transports?.map(restoreOne);
+  const nextFallbacks = entry.fallbackTransports?.map(restoreOne);
+  return {
+    ...entry,
+    transport: restoreOne(entry.transport),
+    ...(nextTransports !== undefined ? { transports: nextTransports } : {}),
+    ...(nextFallbacks !== undefined ? { fallbackTransports: nextFallbacks } : {}),
+  } as HubStateKnownHost;
+}
+
+function stripEphemeralHostFields(
+  entry: KnownHostEntry,
+  canonicalRelayOrigin?: string,
+): HubStateKnownHost {
+  // Strip large volatile cached cards & machine-local cert paths before encrypting/comparing.
+  const { cachedCard: _cachedCard, agentCard: _agentCard, fallbackTransports, ...rest } = entry;
+  return sanitizeSyncedKnownHost(
+    {
+      ...rest,
+      ...(fallbackTransports !== undefined
+        ? { fallbackTransports: [...fallbackTransports] }
+        : {}),
+    } as HubStateKnownHost,
+    canonicalRelayOrigin,
+  );
 }
 
 export function mergeHubStatePayloads(opts: {
@@ -455,6 +565,7 @@ export interface HubSyncManagerDeps {
     readonly revision: number;
   }) => void;
   readonly onStateApplied?: ((info: { readonly revision: number }) => void) | undefined;
+  readonly getCanonicalRelayOrigin?: ((hostId: string) => string | undefined) | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly nowMs?: (() => number) | undefined;
   readonly startupDelayMs?: number | undefined;
@@ -475,6 +586,7 @@ export class HubSyncManager {
   #debounceTimer: NodeJS.Timeout | undefined;
   #inFlight: Promise<HubSyncNowResult> | null = null;
   #stopped = false;
+  #applyingRemote = false;
 
   constructor(deps: HubSyncManagerDeps) {
     this.#deps = deps;
@@ -623,6 +735,7 @@ export class HubSyncManager {
       readonly schedule?: boolean | undefined;
     } = {},
   ): void {
+    if (this.#applyingRemote) return;
     const prev = this.loadState();
     const tombstones = { ...(prev.tombstones ?? {}) };
     let now = this.#nowMs();
@@ -670,7 +783,9 @@ export class HubSyncManager {
 
   #buildLocalPayload(state: PersistedHubSyncState, nowMs: number, forPush: boolean): HubStatePayload {
     const cfg = this.#deps.store.loadHubConfig();
-    const knownHosts = this.#deps.store.loadKnownHosts().map(stripEphemeralHostFields);
+    const knownHosts = this.#deps.store
+      .loadKnownHosts()
+      .map((h) => stripEphemeralHostFields(h, this.#deps.getCanonicalRelayOrigin?.(h.hostId)));
     const desktopBookmarks = Object.values(this.#deps.store.loadDesktopBookmarks());
     const updateConfig = this.#deps.getSharedUpdateConfig();
 
@@ -715,75 +830,110 @@ export class HubSyncManager {
       readonly nextPolicy: AgentControlPolicy;
     },
   ): void {
-    // Preserve local cachedCard/agentCard for known hosts still present.
-    const existingHostsById = new Map(
-      this.#deps.store.loadKnownHosts().map((h) => [h.hostId, h]),
-    );
-    const nextHosts: KnownHostEntry[] = payload.knownHosts.map((h) => {
-      const existing = existingHostsById.get(h.hostId);
-      return {
-        ...h,
-        ...(existing?.cachedCard !== undefined ? { cachedCard: existing.cachedCard } : {}),
-        ...(existing?.agentCard !== undefined ? { agentCard: existing.agentCard } : {}),
-        ...(existing?.a2aBinding !== undefined ? { a2aBinding: existing.a2aBinding } : {}),
-      };
-    });
-    this.#deps.store.saveKnownHosts(nextHosts);
-
-    // Replace desktop bookmarks cleanly (strictly synced fields only).
-    const nextBookmarks: Record<string, DesktopBookmarkRecord> = {};
-    for (const b of payload.desktopBookmarks) {
-      if (b.key === '__proto__' || b.key === 'constructor' || b.key === 'prototype') continue;
-      nextBookmarks[b.key] = b;
-    }
-    this.#deps.store.ensureDirs();
-    writeFileAtomic(
-      this.#deps.store.desktopBookmarksPath,
-      JSON.stringify({ schemaVersion: 1, bookmarks: nextBookmarks }, null, 2) + '\n',
-      { ownerOnly: true },
-    );
-
-    // Apply sharedConfig onto hub-config.json while strictly preserving local-only `syncEnabled` and TLS paths.
-    const currentCfg = this.#deps.store.loadHubConfig();
-    const sc = payload.sharedConfig;
-    const nextCfgRec: Record<string, unknown> = {
-      ...currentCfg,
-      ...(sc.defaultBrokerUrl !== undefined ? { defaultBrokerUrl: sc.defaultBrokerUrl } : {}),
-      ...(sc.defaultTransportOrder !== undefined
-        ? { defaultTransportOrder: [...sc.defaultTransportOrder] }
-        : {}),
-      ...(sc.autoRolloutHubId !== undefined ? { autoRolloutHubId: sc.autoRolloutHubId } : {}),
-      ...(sc.agentControlPolicy !== undefined
-        ? { agentControlPolicy: sc.agentControlPolicy }
-        : {}),
-      // Explicitly keep local-only syncEnabled untouched!
-      ...(currentCfg.syncEnabled !== undefined ? { syncEnabled: currentCfg.syncEnabled } : {}),
-    };
-    for (const clearable of ['defaultBrokerUrl', 'autoRolloutHubId'] as const) {
-      if (
-        sc[clearable] === undefined &&
-        Object.prototype.hasOwnProperty.call(payload.tombstones, `config:${clearable}`)
-      ) {
-        delete nextCfgRec[clearable];
-      }
-    }
-    const nextCfg = nextCfgRec as HubConfig;
-    this.#deps.store.saveHubConfig(nextCfg);
-
-    if (sc.updateConfig && Object.keys(sc.updateConfig).length > 0) {
-      this.#deps.applySharedUpdateConfig(sc.updateConfig);
-    }
-
-    if (appliedRemotePolicy) {
-      this.#deps.onAppliedRemotePolicy({
-        previousPolicy: appliedRemotePolicy.previousPolicy,
-        nextPolicy: appliedRemotePolicy.nextPolicy,
-        updatedByHostId,
-        revision,
+    this.#applyingRemote = true;
+    try {
+      // Preserve local cachedCard/agentCard/a2aBinding & local cert paths for known hosts.
+      const existingHosts = this.#deps.store.loadKnownHosts();
+      const existingHostsById = new Map(existingHosts.map((h) => [h.hostId, h]));
+      const nextHosts: KnownHostEntry[] = payload.knownHosts.map((h) => {
+        const existing = existingHostsById.get(h.hostId);
+        const sanitized = sanitizeSyncedKnownHost(
+          h,
+          this.#deps.getCanonicalRelayOrigin?.(h.hostId),
+        );
+        const withCerts = restoreLocalHostTransports(sanitized, existing);
+        return {
+          ...withCerts,
+          ...(existing?.cachedCard !== undefined ? { cachedCard: existing.cachedCard } : {}),
+          ...(existing?.agentCard !== undefined ? { agentCard: existing.agentCard } : {}),
+          ...(existing?.a2aBinding !== undefined ? { a2aBinding: existing.a2aBinding } : {}),
+        };
       });
-    }
+      const sortHosts = (list: readonly KnownHostEntry[]) =>
+        [...list].sort((a, b) => a.hostId.localeCompare(b.hostId));
+      const hostsChanged =
+        canonicalJson(sortHosts(existingHosts)) !== canonicalJson(sortHosts(nextHosts));
+      if (hostsChanged) {
+        this.#deps.store.saveKnownHosts(nextHosts);
+      }
 
-    this.#deps.onStateApplied?.({ revision });
+      // Replace desktop bookmarks cleanly only if changed.
+      const currentBookmarks = this.#deps.store.loadDesktopBookmarks();
+      const nextBookmarks: Record<string, DesktopBookmarkRecord> = {};
+      for (const b of payload.desktopBookmarks) {
+        if (b.key === '__proto__' || b.key === 'constructor' || b.key === 'prototype') continue;
+        nextBookmarks[b.key] = b;
+      }
+      const bookmarksChanged = canonicalJson(currentBookmarks) !== canonicalJson(nextBookmarks);
+      if (bookmarksChanged) {
+        this.#deps.store.ensureDirs();
+        writeFileAtomic(
+          this.#deps.store.desktopBookmarksPath,
+          JSON.stringify({ schemaVersion: 1, bookmarks: nextBookmarks }, null, 2) + '\n',
+          { ownerOnly: true },
+        );
+      }
+
+      // Apply sharedConfig onto hub-config.json while strictly preserving local-only `syncEnabled` and TLS paths.
+      const currentCfg = this.#deps.store.loadHubConfig();
+      const sc = payload.sharedConfig;
+      const nextCfgRec: Record<string, unknown> = {
+        ...currentCfg,
+        ...(sc.defaultBrokerUrl !== undefined ? { defaultBrokerUrl: sc.defaultBrokerUrl } : {}),
+        ...(sc.defaultTransportOrder !== undefined
+          ? { defaultTransportOrder: [...sc.defaultTransportOrder] }
+          : {}),
+        ...(sc.autoRolloutHubId !== undefined ? { autoRolloutHubId: sc.autoRolloutHubId } : {}),
+        ...(sc.agentControlPolicy !== undefined
+          ? { agentControlPolicy: sc.agentControlPolicy }
+          : {}),
+        // Explicitly keep local-only syncEnabled untouched!
+        ...(currentCfg.syncEnabled !== undefined ? { syncEnabled: currentCfg.syncEnabled } : {}),
+      };
+      for (const clearable of ['defaultBrokerUrl', 'autoRolloutHubId'] as const) {
+        if (
+          sc[clearable] === undefined &&
+          Object.prototype.hasOwnProperty.call(payload.tombstones, `config:${clearable}`)
+        ) {
+          delete nextCfgRec[clearable];
+        }
+      }
+      const nextCfg = nextCfgRec as HubConfig;
+      const cfgChanged = canonicalJson(currentCfg) !== canonicalJson(nextCfg);
+      if (cfgChanged) {
+        this.#deps.store.saveHubConfig(nextCfg);
+      }
+
+      let updateChanged = false;
+      if (sc.updateConfig && Object.keys(sc.updateConfig).length > 0) {
+        const currentSharedUpdate = this.#deps.getSharedUpdateConfig() as Record<string, unknown>;
+        updateChanged = Object.entries(sc.updateConfig).some(([k, v]) => {
+          if (v === undefined) return false;
+          const cur = currentSharedUpdate[k];
+          if (cur === v) return false;
+          if (cur === undefined) return true;
+          return canonicalJson(cur) !== canonicalJson(v);
+        });
+        if (updateChanged) {
+          this.#deps.applySharedUpdateConfig(sc.updateConfig);
+        }
+      }
+
+      if (appliedRemotePolicy) {
+        this.#deps.onAppliedRemotePolicy({
+          previousPolicy: appliedRemotePolicy.previousPolicy,
+          nextPolicy: appliedRemotePolicy.nextPolicy,
+          updatedByHostId,
+          revision,
+        });
+      }
+
+      if (hostsChanged || bookmarksChanged || cfgChanged || updateChanged || appliedRemotePolicy) {
+        this.#deps.onStateApplied?.({ revision });
+      }
+    } finally {
+      this.#applyingRemote = false;
+    }
   }
 
   async syncNow(
@@ -842,12 +992,18 @@ export class HubSyncManager {
       let remoteUpdatedAtMs = 0;
 
       if (remoteGet.exists) {
-        remotePayload = decryptHubStatePayload({
+        const decrypted = decryptHubStatePayload({
           envelope: remoteGet.envelope,
           selfHostIds,
           x25519PrivateKeyPem: this.#deps.x25519Identity.privateKeyPem,
           ...(remoteGet.updatedByHostId ? { expectedUpdatedByHostId: remoteGet.updatedByHostId } : {}),
         });
+        remotePayload = {
+          ...decrypted,
+          knownHosts: decrypted.knownHosts.map((h) =>
+            sanitizeSyncedKnownHost(h, this.#deps.getCanonicalRelayOrigin?.(h.hostId)),
+          ),
+        };
         remoteUpdatedBy = remoteGet.updatedByHostId;
         remoteUpdatedAtMs = remoteGet.updatedAtMs;
       }
@@ -874,7 +1030,7 @@ export class HubSyncManager {
           nowMs: now,
           preferRemoteSharedConfig: true,
         });
-        if (mergeRes.localChanged || currentRevision !== state.revision) {
+        if (mergeRes.localChanged) {
           this.#applyPayloadLocally(
             mergeRes.merged,
             currentRevision,

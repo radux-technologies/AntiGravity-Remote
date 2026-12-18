@@ -370,6 +370,10 @@ export interface SidecarHubBridge {
   getHostDaemonLogs?(
     input: LocalHubIpcMessages['hub/getHostDaemonLogs']['params'],
   ): Promise<LocalHubIpcMessages['hub/getHostDaemonLogs']['result']>;
+  reconcileHostFirewall?(
+    input: LocalHubIpcMessages['hub/reconcileHostFirewall']['params'],
+  ): Promise<LocalHubIpcMessages['hub/reconcileHostFirewall']['result']>;
+  getMcpRuntimeStatus?(): Promise<LocalHubIpcMessages['hub/getMcpRuntimeStatus']['result']>;
   /** Full Session Cockpit & Human Swarm Board actions (Stage 4.5). */
   createSession?(
     input: LocalHubIpcMessages['hub/createSession']['params'],
@@ -620,6 +624,20 @@ export function createLocalIpcHubBridge(opts: LocalIpcHubBridgeOptions = {}): Si
     }
   };
 
+  const dialSidecarIpc = (endpointPath: string, bootToken: string): Promise<LocalIpcClient> => {
+    const lsAddress = process.env['ANTIGRAVITY_LS_ADDRESS']?.trim() || undefined;
+    const csrfToken = process.env['ANTIGRAVITY_CSRF_TOKEN']?.trim() || undefined;
+    return connectLocalIpcClient({
+      endpointPath,
+      bootToken,
+      clientKind: 'sidecar_ui',
+      clientVersion: DEFAULT_LOCAL_HUB_VERSION,
+      ...(lsAddress !== undefined ? { lsAddress } : {}),
+      ...(csrfToken !== undefined ? { csrfToken } : {}),
+      timeoutMs,
+    });
+  };
+
   const resolveDescriptorAndDial = async (): Promise<LocalIpcClient> => {
     if (!autoStartHub) {
       if (!existsSync(endpointFile)) {
@@ -634,12 +652,7 @@ export function createLocalIpcHubBridge(opts: LocalIpcHubBridgeOptions = {}): Si
           `Local Hub Daemon is not running (stale PID ${descriptor.pid} for ${descriptor.pipeOrSocket}).`,
         );
       }
-      return connectLocalIpcClient({
-        endpointPath: descriptor.pipeOrSocket,
-        bootToken: descriptor.bootToken,
-        clientKind: 'sidecar_ui',
-        timeoutMs,
-      });
+      return dialSidecarIpc(descriptor.pipeOrSocket, descriptor.bootToken);
     }
 
     const ensureDescriptor = async (): Promise<HubEndpointDescriptor> => {
@@ -675,22 +688,12 @@ export function createLocalIpcHubBridge(opts: LocalIpcHubBridgeOptions = {}): Si
 
     const descriptor = await ensureDescriptor();
     try {
-      return await connectLocalIpcClient({
-        endpointPath: descriptor.pipeOrSocket,
-        bootToken: descriptor.bootToken,
-        clientKind: 'sidecar_ui',
-        timeoutMs,
-      });
+      return await dialSidecarIpc(descriptor.pipeOrSocket, descriptor.bootToken);
     } catch (err) {
       // Only retry ensureDescriptor once if the hub died between ensureHub() succeeding and dial.
       if (isPreTransmissionIpcError(err) && !closedBridge) {
         const nextDescriptor = await ensureDescriptor();
-        return connectLocalIpcClient({
-          endpointPath: nextDescriptor.pipeOrSocket,
-          bootToken: nextDescriptor.bootToken,
-          clientKind: 'sidecar_ui',
-          timeoutMs,
-        });
+        return dialSidecarIpc(nextDescriptor.pipeOrSocket, nextDescriptor.bootToken);
       }
       throw err;
     }
@@ -1001,6 +1004,12 @@ export function createLocalIpcHubBridge(opts: LocalIpcHubBridgeOptions = {}): Si
     getHostDaemonLogs(input) {
       return callHub('hub/getHostDaemonLogs', { ...input }, 30_000);
     },
+    reconcileHostFirewall(input) {
+      return callHub('hub/reconcileHostFirewall', { ...input }, 60_000);
+    },
+    getMcpRuntimeStatus() {
+      return callHub('hub/getMcpRuntimeStatus', {}, 15_000);
+    },
     createSession(input) {
       return callHub('hub/createSession', { ...input, actor: 'human_sidecar' }, 60_000);
     },
@@ -1278,6 +1287,7 @@ const VALID_HEALTH_KINDS = new Set<AuthHealthWarningKind>([
   'low_disk_space',
   'competing_auto_rollout_hubs',
   'hub_sync_conflict',
+  'firewall_rule_missing',
 ]);
 
 const VALID_STREAM_ENTRY_TYPES = new Set<SessionStreamEntryType>([
@@ -3580,7 +3590,6 @@ export async function createStandaloneSidecarServer(
             }
             delete normalizedBody['components'];
           }
-          delete normalizedBody['canaryHostId'];
           const parsed = UiToolInputSchemas.app_update_config.safeParse(normalizedBody);
           if (!parsed.success) {
             sendJson(res, 400, { error: `Invalid update config payload: ${parsed.error.message}` });
@@ -3747,8 +3756,8 @@ export async function createStandaloneSidecarServer(
           return;
         }
 
-        // Sovereign Host Config, Admin, Diagnostics, AgentCard & Log Tail routes: /api/hosts/:hostId/*
-        const hostRouteMatch = /^\/api\/hosts\/([^/]+)\/(config|policy|daemon-config|reload-or-restart|diagnostics|logs|step-up-status|agent-card)$/.exec(pathname);
+        // Sovereign Host Config, Admin, Diagnostics, AgentCard, Firewall & Log Tail routes: /api/hosts/:hostId/*
+        const hostRouteMatch = /^\/api\/hosts\/([^/]+)\/(config|policy|daemon-config|reload-or-restart|diagnostics|logs|step-up-status|agent-card|reconcile-firewall)$/.exec(pathname);
         if (hostRouteMatch) {
           const hostId = decodeRouteParam(hostRouteMatch[1]!);
           const subroute = hostRouteMatch[2]!;
@@ -3963,6 +3972,23 @@ export async function createStandaloneSidecarServer(
                 actor: 'human_sidecar',
               }),
             );
+            return;
+          }
+
+          if (subroute === 'reconcile-firewall') {
+            if (!opts.bridge.reconcileHostFirewall) {
+              sendJson(res, 501, { error: 'Host firewall reconciliation is not supported by this hub bridge.' });
+              return;
+            }
+            const parsed = UiToolInputSchemas.app_reconcile_host_firewall.safeParse({
+              ...body,
+              hostId,
+            });
+            if (!parsed.success) {
+              sendJson(res, 400, { error: `Invalid reconcile-firewall payload: ${parsed.error.message}` });
+              return;
+            }
+            sendJson(res, 200, await opts.bridge.reconcileHostFirewall(parsed.data));
             return;
           }
         }
@@ -4520,6 +4546,19 @@ export async function createStandaloneSidecarServer(
             return;
           }
           sendJson(res, 200, await opts.bridge.getHubDiagnostics());
+          return;
+        }
+
+        if (pathname === '/api/hub/mcp-runtime') {
+          if (method !== 'GET') {
+            sendJson(res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          if (!opts.bridge.getMcpRuntimeStatus) {
+            sendJson(res, 501, { error: 'MCP runtime status is not supported by this hub bridge.' });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.getMcpRuntimeStatus());
           return;
         }
 

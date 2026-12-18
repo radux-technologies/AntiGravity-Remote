@@ -1683,7 +1683,7 @@ describe('Sidecar Security, Live SSE & UI Hardening (Phase 1E)', () => {
             channel: 'stable',
             autoCheck: true,
             autoApply: true,
-            checkIntervalHours: 12,
+            checkIntervalMinutes: 720,
             updatePlugin: true,
             updateHostDaemon: true,
             updateCli: true,

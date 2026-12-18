@@ -41,7 +41,6 @@ import {
 } from './updater-worker.js';
 
 export const DEFAULT_UPDATE_REPO = 'radux-technologies/AntiGravity-Remote';
-export const DEFAULT_UPDATE_CHECK_INTERVAL_HOURS = 12;
 export const DEFAULT_CHECK_INTERVAL_MINUTES = 720;
 const MIN_CHECK_INTERVAL_MINUTES = 5;
 const MAX_CHECK_INTERVAL_MINUTES = 10_080;
@@ -151,6 +150,10 @@ export interface UpdateEngineDeps {
   readonly spawnRestartWorker?: boolean | undefined;
   /** Optional callback triggered during passive auto-update when `autoRolloutFleet` is enabled. */
   readonly onAutoRolloutFleet?: ((version: string) => Promise<void>) | undefined;
+  readonly getLsTargets?:
+    | (() => readonly { readonly lsAddress: string; readonly csrfToken: string }[])
+    | undefined;
+  readonly hasStaleMcpClient?: ((expectedVersion: string) => boolean) | undefined;
 }
 
 interface StoredUpdateConfigFile {
@@ -159,9 +162,10 @@ interface StoredUpdateConfigFile {
   readonly channel: UpdateChannel;
   readonly autoCheck: boolean;
   readonly autoApply: boolean;
-  readonly checkIntervalHours: number;
-  readonly checkIntervalMinutes?: number | undefined;
+  readonly checkIntervalMinutes: number;
   readonly autoRolloutFleet?: boolean | undefined;
+  readonly autoRefreshMcp: boolean;
+  readonly autoRestartOnStalePlugin: boolean;
   readonly updatePlugin: boolean;
   readonly updateHostDaemon: boolean;
   readonly updateCli: boolean;
@@ -372,6 +376,10 @@ export class UpdateEngine {
   readonly #extractArchiveImpl?: ((archivePath: string, destDir: string) => Promise<void>) | undefined;
   readonly #spawnRestartWorker: boolean;
   readonly #onAutoRolloutFleet?: ((version: string) => Promise<void>) | undefined;
+  readonly #getLsTargets?:
+    | (() => readonly { readonly lsAddress: string; readonly csrfToken: string }[])
+    | undefined;
+  readonly #hasStaleMcpClient?: ((expectedVersion: string) => boolean) | undefined;
 
   readonly #configPath: string;
   readonly #checkCachePath: string;
@@ -384,6 +392,9 @@ export class UpdateEngine {
   #inProgressState: UpdateStateKind | null = null;
   #lastAuthSource: UpdateAuthSource = 'none';
   #lastError: string | undefined;
+  #lastRefreshAt: string | undefined;
+  #lastRefreshOk: boolean | undefined;
+  #lastRefreshMessage: string | undefined;
   #applyLock: Promise<ApplyUpdateResult> | null = null;
 
   constructor(deps: UpdateEngineDeps) {
@@ -403,6 +414,8 @@ export class UpdateEngine {
     this.#extractArchiveImpl = deps.extractArchiveImpl;
     this.#spawnRestartWorker = deps.spawnRestartWorker ?? true;
     this.#onAutoRolloutFleet = deps.onAutoRolloutFleet;
+    this.#getLsTargets = deps.getLsTargets;
+    this.#hasStaleMcpClient = deps.hasStaleMcpClient;
 
     this.#configPath = join(this.#store.configDir, 'update-config.json');
     this.#checkCachePath = join(this.#store.configDir, 'update-check.json');
@@ -418,61 +431,64 @@ export class UpdateEngine {
   // -------------------------------------------------------------------------
 
   #loadStoredConfig(): StoredUpdateConfigFile {
-    const raw = safeReadJson<Partial<StoredUpdateConfigFile>>(this.#configPath);
+    const raw = safeReadJson<Record<string, unknown>>(this.#configPath);
     const repo =
-      typeof raw?.repo === 'string' && isValidGitHubRepoSlug(raw.repo)
-        ? raw.repo
+      typeof raw?.['repo'] === 'string' && isValidGitHubRepoSlug(raw['repo'])
+        ? raw['repo']
         : DEFAULT_UPDATE_REPO;
-    const channel: UpdateChannel = normalizeUpdateChannel(raw?.channel);
+    const channel: UpdateChannel = normalizeUpdateChannel(raw?.['channel']);
     let checkIntervalMinutes = DEFAULT_CHECK_INTERVAL_MINUTES;
+    const rawMins = raw?.['checkIntervalMinutes'];
+    const legacyHours = raw?.['checkIntervalHours'];
     if (
-      typeof raw?.checkIntervalMinutes === 'number' &&
-      Number.isInteger(raw.checkIntervalMinutes) &&
-      raw.checkIntervalMinutes >= MIN_CHECK_INTERVAL_MINUTES &&
-      raw.checkIntervalMinutes <= MAX_CHECK_INTERVAL_MINUTES
+      typeof rawMins === 'number' &&
+      Number.isInteger(rawMins) &&
+      rawMins >= MIN_CHECK_INTERVAL_MINUTES &&
+      rawMins <= MAX_CHECK_INTERVAL_MINUTES
     ) {
-      checkIntervalMinutes = raw.checkIntervalMinutes;
+      checkIntervalMinutes = rawMins;
     } else if (
-      typeof raw?.checkIntervalHours === 'number' &&
-      Number.isInteger(raw.checkIntervalHours) &&
-      raw.checkIntervalHours >= 1 &&
-      raw.checkIntervalHours <= 168
+      typeof legacyHours === 'number' &&
+      Number.isInteger(legacyHours) &&
+      legacyHours >= 1 &&
+      legacyHours <= 168
     ) {
-      checkIntervalMinutes = raw.checkIntervalHours * 60;
+      checkIntervalMinutes = legacyHours * 60;
     }
-    const checkIntervalHours = Math.max(1, Math.round(checkIntervalMinutes / 60));
+    const rawToken = raw?.['githubToken'];
     const githubToken =
-      typeof raw?.githubToken === 'string' && raw.githubToken.trim().length > 0
-        ? raw.githubToken.trim()
+      typeof rawToken === 'string' && rawToken.trim().length > 0
+        ? rawToken.trim()
         : undefined;
 
     return {
       schemaVersion: 1,
       repo,
       channel,
-      autoCheck: raw?.autoCheck !== false,
-      autoApply: raw?.autoApply === true, // Default OFF: fail-closed until operator opts in
-      checkIntervalHours,
+      autoCheck: raw?.['autoCheck'] !== false,
+      autoApply: raw?.['autoApply'] === true, // Default OFF: fail-closed until operator opts in
       checkIntervalMinutes,
-      autoRolloutFleet: raw?.autoRolloutFleet === true,
-      updatePlugin: raw?.updatePlugin !== false,
-      updateHostDaemon: raw?.updateHostDaemon !== false,
-      updateCli: raw?.updateCli !== false,
+      autoRolloutFleet: raw?.['autoRolloutFleet'] === true,
+      autoRefreshMcp: raw?.['autoRefreshMcp'] !== false,
+      autoRestartOnStalePlugin: raw?.['autoRestartOnStalePlugin'] !== false,
+      updatePlugin: raw?.['updatePlugin'] !== false,
+      updateHostDaemon: raw?.['updateHostDaemon'] !== false,
+      updateCli: raw?.['updateCli'] !== false,
       ...(githubToken !== undefined ? { githubToken } : {}),
     };
   }
 
   getPublicConfig(): UpdateConfig {
     const stored = this.#loadStoredConfig();
-    const minutes = stored.checkIntervalMinutes ?? stored.checkIntervalHours * 60;
     return {
       repo: stored.repo,
       channel: stored.channel,
       autoCheck: stored.autoCheck,
       autoApply: stored.autoApply,
-      checkIntervalHours: Math.max(1, Math.round(minutes / 60)),
-      checkIntervalMinutes: minutes,
+      checkIntervalMinutes: stored.checkIntervalMinutes,
       autoRolloutFleet: stored.autoRolloutFleet === true,
+      autoRefreshMcp: stored.autoRefreshMcp !== false,
+      autoRestartOnStalePlugin: stored.autoRestartOnStalePlugin !== false,
       updatePlugin: stored.updatePlugin,
       updateHostDaemon: stored.updateHostDaemon,
       updateCli: stored.updateCli,
@@ -496,7 +512,7 @@ export class UpdateEngine {
     const nextChannel: UpdateChannel =
       patch.channel !== undefined ? normalizeUpdateChannel(patch.channel) : prev.channel;
 
-    let nextIntervalMinutes = prev.checkIntervalMinutes ?? prev.checkIntervalHours * 60;
+    let nextIntervalMinutes = prev.checkIntervalMinutes;
     if (patch.checkIntervalMinutes !== undefined) {
       if (
         typeof patch.checkIntervalMinutes !== 'number' ||
@@ -509,20 +525,7 @@ export class UpdateEngine {
         );
       }
       nextIntervalMinutes = patch.checkIntervalMinutes;
-    } else if (patch.checkIntervalHours !== undefined) {
-      if (
-        typeof patch.checkIntervalHours !== 'number' ||
-        !Number.isInteger(patch.checkIntervalHours) ||
-        patch.checkIntervalHours < 1 ||
-        patch.checkIntervalHours > 168
-      ) {
-        throw new Error(
-          `Invalid checkIntervalHours: "${String(patch.checkIntervalHours)}". Expected an integer between 1 and 168.`,
-        );
-      }
-      nextIntervalMinutes = patch.checkIntervalHours * 60;
     }
-    const nextIntervalHours = Math.max(1, Math.round(nextIntervalMinutes / 60));
 
     let nextToken = prev.githubToken;
     if (patch.githubToken === null) {
@@ -538,14 +541,19 @@ export class UpdateEngine {
       channel: nextChannel,
       autoCheck: patch.autoCheck ?? prev.autoCheck,
       autoApply: patch.autoApply ?? prev.autoApply,
-      checkIntervalHours: nextIntervalHours,
       checkIntervalMinutes: nextIntervalMinutes,
       autoRolloutFleet: patch.autoRolloutFleet ?? prev.autoRolloutFleet ?? false,
+      autoRefreshMcp: patch.autoRefreshMcp ?? prev.autoRefreshMcp,
+      autoRestartOnStalePlugin: patch.autoRestartOnStalePlugin ?? prev.autoRestartOnStalePlugin,
       updatePlugin: patch.updatePlugin ?? prev.updatePlugin,
       updateHostDaemon: patch.updateHostDaemon ?? prev.updateHostDaemon,
       updateCli: patch.updateCli ?? prev.updateCli,
       ...(nextToken !== undefined ? { githubToken: nextToken } : {}),
     };
+
+    if (existsSync(this.#configPath) && JSON.stringify(next) === JSON.stringify(prev)) {
+      return this.getUpdateStatus();
+    }
 
     writeFileAtomic(this.#configPath, JSON.stringify(next, null, 2) + '\n', { ownerOnly: true });
     this.#store.appendAudit({
@@ -556,13 +564,62 @@ export class UpdateEngine {
         channel: next.channel,
         autoCheck: next.autoCheck,
         autoApply: next.autoApply,
-        checkIntervalHours: next.checkIntervalHours,
         checkIntervalMinutes: next.checkIntervalMinutes,
         autoRolloutFleet: next.autoRolloutFleet,
+        autoRefreshMcp: next.autoRefreshMcp,
+        autoRestartOnStalePlugin: next.autoRestartOnStalePlugin,
         hasCustomToken: Boolean(next.githubToken),
       },
     });
     return this.getUpdateStatus();
+  }
+
+  getPluginInstallDir(): string {
+    return this.#pluginInstallDir;
+  }
+
+  getInstalledPluginVersion(): string | undefined {
+    const manifestPath = join(this.#pluginInstallDir, 'plugin.json');
+    const raw = safeReadJson<{ version?: unknown }>(manifestPath);
+    if (typeof raw?.version === 'string' && raw.version.trim().length > 0) {
+      return raw.version.trim();
+    }
+    return undefined;
+  }
+
+  getLastRefreshInfo(): {
+    readonly lastRefreshAt?: string | undefined;
+    readonly lastRefreshOk?: boolean | undefined;
+    readonly lastRefreshMessage?: string | undefined;
+  } {
+    return {
+      ...(this.#lastRefreshAt !== undefined ? { lastRefreshAt: this.#lastRefreshAt } : {}),
+      ...(this.#lastRefreshOk !== undefined ? { lastRefreshOk: this.#lastRefreshOk } : {}),
+      ...(this.#lastRefreshMessage !== undefined
+        ? { lastRefreshMessage: this.#lastRefreshMessage }
+        : {}),
+    };
+  }
+
+  clearReloadRequiredIfUpToDate(opts: { readonly emit?: boolean | undefined } = {}): boolean {
+    const runtime = this.#loadRuntimeState();
+    if (!runtime.reloadRequired || !runtime.appliedVersion) return false;
+    if (this.#currentVersion !== runtime.appliedVersion) return false;
+    if (this.#hasStaleMcpClient?.(runtime.appliedVersion)) return false;
+
+    this.#saveRuntimeState({
+      appliedVersion: runtime.appliedVersion,
+      ...(runtime.lastAppliedAt !== undefined ? { lastAppliedAt: runtime.lastAppliedAt } : {}),
+      ...(runtime.rollbackVersion !== undefined
+        ? { rollbackVersion: runtime.rollbackVersion }
+        : {}),
+      reloadRequired: false,
+      reloadMessage: undefined,
+    });
+    if (opts.emit !== false) {
+      this.#emitEvent?.('update.status', { snapshot: this.getUpdateStatus() });
+    }
+    return true;
   }
 
   // -------------------------------------------------------------------------
@@ -637,6 +694,7 @@ export class UpdateEngine {
   }
 
   getUpdateStatus(): UpdateStatusSnapshot {
+    this.clearReloadRequiredIfUpToDate({ emit: false });
     const config = this.getPublicConfig();
     const cache = safeReadJson<StoredUpdateCheckCache>(this.#checkCachePath);
     const runtime = this.#loadRuntimeState();
@@ -720,7 +778,7 @@ export class UpdateEngine {
       cacheChannel === config.channel &&
       !cachedIsPrerelease;
     const now = this.#nowMs();
-    const intervalMinutes = config.checkIntervalMinutes ?? config.checkIntervalHours * 60;
+    const intervalMinutes = config.checkIntervalMinutes;
     const ttlMs = intervalMinutes * 60_000;
 
     if (
@@ -1485,48 +1543,97 @@ export class UpdateEngine {
     }
   }
 
-  async #tryRefreshAntigravityMcpServer(): Promise<boolean> {
-    const lsAddr = this.#env['ANTIGRAVITY_LS_ADDRESS']?.trim();
-    const csrf = this.#env['ANTIGRAVITY_CSRF_TOKEN']?.trim();
-    if (!lsAddr || !csrf) return false;
+  async refreshConnectedMcpServers(): Promise<{
+    readonly ok: boolean;
+    readonly attempted: number;
+    readonly succeeded: number;
+    readonly message: string;
+  }> {
+    const storedCfg = this.#loadStoredConfig();
+    if (!storedCfg.autoRefreshMcp) {
+      const message = 'Auto-refresh MCP is disabled.';
+      this.#lastRefreshAt = new Date(this.#nowMs()).toISOString();
+      this.#lastRefreshOk = false;
+      this.#lastRefreshMessage = message;
+      return { ok: false, attempted: 0, succeeded: 0, message };
+    }
 
-    const rawBase = lsAddr.startsWith('http://') || lsAddr.startsWith('https://')
-      ? lsAddr.replace(/\/+$/, '')
-      : `http://${lsAddr}`;
-    let base: string;
-    try {
-      const parsed = new URL(rawBase);
-      const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-      if (
-        (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
-        (host !== '127.0.0.1' && host !== '::1' && host !== 'localhost')
-      ) {
-        return false;
+    const targetsByOrigin = new Map<string, string>();
+    const addTarget = (lsAddressRaw: string | undefined, csrfRaw: string | undefined) => {
+      const lsAddr = lsAddressRaw?.trim();
+      const csrf = csrfRaw?.trim();
+      if (!lsAddr || !csrf) return;
+      const rawBase =
+        lsAddr.startsWith('http://') || lsAddr.startsWith('https://')
+          ? lsAddr.replace(/\/+$/, '')
+          : `http://${lsAddr}`;
+      try {
+        const parsed = new URL(rawBase);
+        const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+        if (
+          (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+          (host !== '127.0.0.1' && host !== '::1' && host !== 'localhost')
+        ) {
+          return;
+        }
+        targetsByOrigin.set(parsed.origin, csrf);
+      } catch {
+        // ignore invalid loopback LS address
       }
-      base = parsed.origin;
-    } catch {
-      return false;
+    };
+
+    for (const target of this.#getLsTargets?.() ?? []) {
+      addTarget(target.lsAddress, target.csrfToken);
     }
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
-      timer.unref();
-      const res = await this.#fetchImpl(
-        `${base}/exa.language_server_pb.LanguageServerService/RefreshMcpServers`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-codeium-csrf-token': csrf,
+    addTarget(this.#env['ANTIGRAVITY_LS_ADDRESS'], this.#env['ANTIGRAVITY_CSRF_TOKEN']);
+
+    const entries = [...targetsByOrigin.entries()];
+    if (entries.length === 0) {
+      const message = 'No active Antigravity Language Server bridge is registered.';
+      this.#lastRefreshAt = new Date(this.#nowMs()).toISOString();
+      this.#lastRefreshOk = false;
+      this.#lastRefreshMessage = message;
+      return { ok: false, attempted: 0, succeeded: 0, message };
+    }
+
+    const results = await Promise.allSettled(
+      entries.map(async ([base, csrf]) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5_000);
+        timer.unref();
+        const res = await this.#fetchImpl(
+          `${base}/exa.language_server_pb.LanguageServerService/RefreshMcpServers`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-codeium-csrf-token': csrf,
+            },
+            body: JSON.stringify({ serverName: 'antigravity-remote_hub' }),
+            redirect: 'error',
+            signal: controller.signal,
           },
-          body: JSON.stringify({ serverName: 'antigravity-remote_hub' }),
-          redirect: 'error',
-          signal: controller.signal,
-        },
-      ).finally(() => clearTimeout(timer));
-      return res.ok;
-    } catch {
-      return false;
-    }
+        ).finally(() => clearTimeout(timer));
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        return true;
+      }),
+    );
+
+    const succeeded = results.filter((r) => r.status === 'fulfilled').length;
+    const ok = succeeded > 0;
+    const message = ok
+      ? `Refreshed antigravity-remote_hub on ${succeeded}/${entries.length} Language Server window(s).`
+      : `Failed to refresh antigravity-remote_hub on ${entries.length} Language Server window(s).`;
+    this.#lastRefreshAt = new Date(this.#nowMs()).toISOString();
+    this.#lastRefreshOk = ok;
+    this.#lastRefreshMessage = message;
+    return { ok, attempted: entries.length, succeeded, message };
+  }
+
+  async #tryRefreshAntigravityMcpServer(): Promise<boolean> {
+    const res = await this.refreshConnectedMcpServers();
+    return res.ok;
   }
 }

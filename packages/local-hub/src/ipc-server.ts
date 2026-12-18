@@ -13,7 +13,9 @@ import {
   type LocalHubIpcMessages,
   type LocalIpcClientContext,
   type LocalIpcClientKind,
+  type LocalIpcHelloMetadata,
   type LocalIpcServerHandle,
+  type McpConnectedClientInfo,
 } from '@ag-remote/protocol';
 import { LocalHubService } from './hub-service.js';
 
@@ -80,6 +82,8 @@ export const AGENT_ADMIN_IPC_METHODS = new Set<string>([
   'hub/getAgentCard',
   'hub/pollEvents',
   'hub/getTurboStepUpStatus',
+  'hub/reconcileHostFirewall',
+  'hub/getMcpRuntimeStatus',
 ]);
 
 /**
@@ -129,6 +133,32 @@ export interface StartHubIpcServerOptions {
   readonly onLifecycleAction?: ((action: 'restart' | 'stop') => Promise<void> | void) | undefined;
 }
 
+function isValidLoopbackLsAddress(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const normalized =
+    trimmed.startsWith('http://') || trimmed.startsWith('https://') ? trimmed : `http://${trimmed}`;
+  try {
+    const u = new URL(normalized);
+    const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    return (
+      (u.protocol === 'http:' || u.protocol === 'https:') &&
+      (host === '127.0.0.1' || host === '::1' || host === 'localhost')
+    );
+  } catch {
+    return false;
+  }
+}
+
+interface ConnectedIpcClientRecord {
+  readonly clientId: string;
+  readonly kind: LocalIpcClientKind;
+  readonly clientVersion?: string | undefined;
+  readonly lsAddress?: string | undefined;
+  readonly csrfToken?: string | undefined;
+  readonly connectedAt: string;
+}
+
 const MAX_IPC_EVENT_SUBSCRIPTIONS = 64;
 
 export interface RunningHubIpcServer {
@@ -162,7 +192,7 @@ export async function startHubIpcServer(
   const bootToken = opts.bootToken ?? randomBytes(32).toString('hex');
   const agentBootToken = opts.agentBootToken ?? randomBytes(32).toString('hex');
 
-  const connectedClients = new Map<string, LocalIpcClientKind>();
+  const connectedClients = new Map<string, ConnectedIpcClientRecord>();
   const eventSubscriptions = new Map<
     string,
     {
@@ -173,8 +203,8 @@ export async function startHubIpcServer(
 
   service.setIpcStatsProvider(() => {
     const ipcClientsByKind: Record<string, number> = {};
-    for (const kind of connectedClients.values()) {
-      ipcClientsByKind[kind] = (ipcClientsByKind[kind] ?? 0) + 1;
+    for (const entry of connectedClients.values()) {
+      ipcClientsByKind[entry.kind] = (ipcClientsByKind[entry.kind] ?? 0) + 1;
     }
     return {
       pipePath: endpointPath,
@@ -182,6 +212,25 @@ export async function startHubIpcServer(
       ipcClientsByKind,
       sseSubscribers: eventSubscriptions.size,
     };
+  });
+  service.setMcpClientProviders({
+    getConnectedClients: (): McpConnectedClientInfo[] =>
+      [...connectedClients.values()].map((c) => ({
+        clientId: c.clientId,
+        kind: c.kind,
+        ...(c.clientVersion !== undefined ? { clientVersion: c.clientVersion } : {}),
+        hasLsBridge: Boolean(c.lsAddress && c.csrfToken),
+        connectedAt: c.connectedAt,
+      })),
+    getLsTargets: () => {
+      const out: Array<{ readonly lsAddress: string; readonly csrfToken: string }> = [];
+      for (const c of connectedClients.values()) {
+        if (c.lsAddress && c.csrfToken) {
+          out.push({ lsAddress: c.lsAddress, csrfToken: c.csrfToken });
+        }
+      }
+      return out;
+    },
   });
   const unsubscribeHubEvents = service.subscribeEvents((seq, event) => {
     for (const [socketId, sub] of eventSubscriptions.entries()) {
@@ -202,9 +251,23 @@ export async function startHubIpcServer(
       roleTokens: { mcp_agent: agentBootToken },
       hubHostId: service.identity.hostId,
       hubVersion: service.hubVersion,
+      onHello(ctx: LocalIpcClientContext, meta: LocalIpcHelloMetadata) {
+        const lsAddress =
+          meta.lsAddress && isValidLoopbackLsAddress(meta.lsAddress) ? meta.lsAddress.trim() : undefined;
+        const csrfToken = lsAddress && meta.csrfToken ? meta.csrfToken.trim() : undefined;
+        connectedClients.set(ctx.socketId, {
+          clientId: ctx.socketId,
+          kind: ctx.clientKind,
+          ...(meta.clientVersion !== undefined ? { clientVersion: meta.clientVersion } : {}),
+          ...(lsAddress !== undefined && csrfToken !== undefined ? { lsAddress, csrfToken } : {}),
+          connectedAt: new Date().toISOString(),
+        });
+        service.notifyIpcClientsChanged();
+      },
       onSocketClosed(socketId: string) {
         connectedClients.delete(socketId);
         eventSubscriptions.delete(socketId);
+        service.notifyIpcClientsChanged();
       },
       onError(err: Error) {
         try {
@@ -214,7 +277,14 @@ export async function startHubIpcServer(
         }
       },
       async onRequest(method: string, params: Record<string, unknown>, ctx: LocalIpcClientContext) {
-        connectedClients.set(ctx.socketId, ctx.clientKind);
+        if (!connectedClients.has(ctx.socketId)) {
+          connectedClients.set(ctx.socketId, {
+            clientId: ctx.socketId,
+            kind: ctx.clientKind,
+            ...(ctx.clientVersion !== undefined ? { clientVersion: ctx.clientVersion } : {}),
+            connectedAt: new Date().toISOString(),
+          });
+        }
         const reqStartedAt = performance.now();
         let reqFailed = false;
         try {
@@ -660,6 +730,12 @@ export async function startHubIpcServer(
               key: String(params['key'] ?? ''),
             });
           }
+          case 'hub/reconcileHostFirewall':
+            return service.reconcileHostFirewall(
+              params as LocalHubIpcMessages['hub/reconcileHostFirewall']['params'],
+            );
+          case 'hub/getMcpRuntimeStatus':
+            return service.getMcpRuntimeStatus();
           default:
             throw new Error(`Unknown Local Hub IPC method: ${method}`);
       }
@@ -669,6 +745,7 @@ export async function startHubIpcServer(
     eventSubscriptions.clear();
     connectedClients.clear();
     service.setIpcStatsProvider(undefined);
+    service.setMcpClientProviders(undefined);
     throw err;
   }
 
@@ -692,6 +769,7 @@ export async function startHubIpcServer(
       eventSubscriptions.clear();
       connectedClients.clear();
       service.setIpcStatsProvider(undefined);
+      service.setMcpClientProviders(undefined);
       await handle.close();
       const current = service.store.readEndpointDescriptor();
       if (current && current.pid === process.pid) {

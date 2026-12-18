@@ -434,7 +434,7 @@ describe('UpdateEngine SHA-256 Integrity, External Rollback Outside plugins/ & A
     assert.equal(workerSrc.includes("[hostScript, 'start',"), false, 'Restart worker must never use non-existent start subcommand');
     assert.ok(workerSrc.includes('shell: false'), 'Restart worker spawn must explicitly pass shell: false');
 
-    // 2. Reject '.' and '..' path-traversal segments in GitHub repo slug & out-of-range checkIntervalHours
+    // 2. Reject '.' and '..' path-traversal segments in GitHub repo slug & out-of-range checkIntervalMinutes / checkIntervalHours
     for (const badRepo of ['../users', 'owner/..', './repo', 'owner/.', 'a/b/c']) {
       assert.equal(isValidGitHubRepoSlug(badRepo), false, `Expected invalid repo slug: ${badRepo}`);
       assert.equal(UpdateConfigPatchSchema.safeParse({ repo: badRepo }).success, false);
@@ -445,25 +445,27 @@ describe('UpdateEngine SHA-256 Integrity, External Rollback Outside plugins/ & A
     const store = new LocalHubStore(dir);
     const engine = new UpdateEngine({ store, currentVersion: '2.1.0', spawnRestartWorker: false });
     assert.throws(() => engine.setConfig({ repo: '../users' }), /Invalid GitHub repository slug/i);
-    assert.throws(() => engine.setConfig({ checkIntervalHours: 0 }), /Invalid checkIntervalHours/i);
-    assert.throws(() => engine.setConfig({ checkIntervalHours: 169 }), /Invalid checkIntervalHours/i);
-    assert.throws(() => engine.setConfig({ checkIntervalHours: 2.5 }), /Invalid checkIntervalHours/i);
-    assert.throws(() => engine.setConfig({ checkIntervalHours: Number.NaN }), /Invalid checkIntervalHours/i);
+    assert.throws(() => engine.setConfig({ checkIntervalMinutes: 0 }), /Invalid checkIntervalMinutes/i);
+    assert.throws(() => engine.setConfig({ checkIntervalMinutes: 4 }), /Invalid checkIntervalMinutes/i);
+    assert.throws(() => engine.setConfig({ checkIntervalMinutes: 10081 }), /Invalid checkIntervalMinutes/i);
+    assert.throws(() => engine.setConfig({ checkIntervalMinutes: 2.5 }), /Invalid checkIntervalMinutes/i);
+    assert.throws(() => engine.setConfig({ checkIntervalMinutes: Number.NaN }), /Invalid checkIntervalMinutes/i);
+    assert.equal(UpdateConfigPatchSchema.safeParse({ checkIntervalHours: 12 }).success, false);
 
-    // CLI `--interval-hours` validation
-    const cliBadZero = await runCli(['update', 'config', '--interval-hours=0', `--config-dir=${dir}`], {
+    // CLI `--interval-minutes` validation
+    const cliBadZero = await runCli(['update', 'config', '--interval-minutes=0', `--config-dir=${dir}`], {
       env: {},
       isTTY: true,
     });
     assert.equal(cliBadZero.exitCode, 1);
-    assert.match(cliBadZero.stderr, /Invalid --interval-hours/i);
+    assert.match(cliBadZero.stderr, /Invalid --interval-minutes/i);
 
-    const cliBadNan = await runCli(['update', 'config', '--interval-hours=abc', `--config-dir=${dir}`], {
+    const cliBadNan = await runCli(['update', 'config', '--interval-minutes=abc', `--config-dir=${dir}`], {
       env: {},
       isTTY: true,
     });
     assert.equal(cliBadNan.exitCode, 1);
-    assert.match(cliBadNan.stderr, /Invalid --interval-hours/i);
+    assert.match(cliBadNan.stderr, /Invalid --interval-minutes/i);
 
     // 3. Tar extraction MUST reject symlink/hardlink entries via `tar -tvf` before `tar -xf`
     const archiveBytes = Buffer.from('fake-tar-gz-bytes');

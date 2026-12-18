@@ -358,6 +358,29 @@ export function applyVersionAcrossRepo(nextVersionRaw, { repoRoot = REPO_ROOT, d
     }
   }
 
+  for (const relSubLock of ['deploy/gcp-broker/package-lock.json', 'deploy/pulumi/package-lock.json']) {
+    const subLockPath = join(repoRoot, relSubLock);
+    if (!existsSync(subLockPath)) continue;
+    const rawSubLock = readFileSync(subLockPath, 'utf8');
+    const eol = rawSubLock.includes('\r\n') ? '\r\n' : '\n';
+    const subLock = JSON.parse(rawSubLock);
+    let subDirty = false;
+    if (subLock.version !== nextVersion) {
+      subLock.version = nextVersion;
+      subDirty = true;
+    }
+    if (subLock.packages && subLock.packages[''] && subLock.packages[''].version !== nextVersion) {
+      subLock.packages[''].version = nextVersion;
+      subDirty = true;
+    }
+    if (subDirty) {
+      if (!dryRun) {
+        writeFileSync(subLockPath, `${JSON.stringify(subLock, null, 2).replace(/\n/g, eol)}${eol}`, 'utf8');
+      }
+      updatedFiles.push(subLockPath);
+    }
+  }
+
   // Group runtime replacements by file so multi-pattern files write once cleanly
   const byFile = new Map();
   for (const spec of getRuntimeVersionSpecs(repoRoot)) {

@@ -368,7 +368,7 @@ describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
     );
 
     const appTools = appResponses.find((r) => r.id === 2).result.tools;
-    assert.equal(appTools.length, 78);
+    assert.equal(appTools.length, 80);
     assert.ok(appTools.some((t) => t.name === 'open_remote_fleet'));
     assert.ok(appTools.some((t) => t.name === 'app_resolve_approval'));
     const newAppToolNames = [
@@ -432,6 +432,8 @@ describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
       'app_headscale_route_action',
       'app_headscale_create_preauth_key',
       'app_headscale_expire_preauth_key',
+      'app_reconcile_host_firewall',
+      'app_get_mcp_runtime_status',
     ];
     for (const toolName of newAppToolNames) {
       const def = appTools.find((t) => t.name === toolName);

@@ -116,14 +116,27 @@ describe('E2E HostDaemon Self-Update RPC & Rollback Snapshots', () => {
     });
 
     try {
-      // Legacy canary channel input via RPC coerces cleanly to stable & strips legacy canaryHostId
+      // Retired canary channel and legacy canaryHostId shims reject cleanly; stable channel applies cleanly
+      await assert.rejects(() =>
+        daemon.handleRpc('host/setUpdateConfig', {
+          patch: { channel: 'canary' },
+          actor: 'human_cli',
+        }),
+      );
+      await assert.rejects(() =>
+        daemon.handleRpc('host/setUpdateConfig', {
+          patch: { canaryHostId: 'legacy-host' },
+          actor: 'human_cli',
+        }),
+      );
       const updatedCfg = await daemon.handleRpc('host/setUpdateConfig', {
-        patch: { channel: 'canary', canaryHostId: 'legacy-host', autoCheck: true, autoApply: true, checkIntervalMinutes: 15 },
+        patch: { channel: 'stable', autoCheck: true, autoApply: true, checkIntervalMinutes: 15 },
         actor: 'human_cli',
       });
       assert.equal(updatedCfg.config.channel, 'stable');
       assert.equal(updatedCfg.config.checkIntervalMinutes, 15);
       assert.equal('canaryHostId' in updatedCfg.config, false);
+      assert.equal('checkIntervalHours' in updatedCfg.config, false);
 
       const card = daemon.getHostCard();
       assert.equal(card.updateChannel, 'stable');

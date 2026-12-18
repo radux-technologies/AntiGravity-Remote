@@ -247,6 +247,8 @@ if [[ "${UPGRADE_ONLY}" -eq 1 ]]; then
     ' "${DATA_DIR}/daemon-config.json" || true
   fi
 
+  node "${DEST_SCRIPT}" firewall sync --data-dir "${DATA_DIR}" || echo "[firewall] Warning: firewall sync incomplete (run with sudo if OS firewall is active)."
+
   install_cli_path_shim
 
   echo "[done] Non-destructive Host Daemon upgrade complete."
@@ -341,6 +343,8 @@ EOF
   launchctl load "${PLIST_FILE}"
   echo "[launchd] Installed and loaded ${PLIST_FILE}"
 fi
+
+node "${DEST_SCRIPT}" firewall sync --data-dir "${DATA_DIR}" || echo "[firewall] Warning: firewall sync incomplete (run with sudo if OS firewall is active)."
 
 install_cli_path_shim
 

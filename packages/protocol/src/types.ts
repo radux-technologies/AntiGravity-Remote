@@ -849,7 +849,8 @@ export type EventType =
   | 'swarm.local_updated'
   | 'upgrade.progress'
   | 'host.config_updated'
-  | 'session.queue_updated';
+  | 'session.queue_updated'
+  | 'plugin.updated';
 
 export interface EventEnvelope<TPayload = unknown> {
   readonly eventSeq: number;

@@ -119,6 +119,7 @@ export const EventTypeSchema = z.enum([
   'upgrade.progress',
   'host.config_updated',
   'session.queue_updated',
+  'plugin.updated',
 ]);
 
 export const SetupCardModeSchema = z.enum(['core', 'relay', 'lan_mtls', 'overlay']);

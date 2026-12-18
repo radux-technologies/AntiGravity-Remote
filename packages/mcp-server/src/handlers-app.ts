@@ -1461,6 +1461,44 @@ export async function handleAppToolCall(
         };
       }
 
+      case 'app_reconcile_host_firewall': {
+        const parsed = UiToolInputSchemas.app_reconcile_host_firewall.parse(obj);
+        const res = await hub.request<LocalHubIpcMessages['hub/reconcileHostFirewall']['result']>(
+          'hub/reconcileHostFirewall',
+          parsed as Record<string, unknown>,
+          60_000,
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: res.ok
+                ? `Firewall reconciled on ${res.hostId} (${res.status.status}, +${res.addedRules.length}/-${res.removedRules.length}).`
+                : `Firewall status on ${res.hostId}: ${res.status.status}${res.error ? ` — ${res.error}` : ''}`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_get_mcp_runtime_status': {
+        UiToolInputSchemas.app_get_mcp_runtime_status.parse(obj);
+        const res = await hub.request<LocalHubIpcMessages['hub/getMcpRuntimeStatus']['result']>(
+          'hub/getMcpRuntimeStatus',
+          {},
+          15_000,
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `MCP runtime v${res.currentVersion} (clients=${res.connectedClients.length}, stale=${res.staleClientCount}, lsBridges=${res.lsBridgeCount}).`,
+            },
+          ],
+          structuredContent: res,
+        };
+      }
+
       default:
         return makeToolError(`Unknown UI tool: ${name}`);
     }

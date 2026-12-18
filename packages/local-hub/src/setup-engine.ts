@@ -362,14 +362,10 @@ export class SetupEngine {
     return typeof process.getuid === 'function' ? process.getuid() === 0 : false;
   }
 
-  async #probeFirewallPort(port: number, ruleNameHint: string): Promise<{ ok: boolean; detail: string }> {
+  async #probeFirewallPort(port: number, _ruleNameHint: string): Promise<{ ok: boolean; detail: string }> {
     const safePort = Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 8443;
-    const safeHint = ruleNameHint.replace(/[^a-zA-Z0-9._ -]/g, '').trim();
     if (this.#platform === 'win32') {
-      const hintLine = safeHint
-        ? `$r = Get-NetFirewallRule -DisplayName '*${safeHint}*' -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' -and $_.Enabled -eq 'True' -and $_.Action -eq 'Allow' } | Select-Object -First 1 -ExpandProperty DisplayName; `
-        : '$r = $null; ';
-      const psScript = `${hintLine}if (-not $r) { $r = Get-NetFirewallPortFilter -Protocol TCP -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq '${safePort}' -or $_.LocalPort -contains '${safePort}' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' -and $_.Enabled -eq 'True' -and $_.Action -eq 'Allow' } | Select-Object -First 1 -ExpandProperty DisplayName }; if ($r) { $r }`;
+      const psScript = `$r = Get-NetFirewallPortFilter -Protocol TCP -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq '${safePort}' -or $_.LocalPort -contains '${safePort}' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' -and $_.Enabled -eq 'True' -and $_.Action -eq 'Allow' } | Select-Object -First 1 -ExpandProperty DisplayName; if ($r) { $r }`;
       const res = await this.#execPowerShell(
         ['-NoProfile', '-Command', psScript],
         { timeoutMs: 8000 },
@@ -1181,13 +1177,17 @@ export class SetupEngine {
 
     const addFirewallRuleCmd = (port: number, ruleName: string): string => {
       if (this.#platform === 'win32') {
+        const lanName = `${ruleName} - LAN`;
+        const tailnetName = `${ruleName} - Tailnet`;
         return (
-          `if (-not (Get-NetFirewallRule -DisplayName ${sanitizeSingleQuotedPwsh(ruleName)} -ErrorAction SilentlyContinue)) { ` +
-          `New-NetFirewallRule -DisplayName ${sanitizeSingleQuotedPwsh(ruleName)} -Direction Inbound -Action Allow -Protocol TCP -LocalPort ${port} | Out-Null }`
+          `if (-not (Get-NetFirewallRule -DisplayName ${sanitizeSingleQuotedPwsh(lanName)} -ErrorAction SilentlyContinue)) { ` +
+          `New-NetFirewallRule -DisplayName ${sanitizeSingleQuotedPwsh(lanName)} -Group 'AntiGravity-Remote' -Direction Inbound -Action Allow -Protocol TCP -LocalPort ${port} -Profile Private,Domain | Out-Null }; ` +
+          `if (-not (Get-NetFirewallRule -DisplayName ${sanitizeSingleQuotedPwsh(tailnetName)} -ErrorAction SilentlyContinue)) { ` +
+          `New-NetFirewallRule -DisplayName ${sanitizeSingleQuotedPwsh(tailnetName)} -Group 'AntiGravity-Remote' -Direction Inbound -Action Allow -Protocol TCP -LocalPort ${port} -Profile Public -RemoteAddress '100.64.0.0/10','fd7a:115c:a1e0::/48' | Out-Null }`
         );
       }
       if (this.#platform === 'linux') {
-        return `if command -v ufw >/dev/null 2>&1; then ufw allow ${port}/tcp; elif command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port=${port}/tcp && firewall-cmd --reload; fi`;
+        return `if command -v ufw >/dev/null 2>&1; then ufw allow in proto tcp to any port ${port} comment 'antigravity-remote'; elif command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port=${port}/tcp && firewall-cmd --reload; fi`;
       }
       return `echo "Ensure macOS Application Firewall allows incoming TCP ${port}"`;
     };

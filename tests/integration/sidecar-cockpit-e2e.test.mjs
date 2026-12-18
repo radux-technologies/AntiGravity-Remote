@@ -586,10 +586,10 @@ describe('Sidecar Cockpit E2E (Named-Pipe Push, ETag Delta, Sovereign Admin, Ses
         return { entries: [{ seq: 1, timestamp: new Date().toISOString(), level: 'info', message: 'Connected with ya29.secret-leak-token-here' }] };
       },
       async getUpdateStatus() {
-        return { currentVersion: '2.2.0', updateAvailable: false, state: 'idle', repo: 'radux-technologies/AntiGravity-Remote', authSource: 'public', config: { repo: 'radux-technologies/AntiGravity-Remote', channel: 'stable', autoCheck: true, autoApply: false, checkIntervalHours: 24, updatePlugin: true, updateHostDaemon: true, updateCli: true, hasCustomToken: true }, rollbackAvailable: false, reloadRequired: false };
+        return { currentVersion: '2.2.0', updateAvailable: false, state: 'idle', repo: 'radux-technologies/AntiGravity-Remote', authSource: 'public', config: { repo: 'radux-technologies/AntiGravity-Remote', channel: 'stable', autoCheck: true, autoApply: false, checkIntervalMinutes: 1440, updatePlugin: true, updateHostDaemon: true, updateCli: true, hasCustomToken: true }, rollbackAvailable: false, reloadRequired: false };
       },
       async setUpdateConfig(p) {
-        return { currentVersion: '2.2.0', updateAvailable: false, state: 'idle', repo: p.repo ?? 'radux-technologies/AntiGravity-Remote', authSource: 'config_pat', config: { repo: p.repo ?? 'radux-technologies/AntiGravity-Remote', channel: p.channel ?? 'stable', autoCheck: p.autoCheck ?? true, autoApply: p.autoApply ?? false, checkIntervalHours: p.checkIntervalHours ?? 12, updatePlugin: p.updatePlugin ?? true, updateHostDaemon: p.updateHostDaemon ?? true, updateCli: p.updateCli ?? true, hasCustomToken: true }, rollbackAvailable: false, reloadRequired: false };
+        return { currentVersion: '2.2.0', updateAvailable: false, state: 'idle', repo: p.repo ?? 'radux-technologies/AntiGravity-Remote', authSource: 'config_pat', config: { repo: p.repo ?? 'radux-technologies/AntiGravity-Remote', channel: p.channel ?? 'stable', autoCheck: p.autoCheck ?? true, autoApply: p.autoApply ?? false, checkIntervalMinutes: p.checkIntervalMinutes ?? 720, updatePlugin: p.updatePlugin ?? true, updateHostDaemon: p.updateHostDaemon ?? true, updateCli: p.updateCli ?? true, hasCustomToken: true }, rollbackAvailable: false, reloadRequired: false };
       },
       async runFleetUpgrade(i) {
         return { jobId: 'up-job-99', status: 'completed', dryRun: Boolean(i.dryRun), aborted: false, startedAt: new Date().toISOString(), hosts: [{ orderIndex: 0, hostId: 'aaaaaaaaaaaaaaaa', displayName: 'BuildHost', role: 'remote', platform: 'linux', isLocal: false, status: 'upgraded' }] };
@@ -712,7 +712,7 @@ describe('Sidecar Cockpit E2E (Named-Pipe Push, ETag Delta, Sovereign Admin, Ses
       headers: postHeaders,
       body: JSON.stringify({
         autoCheck: true,
-        checkIntervalHours: 12,
+        checkIntervalMinutes: 720,
         channel: 'stable',
         autoApply: false,
         components: { updatePlugin: true, updateHostDaemon: true, updateCli: false },

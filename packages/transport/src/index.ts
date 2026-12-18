@@ -198,6 +198,7 @@ export function createTransportAdapter(config: HostConnectionConfig): TransportA
     preserveOrder: true,
     failbackProbeIntervalMs: config.failbackProbeIntervalMs,
     fastSkipProbeMs: config.fastSkipProbeMs,
+    onFailover: config.onFailover,
   });
   return wrapper;
 }

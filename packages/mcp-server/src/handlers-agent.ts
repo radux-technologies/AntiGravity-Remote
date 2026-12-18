@@ -666,7 +666,6 @@ export async function handleAgentToolCall(
         };
         if (args.action === 'update_config') {
           delete mergedParams['channel'];
-          delete mergedParams['canaryHostId'];
         } else if (
           args.action === 'host_update_config' &&
           mergedParams['patch'] &&
@@ -675,12 +674,9 @@ export async function handleAgentToolCall(
         ) {
           const {
             channel: _ignoredChannel,
-            canaryHostId: _ignoredCanaryHostId,
             ...cleanPatch
           } = mergedParams['patch'] as Record<string, unknown>;
           mergedParams['patch'] = cleanPatch;
-        } else if (args.action === 'run_fleet_upgrade') {
-          delete mergedParams['canaryHost'];
         }
         const timeoutMs =
           args.action === 'apply_update' ||

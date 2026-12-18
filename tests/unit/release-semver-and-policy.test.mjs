@@ -145,7 +145,7 @@ describe('UpdateEngine Stable-Only Channel, Configurable Polling, Legacy Read To
     assert.equal(loadedHubCfg.defaultBrokerUrl, 'https://ag-remote-broker.example.run.app');
     assert.equal('brokerUrlsByChannel' in loadedHubCfg, false);
 
-    // Legacy HostCard with updateChannel: 'canary' must still parse cleanly under HostCardSchema
+    // Strict stable-only HostCardSchema rejects retired updateChannel: 'canary' while accepting 'stable'
     const kp = generateEd25519KeyPair();
     const legacyCard = {
       schemaVersion: 1,
@@ -164,7 +164,8 @@ describe('UpdateEngine Stable-Only Channel, Configurable Polling, Legacy Read To
       updateChannel: 'canary',
       issuedAt: '2026-12-17T00:00:00.000Z',
     };
-    assert.equal(HostCardSchema.safeParse(legacyCard).success, true);
+    assert.equal(HostCardSchema.safeParse(legacyCard).success, false);
+    assert.equal(HostCardSchema.safeParse({ ...legacyCard, updateChannel: 'stable' }).success, true);
 
     let nowMs = Date.parse('2026-12-15T12:00:00Z');
     const seenIfNoneMatch = [];

@@ -454,6 +454,17 @@ if ($UpgradeOnly) {
         Write-Host "[upgrade] Replaced '$destScript' (skipped init; preserved host-policy.json, daemon-config.json, and certs/)." -ForegroundColor Green
     }
 
+    if ($PSCmdlet.ShouldProcess('Windows Firewall', 'Synchronize scoped inbound OS firewall rules via Host Daemon')) {
+        try {
+            & $nodeCmd.Source $destScript 'firewall' 'sync' '--data-dir' $resolvedDataDir
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "[firewall] Warning: firewall sync returned exit code $LASTEXITCODE (run elevated as Administrator if OS firewall rules are missing)." -ForegroundColor Yellow
+            }
+        } catch {
+            Write-Host "[firewall] Warning: firewall sync failed: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+
     if ($existingTask) {
         if ($PSCmdlet.ShouldProcess($taskName, 'Restart Scheduled Task and verify health')) {
             Start-ScheduledTask -TaskName $taskName
@@ -610,24 +621,15 @@ if ($HttpsPort -gt 0 -or $grpcEnabledResolved) {
     }
 }
 
-if ($grpcEnabledResolved) {
-    $grpcRuleName = 'AntiGravity-Remote-gRPC-In-TCP'
-    if ($PSCmdlet.ShouldProcess($grpcRuleName, "Ensure inbound Windows Firewall TCP rule for gRPC port $grpcPortResolved")) {
-        if ((Get-Command 'Get-NetFirewallRule' -ErrorAction SilentlyContinue) -and (Get-Command 'New-NetFirewallRule' -ErrorAction SilentlyContinue)) {
-            try {
-                $existingRule = Get-NetFirewallRule -DisplayName $grpcRuleName -ErrorAction SilentlyContinue
-                if (-not $existingRule) {
-                    New-NetFirewallRule -DisplayName $grpcRuleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $grpcPortResolved | Out-Null
-                    Write-Host "[firewall] Created inbound TCP rule '$grpcRuleName' on port $grpcPortResolved." -ForegroundColor Green
-                } else {
-                    Write-Host "[firewall] Inbound rule '$grpcRuleName' already exists." -ForegroundColor DarkCyan
-                }
-            } catch {
-                Write-Host "[firewall] Warning: could not create '$grpcRuleName' (run elevated to allow inbound TCP $grpcPortResolved): $($_.Exception.Message)" -ForegroundColor Yellow
-                Write-Host "           New-NetFirewallRule -DisplayName '$grpcRuleName' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $grpcPortResolved" -ForegroundColor DarkCyan
+if ($HttpsPort -gt 0 -or $grpcEnabledResolved) {
+    if ($PSCmdlet.ShouldProcess('Windows Firewall', 'Synchronize scoped inbound OS firewall rules via Host Daemon')) {
+        try {
+            & $nodeCmd.Source $destScript 'firewall' 'sync' '--data-dir' $resolvedDataDir
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "[firewall] Warning: firewall sync returned exit code $LASTEXITCODE (run elevated as Administrator to create scoped inbound rules)." -ForegroundColor Yellow
             }
-        } else {
-            Write-Host "[firewall] Note: NetSecurity cmdlets unavailable; allow inbound TCP $grpcPortResolved manually if remote hosts connect over gRPC." -ForegroundColor Yellow
+        } catch {
+            Write-Host "[firewall] Warning: firewall sync failed: $($_.Exception.Message)" -ForegroundColor Yellow
         }
     }
 }
@@ -640,7 +642,7 @@ if ($RegisterTask) {
     if ($PSCmdlet.ShouldProcess($taskName, 'Register current-user Scheduled Task for Host Daemon')) {
         $action = New-ScheduledTaskAction -Execute $nodeCmd.Source -Argument $serveArgs
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $principal
-        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
         Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
         Write-Host "[task] Registered Scheduled Task '$taskName'." -ForegroundColor Green
     }
