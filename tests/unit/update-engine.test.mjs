@@ -433,6 +433,10 @@ describe('UpdateEngine SHA-256 Integrity, External Rollback Outside plugins/ & A
     assert.ok(workerSrc.includes("[hostScript, 'serve',"), 'Restart worker must spawn host-daemon with serve subcommand');
     assert.equal(workerSrc.includes("[hostScript, 'start',"), false, 'Restart worker must never use non-existent start subcommand');
     assert.ok(workerSrc.includes('shell: false'), 'Restart worker spawn must explicitly pass shell: false');
+    assert.ok(workerSrc.includes('tryRestartRegisteredService()'), 'Restart worker must try registered Scheduled Task / systemd service');
+    const workerBody = workerSrc.split('\n').filter((line) => !line.startsWith('import ')).join('\n');
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    assert.doesNotThrow(() => new AsyncFunction(workerBody), 'Restart worker script must parse without syntax errors');
 
     // 2. Reject '.' and '..' path-traversal segments in GitHub repo slug & out-of-range checkIntervalMinutes / checkIntervalHours
     for (const badRepo of ['../users', 'owner/..', './repo', 'owner/.', 'a/b/c']) {

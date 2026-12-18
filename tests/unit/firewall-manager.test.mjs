@@ -233,6 +233,89 @@ describe('FirewallManager & Host Restart Script (v9.0.0)', () => {
     assert.equal((await macOff.reconcile()).status.status, 'not_required');
   });
 
+  it('removes Windows GUID-named legacy rules while rejecting unsafe names', async () => {
+    const desired = deriveDesiredFirewallRules(
+      { httpsPort: 8443, grpcEnabled: true, grpcPort: 8444, overlayEnabled: false, firewallIncludeWireGuard: false },
+      { platform: 'win32' },
+    );
+    const guidName = '{a6be55c7-8d51-49e6-b24a-cd7f5d970ca7}';
+    const unsafeName = "bad';calc;'";
+    const calls = [];
+    const manager = new FirewallManager({
+      platform: 'win32',
+      getConfig: () => ({
+        httpsPort: 8443,
+        grpcEnabled: true,
+        grpcPort: 8444,
+        overlayEnabled: false,
+        firewallIncludeWireGuard: false,
+      }),
+      execFileImpl: async (_file, args) => {
+        calls.push(args);
+        const cmd = args[args.length - 1] ?? '';
+        if (cmd.includes('Get-NetFirewallRule -Group')) {
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: JSON.stringify({
+              available: true,
+              rules: [
+                ...desired.map((d) => ({
+                  Name: d.name,
+                  DisplayName: d.name,
+                  Enabled: 'True',
+                  Action: 'Allow',
+                  Direction: 'Inbound',
+                  Profile: d.scope === 'lan' ? 'Private, Domain' : 'Public',
+                  Group: FIREWALL_RULE_GROUP,
+                  Protocol: d.protocol,
+                  LocalPort: String(d.port),
+                  RemoteAddress: d.scope === 'tailnet' ? [TAILNET_V4_MASKED, TAILNET_V6_CIDR] : ['Any'],
+                })),
+                {
+                  Name: guidName,
+                  DisplayName: LEGACY_GRPC_FIREWALL_RULE_NAME,
+                  Enabled: 'True',
+                  Action: 'Allow',
+                  Direction: 'Inbound',
+                  Profile: 'Any',
+                  Group: '',
+                  Protocol: 'TCP',
+                  LocalPort: '8444',
+                  RemoteAddress: ['Any'],
+                },
+                {
+                  Name: unsafeName,
+                  DisplayName: unsafeName,
+                  Enabled: 'True',
+                  Action: 'Allow',
+                  Direction: 'Inbound',
+                  Profile: 'Any',
+                  Group: FIREWALL_RULE_GROUP,
+                  Protocol: 'TCP',
+                  LocalPort: '9999',
+                  RemoteAddress: ['Any'],
+                },
+              ],
+            }),
+            stderr: '',
+          };
+        }
+        return { ok: true, exitCode: 0, stdout: '{"reconciled":true}', stderr: '' };
+      },
+    });
+
+    const res = await manager.reconcile();
+    assert.equal(res.ok, true);
+    assert.equal(res.changed, true);
+    assert.deepEqual(res.removedRules, [guidName]);
+    assert.equal(res.status.status, 'missing');
+    assert.deepEqual(res.status.staleRules, [unsafeName]);
+    const applyScript = calls[1]?.[calls[1].length - 1] ?? '';
+    assert.ok(applyScript.includes(`$_.Name -eq '${guidName}'`));
+    assert.equal(applyScript.includes('calc'), false);
+  });
+
   it('restart script prefers registered AntiGravityRemoteHost task even when serviceStatus was foreground', () => {
     const script = generateDetachedHostRestartScript({
       dataDir: 'C:\\data',

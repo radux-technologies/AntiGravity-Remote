@@ -64,7 +64,7 @@ const MAX_ARGUMENTS_PREVIEW_CHARS = 4096;
 const SAFE_ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SAFE_BARE_EXECUTABLE_RE = /^[a-zA-Z0-9._-]+$/;
 const DEFAULT_DRIVER_VERSION = '9.0.0';
-const DEFAULT_HEALTH_CHECK_TIMEOUT_MS = 3_000;
+const DEFAULT_HEALTH_CHECK_TIMEOUT_MS = 10_000;
 
 const HEALTH_PROBE_PYTHON_SNIPPET = [
   'import importlib',
@@ -802,9 +802,18 @@ export class AgySdkDriver implements HostDriver {
         err && typeof err === 'object' && 'stderr' in err
           ? String((err as { stderr?: unknown }).stderr ?? '').trim()
           : '';
+      const timedOut = Boolean(
+        err &&
+          typeof err === 'object' &&
+          (('killed' in err && (err as { killed?: boolean }).killed === true) ||
+            ('code' in err && (err as { code?: unknown }).code === 'ETIMEDOUT')),
+      );
       const rawMsg = stderrText || (err instanceof Error ? err.message : String(err));
       const redacted = redactAgySdkSecrets(rawMsg, allSecrets);
-      const isMissingModule = /ModuleNotFoundError|ImportError|No module named/i.test(redacted);
+      const isMissingModule =
+        !timedOut &&
+        Boolean(stderrText) &&
+        /ModuleNotFoundError|ImportError|No module named/i.test(redacted);
       const details = isMissingModule
         ? `Python SDK "google-antigravity" is not installed for ${pythonResolution.resolvedPath}. Install with: pip install google-antigravity`
         : `Python SDK health check failed (${pythonResolution.resolvedPath}): ${redacted.slice(0, 400)}`;

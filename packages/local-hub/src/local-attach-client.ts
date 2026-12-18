@@ -140,7 +140,7 @@ export class LocalHostAttachClient implements RelayA2aChannel {
   async #probeA2aAfterConnect(): Promise<boolean> {
     if (!this.isConnected()) return false;
     const client = this.#createA2aClient();
-    const probeTimeoutMs = Math.min(this.#defaultTimeoutMs, 1_500);
+    const probeTimeoutMs = Math.min(this.#defaultTimeoutMs, 5_000);
     try {
       const res = await client.connectAndVerifyCard({
         ...(this.#expectedPublicKeyPem ? { expectedPublicKeyPem: this.#expectedPublicKeyPem } : {}),

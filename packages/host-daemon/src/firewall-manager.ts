@@ -22,7 +22,7 @@ export const TAILNET_REMOTE_ADDRESSES = `${TAILNET_V4_CIDR},${TAILNET_V6_CIDR}`;
 export const WIREGUARD_UDP_PORT = 41641;
 
 const LAN_RFC1918_CIDRS = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'] as const;
-const DEFAULT_EXEC_TIMEOUT_MS = 15_000;
+const DEFAULT_EXEC_TIMEOUT_MS = 45_000;
 
 export type FirewallExecResult = {
   readonly ok: boolean;
@@ -301,13 +301,17 @@ function buildWindowsQueryScript(): string {
   ].join('\n');
 }
 
+function isSafeWinRemoveName(rawName: string): boolean {
+  return /^(?:[a-zA-Z0-9._-]+|\{[a-zA-Z0-9._-]+\})$/.test(rawName);
+}
+
 function buildWindowsReconcileScript(
   toRemove: readonly string[],
   toCreate: readonly DesiredFirewallRule[],
 ): string {
   const lines: string[] = ["$ErrorActionPreference = 'Stop'"];
   for (const rawName of toRemove) {
-    if (!/^[a-zA-Z0-9._-]+$/.test(rawName)) continue;
+    if (!isSafeWinRemoveName(rawName)) continue;
     lines.push(
       `Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq '${rawName}' -or $_.DisplayName -eq '${rawName}' } | Remove-NetFirewallRule -ErrorAction Stop | Out-Null`,
     );
@@ -550,6 +554,9 @@ export class FirewallManager {
       };
     });
 
+    const removableStaleNames = staleNames.filter(isSafeWinRemoveName);
+    const remainingStaleNames = staleNames.filter((n) => !isSafeWinRemoveName(n));
+
     if (!autoManage && !dryRun && (missingOrMismatched.length > 0 || staleNames.length > 0)) {
       // Disabled auto-management leaves OS rules untouched; report current inventory cleanly.
       const status: FirewallStatus = {
@@ -571,7 +578,7 @@ export class FirewallManager {
       };
     }
 
-    if (dryRun || (missingOrMismatched.length === 0 && staleNames.length === 0)) {
+    if (dryRun || (missingOrMismatched.length === 0 && removableStaleNames.length === 0)) {
       const overall: FirewallOverallState =
         missingOrMismatched.length === 0 && staleNames.length === 0
           ? 'ok'
@@ -593,12 +600,12 @@ export class FirewallManager {
         changed: false,
         dryRun,
         addedRules: dryRun ? missingOrMismatched.map((d) => d.name) : [],
-        removedRules: dryRun ? staleNames : [],
+        removedRules: dryRun ? removableStaleNames : [],
         status,
       };
     }
 
-    const script = buildWindowsReconcileScript(staleNames, missingOrMismatched);
+    const script = buildWindowsReconcileScript(removableStaleNames, missingOrMismatched);
     const applyRes = await this.#execFile(this.#psExe, psArgs(script));
     if (!applyRes.ok) {
       const status: FirewallStatus = {
@@ -627,7 +634,7 @@ export class FirewallManager {
     const status: FirewallStatus = {
       platform: 'win32',
       backend: 'windows_netsecurity',
-      status: 'ok',
+      status: remainingStaleNames.length > 0 ? 'missing' : 'ok',
       autoManageFirewall: autoManage,
       elevated: true,
       rules: desired.map((d) => ({
@@ -640,14 +647,15 @@ export class FirewallManager {
         ...(d.profiles ? { profiles: [...d.profiles] } : {}),
         ...(d.remoteAddresses ? { remoteAddresses: d.remoteAddresses } : {}),
       })),
+      ...(remainingStaleNames.length > 0 ? { staleRules: remainingStaleNames } : {}),
       lastReconciledAt: nowIso,
     };
     return {
       ok: true,
-      changed: true,
+      changed: missingOrMismatched.length > 0 || removableStaleNames.length > 0,
       dryRun: false,
       addedRules: missingOrMismatched.map((d) => d.name),
-      removedRules: staleNames,
+      removedRules: removableStaleNames,
       status,
     };
   }
