@@ -24,11 +24,14 @@ import {
   resolveVerifiedSplitOriginWsUrl,
   RevocationListFileSchema,
   validateRemoteSsrfUrl,
+  validateTunnelInnerMessage,
   verifyClientFinish,
   verifyGoogleOidcBrokerAttestation,
   writeFileAtomic,
   WS_CLOSE_REPLACED,
   WS_CLOSE_REVOKED,
+  type A2aProtocolBinding,
+  type A2aSupportedInterface,
   type CapabilityLease,
   type E2eeClientHello,
   type GoogleOidcBrokerAttestation,
@@ -37,6 +40,7 @@ import {
   type TrustedBrokerKey,
   type TunnelInnerMessage,
 } from '@ag-remote/protocol';
+import { A2A_PROTOCOL_VERSION } from '@a2a-js/sdk';
 import type { A2aServer } from './a2a-server.js';
 import { getHostDataPaths, type HostDaemon } from './daemon.js';
 import { isHttpForbiddenAdminError, type RevocationChecker } from './policy-engine.js';
@@ -93,12 +97,13 @@ interface ActiveRelayPeerSession {
   readonly transcriptHash: Buffer;
   readonly createdAtMs: number;
   readonly abortController: AbortController;
+  readonly activeStreams: Map<string, AbortController>;
+  activeEventStreamId: string | null;
+  eventStreamEpoch: number;
   pendingAttestation: GoogleOidcBrokerAttestation | null;
   pendingPeerLabel: string | undefined;
   handshakeTimer: NodeJS.Timeout | null;
   handshakeComplete: boolean;
-  eventUnsub: (() => void) | null;
-  lastSentSeq: number;
 }
 
 export function getHostAttestationPath(dataDir: string): string {
@@ -449,6 +454,47 @@ export class HostRelayConnector {
     if (!policy.enrollment?.enabled) return;
 
     const card = this.#daemon.getHostCard();
+    const a2aServer = this.#a2aServer ?? this.#daemon.getA2aServer();
+    const supportedInterfaces: A2aSupportedInterface[] = [];
+    if (a2aServer) {
+      const seenUrls = new Set<string>();
+      const candidateOrigins = card.transports
+        .filter((t) => t.kind === 'overlay-https' || t.kind === 'https-mtls')
+        .map((t) => {
+          try {
+            return new URL(t.endpoint).origin;
+          } catch {
+            return undefined;
+          }
+        })
+        .filter((o): o is string => typeof o === 'string' && o.startsWith('https://'));
+      const primaryOrigin = candidateOrigins[0];
+      if (primaryOrigin) {
+        const minimal = a2aServer.buildMinimalAgentCard(primaryOrigin);
+        for (const iface of minimal.supportedInterfaces) {
+          if (supportedInterfaces.length >= 8) break;
+          let urlValid = false;
+          try {
+            const u = new URL(iface.url);
+            urlValid = u.protocol === 'https:' || u.protocol === 'grpcs:' || u.protocol === 'wss:';
+          } catch {
+            urlValid = false;
+          }
+          if (!urlValid) continue;
+          const binding = iface.protocolBinding as A2aProtocolBinding;
+          const key = `${binding}|${iface.url}`;
+          if (seenUrls.has(key)) continue;
+          seenUrls.add(key);
+          const tenant = typeof iface.tenant === 'string' ? iface.tenant.trim() : '';
+          supportedInterfaces.push({
+            url: iface.url,
+            protocolBinding: binding,
+            protocolVersion: iface.protocolVersion,
+            ...(tenant.length > 0 ? { tenant } : {}),
+          });
+        }
+      }
+    }
     const res = await registerHost({
       brokerUrl: this.#brokerOrigin,
       identity: this.#daemon.identity,
@@ -459,6 +505,9 @@ export class HostRelayConnector {
         : {}),
       allowedIdentities: policy.enrollment.allowedIdentities,
       transports: card.transports,
+      ...(supportedInterfaces.length > 0 ? { supportedInterfaces } : {}),
+      a2aVersion: A2A_PROTOCOL_VERSION,
+      version: this.#daemon.daemonVersion,
       autoEnrollMaxMode: policy.enrollment.autoEnrollMaxMode,
       fetchImpl: this.#fetchImpl,
       timeoutMs: this.#connectTimeoutMs,
@@ -895,17 +944,14 @@ export class HostRelayConnector {
     if (!session) return;
     this.#sessions.delete(connIdHex);
     session.abortController.abort();
+    for (const streamAc of session.activeStreams.values()) {
+      streamAc.abort();
+    }
+    session.activeStreams.clear();
+    session.activeEventStreamId = null;
     if (session.handshakeTimer) {
       clearTimeout(session.handshakeTimer);
       session.handshakeTimer = null;
-    }
-    if (session.eventUnsub) {
-      try {
-        session.eventUnsub();
-      } catch {
-        // ignore
-      }
-      session.eventUnsub = null;
     }
     session.cipher.destroy();
   }
@@ -1249,8 +1295,9 @@ export class HostRelayConnector {
       pendingPeerLabel,
       handshakeTimer: null,
       handshakeComplete: false,
-      eventUnsub: null,
-      lastSentSeq: 0,
+      activeStreams: new Map<string, AbortController>(),
+      activeEventStreamId: null,
+      eventStreamEpoch: 0,
     };
     session.handshakeTimer = setTimeout(() => {
       const current = this.#sessions.get(connIdHex);
@@ -1291,7 +1338,7 @@ export class HostRelayConnector {
 
     let msg: TunnelInnerMessage;
     try {
-      msg = session.cipher.decryptJson<TunnelInnerMessage>(frame);
+      msg = validateTunnelInnerMessage(session.cipher.decryptJson(frame));
     } catch (err) {
       this.#daemon.auditLog.append({
         event: 'relay.decrypt_failed',
@@ -1448,73 +1495,21 @@ export class HostRelayConnector {
       return;
     }
 
-    if (msg.t === 'ev_sub') {
-      this.#handleEventSubscribe(session, msg.afterEventSeq);
+    if (msg.t === 'rpc_stream_cancel') {
+      const existingAc = session.activeStreams.get(msg.id);
+      if (existingAc) {
+        session.activeStreams.delete(msg.id);
+        if (session.activeEventStreamId === msg.id) {
+          session.activeEventStreamId = null;
+        }
+        existingAc.abort();
+      }
       return;
     }
 
     if (msg.t === 'rpc_req') {
       await this.#handleRpcRequest(session, msg);
     }
-  }
-
-  #handleEventSubscribe(session: ActiveRelayPeerSession, rawAfterSeq: number): void {
-    if (session.eventUnsub) {
-      try {
-        session.eventUnsub();
-      } catch {
-        // ignore
-      }
-      session.eventUnsub = null;
-    }
-
-    const afterEventSeq =
-      typeof rawAfterSeq === 'number' && Number.isFinite(rawAfterSeq) && rawAfterSeq > 0
-        ? Math.floor(rawAfterSeq)
-        : 0;
-    session.lastSentSeq = afterEventSeq;
-
-    const replay = this.#daemon.getEventsSince(afterEventSeq);
-    if (
-      afterEventSeq > 0 &&
-      replay.oldestAvailableSeq > 0 &&
-      afterEventSeq < replay.oldestAvailableSeq - 1
-    ) {
-      this.#sendEncrypted(session, {
-        t: 'ev_gap',
-        oldestAvailableSeq: replay.oldestAvailableSeq,
-      });
-    }
-
-    for (const env of replay.events) {
-      if (!this.#daemon.canPeerAccessEvent(session.callerHostId, env)) {
-        continue;
-      }
-      if (env.eventSeq > session.lastSentSeq) {
-        session.lastSentSeq = env.eventSeq;
-        if (!this.#sendEncrypted(session, { t: 'ev', envelope: env })) {
-          return;
-        }
-      }
-    }
-
-    session.eventUnsub = this.#daemon.onEvent((env) => {
-      if (!this.#sessions.has(session.connIdHex)) return;
-      if (
-        this.#daemon.policyEngine.isPeerRevoked(session.callerHostId) ||
-        !this.#daemon.policyEngine.findTrustedPeer(session.callerHostId)
-      ) {
-        this.disconnectPeerSessions(session.callerHostId, 'Peer revoked or untrusted');
-        return;
-      }
-      if (!this.#daemon.canPeerAccessEvent(session.callerHostId, env)) {
-        return;
-      }
-      if (env.eventSeq > session.lastSentSeq) {
-        session.lastSentSeq = env.eventSeq;
-        this.#sendEncrypted(session, { t: 'ev', envelope: env });
-      }
-    });
   }
 
   async #handleRpcRequest(
@@ -1618,15 +1613,39 @@ export class HostRelayConnector {
         });
         return;
       }
-      const headers = msg.headers ?? {};
-      let requestedVersion = '1.0';
-      let requestedExtensions: string | undefined;
-      for (const [k, v] of Object.entries(headers)) {
-        const lower = k.toLowerCase();
-        if (lower === 'a2a-version' && v.trim()) requestedVersion = v.trim();
-        else if (lower === 'a2a-extensions') requestedExtensions = v;
+      const normalizedHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(msg.headers ?? {})) {
+        normalizedHeaders[k.toLowerCase()] = v;
       }
+      const rawVersion = normalizedHeaders['a2a-version'];
+      const requestedVersion =
+        typeof rawVersion === 'string' && rawVersion.trim().length > 0
+          ? rawVersion.trim()
+          : undefined;
+      const requestedExtensions = normalizedHeaders['a2a-extensions'];
       const knownPeer = this.#daemon.policyEngine.findTrustedPeer(session.callerHostId);
+      const isEventSubscribe = msg.method === 'ag.events/subscribe';
+      const streamAbort = new AbortController();
+      const onSessionAbort = () => streamAbort.abort();
+      if (session.abortController.signal.aborted) {
+        streamAbort.abort();
+      } else {
+        session.abortController.signal.addEventListener('abort', onSessionAbort, { once: true });
+      }
+      const eventEpoch = isEventSubscribe ? (session.eventStreamEpoch += 1) : 0;
+      const abortExistingStreamById = (streamId: string) => {
+        const priorAc = session.activeStreams.get(streamId);
+        if (priorAc && priorAc !== streamAbort) {
+          session.activeStreams.delete(streamId);
+          if (session.activeEventStreamId === streamId) {
+            session.activeEventStreamId = null;
+          }
+          priorAc.abort();
+        }
+      };
+      if (isEventSubscribe && session.activeEventStreamId !== null) {
+        abortExistingStreamById(session.activeEventStreamId);
+      }
       const context = a2aServer.createCallContext({
         caller: {
           authKind: 'fleet_pop_mtls',
@@ -1636,11 +1655,21 @@ export class HostRelayConnector {
           ...(resolvedLease !== undefined ? { lease: resolvedLease } : {}),
           serverVerifiedOverlayWhois: false,
         },
-        requestedVersion,
+        ...(requestedVersion !== undefined ? { requestedVersion } : {}),
         ...(requestedExtensions !== undefined ? { requestedExtensions } : {}),
-        headers: { ...headers },
-        abortSignal: session.abortController.signal,
+        headers: normalizedHeaders,
+        abortSignal: streamAbort.signal,
       });
+
+      const detachStreamAbort = () => {
+        session.abortController.signal.removeEventListener('abort', onSessionAbort);
+        if (session.activeStreams.get(msg.id) === streamAbort) {
+          session.activeStreams.delete(msg.id);
+        }
+        if (isEventSubscribe && session.activeEventStreamId === msg.id) {
+          session.activeEventStreamId = null;
+        }
+      };
 
       try {
         const outcome = await a2aServer.handleJsonRpc(
@@ -1653,15 +1682,31 @@ export class HostRelayConnector {
           typeof (outcome as AsyncGenerator<unknown>)[Symbol.asyncIterator] === 'function'
         ) {
           const gen = outcome as AsyncGenerator<unknown>;
+          if (
+            streamAbort.signal.aborted ||
+            !this.#sessions.has(session.connIdHex) ||
+            (isEventSubscribe && session.eventStreamEpoch !== eventEpoch)
+          ) {
+            streamAbort.abort();
+            detachStreamAbort();
+            await gen.return?.(undefined).catch(() => {});
+            return;
+          }
+          // Re-check for duplicate stream ID or interleaved prior ag.events/subscribe after await.
+          abortExistingStreamById(msg.id);
+          if (isEventSubscribe && session.activeEventStreamId !== null && session.activeEventStreamId !== msg.id) {
+            abortExistingStreamById(session.activeEventStreamId);
+          }
+          session.activeStreams.set(msg.id, streamAbort);
+          if (isEventSubscribe) {
+            session.activeEventStreamId = msg.id;
+          }
           // Pump stream asynchronously so concurrent RPCs (e.g. CancelTask) are not blocked.
           void (async () => {
             let seq = 0;
             try {
               for await (const chunk of gen) {
-                if (
-                  !this.#sessions.has(session.connIdHex) ||
-                  session.abortController.signal.aborted
-                ) {
+                if (!this.#sessions.has(session.connIdHex) || streamAbort.signal.aborted) {
                   return;
                 }
                 seq += 1;
@@ -1673,35 +1718,31 @@ export class HostRelayConnector {
                 });
                 if (!sent) return;
               }
-              if (
-                this.#sessions.has(session.connIdHex) &&
-                !session.abortController.signal.aborted
-              ) {
+              if (this.#sessions.has(session.connIdHex) && !streamAbort.signal.aborted) {
                 this.#sendEncrypted(session, {
                   t: 'rpc_stream_end',
                   id: msg.id,
                 });
               }
             } catch (err) {
-              if (
-                this.#sessions.has(session.connIdHex) &&
-                !session.abortController.signal.aborted
-              ) {
+              if (this.#sessions.has(session.connIdHex) && !streamAbort.signal.aborted) {
                 this.#sendEncrypted(session, {
                   t: 'rpc_stream_end',
                   id: msg.id,
                   error: {
-                    code: isHttpForbiddenAdminError(err) ? 403 : -32000,
+                    code: isHttpForbiddenAdminError(err) ? -32003 : -32000,
                     message: err instanceof Error ? err.message : String(err),
                   },
                 });
               }
             } finally {
+              detachStreamAbort();
               await gen.return?.(undefined).catch(() => {});
             }
           })();
           return;
         }
+        detachStreamAbort();
 
         if (!this.#sessions.has(session.connIdHex)) return;
         const resp = outcome as { readonly result?: unknown; readonly error?: unknown };
@@ -1729,12 +1770,13 @@ export class HostRelayConnector {
           });
         }
       } catch (err) {
+        detachStreamAbort();
         if (!this.#sessions.has(session.connIdHex)) return;
         this.#sendEncrypted(session, {
           t: 'rpc_res',
           id: msg.id,
           error: {
-            code: isHttpForbiddenAdminError(err) ? 403 : -32000,
+            code: isHttpForbiddenAdminError(err) ? -32003 : -32000,
             message: err instanceof Error ? err.message : String(err),
           },
         });

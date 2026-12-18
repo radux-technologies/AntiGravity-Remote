@@ -22,8 +22,10 @@ import { validateRemoteSsrfUrl, type ValidateRemoteSsrfUrlOptions } from './ahp.
 import { deriveHostId, timingSafeEqualStrings } from './crypto.js';
 import { signHttpPopHeaders, type PopHttpMethod } from './pop.js';
 import {
+  A2A_PROTOCOL_VERSION_RE,
   A2aOAuth2ConfigSchema,
   A2aProtocolBindingSchema,
+  A2aSupportedInterfaceSchema,
   A2aTargetAuthModeSchema,
   ApprovalActorSchema,
   ApprovalDecisionSchema,
@@ -60,6 +62,7 @@ import {
   WorkspaceExportSchema,
   type A2aOAuth2Config,
   type A2aProtocolBinding,
+  type A2aSupportedInterface,
   type A2aTargetAuthMode,
   type HostCardInboundA2aSummary,
   type InboundA2aAuthMode,
@@ -83,8 +86,10 @@ import {
 // ---------------------------------------------------------------------------
 
 export {
+  A2A_PROTOCOL_VERSION_RE,
   A2aOAuth2ConfigSchema,
   A2aProtocolBindingSchema,
+  A2aSupportedInterfaceSchema,
   A2aTargetAuthModeSchema,
   HostCardInboundA2aSummarySchema,
   InboundA2aAuthModeSchema,
@@ -93,6 +98,7 @@ export {
   validateRemoteSsrfUrl,
   type A2aOAuth2Config,
   type A2aProtocolBinding,
+  type A2aSupportedInterface,
   type A2aTargetAuthMode,
   type HostCardInboundA2aSummary,
   type InboundA2aAuthMode,

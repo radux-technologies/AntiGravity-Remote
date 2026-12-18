@@ -116,17 +116,89 @@ export function isSameOwnerPrincipal(
 }
 
 /**
- * Returns `true` ONLY when `peer` is non-revoked and either explicitly flagged
- * `sameOwner: true` or carries a verified `identityIss`/`identitySub` matching
- * `policy.enrollment.ownerIdentity`. Un-attested manually paired peers return `false`.
+ * Returns `true` ONLY when `peer` is non-revoked and satisfies one of:
+ * 1. Explicit `sameOwner: true` (and not `sameOwner: false`).
+ * 2. Both `peer` and `policy.enrollment.ownerIdentity` carry `(iss, sub)` matching
+ *    via `isSameOwnerPrincipal` (never falls back to email when `sub` differs!).
+ * 3. `iss`/`sub` is absent on at least one side, `peer.identityProvider` is an attested
+ *    provider (`'google-oidc-broker'` or `'overlay-whois'`), and `peer.identityEmail`
+ *    matches `policy.enrollment.ownerIdentity.email` case-insensitively.
+ *
+ * Un-attested manually paired peers without explicit `sameOwner: true` return `false`.
  */
 export function isSameOwnerPeer(peer: TrustedPeerPolicy, policy: HostPolicy): boolean {
   if (peer.revoked === true) return false;
   if (peer.sameOwner === true) return true;
-  return isSameOwnerPrincipal(
-    { iss: peer.identityIss, sub: peer.identitySub },
-    policy.enrollment?.ownerIdentity,
-  );
+  if (peer.sameOwner === false) return false;
+  const owner = policy.enrollment?.ownerIdentity;
+  if (!owner) return false;
+  const peerIss = normalizeIssuerForOwnership(peer.identityIss);
+  const ownerIss = normalizeIssuerForOwnership(owner.iss);
+  const peerSub = peer.identitySub?.trim() ?? '';
+  const ownerSub = owner.sub?.trim() ?? '';
+  if (peerSub && ownerSub && peerSub !== ownerSub) return false;
+  if (peerIss && ownerIss && peerIss !== ownerIss) return false;
+  if (peerIss && ownerIss && peerSub && ownerSub) {
+    return true;
+  }
+  const attestedProvider =
+    peer.identityProvider === 'google-oidc-broker' || peer.identityProvider === 'overlay-whois';
+  const peerEmail = peer.identityEmail?.trim().toLowerCase();
+  const ownerEmail = owner.email?.trim().toLowerCase();
+  if (attestedProvider && peerEmail && ownerEmail && peerEmail === ownerEmail) {
+    return true;
+  }
+  return false;
+}
+
+export interface BackfillTrustedPeerOwnershipOptions {
+  readonly policy: HostPolicy;
+  readonly peerHostId: string;
+  readonly sameOwner?: boolean | undefined;
+  readonly identityIss?: string | undefined;
+  readonly identitySub?: string | undefined;
+  readonly identityEmail?: string | undefined;
+  readonly identityProvider?: TrustedPeerPolicy['identityProvider'] | undefined;
+  readonly policyPath?: string | undefined;
+}
+
+/**
+ * Backfills explicit ownership metadata (`sameOwner`, `identityIss`, `identitySub`,
+ * `identityEmail`) onto an existing `trustedPeers` entry, validating through
+ * `TrustedPeerPolicySchema` and persisting atomically when `policyPath` is supplied.
+ */
+export function backfillTrustedPeerOwnership(opts: BackfillTrustedPeerOwnershipOptions): {
+  readonly policy: HostPolicy;
+  readonly peer: TrustedPeerPolicy;
+  readonly updated: boolean;
+} {
+  const idx = opts.policy.trustedPeers.findIndex((p) => p.peerHostId === opts.peerHostId);
+  if (idx < 0) {
+    throw new Error(`Trusted peer "${opts.peerHostId}" not found.`);
+  }
+  const existing = opts.policy.trustedPeers[idx]!;
+  const candidate = TrustedPeerPolicySchema.parse({
+    ...existing,
+    ...(opts.sameOwner !== undefined ? { sameOwner: opts.sameOwner } : {}),
+    ...(opts.identityIss !== undefined ? { identityIss: opts.identityIss } : {}),
+    ...(opts.identitySub !== undefined ? { identitySub: opts.identitySub } : {}),
+    ...(opts.identityEmail !== undefined ? { identityEmail: opts.identityEmail } : {}),
+    ...(opts.identityProvider !== undefined ? { identityProvider: opts.identityProvider } : {}),
+  }) as TrustedPeerPolicy;
+  const updated = JSON.stringify(existing) !== JSON.stringify(candidate);
+  if (!updated) {
+    return { policy: opts.policy, peer: existing, updated: false };
+  }
+  const nextPeers = [...opts.policy.trustedPeers];
+  nextPeers[idx] = candidate;
+  const nextPolicy: HostPolicy = {
+    ...opts.policy,
+    trustedPeers: nextPeers,
+  };
+  if (opts.policyPath) {
+    saveHostPolicy(opts.policyPath, nextPolicy);
+  }
+  return { policy: nextPolicy, peer: candidate, updated: true };
 }
 
 export function isHttpForbiddenAdminError(err: unknown): err is RemoteAdminForbiddenError {

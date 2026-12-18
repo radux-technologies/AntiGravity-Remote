@@ -1,6 +1,7 @@
 import type {
   A2aOAuth2Config,
   A2aProtocolBinding,
+  A2aSupportedInterface,
   A2aTargetAuthMode,
   HostCardInboundA2aSummary,
   InboundA2aAuthMode,
@@ -59,7 +60,17 @@ export type AuthHealthWarningKind =
   | 'attestation_expired'
   | 'relay_quota_exhausted'
   | 'transport_degraded'
-  | 'plugin_update_available';
+  | 'plugin_update_available'
+  | 'local_host_daemon_stopped'
+  | 'broker_version_mismatch'
+  | 'legacy_peer_missing_owner_identity'
+  | 'low_disk_space'
+  | 'competing_auto_rollout_hubs'
+  | 'hub_sync_conflict';
+
+export type HealthAlertCode = AuthHealthWarningKind;
+
+export type RemoteFleetTab = 'fleet' | 'swarm' | 'sessions' | 'approvals' | 'audit' | 'setup' | 'hub';
 
 export interface AuthHealthWarning {
   readonly kind: AuthHealthWarningKind;
@@ -886,6 +897,7 @@ export interface KnownHostEntry {
   readonly cachedCard?: HostCard | undefined;
   readonly agentCard?: Record<string, unknown> | undefined;
   readonly a2aBinding?: A2aProtocolBinding | undefined;
+  readonly supportedInterfaces?: readonly A2aSupportedInterface[] | undefined;
 }
 
 export interface KnownHostsFile {
@@ -1478,7 +1490,7 @@ export interface McpToolSchemas {
   // UI tools (exposed ONLY when MCP client advertises io.modelcontextprotocol/ui)
   open_remote_fleet: {
     input: {
-      tab?: 'fleet' | 'swarm' | 'sessions' | 'approvals' | 'audit' | 'setup' | undefined;
+      tab?: RemoteFleetTab | undefined;
       hostId?: string | undefined;
       sessionId?: string | undefined;
     };
@@ -1486,7 +1498,7 @@ export interface McpToolSchemas {
       hostCount: number;
       activeSessionCount: number;
       pendingApprovalCount: number;
-      initialTab: 'fleet' | 'swarm' | 'sessions' | 'approvals' | 'audit' | 'setup';
+      initialTab: RemoteFleetTab;
     };
   };
   app_get_fleet_state: {
@@ -1702,10 +1714,15 @@ export interface McpToolSchemas {
     input: {
       swarmId?: string | undefined;
       includeDisposed?: boolean | undefined;
+      includePosts?: boolean | undefined;
+      limit?: number | undefined;
+      offset?: number | undefined;
     };
     output: {
       swarms: SwarmWorkstreamSnapshot[];
       updatedAt: string;
+      totalCount?: number | undefined;
+      hasMore?: boolean | undefined;
     };
   };
   app_get_session_stream: {
@@ -2026,6 +2043,9 @@ export interface HubConfig {
   readonly failbackProbeIntervalMs?: number | undefined;
   readonly allowedIdentitiesByHost?: Readonly<Record<string, readonly string[]>> | undefined;
   readonly mirrorToDesktopConversations?: DesktopBookmarkMirrorMode | undefined;
+  readonly syncEnabled?: boolean | undefined;
+  readonly autoRolloutHubId?: string | undefined;
+  readonly preferredA2aBindings?: readonly A2aProtocolBinding[] | undefined;
 }
 
 export interface HubConfigPatch {
@@ -2040,6 +2060,9 @@ export interface HubConfigPatch {
   readonly failbackProbeIntervalMs?: number | undefined;
   readonly allowedIdentitiesByHost?: Readonly<Record<string, readonly string[]>> | undefined;
   readonly mirrorToDesktopConversations?: DesktopBookmarkMirrorMode | undefined;
+  readonly syncEnabled?: boolean | undefined;
+  readonly autoRolloutHubId?: string | undefined;
+  readonly preferredA2aBindings?: readonly A2aProtocolBinding[] | undefined;
 }
 
 export interface KnownHostPatch {
@@ -2204,6 +2227,17 @@ export interface HostConfigSnapshot {
   readonly capturedAt?: string | undefined;
 }
 
+export interface PeerLocalHubStatus {
+  readonly running: boolean;
+  readonly pid?: number | undefined;
+  readonly version?: string | undefined;
+  readonly startedAtMs?: number | undefined;
+  readonly uptimeSec?: number | undefined;
+  readonly autoRolloutFleet?: boolean | undefined;
+  readonly syncEnabled?: boolean | undefined;
+  readonly syncRevision?: number | undefined;
+}
+
 export interface HostDiagnosticsSnapshot {
   readonly hostId: string;
   readonly displayName: string;
@@ -2243,6 +2277,7 @@ export interface HostDiagnosticsSnapshot {
         readonly lastError?: string | undefined;
       }
     | undefined;
+  readonly localHubStatus?: PeerLocalHubStatus | undefined;
   readonly warnings?: readonly string[] | undefined;
 }
 

@@ -2006,14 +2006,9 @@ describe('6. Loopback TLS 1.3 https-mtls server (POST /a2a + GET /events SSE Las
       assert.ok(createResp.body.result?.task?.metadata?.[AG_A2A_EXT.WORKSPACE_ISOLATION]?.session?.sessionId);
       await doneP;
 
-      // 4. GET /events with Last-Event-ID replays all events after baselineSeq + sends : keepalive
+      // 4. Legacy GET /events is removed (returns 404); parseLastEventId remains intact for swarm boards
       assert.equal(parseLastEventId(`${identity.hostId}:${baselineSeq}`), baselineSeq);
-
-      const sseResult = await new Promise((resolve, reject) => {
-        const events = [];
-        let sawKeepalive = false;
-        let buf = '';
-
+      const legacyEventsStatus = await new Promise((resolve, reject) => {
         const req = httpsRequest(
           {
             host: '127.0.0.1',
@@ -2025,7 +2020,6 @@ describe('6. Loopback TLS 1.3 https-mtls server (POST /a2a + GET /events SSE Las
             key: pki.client.keyPem,
             minVersion: 'TLSv1.3',
             headers: {
-              'Last-Event-ID': `${identity.hostId}:${baselineSeq}`,
               'X-AG-Lease': encodedLease,
               ...signHttpPopHeaders({
                 method: 'GET',
@@ -2033,6 +2027,54 @@ describe('6. Loopback TLS 1.3 https-mtls server (POST /a2a + GET /events SSE Las
                 targetHostId: identity.hostId,
                 peerHostId: peerKp.hostId,
                 privateKeyPem: peerKp.privateKeyPem,
+              }),
+            },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode);
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(legacyEventsStatus, 404);
+
+      // 4b. POST /a2a ag.events/subscribe replays all events after baselineSeq + sends : keepalive
+      const sseBody = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'ev-sub-1',
+        method: 'ag.events/subscribe',
+        params: { afterEventSeq: baselineSeq },
+      });
+      const sseResult = await new Promise((resolve, reject) => {
+        const events = [];
+        let sawKeepalive = false;
+        let buf = '';
+
+        const req = httpsRequest(
+          {
+            host: '127.0.0.1',
+            port: addr.port,
+            path: '/a2a',
+            method: 'POST',
+            ca: pki.ca.certPem,
+            cert: pki.client.certPem,
+            key: pki.client.keyPem,
+            minVersion: 'TLSv1.3',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'text/event-stream',
+              'A2A-Version': '1.0',
+              'A2A-Extensions': AG_A2A_EXT.SWARM,
+              'X-AG-Lease': encodedLease,
+              ...signHttpPopHeaders({
+                method: 'POST',
+                pathAndQuery: '/a2a',
+                targetHostId: identity.hostId,
+                peerHostId: peerKp.hostId,
+                privateKeyPem: peerKp.privateKeyPem,
+                body: sseBody,
               }),
             },
           },
@@ -2050,7 +2092,9 @@ describe('6. Loopback TLS 1.3 https-mtls server (POST /a2a + GET /events SSE Las
                 }
                 const dataLine = block.split('\n').find((l) => l.startsWith('data: '));
                 if (dataLine) {
-                  events.push(JSON.parse(dataLine.slice('data: '.length)));
+                  const frame = JSON.parse(dataLine.slice('data: '.length));
+                  const env = frame?.result?.envelope ?? frame?.envelope;
+                  if (env) events.push(env);
                 }
               }
               if (sawKeepalive && events.some((e) => e.type === 'turn.completed')) {
@@ -2064,7 +2108,7 @@ describe('6. Loopback TLS 1.3 https-mtls server (POST /a2a + GET /events SSE Las
           if (sawKeepalive && events.some((e) => e.type === 'turn.completed')) return;
           reject(err);
         });
-        req.end();
+        req.end(sseBody);
       });
 
       assert.equal(sseResult.sawKeepalive, true);

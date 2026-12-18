@@ -20,7 +20,7 @@ export interface TransportRequest {
 /**
  * RPC methods whose HostDaemon parameter schemas are `.strict()` without `requestId` / `lease`.
  * Keeping those envelope keys out of `params` (while still sending JSON-RPC `id`, `X-Request-Id`,
- * and `X-AG-Lease` headers) preserves compatibility with older daemons (e.g. v4.0.0-canary.3).
+ * and `X-AG-Lease` headers) prevents strict-schema rejection on extension RPCs.
  */
 const STRICT_NO_ENVELOPE_PARAM_METHODS = new Set<string>([
   'host/updatePolicy',
@@ -144,6 +144,7 @@ export interface HostConnectionConfig {
   readonly defaultCertsDir?: string | undefined;
   readonly connectTimeoutMs?: number | undefined;
   readonly transportOrder?: readonly TransportKind[] | undefined;
+  readonly preferredBindings?: readonly A2aProtocolBinding[] | undefined;
   readonly candidateTransports?: readonly HostConnectionConfig[] | undefined;
   readonly fallbackTransports?: readonly HostConnectionConfig[] | undefined;
   readonly failoverThreshold?: number | undefined;

@@ -834,6 +834,9 @@ const BOOLEAN_CLI_FLAGS = new Set([
   'no-register',
   'reauth',
   'refresh',
+  'grpc-enabled',
+  'rest-enabled',
+  'same-owner',
 ]);
 
 interface ParsedCliArgs {
@@ -944,8 +947,8 @@ export async function runHostDaemonCli(
         '  promote-peer <peerHostId> --mode turbo --sas <code6> [--challenge <id>] [--workspaces <w1,w2|*>] [--unrestricted] [--data-dir <dir>] [--json]',
         '  revoke-peer <peerHostId> [--reason <text>] [--data-dir <dir>] [--json]',
         '  allow-identity <add|remove|list> [<email|hd:domain|sub:id>] [--data-dir <dir>] [--json]',
-        '  trust-peer [--data-dir <dir>] [--peer-id <id>] --label <name> --pubkey-file <path> [--mode bridged|sandbox_auto|turbo] [--workspaces *] [--json]',
-        '  serve [--data-dir <dir>] [--https-host <ip>] [--https-port <port>] [--https-advertise-host <host>] [--tls-cert <pem>] [--tls-key <pem>] [--tls-ca <pem>] [--overlay-enabled] [--overlay-bind-ip <ip>] [--overlay-tls-mode mtls|system-ca-pop|pinned-pop] [--overlay-whois-auth] [--overlay-auto-self-signed-cert]',
+        '  trust-peer [--data-dir <dir>] [--peer-id <id>] --label <name> --pubkey-file <path> [--mode bridged|sandbox_auto|turbo] [--workspaces *] [--same-owner] [--json]',
+        '  serve [--data-dir <dir>] [--https-host <ip>] [--https-port <port>] [--https-advertise-host <host>] [--grpc-enabled[=true|false]] [--grpc-port <port>] [--rest-enabled[=true|false]] [--tls-cert <pem>] [--tls-key <pem>] [--tls-ca <pem>] [--overlay-enabled] [--overlay-bind-ip <ip>] [--overlay-tls-mode mtls|system-ca-pop|pinned-pop] [--overlay-whois-auth] [--overlay-auto-self-signed-cert]',
         '  pair-token [--data-dir <dir>] [--endpoint <url>] [--ttl <sec>]',
         '  status [--data-dir <dir>] [--json]',
         '  drivers [--data-dir <dir>] [--json]',
@@ -1730,6 +1733,7 @@ export async function runHostDaemonCli(
       allowedWorkspaces = ['*'];
     }
 
+    const sameOwner = parsed.booleans.has('same-owner') || getFlag(parsed, 'same-owner')?.toLowerCase() === 'true';
     const peerEntry: TrustedPeerPolicy = {
       peerHostId,
       label,
@@ -1737,6 +1741,7 @@ export async function runHostDaemonCli(
       maxAllowedMode,
       allowedWorkspaces,
       revoked: false,
+      ...(sameOwner ? { sameOwner: true } : {}),
     };
 
     const { updated } = upsertTrustedPeer(paths.policyPath, peerEntry);
@@ -2177,10 +2182,33 @@ export async function runHostDaemonCli(
           })
         : undefined;
 
+      const parseOptionalBoolFlag = (name: string): boolean | undefined => {
+        const raw = getFlag(parsed, name);
+        if (raw !== undefined) {
+          const norm = raw.trim().toLowerCase();
+          if (norm === 'true' || norm === '1' || norm === 'yes') return true;
+          if (norm === 'false' || norm === '0' || norm === 'no') return false;
+          throw new Error(`Invalid --${name} value "${raw}". Expected true or false.`);
+        }
+        return parsed.booleans.has(name) ? true : undefined;
+      };
+      const cliGrpcEnabled = parseOptionalBoolFlag('grpc-enabled');
+      const cliRestEnabled = parseOptionalBoolFlag('rest-enabled');
+      const cliGrpcPortRaw = getFlag(parsed, 'grpc-port');
+      let cliGrpcPort: number | undefined;
+      if (cliGrpcPortRaw !== undefined) {
+        const parsedPort = Number.parseInt(cliGrpcPortRaw.trim(), 10);
+        if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+          throw new Error(`Invalid --grpc-port value "${cliGrpcPortRaw}". Expected an integer 1..65535.`);
+        }
+        cliGrpcPort = parsedPort;
+      }
+
       const grpcEnabled =
-        daemonConfig?.grpcEnabled ?? daemonConfig?.inboundA2a?.grpcEnabled ?? false;
-      const grpcPort = daemonConfig?.grpcPort ?? daemonConfig?.inboundA2a?.grpcPort;
-      const restEnabled = daemonConfig?.restEnabled ?? daemonConfig?.inboundA2a?.restEnabled;
+        cliGrpcEnabled ?? daemonConfig?.grpcEnabled ?? daemonConfig?.inboundA2a?.grpcEnabled ?? false;
+      const grpcPort = cliGrpcPort ?? daemonConfig?.grpcPort ?? daemonConfig?.inboundA2a?.grpcPort;
+      const restEnabled =
+        cliRestEnabled ?? daemonConfig?.restEnabled ?? daemonConfig?.inboundA2a?.restEnabled;
       const taskDbPath =
         daemonConfig?.taskDbPath ??
         daemonConfig?.inboundA2a?.taskDbPath ??
@@ -2278,6 +2306,7 @@ export async function runHostDaemonCli(
         ...(daemonConfig?.inboundA2a !== undefined ? { config: daemonConfig.inboundA2a } : {}),
         env,
       });
+      await standaloneA2aServer.reconcileOrphanedTasks();
       daemon.attachA2aServer(standaloneA2aServer);
     }
 

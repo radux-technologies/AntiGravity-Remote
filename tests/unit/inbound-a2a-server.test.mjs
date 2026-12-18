@@ -297,7 +297,12 @@ describe('Inbound A2A v1.0 Server (A2aServer + A2aExecutor + SQLite TaskStore)',
 
     try {
       assert.equal(typeof A2aExecutor, 'function');
-      assert.equal(daemon.getHostCard().inboundA2a, undefined);
+      assert.deepEqual(daemon.getHostCard().inboundA2a, {
+        enabled: false,
+        skillCount: 0,
+        authModes: ['fleet_pop_mtls'],
+        bindings: ['JSONRPC', 'HTTP+JSON'],
+      });
       const cardRes = await rawHttpsRequest(`${baseUrl}/.well-known/agent-card.json`);
       assert.equal(cardRes.status, 404);
       const rpcRes = await rawHttpsRequest(`${baseUrl}/a2a`, {
@@ -653,7 +658,7 @@ describe('Inbound A2A v1.0 Server (A2aServer + A2aExecutor + SQLite TaskStore)',
         await inspectHandle.close();
       }
 
-      const pruned = server2.pruneNow();
+      const pruned = await server2.pruneNow();
       assert.equal(pruned, 4, `Expected 1 age-pruned + 3 count-pruned terminal tasks, got ${pruned}`);
 
       // Verify old completed is gone, old working still exists, and newest task still exists

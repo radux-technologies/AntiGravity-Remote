@@ -584,6 +584,7 @@ export interface RelayA2aRequestOptions {
   readonly headers?: Readonly<Record<string, string>> | undefined;
   readonly timeoutMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
+  readonly onOpen?: (() => void) | undefined;
 }
 
 export interface RelayA2aChannel {
@@ -1024,6 +1025,7 @@ export interface A2aCallOptions {
   readonly requestId?: string | undefined;
   readonly extensions?: readonly string[] | undefined;
   readonly extraHeaders?: Readonly<Record<string, string>> | undefined;
+  readonly onOpen?: (() => void) | undefined;
 }
 
 function combineAbortSignal(
@@ -1226,6 +1228,27 @@ export class A2aFleetClient {
 
   get guardedFetch(): typeof fetch | undefined {
     return this.#guardedFetch ?? undefined;
+  }
+
+  /**
+   * Releases any underlying transport handle (e.g. an open gRPC HTTP/2 client channel).
+   */
+  close(): void {
+    const transport = (
+      this.#client as {
+        transport?: {
+          grpcClient?: { close?: () => void };
+          base?: { grpcClient?: { close?: () => void } };
+        };
+      } | null
+    )?.transport;
+    try {
+      transport?.grpcClient?.close?.();
+      transport?.base?.grpcClient?.close?.();
+    } catch {
+      // ignore close errors during teardown
+    }
+    this.#client = null;
   }
 
   /**
@@ -1683,6 +1706,7 @@ export class A2aFleetClient {
         },
         ...(lease !== undefined ? { lease } : {}),
         ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+        ...(opts.onOpen !== undefined ? { onOpen: opts.onOpen } : {}),
       })) {
         yield item as T;
       }
@@ -1733,6 +1757,15 @@ export class A2aFleetClient {
     const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
     if (!contentType.includes('text/event-stream')) {
       const text = await res.text();
+      try {
+        const parsed = JSON.parse(text) as unknown;
+        if (isPlainRecord(parsed) && 'error' in parsed) {
+          const env = toJsonRpcErrorEnvelope(requestId, parsed['error']);
+          if (env) throw fromJsonRpcErrorResponse(env);
+        }
+      } catch (inner) {
+        if (isJsonRpcError(inner)) throw inner;
+      }
       throw new A2aHttpError(
         res.status,
         `Expected text/event-stream for ${method}, got ${contentType || 'none'}`,
@@ -1740,6 +1773,8 @@ export class A2aFleetClient {
         method,
       );
     }
+
+    opts.onOpen?.();
 
     for await (const sseEvent of parseSseStream(res, DEFAULT_MAX_SSE_EVENT_BYTES)) {
       if (!sseEvent.data.trim()) continue;
