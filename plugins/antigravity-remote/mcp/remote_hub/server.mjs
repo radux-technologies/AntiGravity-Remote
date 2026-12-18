@@ -24602,10 +24602,14 @@ var require_src3 = __commonJS({
 });
 
 // packages/mcp-server/src/index.ts
-import { randomBytes as randomBytes7 } from "node:crypto";
-import { existsSync as existsSync17, lstatSync as lstatSync6, readFileSync as readFileSync10 } from "node:fs";
-import { dirname as dirname10, join as join16, resolve as resolve11 } from "node:path";
+import { randomBytes as randomBytes8 } from "node:crypto";
+import { existsSync as existsSync19, lstatSync as lstatSync6, readFileSync as readFileSync11 } from "node:fs";
+import { dirname as dirname10, join as join17, resolve as resolve11 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
+
+// packages/local-hub/src/index.ts
+import { spawn as spawn3 } from "node:child_process";
+import { closeSync as closeSync4, existsSync as existsSync18 } from "node:fs";
 
 // packages/protocol/src/types.ts
 var DEFAULT_TRANSPORT_ORDER = [
@@ -45153,7 +45157,13 @@ var AuthHealthWarningKindSchema = external_exports.enum([
   "attestation_expired",
   "relay_quota_exhausted",
   "transport_degraded",
-  "plugin_update_available"
+  "plugin_update_available",
+  "local_host_daemon_stopped",
+  "broker_version_mismatch",
+  "legacy_peer_missing_owner_identity",
+  "low_disk_space",
+  "competing_auto_rollout_hubs",
+  "hub_sync_conflict"
 ]);
 var SessionStreamEntryTypeSchema = external_exports.enum([
   "turn.delta",
@@ -45479,7 +45489,14 @@ var HostResourcesSchema = external_exports.object({
 }).strict();
 var EnvVarNameSchema = external_exports.string().min(1).max(128).regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
 var CertFingerprintSha256Schema = external_exports.string().regex(/^(?:[a-fA-F0-9]{64}|(?:[a-fA-F0-9]{2}:){31}[a-fA-F0-9]{2})$/);
+var A2A_PROTOCOL_VERSION_RE = /^1\.\d+(?:\.\d+)?$/;
 var A2aProtocolBindingSchema = external_exports.enum(["JSONRPC", "HTTP+JSON", "GRPC"]);
+var A2aSupportedInterfaceSchema = external_exports.object({
+  url: external_exports.string().min(1).max(512),
+  protocolBinding: A2aProtocolBindingSchema,
+  protocolVersion: external_exports.string().regex(A2A_PROTOCOL_VERSION_RE),
+  tenant: external_exports.string().min(1).max(128).optional()
+}).strict();
 var A2aTargetAuthModeSchema = external_exports.enum(["header", "bearer", "mtls", "pop", "oauth2"]);
 var A2aOAuth2ConfigSchema = external_exports.object({
   tokenUrl: external_exports.string().min(1).max(2048),
@@ -45991,7 +46008,8 @@ var KnownHostEntrySchema = external_exports.object({
   lastSeenAt: IsoTimestamp.optional(),
   cachedCard: HostCardSchema.optional(),
   agentCard: external_exports.record(external_exports.string(), external_exports.unknown()).optional(),
-  a2aBinding: A2aProtocolBindingSchema.optional()
+  a2aBinding: A2aProtocolBindingSchema.optional(),
+  supportedInterfaces: external_exports.array(A2aSupportedInterfaceSchema).max(16).optional()
 }).strict();
 var KnownHostsFileSchema = external_exports.object({
   schemaVersion: external_exports.union([external_exports.literal(1), external_exports.literal(2)]),
@@ -46190,7 +46208,10 @@ var HubConfigSchema = external_exports.object({
   agentControlPolicy: AgentControlPolicySchema.optional(),
   failbackProbeIntervalMs: external_exports.number().int().min(0).optional(),
   allowedIdentitiesByHost: external_exports.record(external_exports.string().min(1).max(128), external_exports.array(external_exports.string().min(1).max(320))).optional(),
-  mirrorToDesktopConversations: DesktopBookmarkMirrorModeSchema.optional()
+  mirrorToDesktopConversations: DesktopBookmarkMirrorModeSchema.optional(),
+  syncEnabled: external_exports.boolean().optional(),
+  autoRolloutHubId: external_exports.string().min(1).max(128).optional(),
+  preferredA2aBindings: external_exports.array(A2aProtocolBindingSchema).min(1).max(3).optional()
 }).strict();
 var HubConfigPatchSchema = HubConfigSchema;
 var KnownHostPatchSchema = external_exports.object({
@@ -46338,7 +46359,7 @@ var HostApplyUpdateParamsSchema = ApplyUpdateInputSchema.extend({
 }).strict();
 var UiToolInputSchemas = {
   open_remote_fleet: external_exports.object({
-    tab: external_exports.enum(["fleet", "swarm", "sessions", "approvals", "audit", "setup"]).optional(),
+    tab: external_exports.enum(["fleet", "swarm", "sessions", "approvals", "audit", "setup", "hub"]).optional(),
     hostId: NonEmptyId.optional(),
     sessionId: NonEmptyId.optional()
   }).strict(),
@@ -46447,7 +46468,10 @@ var UiToolInputSchemas = {
   }).strict(),
   app_get_swarm_workstreams: external_exports.object({
     swarmId: NonEmptyId.optional(),
-    includeDisposed: external_exports.boolean().optional()
+    includeDisposed: external_exports.boolean().optional(),
+    includePosts: external_exports.boolean().optional(),
+    limit: external_exports.number().int().min(1).max(500).optional(),
+    offset: external_exports.number().int().nonnegative().optional()
   }).strict(),
   app_get_session_stream: external_exports.object({
     hostId: NonEmptyId.optional(),
@@ -47177,6 +47201,148 @@ var E2eeProtocolError = class extends Error {
     this.code = code;
   }
 };
+var MAX_TUNNEL_RPC_HEADERS = 32;
+var MAX_TUNNEL_RPC_HEADER_NAME_BYTES = 128;
+var MAX_TUNNEL_RPC_HEADER_VALUE_BYTES = 4096;
+var MAX_TUNNEL_RPC_ID_CHARS = 128;
+var MAX_TUNNEL_RPC_METHOD_CHARS = 128;
+var TUNNEL_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+function isPlainRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function validateTunnelRpcError(raw) {
+  if (!isPlainRecord(raw)) {
+    throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "Tunnel RPC error must be an object.");
+  }
+  if (typeof raw["code"] !== "number" || !Number.isInteger(raw["code"])) {
+    throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "Tunnel RPC error.code must be an integer.");
+  }
+  if (typeof raw["message"] !== "string") {
+    throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "Tunnel RPC error.message must be a string.");
+  }
+  return { code: raw["code"], message: raw["message"] };
+}
+function validateTunnelRpcHeaders(raw) {
+  if (!isPlainRecord(raw)) {
+    throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_req.headers must be a plain object.");
+  }
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_TUNNEL_RPC_HEADERS) {
+    throw new E2eeProtocolError(
+      "INVALID_INNER_MESSAGE",
+      `rpc_req.headers exceeds maximum of ${MAX_TUNNEL_RPC_HEADERS} entries.`
+    );
+  }
+  const out = {};
+  for (const [name, value] of entries) {
+    if (name.length === 0 || name === "__proto__" || name === "constructor" || name === "prototype" || Buffer.byteLength(name, "utf8") > MAX_TUNNEL_RPC_HEADER_NAME_BYTES || !TUNNEL_HEADER_NAME_RE.test(name)) {
+      throw new E2eeProtocolError(
+        "INVALID_INNER_MESSAGE",
+        `Invalid or oversized rpc_req header name "${name.slice(0, 64)}".`
+      );
+    }
+    if (typeof value !== "string" || /[\r\n\0]/.test(value) || Buffer.byteLength(value, "utf8") > MAX_TUNNEL_RPC_HEADER_VALUE_BYTES) {
+      throw new E2eeProtocolError(
+        "INVALID_INNER_MESSAGE",
+        `Invalid or oversized rpc_req header value for "${name}".`
+      );
+    }
+    out[name] = value;
+  }
+  return out;
+}
+function validateTunnelInnerMessage(raw) {
+  if (!isPlainRecord(raw) || typeof raw["t"] !== "string") {
+    throw new E2eeProtocolError("INVALID_INNER_MESSAGE", 'Tunnel inner message must be an object with string "t".');
+  }
+  const t = raw["t"];
+  switch (t) {
+    case "host_card": {
+      if (!isPlainRecord(raw["card"])) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", 'host_card requires an object "card".');
+      }
+      return { t: "host_card", card: raw["card"] };
+    }
+    case "client_finish": {
+      const finish = raw["finish"];
+      if (!isPlainRecord(finish) || finish["v"] !== 1 || finish["type"] !== "client_finish") {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "client_finish requires a valid E2eeClientFinish.");
+      }
+      return { t: "client_finish", finish };
+    }
+    case "rpc_req": {
+      const id = raw["id"];
+      const method = raw["method"];
+      const params = raw["params"];
+      if (typeof id !== "string" || id.length === 0 || id.length > MAX_TUNNEL_RPC_ID_CHARS) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_req.id must be a non-empty bounded string.");
+      }
+      if (typeof method !== "string" || method.length === 0 || method.length > MAX_TUNNEL_RPC_METHOD_CHARS) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_req.method must be a non-empty bounded string.");
+      }
+      if (!isPlainRecord(params)) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_req.params must be a plain object.");
+      }
+      if (raw["lease"] !== void 0 && !isPlainRecord(raw["lease"])) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_req.lease must be an object when provided.");
+      }
+      const headers = raw["headers"] !== void 0 ? validateTunnelRpcHeaders(raw["headers"]) : void 0;
+      return {
+        t: "rpc_req",
+        id,
+        method,
+        params,
+        ...raw["lease"] !== void 0 ? { lease: raw["lease"] } : {},
+        ...headers !== void 0 ? { headers } : {}
+      };
+    }
+    case "rpc_res": {
+      const id = raw["id"];
+      if (typeof id !== "string" || id.length === 0 || id.length > MAX_TUNNEL_RPC_ID_CHARS) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_res.id must be a non-empty bounded string.");
+      }
+      const error62 = raw["error"] !== void 0 ? validateTunnelRpcError(raw["error"]) : void 0;
+      return {
+        t: "rpc_res",
+        id,
+        ...raw["result"] !== void 0 ? { result: raw["result"] } : {},
+        ...error62 !== void 0 ? { error: error62 } : {}
+      };
+    }
+    case "rpc_stream_chunk": {
+      const id = raw["id"];
+      const seq = raw["seq"];
+      if (typeof id !== "string" || id.length === 0 || id.length > MAX_TUNNEL_RPC_ID_CHARS) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_stream_chunk.id must be a non-empty bounded string.");
+      }
+      if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_stream_chunk.seq must be a non-negative safe integer.");
+      }
+      return { t: "rpc_stream_chunk", id, seq, payload: raw["payload"] };
+    }
+    case "rpc_stream_end": {
+      const id = raw["id"];
+      if (typeof id !== "string" || id.length === 0 || id.length > MAX_TUNNEL_RPC_ID_CHARS) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_stream_end.id must be a non-empty bounded string.");
+      }
+      const error62 = raw["error"] !== void 0 ? validateTunnelRpcError(raw["error"]) : void 0;
+      return {
+        t: "rpc_stream_end",
+        id,
+        ...error62 !== void 0 ? { error: error62 } : {}
+      };
+    }
+    case "rpc_stream_cancel": {
+      const id = raw["id"];
+      if (typeof id !== "string" || id.length === 0 || id.length > MAX_TUNNEL_RPC_ID_CHARS) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_stream_cancel.id must be a non-empty bounded string.");
+      }
+      return { t: "rpc_stream_cancel", id };
+    }
+    default:
+      throw new E2eeProtocolError("INVALID_INNER_MESSAGE", `Unsupported tunnel inner message type "${t.slice(0, 64)}".`);
+  }
+}
 function isSupportedRelayFrameKind(kind) {
   return kind === RelayFrameKind.Handshake || kind === RelayFrameKind.EncryptedData || kind === RelayFrameKind.Control;
 }
@@ -50728,30 +50894,30 @@ var AG_A2A_METHOD_PARAM_SCHEMAS = {
     limit: external_exports.number().int().min(1).max(1e4).optional()
   }).strict()
 };
-function isPlainRecord(value) {
+function isPlainRecord2(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function serializeAgentCardJson(card) {
   const json2 = AgentCard.toJSON(card);
-  if (!isPlainRecord(json2)) {
+  if (!isPlainRecord2(json2)) {
     throw new Error("AgentCard.toJSON did not return a JSON object.");
   }
   return json2;
 }
 function parseAgentCardJson(raw) {
-  if (!isPlainRecord(raw)) {
+  if (!isPlainRecord2(raw)) {
     throw new Error("AgentCard JSON must be a plain object.");
   }
   return AgentCard.fromJSON(raw);
 }
 function isTsShapedAgentCard(raw) {
   const schemes = raw["securitySchemes"];
-  if (!isPlainRecord(schemes)) return false;
+  if (!isPlainRecord2(schemes)) return false;
   for (const entry of Object.values(schemes)) {
-    if (!isPlainRecord(entry)) continue;
+    if (!isPlainRecord2(entry)) continue;
     if (Object.prototype.hasOwnProperty.call(entry, "scheme")) {
       const inner = entry["scheme"];
-      if (inner === void 0 || isPlainRecord(inner) && typeof inner["$case"] === "string") {
+      if (inner === void 0 || isPlainRecord2(inner) && typeof inner["$case"] === "string") {
         return true;
       }
     }
@@ -50760,14 +50926,14 @@ function isTsShapedAgentCard(raw) {
 }
 function extractSelfAssertedPublicKeyPem(protoJson) {
   const caps = protoJson["capabilities"];
-  if (!isPlainRecord(caps)) return void 0;
+  if (!isPlainRecord2(caps)) return void 0;
   const exts = caps["extensions"];
   if (!Array.isArray(exts)) return void 0;
   for (const ext of exts) {
-    if (!isPlainRecord(ext)) continue;
+    if (!isPlainRecord2(ext)) continue;
     if (ext["uri"] !== AG_A2A_EXT.HOST_TELEMETRY) continue;
     const params = ext["params"];
-    if (isPlainRecord(params) && typeof params["publicKeyPem"] === "string") {
+    if (isPlainRecord2(params) && typeof params["publicKeyPem"] === "string") {
       const pem = params["publicKeyPem"].trim();
       if (pem.length >= 32) return pem;
     }
@@ -50780,7 +50946,7 @@ function decodeJwsProtectedHeaderUnsafe(protectedB64u) {
   }
   try {
     const parsed = JSON.parse(Buffer.from(protectedB64u, "base64url").toString("utf8"));
-    if (!isPlainRecord(parsed)) return null;
+    if (!isPlainRecord2(parsed)) return null;
     return {
       ...typeof parsed["alg"] === "string" ? { alg: parsed["alg"] } : {},
       ...typeof parsed["kid"] === "string" ? { kid: parsed["kid"] } : {},
@@ -50791,7 +50957,7 @@ function decodeJwsProtectedHeaderUnsafe(protectedB64u) {
   }
 }
 async function verifyFleetAgentCard(card, expectedPublicKeyPem, expectedHostId) {
-  if (!isPlainRecord(card)) {
+  if (!isPlainRecord2(card)) {
     return { valid: false, reason: "AgentCard must be a non-null JSON object." };
   }
   let protoJson;
@@ -50836,7 +51002,7 @@ async function verifyFleetAgentCard(card, expectedPublicKeyPem, expectedHostId) 
   let sawMismatchedKid = false;
   let sawDisallowedAlgOrTyp = false;
   for (const entry of rawSignatures) {
-    if (!isPlainRecord(entry)) continue;
+    if (!isPlainRecord2(entry)) continue;
     if (typeof entry["protected"] !== "string" || typeof entry["signature"] !== "string") continue;
     const hdr = decodeJwsProtectedHeaderUnsafe(entry["protected"]);
     if (!hdr || !hdr.alg || !hdr.kid || !hdr.typ) continue;
@@ -50931,11 +51097,11 @@ function validateRemoteA2aUrl(rawUrl, opts = {}) {
 }
 function assertSameOriginAgentCardInterfaces(baseUrl, card, opts = {}) {
   const allowHttp = opts.allowInsecureLoopbackHttp ?? baseUrl.protocol === "http:";
-  const rawIfaces = isPlainRecord(card) ? card["supportedInterfaces"] : card.supportedInterfaces;
+  const rawIfaces = isPlainRecord2(card) ? card["supportedInterfaces"] : card.supportedInterfaces;
   if (!Array.isArray(rawIfaces)) return;
   const baseHost = normalizeHostForCompare(baseUrl.hostname);
   for (const item of rawIfaces) {
-    if (!isPlainRecord(item) && (typeof item !== "object" || item === null)) {
+    if (!isPlainRecord2(item) && (typeof item !== "object" || item === null)) {
       throw new Error("Invalid AgentCard supportedInterfaces entry.");
     }
     const iface = item;
@@ -51725,22 +51891,389 @@ function buildHandoffConversationPrompt(input2) {
   ].join("\n");
 }
 
+// packages/protocol/src/hub-telemetry.ts
+var HUB_SYNC_MAX_CIPHERTEXT_BYTES = 512 * 1024;
+var HUB_SYNC_MAX_WRAPPED_KEYS = 64;
+var HUB_METRICS_BUCKET_MS = 3e5;
+var HUB_METRICS_MAX_BUCKETS = 4032;
+var NonEmptyId3 = external_exports.string().min(1).max(128);
+var IsoTimestamp3 = external_exports.string().min(10).max(64);
+var NonNegInt = external_exports.number().int().nonnegative();
+var NonNegNum = external_exports.number().nonnegative();
+var PeerLocalHubStatusSchema = external_exports.object({
+  running: external_exports.boolean(),
+  pid: external_exports.number().int().positive().optional(),
+  version: external_exports.string().min(1).max(64).optional(),
+  startedAtMs: NonNegInt.optional(),
+  uptimeSec: NonNegNum.optional(),
+  autoRolloutFleet: external_exports.boolean().optional(),
+  syncEnabled: external_exports.boolean().optional(),
+  syncRevision: NonNegInt.optional()
+}).strict();
+var DesktopBookmarkRecordSchema = external_exports.object({
+  key: external_exports.string().min(1).max(256),
+  conversationId: external_exports.string().min(1).max(256),
+  title: external_exports.string().min(1).max(200),
+  createdAt: IsoTimestamp3,
+  updatedAt: IsoTimestamp3
+}).strict();
+var RelayInternalCountersSchema = external_exports.object({
+  framesRelayed: NonNegInt,
+  bytesRelayed: NonNegInt,
+  hostConnects: NonNegInt,
+  callerConnects: NonNegInt,
+  ticketRejects: NonNegInt,
+  ticketReplays: NonNegInt,
+  authErrors: NonNegInt
+}).strict();
+var RelayInternalHostStatusSchema = external_exports.object({
+  hostId: NonEmptyId3,
+  connectedAtMs: NonNegInt,
+  lastActivityAtMs: NonNegInt,
+  callerCount: NonNegInt,
+  framesRelayed: NonNegInt,
+  bytesRelayed: NonNegInt
+}).strict();
+var RelayInternalStatusSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  service: external_exports.string().min(1).max(128),
+  channel: external_exports.string().min(1).max(64),
+  version: external_exports.string().min(1).max(64),
+  relayOrigin: external_exports.string().min(1).max(512),
+  uptimeSec: NonNegNum,
+  startedAtMs: NonNegInt,
+  memoryRssBytes: NonNegInt,
+  heapUsedBytes: NonNegInt,
+  maxCallersPerHost: NonNegInt,
+  counters: RelayInternalCountersSchema,
+  hosts: external_exports.array(RelayInternalHostStatusSchema),
+  swarmSocketsByScope: external_exports.record(external_exports.string().min(1).max(128), NonNegInt),
+  activeHosts: NonNegInt,
+  activeCallers: NonNegInt,
+  activeSwarmSockets: NonNegInt,
+  timestamp: external_exports.union([IsoTimestamp3, NonNegInt])
+}).strict();
+var RemoteHubBrokerInfoSchema = external_exports.object({
+  service: external_exports.string().min(1).max(128),
+  channel: external_exports.string().min(1).max(64),
+  version: external_exports.string().min(1).max(64),
+  activeKeyId: external_exports.string().min(1).max(128),
+  relayOrigin: external_exports.string().min(1).max(512),
+  uptimeSec: NonNegNum,
+  startedAtMs: NonNegInt,
+  memoryRssBytes: NonNegInt,
+  allowedEmails: external_exports.array(external_exports.string().max(320)),
+  allowedDomains: external_exports.array(external_exports.string().max(255)),
+  timestamp: external_exports.union([IsoTimestamp3, NonNegInt])
+}).strict();
+var RemoteHubJwksKeySchema = external_exports.object({
+  kid: external_exports.string().min(1).max(128),
+  kty: external_exports.string().min(1).max(32),
+  crv: external_exports.string().min(1).max(32),
+  active: external_exports.boolean(),
+  status: external_exports.enum(["active", "retiring"]).optional()
+}).strict();
+var RemoteHubCountsSchema = external_exports.object({
+  registeredHosts: NonNegInt,
+  onlineHosts: NonNegInt,
+  staleHosts: NonNegInt,
+  attestedDevices: NonNegInt,
+  swarmRegistry: NonNegInt,
+  swarmBoards: NonNegInt,
+  revocations: NonNegInt,
+  pendingOauthSessions: NonNegInt
+}).strict();
+var RemoteHubHostEntrySchema = external_exports.object({
+  hostId: NonEmptyId3,
+  label: external_exports.string().max(128).optional(),
+  ownerEmail: external_exports.string().max(320).optional(),
+  lastSeenAtMs: NonNegInt,
+  online: external_exports.boolean(),
+  connectedAtMs: NonNegInt.optional(),
+  callerCount: NonNegInt.optional(),
+  supportedInterfaces: external_exports.array(A2aSupportedInterfaceSchema).max(8).optional(),
+  a2aVersion: external_exports.string().regex(A2A_PROTOCOL_VERSION_RE).optional(),
+  version: external_exports.string().min(1).max(64).optional()
+}).strict();
+var RemoteHubRelayErrorSchema = external_exports.object({
+  ok: external_exports.literal(false),
+  error: external_exports.string().min(1).max(1024)
+}).strict();
+var RemoteHubRelayStatusSchema = external_exports.union([
+  RelayInternalStatusSchema,
+  RemoteHubRelayErrorSchema
+]);
+var RemoteHubStatusSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  broker: RemoteHubBrokerInfoSchema,
+  jwksKeys: external_exports.array(RemoteHubJwksKeySchema),
+  counts: RemoteHubCountsSchema,
+  hosts: external_exports.array(RemoteHubHostEntrySchema),
+  relay: RemoteHubRelayStatusSchema,
+  headscaleConfigured: external_exports.boolean(),
+  headscaleUrl: external_exports.string().min(1).max(512).optional()
+}).strict();
+var HubSyncEnvelopeSchema = external_exports.object({
+  alg: external_exports.string().min(1).max(64),
+  ivB64u: external_exports.string().min(12).max(64),
+  ciphertextB64u: external_exports.string().min(1).max(Math.ceil(HUB_SYNC_MAX_CIPHERTEXT_BYTES * 4 / 3) + 64),
+  wrappedKeys: external_exports.record(external_exports.string().min(1).max(128), external_exports.string().min(1).max(2048)).refine((rec) => Object.keys(rec).length <= HUB_SYNC_MAX_WRAPPED_KEYS, {
+    message: `wrappedKeys may contain at most ${HUB_SYNC_MAX_WRAPPED_KEYS} entries.`
+  }),
+  aad: external_exports.string().max(4096).optional()
+}).strict();
+var HubStateUpdateConfigSchema = external_exports.object({
+  channel: UpdateChannelSchema.optional(),
+  autoCheck: external_exports.boolean().optional(),
+  checkIntervalHours: external_exports.number().min(1).max(720).optional(),
+  autoApply: external_exports.boolean().optional(),
+  autoRolloutFleet: external_exports.boolean().optional()
+}).loose();
+var HubStateSharedConfigSchema = external_exports.object({
+  defaultBrokerUrl: external_exports.string().min(1).max(512).optional(),
+  defaultTransportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional(),
+  autoRolloutHubId: NonEmptyId3.optional(),
+  agentControlPolicy: AgentControlPolicySchema.optional(),
+  updateConfig: HubStateUpdateConfigSchema.optional()
+}).strict();
+var HubStatePayloadSchema = external_exports.object({
+  version: external_exports.literal(1),
+  updatedAtMs: NonNegInt,
+  updatedByHostId: NonEmptyId3,
+  knownHosts: external_exports.array(KnownHostEntrySchema),
+  desktopBookmarks: external_exports.array(DesktopBookmarkRecordSchema),
+  sharedConfig: HubStateSharedConfigSchema,
+  tombstones: external_exports.record(external_exports.string().min(1).max(256), NonNegInt)
+}).strict();
+var HubStateGetResponseSchema = external_exports.discriminatedUnion("exists", [
+  external_exports.object({
+    exists: external_exports.literal(false),
+    revision: external_exports.literal(0)
+  }).strict(),
+  external_exports.object({
+    exists: external_exports.literal(true),
+    revision: external_exports.number().int().positive(),
+    updatedAtMs: NonNegInt,
+    updatedByHostId: NonEmptyId3,
+    envelope: HubSyncEnvelopeSchema
+  }).strict()
+]);
+var HubStatePutRequestSchema = external_exports.object({
+  expectedRevision: NonNegInt,
+  updatedByHostId: NonEmptyId3,
+  envelope: HubSyncEnvelopeSchema
+}).strict();
+var HubStatePutResponseSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  revision: external_exports.number().int().positive(),
+  updatedAtMs: NonNegInt
+}).strict();
+var HubStateConflictResponseSchema = external_exports.object({
+  ok: external_exports.literal(false),
+  error: external_exports.literal("HUB_STATE_CONFLICT"),
+  currentRevision: NonNegInt,
+  updatedAtMs: NonNegInt.optional(),
+  updatedByHostId: NonEmptyId3.optional(),
+  envelope: HubSyncEnvelopeSchema.optional()
+}).strict();
+var HubMetricsRangeSchema = external_exports.enum(["1h", "24h", "7d", "14d"]);
+var HubMetricsSourceKindSchema = external_exports.enum(["local_hub", "relay"]);
+var HubMetricsValuesSchema = external_exports.object({
+  ipcRequests: NonNegInt.optional(),
+  ipcErrors: NonNegInt.optional(),
+  rpcLatencyAvgMs: NonNegNum.optional(),
+  rpcLatencyP95Ms: NonNegNum.optional(),
+  relayRttAvgMs: NonNegNum.optional(),
+  directRttAvgMs: NonNegNum.optional(),
+  transportFailovers: NonNegInt.optional(),
+  sessionsCreated: NonNegInt.optional(),
+  sessionsCompleted: NonNegInt.optional(),
+  sessionsFailed: NonNegInt.optional(),
+  framesRelayed: NonNegInt.optional(),
+  bytesRelayed: NonNegInt.optional(),
+  hostConnects: NonNegInt.optional(),
+  callerConnects: NonNegInt.optional(),
+  ticketRejects: NonNegInt.optional(),
+  ticketReplays: NonNegInt.optional(),
+  authErrors: NonNegInt.optional(),
+  activeHosts: NonNegInt.optional(),
+  activeCallers: NonNegInt.optional(),
+  activeSwarmSockets: NonNegInt.optional(),
+  eventCount: NonNegInt.optional(),
+  memoryRssBytes: NonNegInt.optional()
+}).catchall(external_exports.number().finite());
+var HubMetricsBucketSchema = external_exports.object({
+  sourceKind: HubMetricsSourceKindSchema,
+  sourceId: external_exports.string().min(1).max(64),
+  bucketStartMs: NonNegInt,
+  metrics: HubMetricsValuesSchema,
+  updatedAtMs: NonNegInt.optional()
+}).strict();
+var HubMetricsPostRequestSchema = external_exports.object({
+  sourceKind: HubMetricsSourceKindSchema,
+  sourceId: external_exports.string().min(1).max(64),
+  bucketStartMs: NonNegInt.optional(),
+  metrics: HubMetricsValuesSchema
+}).strict();
+var HubMetricsPostResponseSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  bucketStartMs: NonNegInt
+}).strict();
+var HubMetricsQueryResponseSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  range: HubMetricsRangeSchema,
+  bucketMs: external_exports.literal(HUB_METRICS_BUCKET_MS),
+  buckets: external_exports.array(HubMetricsBucketSchema).max(HUB_METRICS_MAX_BUCKETS)
+}).strict();
+var HeadscaleUserSchema = external_exports.object({
+  id: external_exports.union([external_exports.string(), external_exports.number()]).optional(),
+  name: external_exports.string(),
+  createdAt: external_exports.string().optional(),
+  displayName: external_exports.string().optional(),
+  email: external_exports.string().optional()
+}).loose();
+var HeadscaleNodeSchema = external_exports.object({
+  id: external_exports.union([external_exports.string(), external_exports.number()]),
+  name: external_exports.string(),
+  givenName: external_exports.string().optional(),
+  ipAddresses: external_exports.array(external_exports.string()).optional(),
+  user: HeadscaleUserSchema.optional(),
+  online: external_exports.boolean().optional(),
+  lastSeen: external_exports.string().nullable().optional(),
+  expiry: external_exports.string().nullable().optional(),
+  createdAt: external_exports.string().optional(),
+  forcedTags: external_exports.array(external_exports.string()).optional(),
+  validTags: external_exports.array(external_exports.string()).optional(),
+  approvedRoutes: external_exports.array(external_exports.string()).optional(),
+  availableRoutes: external_exports.array(external_exports.string()).optional()
+}).loose();
+var HeadscaleRouteSchema = external_exports.object({
+  id: external_exports.union([external_exports.string(), external_exports.number()]),
+  prefix: external_exports.string(),
+  advertised: external_exports.boolean().optional(),
+  enabled: external_exports.boolean().optional(),
+  isPrimary: external_exports.boolean().optional(),
+  node: HeadscaleNodeSchema.optional()
+}).loose();
+var HeadscalePreauthKeySummarySchema = external_exports.object({
+  id: external_exports.union([external_exports.string(), external_exports.number()]).optional(),
+  user: external_exports.union([external_exports.string(), HeadscaleUserSchema]).optional(),
+  reusable: external_exports.boolean().optional(),
+  ephemeral: external_exports.boolean().optional(),
+  used: external_exports.boolean().optional(),
+  expiration: external_exports.string().nullable().optional(),
+  createdAt: external_exports.string().optional(),
+  aclTags: external_exports.array(external_exports.string()).optional(),
+  prefix: external_exports.string().optional()
+}).loose();
+var HeadscaleApiKeySummarySchema = external_exports.object({
+  id: external_exports.union([external_exports.string(), external_exports.number()]).optional(),
+  prefix: external_exports.string().optional(),
+  expiration: external_exports.string().nullable().optional(),
+  createdAt: external_exports.string().optional(),
+  lastSeen: external_exports.string().nullable().optional()
+}).loose();
+var HeadscaleOverviewSchema = external_exports.union([
+  external_exports.object({
+    ok: external_exports.literal(true),
+    configured: external_exports.literal(true),
+    headscaleUrl: external_exports.string().min(1).max(512),
+    healthy: external_exports.boolean(),
+    nodes: external_exports.array(HeadscaleNodeSchema),
+    users: external_exports.array(HeadscaleUserSchema),
+    routes: external_exports.array(HeadscaleRouteSchema),
+    preauthKeys: external_exports.array(HeadscalePreauthKeySummarySchema),
+    apiKeys: external_exports.array(HeadscaleApiKeySummarySchema),
+    policy: external_exports.unknown().optional(),
+    error: external_exports.string().optional()
+  }).loose(),
+  external_exports.object({
+    ok: external_exports.literal(false),
+    configured: external_exports.literal(false),
+    error: external_exports.string().min(1).max(1024)
+  }).strict()
+]);
+var HeadscaleNodeActionRequestSchema = external_exports.object({
+  nodeId: external_exports.string().regex(/^[0-9]{1,20}$/)
+}).strict();
+var HeadscaleRouteActionRequestSchema = external_exports.object({
+  routeId: external_exports.string().regex(/^[0-9]{1,20}$/),
+  enabled: external_exports.boolean()
+}).strict();
+var HeadscaleCreatePreauthKeyRequestSchema = external_exports.object({
+  user: external_exports.string().min(1).max(128),
+  reusable: external_exports.boolean().optional(),
+  ephemeral: external_exports.boolean().optional(),
+  expiration: IsoTimestamp3.optional(),
+  aclTags: external_exports.array(external_exports.string().min(1).max(64)).max(32).optional()
+}).strict();
+var HeadscaleCreatePreauthKeyResponseSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  preAuthKey: HeadscalePreauthKeySummarySchema.extend({
+    key: external_exports.string().min(1).max(512).optional()
+  }).loose()
+}).loose();
+var HeadscaleExpirePreauthKeyRequestSchema = external_exports.object({
+  user: external_exports.string().min(1).max(128),
+  key: external_exports.string().min(1).max(256)
+}).strict();
+var RelayDisconnectRequestSchema = external_exports.object({
+  hostId: NonEmptyId3,
+  connIdHex: external_exports.string().regex(/^[a-fA-F0-9]{32}$/).optional(),
+  reason: external_exports.string().max(256).optional()
+}).strict();
+var RemoveRevocationRequestSchema = external_exports.object({
+  targetId: NonEmptyId3
+}).strict();
+var PruneSwarmRequestSchema = external_exports.object({
+  swarmId: NonEmptyId3
+}).strict();
+var LocalHubSyncStatusSchema = external_exports.object({
+  enabled: external_exports.boolean(),
+  revision: NonNegInt,
+  lastSyncedAtMs: NonNegInt.optional(),
+  lastError: external_exports.string().max(1024).optional(),
+  conflict: external_exports.boolean().optional(),
+  brokerUrl: external_exports.string().max(512).optional()
+}).strict();
+var LocalHubInMemoryCountsSchema = external_exports.object({
+  hosts: NonNegInt,
+  sessions: NonNegInt,
+  pendingApprovals: NonNegInt,
+  swarms: NonNegInt,
+  events: NonNegInt.optional()
+}).strict();
+var LocalHubStatusSchema = external_exports.object({
+  pid: external_exports.number().int().positive(),
+  uptimeSec: NonNegNum,
+  startedAtMs: NonNegInt,
+  version: external_exports.string().min(1).max(64),
+  nodeVersion: external_exports.string().min(1).max(64),
+  memoryRssBytes: NonNegInt,
+  heapUsedBytes: NonNegInt,
+  pipePath: external_exports.string().min(1).max(1024),
+  connectedIpcClients: NonNegInt,
+  ipcClientsByKind: external_exports.record(external_exports.string().min(1).max(64), NonNegInt),
+  sseSubscribers: NonNegInt,
+  activeAdapters: NonNegInt,
+  inMemoryCounts: LocalHubInMemoryCountsSchema,
+  localDaemonAttached: external_exports.boolean(),
+  localDaemonError: external_exports.string().max(1024).optional(),
+  syncStatus: LocalHubSyncStatusSchema,
+  autoRolloutFleet: external_exports.boolean(),
+  agentControlPolicy: AgentControlPolicySchema
+}).strict();
+
 // packages/local-hub/src/hub-service.ts
 import { randomUUID as randomUUID9 } from "node:crypto";
-import { existsSync as existsSync15, mkdirSync as mkdirSync7, readFileSync as readFileSync9, statSync as statSync3 } from "node:fs";
+import { existsSync as existsSync16, mkdirSync as mkdirSync7, readFileSync as readFileSync10, statSync as statSync3 } from "node:fs";
 import { createConnection as createConnection4 } from "node:net";
 import { arch as osArch2, cpus as osCpus, freemem as osFreemem, platform as osPlatform, totalmem as osTotalmem } from "node:os";
-import { dirname as dirname8, join as join14 } from "node:path";
+import { dirname as dirname8, join as join15 } from "node:path";
 
 // packages/transport/src/https-mtls-adapter.ts
-import { createHash as createHash6 } from "node:crypto";
 import { existsSync as existsSync5, readFileSync } from "node:fs";
-import { request as httpsRequest } from "node:http";
-import { request as tlsHttpsRequest } from "node:https";
 import { join as join5 } from "node:path";
-import {
-  checkServerIdentity as defaultCheckServerIdentity
-} from "node:tls";
 
 // packages/transport/src/adapter.ts
 var RemoteRpcError = class extends Error {
@@ -69322,7 +69855,7 @@ function fromJsonRpcErrorResponse2(response) {
 var JSON_CONTENT_TYPE2 = "application/json";
 var MAX_LIST_TASKS_PAGES = 20;
 function throwableFromFailedFleetTask(task, method) {
-  const agErr = isPlainRecord2(task.metadata?.["agError"]) ? task.metadata["agError"] : void 0;
+  const agErr = isPlainRecord3(task.metadata?.["agError"]) ? task.metadata["agError"] : void 0;
   const rawFromMsg = task.status?.message ? extractTextFromA2aMessage(task.status.message) : "";
   const strippedMsg = rawFromMsg.replace(/^Agent execution error:\s*/i, "").trim();
   const message2 = typeof agErr?.["message"] === "string" && agErr["message"].trim() || strippedMsg || `A2A ${method} task failed.`;
@@ -69346,7 +69879,7 @@ var CLIENT_METHOD_TO_GRPC_RPC = {
   listTaskPushNotificationConfig: "ListTaskPushNotificationConfigs",
   deleteTaskPushNotificationConfig: "DeleteTaskPushNotificationConfig"
 };
-function isPlainRecord2(value) {
+function isPlainRecord3(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function isA2aTask(result) {
@@ -69358,7 +69891,7 @@ function encodeLeaseHeader(lease) {
 function decodeLeaseHeader(raw) {
   try {
     const parsed = JSON.parse(Buffer.from(raw.trim(), "base64url").toString("utf8"));
-    return isPlainRecord2(parsed) ? parsed : void 0;
+    return isPlainRecord3(parsed) ? parsed : void 0;
   } catch {
     return void 0;
   }
@@ -69386,11 +69919,11 @@ function normalizeA2aProtocolBinding(raw) {
   return void 0;
 }
 function selectPreferredA2aBinding(card, preferredBindings) {
-  const rawIfaces = isPlainRecord2(card) ? card["supportedInterfaces"] : card.supportedInterfaces;
+  const rawIfaces = isPlainRecord3(card) ? card["supportedInterfaces"] : card.supportedInterfaces;
   const bindings = [];
   if (Array.isArray(rawIfaces)) {
     for (const item of rawIfaces) {
-      if (!isPlainRecord2(item) && (typeof item !== "object" || item === null)) continue;
+      if (!isPlainRecord3(item) && (typeof item !== "object" || item === null)) continue;
       const iface = item;
       const version2 = typeof iface.protocolVersion === "string" ? iface.protocolVersion.trim() : "";
       if (version2 && version2 !== A2A_PROTOCOL_VERSION) continue;
@@ -69458,7 +69991,7 @@ function decodeJwsKid(protectedB64u) {
   }
   try {
     const parsed = JSON.parse(Buffer.from(protectedB64u, "base64url").toString("utf8"));
-    return isPlainRecord2(parsed) && typeof parsed["kid"] === "string" ? parsed["kid"] : void 0;
+    return isPlainRecord3(parsed) && typeof parsed["kid"] === "string" ? parsed["kid"] : void 0;
   } catch {
     return void 0;
   }
@@ -69468,7 +70001,7 @@ function extractFirstJwsSignature(protoJson, preferredHostId) {
   if (!Array.isArray(sigs)) return void 0;
   let fallback;
   for (const entry of sigs) {
-    if (!isPlainRecord2(entry)) continue;
+    if (!isPlainRecord3(entry)) continue;
     const sig2 = entry["signature"];
     if (typeof sig2 !== "string" || sig2.length < 16 || sig2.length > 512) continue;
     if (preferredHostId !== void 0 && decodeJwsKid(entry["protected"]) === preferredHostId) {
@@ -69479,9 +70012,9 @@ function extractFirstJwsSignature(protoJson, preferredHostId) {
   return fallback;
 }
 function toProtoAgentCardRecord(card) {
-  if (isPlainRecord2(card)) {
+  if (isPlainRecord3(card)) {
     const caps = card["capabilities"];
-    if (caps === void 0 || isPlainRecord2(caps)) {
+    if (caps === void 0 || isPlainRecord3(caps)) {
       return card;
     }
   }
@@ -69495,20 +70028,20 @@ function extractHostCardFromAgentCard(agentCardJson, fallbackPublicKeyPem) {
   const protoJson = toProtoAgentCardRecord(agentCardJson);
   if (!protoJson) return null;
   const caps = protoJson["capabilities"];
-  if (!isPlainRecord2(caps)) return null;
+  if (!isPlainRecord3(caps)) return null;
   const exts = caps["extensions"];
   if (!Array.isArray(exts)) return null;
   let telemetryParams = null;
   for (const ext of exts) {
-    if (!isPlainRecord2(ext)) continue;
+    if (!isPlainRecord3(ext)) continue;
     if (ext["uri"] !== AG_A2A_EXT.HOST_TELEMETRY) continue;
-    if (isPlainRecord2(ext["params"])) {
+    if (isPlainRecord3(ext["params"])) {
       telemetryParams = ext["params"];
       break;
     }
   }
   if (!telemetryParams) return null;
-  if (isPlainRecord2(telemetryParams["hostCard"])) {
+  if (isPlainRecord3(telemetryParams["hostCard"])) {
     const parsedNested = HostCardSchema.safeParse(telemetryParams["hostCard"]);
     if (parsedNested.success) return parsedNested.data;
   }
@@ -69583,7 +70116,7 @@ function buildRelayHeaders(options) {
   return headers;
 }
 function toJsonRpcErrorEnvelope(id, rawError) {
-  if (!isPlainRecord2(rawError)) return null;
+  if (!isPlainRecord3(rawError)) return null;
   const code = rawError["code"];
   const message2 = rawError["message"];
   if (typeof code !== "number" || typeof message2 !== "string") return null;
@@ -69591,7 +70124,7 @@ function toJsonRpcErrorEnvelope(id, rawError) {
   const error62 = { code, message: message2 };
   if (Array.isArray(data)) {
     error62.data = data;
-  } else if (isPlainRecord2(data)) {
+  } else if (isPlainRecord3(data)) {
     error62.data = data;
   }
   return {
@@ -69601,7 +70134,7 @@ function toJsonRpcErrorEnvelope(id, rawError) {
   };
 }
 function unwrapStreamPayload(raw) {
-  if (isPlainRecord2(raw) && raw["jsonrpc"] === "2.0") {
+  if (isPlainRecord3(raw) && raw["jsonrpc"] === "2.0") {
     if ("error" in raw && raw["error"] !== void 0) {
       const id = typeof raw["id"] === "string" || typeof raw["id"] === "number" ? raw["id"] : null;
       const env = toJsonRpcErrorEnvelope(id, raw["error"]);
@@ -69614,7 +70147,7 @@ function unwrapStreamPayload(raw) {
   return raw;
 }
 function toRecordParams(value) {
-  return isPlainRecord2(value) ? value : {};
+  return isPlainRecord3(value) ? value : {};
 }
 var RelayJsonRpcA2aTransport = class {
   #channel;
@@ -69858,7 +70391,7 @@ function stripEnvelopeKeysForStrictExtension(params, optsLease, optsRequestId) {
   let extractedRequestId = optsRequestId;
   for (const [key, value] of Object.entries(params)) {
     if (key === "lease") {
-      if (extractedLease === void 0 && isPlainRecord2(value)) {
+      if (extractedLease === void 0 && isPlainRecord3(value)) {
         extractedLease = value;
       }
       continue;
@@ -70001,6 +70534,18 @@ var A2aFleetClient = class {
     return this.#guardedFetch ?? void 0;
   }
   /**
+   * Releases any underlying transport handle (e.g. an open gRPC HTTP/2 client channel).
+   */
+  close() {
+    const transport = this.#client?.transport;
+    try {
+      transport?.grpcClient?.close?.();
+      transport?.base?.grpcClient?.close?.();
+    } catch {
+    }
+    this.#client = null;
+  }
+  /**
    * Fetches and verifies the minimal public `AgentCard` at `GET /.well-known/agent-card.json`.
    */
   async fetchPublicAgentCard(opts = {}) {
@@ -70029,7 +70574,7 @@ var A2aFleetClient = class {
     } catch {
       throw new A2aHttpError(res.status, res.statusText, text, "GET /.well-known/agent-card.json");
     }
-    if (!isPlainRecord2(parsed)) {
+    if (!isPlainRecord3(parsed)) {
       throw new AgentCardVerificationError(
         opts.expectedHostId ?? this.#opts.targetHostId,
         "Public AgentCard response is not a JSON object."
@@ -70073,7 +70618,7 @@ var A2aFleetClient = class {
         ...opts.signal !== void 0 ? { signal: opts.signal } : {}
       }
     );
-    if (!isPlainRecord2(rawCard)) {
+    if (!isPlainRecord3(rawCard)) {
       throw new AgentCardVerificationError(
         expectedHostId,
         "GetExtendedAgentCard did not return a JSON object."
@@ -70212,7 +70757,7 @@ var A2aFleetClient = class {
         parseOk = false;
       }
     }
-    if (parseOk && isPlainRecord2(parsed) && parsed["jsonrpc"] === "2.0" && "error" in parsed) {
+    if (parseOk && isPlainRecord3(parsed) && parsed["jsonrpc"] === "2.0" && "error" in parsed) {
       const envId = typeof parsed["id"] === "string" || typeof parsed["id"] === "number" ? parsed["id"] : null;
       const env = toJsonRpcErrorEnvelope(envId, parsed["error"]);
       if (env) {
@@ -70222,7 +70767,7 @@ var A2aFleetClient = class {
     if (!res.ok) {
       throw new A2aHttpError(res.status, res.statusText, text, method);
     }
-    if (!parseOk || !isPlainRecord2(parsed) || parsed["jsonrpc"] !== "2.0") {
+    if (!parseOk || !isPlainRecord3(parsed) || parsed["jsonrpc"] !== "2.0") {
       throw new A2aHttpError(res.status, "Invalid JSON-RPC response", text, method);
     }
     if (parsed["id"] !== requestId) {
@@ -70394,7 +70939,8 @@ var A2aFleetClient = class {
           [HTTP_EXTENSION_HEADER]: extHeader
         },
         ...lease !== void 0 ? { lease } : {},
-        ...opts.signal !== void 0 ? { signal: opts.signal } : {}
+        ...opts.signal !== void 0 ? { signal: opts.signal } : {},
+        ...opts.onOpen !== void 0 ? { onOpen: opts.onOpen } : {}
       })) {
         yield item;
       }
@@ -70428,7 +70974,7 @@ var A2aFleetClient = class {
       const text = await res.text();
       try {
         const parsed = JSON.parse(text);
-        if (isPlainRecord2(parsed) && "error" in parsed) {
+        if (isPlainRecord3(parsed) && "error" in parsed) {
           const env = toJsonRpcErrorEnvelope(requestId, parsed["error"]);
           if (env) throw fromJsonRpcErrorResponse2(env);
         }
@@ -70440,6 +70986,15 @@ var A2aFleetClient = class {
     const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
     if (!contentType.includes("text/event-stream")) {
       const text = await res.text();
+      try {
+        const parsed = JSON.parse(text);
+        if (isPlainRecord3(parsed) && "error" in parsed) {
+          const env = toJsonRpcErrorEnvelope(requestId, parsed["error"]);
+          if (env) throw fromJsonRpcErrorResponse2(env);
+        }
+      } catch (inner) {
+        if (isJsonRpcError(inner)) throw inner;
+      }
       throw new A2aHttpError(
         res.status,
         `Expected text/event-stream for ${method}, got ${contentType || "none"}`,
@@ -70447,6 +71002,7 @@ var A2aFleetClient = class {
         method
       );
     }
+    opts.onOpen?.();
     for await (const sseEvent of parseSseStream(res, DEFAULT_MAX_SSE_EVENT_BYTES)) {
       if (!sseEvent.data.trim()) continue;
       let parsed;
@@ -70458,7 +71014,7 @@ var A2aFleetClient = class {
       if (sseEvent.type === "error") {
         const env = toJsonRpcErrorEnvelope(
           requestId,
-          isPlainRecord2(parsed) && "error" in parsed ? parsed["error"] : parsed
+          isPlainRecord3(parsed) && "error" in parsed ? parsed["error"] : parsed
         );
         if (env) throw fromJsonRpcErrorResponse2(env);
         throw new RemoteRpcError(`SSE error from ${method}: ${sseEvent.data.slice(0, 512)}`);
@@ -70467,7 +71023,7 @@ var A2aFleetClient = class {
     }
   }
   async invokeLegacyMapped(method, rawParams, opts = {}) {
-    const params = isPlainRecord2(rawParams) ? rawParams : {};
+    const params = isPlainRecord3(rawParams) ? rawParams : {};
     switch (method) {
       case "host/card": {
         const res = await this.connectAndVerifyCard({
@@ -70484,7 +71040,7 @@ var A2aFleetClient = class {
       }
       case "session/create": {
         const requestId = opts.requestId || (typeof params["requestId"] === "string" && params["requestId"] ? params["requestId"] : void 0) || randomUUID4();
-        const lease = opts.lease ?? (isPlainRecord2(params["lease"]) ? params["lease"] : void 0);
+        const lease = opts.lease ?? (isPlainRecord3(params["lease"]) ? params["lease"] : void 0);
         const extensions = [AG_A2A_EXT.WORKSPACE_ISOLATION];
         if (Array.isArray(params["delegationChain"]) && params["delegationChain"].length > 0) {
           extensions.push(AG_A2A_EXT.DELEGATION);
@@ -70530,7 +71086,7 @@ var A2aFleetClient = class {
           throw throwableFromFailedFleetTask(result, "session/create");
         }
         const payload = result.metadata?.[AG_A2A_EXT.WORKSPACE_ISOLATION];
-        if (!isPlainRecord2(payload)) {
+        if (!isPlainRecord3(payload)) {
           throw new Error(
             "A2A SendMessage(create_session) Task missing workspace-isolation result metadata."
           );
@@ -70542,7 +71098,7 @@ var A2aFleetClient = class {
         const text = typeof params["message"] === "string" ? params["message"] : "";
         const mode = params["mode"];
         const requestId = opts.requestId || (typeof params["requestId"] === "string" && params["requestId"] ? params["requestId"] : void 0) || randomUUID4();
-        const lease = opts.lease ?? (isPlainRecord2(params["lease"]) ? params["lease"] : void 0);
+        const lease = opts.lease ?? (isPlainRecord3(params["lease"]) ? params["lease"] : void 0);
         const sendReq = {
           tenant: "",
           message: {
@@ -70580,7 +71136,7 @@ var A2aFleetClient = class {
           throw throwableFromFailedFleetTask(result, "session/message");
         }
         const payload = result.metadata?.[AG_A2A_EXT.SESSION_CONTROL];
-        if (!isPlainRecord2(payload)) {
+        if (!isPlainRecord3(payload)) {
           throw new Error(
             "A2A SendMessage(session/message) Task missing session-control result metadata."
           );
@@ -70599,8 +71155,8 @@ var A2aFleetClient = class {
           extensions
         });
         const meta3 = task.metadata?.[AG_A2A_EXT.SESSION_CONTROL];
-        if (isPlainRecord2(meta3)) {
-          if (isPlainRecord2(meta3["session"]) && !("sessionId" in meta3)) {
+        if (isPlainRecord3(meta3)) {
+          if (isPlainRecord3(meta3["session"]) && !("sessionId" in meta3)) {
             return meta3["session"];
           }
           return meta3;
@@ -70629,8 +71185,8 @@ var A2aFleetClient = class {
           });
           for (const task of resp.tasks) {
             const meta3 = task.metadata?.[AG_A2A_EXT.SESSION_CONTROL];
-            if (isPlainRecord2(meta3)) {
-              if (isPlainRecord2(meta3["session"])) {
+            if (isPlainRecord3(meta3)) {
+              if (isPlainRecord3(meta3["session"])) {
                 sessions.push(meta3["session"]);
               } else if (typeof meta3["sessionId"] === "string") {
                 sessions.push(meta3);
@@ -70654,7 +71210,7 @@ var A2aFleetClient = class {
           extensions: [AG_A2A_EXT.SESSION_CONTROL]
         });
         const meta3 = task.metadata?.[AG_A2A_EXT.SESSION_CONTROL];
-        if (isPlainRecord2(meta3) && (meta3["status"] === "cancelling" || meta3["status"] === "idle") && typeof meta3["sessionId"] === "string") {
+        if (isPlainRecord3(meta3) && (meta3["status"] === "cancelling" || meta3["status"] === "idle") && typeof meta3["sessionId"] === "string") {
           return meta3;
         }
         return {
@@ -70689,7 +71245,11 @@ var HttpsRpcHttpError = class extends Error {
     this.responseBody = responseBody;
   }
 };
-var MAX_HTTPS_SSE_BUFFER_BYTES = 4 * 1024 * 1024;
+var DEFAULT_PREFERRED_A2A_BINDINGS = [
+  "JSONRPC",
+  "HTTP+JSON",
+  "GRPC"
+];
 function normalizeFingerprint(hex3) {
   return hex3.replace(/:/g, "").trim().toLowerCase();
 }
@@ -70699,16 +71259,6 @@ function validateSha256Fingerprint(raw, contextLabel) {
     throw new Error(`Invalid TLS SHA-256 certificate fingerprint in ${contextLabel}.`);
   }
   return norm;
-}
-function getCertSha256(cert) {
-  if (!cert) return null;
-  if (typeof cert.fingerprint256 === "string" && cert.fingerprint256.length > 0) {
-    return normalizeFingerprint(cert.fingerprint256);
-  }
-  if (cert.raw && cert.raw.length > 0) {
-    return createHash6("sha256").update(cert.raw).digest("hex").toLowerCase();
-  }
-  return null;
 }
 var HttpsMtlsTransportAdapter = class {
   kind = "https-mtls";
@@ -70722,7 +71272,7 @@ var HttpsMtlsTransportAdapter = class {
   #closed = false;
   #lastEventSeq = 0;
   #lastCard = null;
-  #sseReq = null;
+  #sseAbort = null;
   #sseReconnectTimer = null;
   #sseAttempt = 0;
   #clientCert;
@@ -70800,6 +71350,7 @@ var HttpsMtlsTransportAdapter = class {
     return this.#useA2a;
   }
   #resetA2aState() {
+    this.#a2aClient?.close();
     this.#useA2a = false;
     this.#a2aClient = null;
     this.#agentCardJson = void 0;
@@ -70818,6 +71369,7 @@ var HttpsMtlsTransportAdapter = class {
       ...this.#tlsMode === "mtls" && this.#clientCert !== void 0 ? { clientCertPem: this.#clientCert } : {},
       ...this.#tlsMode === "mtls" && this.#clientKey !== void 0 ? { clientKeyPem: this.#clientKey } : {},
       tlsMode: this.#tlsMode,
+      preferredBindings: this.#config.preferredBindings && this.#config.preferredBindings.length > 0 ? [...this.#config.preferredBindings] : [...DEFAULT_PREFERRED_A2A_BINDINGS],
       allowInsecureLoopbackHttp: this.#baseUrl.protocol === "http:"
     });
     this.#a2aClient = client;
@@ -70843,7 +71395,7 @@ var HttpsMtlsTransportAdapter = class {
       const errMsg = err instanceof Error ? err.message : String(err);
       const errEnvelopeCode = err?.envelopeCode ?? err?.code;
       const errDataCode = (err?.data ?? void 0)?.code;
-      const isUntrustedPeer = err instanceof A2aHttpError && err.statusCode === 403 && /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(err.responseBody) || errDataCode === "UNTRUSTED_PEER" || (errEnvelopeCode === 403 || errEnvelopeCode === -32e3 || errEnvelopeCode === -32004) && /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(errMsg) || /\bUNTRUSTED_PEER\b/.test(errMsg);
+      const isUntrustedPeer = err instanceof A2aHttpError && err.statusCode === 403 && /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(err.responseBody) || errDataCode === "UNTRUSTED_PEER" || (errEnvelopeCode === 403 || errEnvelopeCode === -32e3 || errEnvelopeCode === -32003 || errEnvelopeCode === -32004) && /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(errMsg) || /\bUNTRUSTED_PEER\b/.test(errMsg);
       if (isUntrustedPeer) {
         if (this.#config.identityAttestation && this.#config.localIdentity) {
           try {
@@ -70883,7 +71435,7 @@ var HttpsMtlsTransportAdapter = class {
     this.#useA2a = true;
     this.#connected = true;
     this.#lastCard = a2aRes.hostCard;
-    if (this.#subs.size > 0 && !this.#sseReq) {
+    if (this.#subs.size > 0 && !this.#sseAbort) {
       this.#openSseStream();
     }
     return a2aRes.hostCard;
@@ -70896,9 +71448,9 @@ var HttpsMtlsTransportAdapter = class {
       clearTimeout(this.#sseReconnectTimer);
       this.#sseReconnectTimer = null;
     }
-    if (this.#sseReq) {
-      this.#sseReq.destroy();
-      this.#sseReq = null;
+    if (this.#sseAbort) {
+      this.#sseAbort.abort();
+      this.#sseAbort = null;
     }
   }
   async invoke(req) {
@@ -70938,238 +71490,95 @@ var HttpsMtlsTransportAdapter = class {
       onGap
     };
     this.#subs.add(sub);
-    if (!this.#closed && !this.#sseReq) {
+    if (!this.#closed && !this.#sseAbort) {
       this.#openSseStream();
     }
     return () => {
       this.#subs.delete(sub);
-      if (this.#subs.size === 0 && this.#sseReq) {
-        this.#sseReq.destroy();
-        this.#sseReq = null;
+      if (this.#subs.size === 0 && this.#sseAbort) {
+        this.#sseAbort.abort();
+        this.#sseAbort = null;
       }
     };
-  }
-  #buildPopHeaders(method, pathAndQuery, body) {
-    const localId = this.#config.localIdentity;
-    if (localId) {
-      return signHttpPopHeaders({
-        method,
-        pathAndQuery,
-        targetHostId: this.hostId,
-        peerHostId: localId.hostId,
-        privateKeyPem: localId.privateKeyPem,
-        body
-      });
-    }
-    if (this.#tlsMode !== "mtls") {
-      throw new Error(
-        `HttpsMtlsTransportAdapter in tlsMode="${this.#tlsMode}" requires localIdentity for Ed25519 PoP.`
-      );
-    }
-    return {};
-  }
-  #buildRequestOptions(url2, method, headers) {
-    const isHttps = url2.protocol === "https:";
-    const expectedFp = this.#expectedFingerprint;
-    const rejectUnauthorized = this.#tlsMode === "system-ca-pop" ? true : this.#tlsMode === "pinned-pop" ? false : this.#caCert ? true : !expectedFp;
-    return {
-      protocol: url2.protocol,
-      hostname: url2.hostname,
-      port: url2.port ? Number(url2.port) : isHttps ? 443 : 80,
-      path: `${url2.pathname}${url2.search}`,
-      method,
-      headers,
-      ...isHttps ? {
-        minVersion: "TLSv1.3",
-        // Never pool sockets through https.globalAgent when pinning with rejectUnauthorized=false
-        // so different pins/modes can never cross-reuse TLS sockets or cached sessions.
-        ...expectedFp && !rejectUnauthorized ? { agent: false } : {},
-        ...this.#tlsMode === "mtls" && this.#clientCert ? { cert: this.#clientCert } : {},
-        ...this.#tlsMode === "mtls" && this.#clientKey ? { key: this.#clientKey } : {},
-        ...this.#caCert ? { ca: this.#caCert } : {},
-        rejectUnauthorized,
-        ...expectedFp ? {
-          checkServerIdentity: (hostname6, cert) => {
-            const actual = getCertSha256(cert);
-            if (!actual || !timingSafeEqualStrings(actual, expectedFp)) {
-              return new Error(
-                `TLS certificate fingerprint mismatch for ${this.hostId}: expected ${expectedFp}, got ${actual ?? "none"}`
-              );
-            }
-            if (this.#tlsMode === "system-ca-pop" || this.#caCert) {
-              return defaultCheckServerIdentity(hostname6, cert);
-            }
-            return void 0;
-          }
-        } : {}
-      } : {}
-    };
-  }
-  /**
-   * Enforces SHA-256 leaf certificate pinning on the live `TLSSocket` BEFORE any HTTP
-   * request bytes (headers, PoP signatures, or RPC bodies) can flush over the wire.
-   * Critical because Node.js `node:tls` skips `checkServerIdentity` whenever `rejectUnauthorized: false`
-   * (used by `tlsMode: 'pinned-pop'` and CA-less pinned `mtls`).
-   */
-  #attachPinCheck(req) {
-    if (this.#baseUrl.protocol !== "https:") return;
-    const expectedFp = this.#expectedFingerprint;
-    if (!expectedFp) return;
-    req.on("socket", (rawSock) => {
-      const sock = rawSock;
-      if (sock.destroyed) return;
-      sock.cork();
-      let settled = false;
-      const verifyAndRelease = () => {
-        if (settled) return;
-        settled = true;
-        if (sock.destroyed) return;
-        const peerCert = typeof sock.getPeerCertificate === "function" ? sock.getPeerCertificate(false) : void 0;
-        const actual = getCertSha256(peerCert);
-        if (!actual || !timingSafeEqualStrings(actual, expectedFp)) {
-          const err = new Error(
-            `TLS certificate fingerprint mismatch for ${this.hostId}: expected ${expectedFp}, got ${actual ?? "none"}`
-          );
-          sock.destroy(err);
-          return;
-        }
-        sock.uncork();
-      };
-      if (sock.encrypted && !sock.connecting) {
-        verifyAndRelease();
-      } else {
-        sock.prependOnceListener("secureConnect", verifyAndRelease);
-        sock.once("close", () => {
-          settled = true;
-        });
-      }
-    });
   }
   #computeLowestSubSeq() {
-    let minSeq = this.#lastEventSeq;
+    if (this.#subs.size === 0) return this.#lastEventSeq;
+    let minSeq = Number.POSITIVE_INFINITY;
     for (const s of this.#subs) {
       if (s.afterEventSeq < minSeq) minSeq = s.afterEventSeq;
     }
-    return minSeq;
+    return Number.isFinite(minSeq) ? minSeq : this.#lastEventSeq;
   }
   #openSseStream() {
-    if (this.#closed || this.#sseReq || this.#subs.size === 0) return;
-    const eventsUrl = new URL("/events", this.#baseUrl);
+    if (this.#closed || this.#sseAbort || this.#subs.size === 0) return;
+    const ac = new AbortController();
+    this.#sseAbort = ac;
     const cursor = this.#computeLowestSubSeq();
-    const pathAndQuery = `${eventsUrl.pathname}${eventsUrl.search}`;
-    const popHeaders = this.#buildPopHeaders("GET", pathAndQuery);
-    const headers = {
-      Accept: "text/event-stream",
-      "Cache-Control": "no-cache",
-      ...popHeaders
-    };
-    if (cursor > 0) {
-      headers["Last-Event-ID"] = `${this.hostId}:${cursor}`;
-    }
-    const opts = this.#buildRequestOptions(eventsUrl, "GET", headers);
-    const req = eventsUrl.protocol === "https:" ? tlsHttpsRequest(opts, (res) => this.#consumeSseResponse(res)) : httpsRequest(opts, (res) => this.#consumeSseResponse(res));
-    this.#sseReq = req;
-    this.#attachPinCheck(req);
-    req.on("error", (err) => {
-      if (this.#sseReq === req) this.#sseReq = null;
-      this.#connected = false;
-      if (!this.#closed) {
-        this.#config.onTransportDrop?.(`HTTPS SSE error: ${err.message}`);
-        this.#scheduleSseReconnect();
+    const client = this.#getOrCreateA2aClient();
+    void (async () => {
+      let dropReason = null;
+      try {
+        for await (const frame of client.streamExtension(
+          "ag.events/subscribe",
+          { afterEventSeq: cursor },
+          {
+            signal: ac.signal,
+            onOpen: () => {
+              if (!ac.signal.aborted && !this.#closed) {
+                this.#sseAttempt = 0;
+                this.#connected = true;
+              }
+            }
+          }
+        )) {
+          if (ac.signal.aborted || this.#closed) return;
+          this.#dispatchEventStreamFrame(frame);
+        }
+        dropReason = "HTTPS ag.events/subscribe stream closed";
+      } catch (err) {
+        if (ac.signal.aborted || this.#closed) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        dropReason = `HTTPS ag.events/subscribe error: ${msg}`;
+      } finally {
+        if (this.#sseAbort === ac) {
+          this.#sseAbort = null;
+        }
       }
-    });
-    req.end();
+      if (!ac.signal.aborted && !this.#closed) {
+        this.#connected = false;
+        if (this.#subs.size > 0) {
+          this.#config.onTransportDrop?.(dropReason ?? "HTTPS ag.events/subscribe stream closed");
+          this.#scheduleSseReconnect();
+        }
+      }
+    })();
   }
-  #consumeSseResponse(res) {
-    if ((res.statusCode ?? 500) >= 400) {
-      res.resume();
-      this.#sseReq = null;
-      this.#connected = false;
-      if (!this.#closed) {
-        this.#config.onTransportDrop?.(`HTTPS SSE HTTP ${res.statusCode ?? 500}`);
-        this.#scheduleSseReconnect();
+  #dispatchEventStreamFrame(frame) {
+    if (!frame || typeof frame !== "object" || Array.isArray(frame)) return;
+    const rec = frame;
+    const gap = rec["ev_gap"];
+    if (gap && typeof gap === "object" && !Array.isArray(gap)) {
+      const oldestRaw = gap["oldestAvailableSeq"];
+      const oldest = typeof oldestRaw === "number" && Number.isFinite(oldestRaw) ? oldestRaw : 0;
+      for (const sub of this.#subs) {
+        sub.onGap?.(oldest);
       }
       return;
     }
-    this.#sseAttempt = 0;
-    this.#connected = true;
-    let buf = "";
-    let eventName = "message";
-    let dataLines = [];
-    let dataBytes = 0;
-    const flushEvent = () => {
-      if (dataLines.length === 0) {
-        eventName = "message";
-        dataBytes = 0;
-        return;
+    const rawEnv = rec["envelope"];
+    if (rawEnv === void 0) return;
+    const parsedEv = EventEnvelopeSchema.safeParse(rawEnv);
+    if (!parsedEv.success) return;
+    const ev = parsedEv.data;
+    if (ev.eventSeq > this.#lastEventSeq) {
+      this.#lastEventSeq = ev.eventSeq;
+    }
+    for (const sub of this.#subs) {
+      if (ev.eventSeq > sub.afterEventSeq) {
+        sub.afterEventSeq = ev.eventSeq;
+        sub.onEvent(ev);
       }
-      const rawData = dataLines.join("\n");
-      dataLines = [];
-      dataBytes = 0;
-      const curName = eventName;
-      eventName = "message";
-      try {
-        const parsedJson = JSON.parse(rawData);
-        if (curName === "gap") {
-          const oldest = typeof parsedJson["oldestAvailableSeq"] === "number" ? parsedJson["oldestAvailableSeq"] : 0;
-          for (const sub of this.#subs) {
-            sub.onGap?.(oldest);
-          }
-          return;
-        }
-        const parsedEv = EventEnvelopeSchema.safeParse(parsedJson);
-        if (!parsedEv.success) return;
-        const ev = parsedEv.data;
-        if (ev.eventSeq > this.#lastEventSeq) {
-          this.#lastEventSeq = ev.eventSeq;
-        }
-        for (const sub of this.#subs) {
-          if (ev.eventSeq > sub.afterEventSeq) {
-            sub.afterEventSeq = ev.eventSeq;
-            sub.onEvent(ev);
-          }
-        }
-      } catch {
-      }
-    };
-    res.setEncoding("utf8");
-    res.on("data", (chunk) => {
-      buf += chunk;
-      if (Buffer.byteLength(buf, "utf8") > MAX_HTTPS_SSE_BUFFER_BYTES) {
-        res.destroy(new Error(`HTTPS SSE buffer exceeded ${MAX_HTTPS_SSE_BUFFER_BYTES} byte limit.`));
-        return;
-      }
-      while (true) {
-        const idx = buf.indexOf("\n");
-        if (idx === -1) break;
-        const line = buf.slice(0, idx).replace(/\r$/, "");
-        buf = buf.slice(idx + 1);
-        if (line === "") {
-          flushEvent();
-        } else if (line.startsWith(":")) {
-        } else if (line.startsWith("event:")) {
-          eventName = line.slice("event:".length).trim();
-        } else if (line.startsWith("data:")) {
-          const part = line.slice("data:".length).trimStart();
-          dataBytes += Buffer.byteLength(part, "utf8") + 1;
-          if (dataBytes > MAX_HTTPS_SSE_BUFFER_BYTES) {
-            res.destroy(new Error(`HTTPS SSE event exceeded ${MAX_HTTPS_SSE_BUFFER_BYTES} byte limit.`));
-            return;
-          }
-          dataLines.push(part);
-        }
-      }
-    });
-    const onClose = () => {
-      this.#sseReq = null;
-      this.#connected = false;
-      if (!this.#closed && this.#subs.size > 0) {
-        this.#config.onTransportDrop?.("HTTPS SSE stream closed");
-        this.#scheduleSseReconnect();
-      }
-    };
-    res.once("end", onClose);
-    res.once("error", onClose);
+    }
   }
   #scheduleSseReconnect() {
     if (this.#closed || this.#sseReconnectTimer || this.#subs.size === 0) return;
@@ -71193,10 +71602,10 @@ import { join as join7 } from "node:path";
 
 // packages/transport/src/overlay-discovery.ts
 import { execFile } from "node:child_process";
-import { createHash as createHash7, randomUUID as randomUUID5 } from "node:crypto";
+import { createHash as createHash6, randomUUID as randomUUID5 } from "node:crypto";
 import { existsSync as existsSync6, readFileSync as readFileSync2 } from "node:fs";
 import { request as httpRequest } from "node:http";
-import { request as httpsRequest2 } from "node:https";
+import { request as httpsRequest } from "node:https";
 import { isIP as isIP2, isIPv4 as isIPv42, isIPv6 as isIPv62 } from "node:net";
 import { join as join6 } from "node:path";
 var WINDOWS_TAILSCALED_PIPE = "\\\\.\\pipe\\ProtectedPrefix\\Administrators\\Tailscale\\tailscaled";
@@ -71825,6 +72234,9 @@ var RelayWssTransportAdapter = class {
   #a2aClient = null;
   #agentCardJson = void 0;
   #activeA2aBinding = void 0;
+  #eventStreamAbort = null;
+  #eventStreamReconnectTimer = null;
+  #eventStreamAttempt = 0;
   constructor(config2, opts = {}) {
     this.#config = config2;
     this.hostId = config2.hostId;
@@ -72035,9 +72447,6 @@ var RelayWssTransportAdapter = class {
         this.#quotaCooldownUntilMs = 0;
         this.#attachActiveHandlers(ws);
         this.#startKeepalive(ws);
-        if (this.#subs.size > 0) {
-          this.#sendEventSubscribe(this.#computeLowestSubSeq());
-        }
         resolveConnect(verifiedCard);
       };
       const timer = setTimeout(() => {
@@ -72203,6 +72612,9 @@ var RelayWssTransportAdapter = class {
     }
     const probedCard = await this.#probeA2aAfterHandshake(card, connectTimeoutMs);
     this.#lastCard = probedCard;
+    if (this.#subs.size > 0 && this.isConnected() && this.#a2aClient) {
+      await this.#startEventStream(this.#computeLowestSubSeq());
+    }
     return probedCard;
   }
   async #probeA2aAfterHandshake(handshakeCard, connectTimeoutMs) {
@@ -72293,7 +72705,7 @@ var RelayWssTransportAdapter = class {
       }
       let msg;
       try {
-        msg = this.#cipher.decryptJson(frame);
+        msg = validateTunnelInnerMessage(this.#cipher.decryptJson(frame));
       } catch (err) {
         const decErr = err instanceof Error ? err : new Error(String(err));
         this.#handleActiveDrop(decErr, `Relay E2EE decryption error: ${decErr.message}`);
@@ -72386,28 +72798,6 @@ var RelayWssTransportAdapter = class {
       } else {
         pendingStream.end();
       }
-      return;
-    }
-    if (msg.t === "ev") {
-      const parsed = EventEnvelopeSchema.safeParse(msg.envelope);
-      if (!parsed.success) return;
-      const ev = parsed.data;
-      if (ev.eventSeq > this.#lastEventSeq) {
-        this.#lastEventSeq = ev.eventSeq;
-      }
-      for (const sub of this.#subs) {
-        if (ev.eventSeq > sub.afterEventSeq) {
-          sub.afterEventSeq = ev.eventSeq;
-          sub.onEvent(ev);
-        }
-      }
-      return;
-    }
-    if (msg.t === "ev_gap") {
-      const oldest = typeof msg.oldestAvailableSeq === "number" && Number.isFinite(msg.oldestAvailableSeq) ? msg.oldestAvailableSeq : 0;
-      for (const sub of this.#subs) {
-        sub.onGap?.(oldest);
-      }
     }
   }
   #startKeepalive(ws) {
@@ -72456,6 +72846,8 @@ var RelayWssTransportAdapter = class {
     }
   }
   #cleanupSocket(rejectReason, sendClose) {
+    this.#eventStreamAttempt = 0;
+    this.#stopEventStream();
     this.#stopKeepalive();
     this.#connected = false;
     const ws = this.#ws;
@@ -72501,16 +72893,106 @@ var RelayWssTransportAdapter = class {
     const frame = this.#cipher.encryptJson(msg);
     this.#ws.send(frame);
   }
-  #sendEventSubscribe(afterEventSeq) {
-    if (!this.isConnected()) return;
-    try {
-      this.#sendEncrypted({ t: "ev_sub", afterEventSeq: Math.max(0, afterEventSeq) });
-    } catch {
+  #stopEventStream() {
+    if (this.#eventStreamReconnectTimer) {
+      clearTimeout(this.#eventStreamReconnectTimer);
+      this.#eventStreamReconnectTimer = null;
     }
+    if (this.#eventStreamAbort) {
+      const ac = this.#eventStreamAbort;
+      this.#eventStreamAbort = null;
+      ac.abort();
+    }
+  }
+  #scheduleEventStreamReconnect() {
+    if (this.#closed || this.#eventStreamReconnectTimer || !this.isConnected() || !this.#a2aClient || this.#subs.size === 0) {
+      return;
+    }
+    const delay = computeBackoffDelay(this.#eventStreamAttempt);
+    this.#eventStreamAttempt += 1;
+    this.#eventStreamReconnectTimer = setTimeout(() => {
+      this.#eventStreamReconnectTimer = null;
+      if (!this.#closed && this.isConnected() && this.#a2aClient && this.#subs.size > 0) {
+        void this.#startEventStream(this.#computeLowestSubSeq());
+      }
+    }, delay);
+    this.#eventStreamReconnectTimer.unref();
+  }
+  #dispatchEventStreamFrame(frame) {
+    if (!frame || typeof frame !== "object" || Array.isArray(frame)) return;
+    const rec = frame;
+    const gap = rec["ev_gap"];
+    if (gap && typeof gap === "object" && !Array.isArray(gap)) {
+      const oldestRaw = gap["oldestAvailableSeq"];
+      const oldest = typeof oldestRaw === "number" && Number.isFinite(oldestRaw) ? oldestRaw : 0;
+      for (const sub of this.#subs) {
+        sub.onGap?.(oldest);
+      }
+      return;
+    }
+    const rawEnv = rec["envelope"];
+    if (rawEnv === void 0) return;
+    const parsed = EventEnvelopeSchema.safeParse(rawEnv);
+    if (!parsed.success) return;
+    const ev = parsed.data;
+    if (ev.eventSeq > this.#lastEventSeq) {
+      this.#lastEventSeq = ev.eventSeq;
+    }
+    for (const sub of this.#subs) {
+      if (ev.eventSeq > sub.afterEventSeq) {
+        sub.afterEventSeq = ev.eventSeq;
+        sub.onEvent(ev);
+      }
+    }
+  }
+  #startEventStream(afterEventSeq) {
+    this.#stopEventStream();
+    const client = this.#a2aClient;
+    if (!this.isConnected() || !client || this.#subs.size === 0) {
+      return Promise.resolve();
+    }
+    const ac = new AbortController();
+    this.#eventStreamAbort = ac;
+    const cursor = Math.max(0, afterEventSeq);
+    return new Promise((resolveOpen) => {
+      let resolved = false;
+      const markReady = () => {
+        if (resolved) return;
+        resolved = true;
+        resolveOpen();
+      };
+      void (async () => {
+        try {
+          for await (const frame of client.streamExtension(
+            "ag.events/subscribe",
+            { afterEventSeq: cursor },
+            {
+              signal: ac.signal,
+              onOpen: markReady
+            }
+          )) {
+            if (ac.signal.aborted || this.#closed) return;
+            this.#eventStreamAttempt = 0;
+            this.#dispatchEventStreamFrame(frame);
+          }
+        } catch {
+        } finally {
+          markReady();
+          if (this.#eventStreamAbort === ac) {
+            this.#eventStreamAbort = null;
+          }
+        }
+        if (!ac.signal.aborted && !this.#closed && this.isConnected() && this.#subs.size > 0) {
+          this.#scheduleEventStreamReconnect();
+        }
+      })();
+    });
   }
   async disconnect() {
     this.#closed = true;
     this.#subs.clear();
+    this.#eventStreamAttempt = 0;
+    this.#stopEventStream();
     this.#cleanupSocket(new Error(`Relay transport for ${this.hostId} disconnected.`), true);
   }
   async #ensureConnectedForRequest() {
@@ -72599,8 +73081,21 @@ var RelayWssTransportAdapter = class {
     const id = opts.requestId || randomUUID6();
     const stream = new PendingRelayStream();
     this.#pendingStreams.set(id, stream);
+    let sentRequest = false;
+    let cancelSent = false;
+    const sendCancelIfNeeded = () => {
+      if (cancelSent || !sentRequest || !this.isConnected()) return;
+      cancelSent = true;
+      try {
+        this.#sendEncrypted({ t: "rpc_stream_cancel", id });
+      } catch {
+      }
+    };
     const onAbort = () => {
-      this.#pendingStreams.delete(id);
+      const wasPending = this.#pendingStreams.delete(id);
+      if (wasPending) {
+        sendCancelIfNeeded();
+      }
       const reason = opts.signal?.reason;
       stream.end(
         reason instanceof Error ? reason : new DOMException(`Relay RPC stream "${method}" aborted.`, "AbortError")
@@ -72618,15 +73113,20 @@ var RelayWssTransportAdapter = class {
         ...opts.lease !== void 0 ? { lease: opts.lease } : {},
         ...opts.headers !== void 0 ? { headers: opts.headers } : {}
       });
+      sentRequest = true;
+      opts.onOpen?.();
       while (true) {
         const next = await stream.next();
         if (next.done) break;
         yield next.value;
       }
     } finally {
-      this.#pendingStreams.delete(id);
+      const wasPending = this.#pendingStreams.delete(id);
       if (opts.signal) {
         opts.signal.removeEventListener("abort", onAbort);
+      }
+      if (wasPending) {
+        sendCancelIfNeeded();
       }
     }
   }
@@ -72664,11 +73164,14 @@ var RelayWssTransportAdapter = class {
       onGap
     };
     this.#subs.add(sub);
-    if (this.isConnected()) {
-      this.#sendEventSubscribe(sub.afterEventSeq);
+    if (this.isConnected() && this.#a2aClient) {
+      await this.#startEventStream(this.#computeLowestSubSeq());
     }
     return () => {
       this.#subs.delete(sub);
+      if (this.#subs.size === 0) {
+        this.#stopEventStream();
+      }
     };
   }
 };
@@ -72778,6 +73281,7 @@ var LocalHubStore = class {
   leasesPath;
   sessionsCachePath;
   endpointPath;
+  logFilePath;
   auditFilePath;
   #lastAuditHash = "0".repeat(64);
   #lastAuditSeq = 0;
@@ -72800,6 +73304,7 @@ var LocalHubStore = class {
     this.leasesPath = join8(this.configDir, "leases.json");
     this.sessionsCachePath = join8(this.configDir, "sessions-cache.json");
     this.endpointPath = join8(this.configDir, "hub-endpoint.json");
+    this.logFilePath = join8(this.configDir, "local-hub.log");
     this.auditFilePath = join8(this.auditDir, "hub.jsonl");
   }
   ensureDirs() {
@@ -72929,7 +73434,20 @@ var LocalHubStore = class {
         ...agentControlPolicy !== void 0 ? { agentControlPolicy } : {},
         ...failbackMs !== void 0 ? { failbackProbeIntervalMs: failbackMs } : {},
         ...allowedIdentitiesByHost !== void 0 ? { allowedIdentitiesByHost } : {},
-        ...mirrorToDesktopConversations !== void 0 ? { mirrorToDesktopConversations } : {}
+        ...mirrorToDesktopConversations !== void 0 ? { mirrorToDesktopConversations } : {},
+        ...typeof raw["syncEnabled"] === "boolean" ? { syncEnabled: raw["syncEnabled"] } : {},
+        ...parsePath(raw["autoRolloutHubId"]) !== void 0 ? { autoRolloutHubId: parsePath(raw["autoRolloutHubId"]) } : {},
+        ...(() => {
+          if (!Array.isArray(raw["preferredA2aBindings"])) return {};
+          const bindings = [];
+          for (const item of raw["preferredA2aBindings"]) {
+            const parsedBinding = A2aProtocolBindingSchema.safeParse(item);
+            if (parsedBinding.success && !bindings.includes(parsedBinding.data)) {
+              bindings.push(parsedBinding.data);
+            }
+          }
+          return bindings.length > 0 ? { preferredA2aBindings: bindings.slice(0, 3) } : {};
+        })()
       };
     } catch {
       return {};
@@ -72940,7 +73458,15 @@ var LocalHubStore = class {
     writeFileAtomic(this.hubConfigPath, JSON.stringify(config2, null, 2) + "\n", { ownerOnly: true });
   }
   updateHubConfig(patch) {
-    const validated = HubConfigPatchSchema.parse(patch);
+    const rawPatch = patch && typeof patch === "object" && !Array.isArray(patch) ? { ...patch } : {};
+    const clearedKeys = [];
+    for (const clearable of ["defaultBrokerUrl", "autoRolloutHubId"]) {
+      if (Object.prototype.hasOwnProperty.call(rawPatch, clearable) && (rawPatch[clearable] === null || rawPatch[clearable] === "")) {
+        delete rawPatch[clearable];
+        clearedKeys.push(clearable);
+      }
+    }
+    const validated = HubConfigPatchSchema.parse(rawPatch);
     const current = this.loadHubConfig();
     const dedupeTransportOrder = (order) => {
       const seen = [];
@@ -72958,11 +73484,23 @@ var LocalHubStore = class {
     };
     const merged = { ...current };
     const updatedFields = [];
+    for (const clearable of clearedKeys) {
+      if (merged[clearable] !== void 0) {
+        delete merged[clearable];
+        updatedFields.push(clearable);
+      }
+    }
     for (const [key, rawValue] of Object.entries(validated)) {
       if (rawValue === void 0) continue;
       let nextValue = rawValue;
       if (key === "defaultTransportOrder" && Array.isArray(rawValue)) {
         nextValue = dedupeTransportOrder(rawValue);
+      } else if (key === "preferredA2aBindings" && Array.isArray(rawValue)) {
+        const seenBindings = [];
+        for (const item of rawValue) {
+          if (!seenBindings.includes(item)) seenBindings.push(item);
+        }
+        nextValue = seenBindings.slice(0, 3);
       } else if (key === "allowedIdentitiesByHost" && rawValue && typeof rawValue === "object" && !Array.isArray(rawValue)) {
         nextValue = normalizeAllowedIdentities(
           rawValue
@@ -73380,6 +73918,34 @@ var LocalHubStore = class {
     appendFileSync(this.auditFilePath, JSON.stringify(full) + "\n", { encoding: "utf8", mode: 384 });
     return full;
   }
+  readHubLogTail(maxLines = 200) {
+    const clamped = Math.max(1, Math.min(1e3, Math.floor(Number.isFinite(maxLines) ? maxLines : 200)));
+    if (!existsSync8(this.logFilePath)) {
+      return { ok: true, lines: [], path: this.logFilePath, truncated: false };
+    }
+    let truncatedByBytes = false;
+    try {
+      const fd = openSync(this.logFilePath, "r");
+      try {
+        const st = fstatSync(fd);
+        truncatedByBytes = st.isFile() && st.size > MAX_AUDIT_TAIL_READ_BYTES;
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      return { ok: true, lines: [], path: this.logFilePath, truncated: false };
+    }
+    const allLines = readTailLinesFromFile(this.logFilePath, MAX_AUDIT_TAIL_READ_BYTES);
+    const truncatedByLines = allLines.length > clamped;
+    const rawLines = truncatedByLines ? allLines.slice(allLines.length - clamped) : allLines;
+    const lines = rawLines.length === 0 ? [] : redactHubLogText(rawLines.join("\n")).split("\n");
+    return {
+      ok: true,
+      lines,
+      path: this.logFilePath,
+      truncated: truncatedByBytes || truncatedByLines
+    };
+  }
   readAuditTail(limit = 100) {
     const clampedLimit = Math.max(1, Math.min(2e3, Math.floor(limit)));
     const lines = readTailLinesFromFile(this.auditFilePath, MAX_AUDIT_TAIL_READ_BYTES);
@@ -73394,6 +73960,15 @@ var LocalHubStore = class {
     return out;
   }
 };
+function redactHubLogText(raw) {
+  return raw.replace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    "[REDACTED_PRIVATE_KEY]"
+  ).replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g, "[REDACTED_PRIVATE_KEY]").replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]").replace(/\bBasic\s+[A-Za-z0-9+/=]{8,}/gi, "Basic [REDACTED]").replace(/\bya29\.[A-Za-z0-9._-]{8,}/g, "[REDACTED]").replace(/\b1\/\/[A-Za-z0-9._-]{8,}/g, "[REDACTED]").replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{35}\b/g, "[REDACTED]").replace(/\bsk-(?:ant-|or-v1-)?[A-Za-z0-9_-]{20,}\b/g, "[REDACTED]").replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]").replace(/\btskey-[a-z]+-[A-Za-z0-9-]+\b/g, "[REDACTED]").replace(/\bag(?:ba|rp|rt|st|dt)1\.[A-Za-z0-9._-]{12,}/g, "[REDACTED]").replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]").replace(/(https?:\/\/)[^:@\s/]+:[^@\s/]+@/gi, "$1[REDACTED]@").replace(
+    /\b(x-sidecar-token|x-codeium-csrf-token|x-ag-attestation|x-ag-signature|brokerSessionHandle|bootToken|agentBootToken|boardKeyB64u|AG_REMOTE_SWARM_TOKEN|ANTIGRAVITY_CSRF_TOKEN|ANTIGRAVITY_SIDECAR_UI_TOKEN|githubToken|csrfToken|uiToken|pairingToken|leaseToken|idToken|access[_-]?token|refresh[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|secret|password|passwd|authorization)['"]?\s*([:=])\s*(?:"[^"\r\n]{6,}"|'[^'\r\n]{6,}'|[^\s'",;}\]]{6,})/gi,
+    (_m, key, sep5) => `${key}${sep5}[REDACTED]`
+  );
+}
 
 // packages/local-hub/src/local-attach-client.ts
 import { randomUUID as randomUUID7 } from "node:crypto";
@@ -73401,51 +73976,67 @@ import { existsSync as existsSync9, readFileSync as readFileSync4 } from "node:f
 import { createConnection as createConnection2 } from "node:net";
 import { join as join9 } from "node:path";
 
+// packages/local-hub/src/hub-metrics.ts
+var MAX_PENDING_BUCKET_AGE_MS = 14 * 864e5;
+var METRICS_RANGE_WINDOW_MS = {
+  "1h": 36e5,
+  "24h": 864e5,
+  "7d": 7 * 864e5,
+  "14d": 14 * 864e5
+};
+
+// packages/local-hub/src/hub-sync.ts
+import { createCipheriv as createCipheriv3, createDecipheriv as createDecipheriv3, randomBytes as randomBytes6 } from "node:crypto";
+import { existsSync as existsSync10, readFileSync as readFileSync5 } from "node:fs";
+import { join as join10 } from "node:path";
+var TOMBSTONE_RETENTION_MS = 90 * 864e5;
+var DEFAULT_PERIODIC_INTERVAL_MS = 5 * 6e4;
+
 // packages/local-hub/src/fleet-upgrade.ts
-import { createHash as createHash8 } from "node:crypto";
-import { copyFileSync, existsSync as existsSync10, mkdirSync as mkdirSync4, readFileSync as readFileSync5 } from "node:fs";
+import { createHash as createHash7 } from "node:crypto";
+import { copyFileSync, existsSync as existsSync11, mkdirSync as mkdirSync4, readFileSync as readFileSync6 } from "node:fs";
 import { dirname as dirname5, resolve as resolve5 } from "node:path";
 
 // packages/local-hub/src/setup-engine.ts
 import { execFile as execFile2 } from "node:child_process";
 import { randomUUID as randomUUID8 } from "node:crypto";
 import {
-  existsSync as existsSync11,
+  existsSync as existsSync12,
   lstatSync as lstatSync3,
-  readFileSync as readFileSync6,
+  readFileSync as readFileSync7,
   unlinkSync as unlinkSync4,
   writeFileSync as writeFileSync2
 } from "node:fs";
 import { createConnection as createConnection3, isIPv4 as isIPv43 } from "node:net";
 import { arch as osArch, hostname as hostname4, networkInterfaces } from "node:os";
-import { join as join10, resolve as resolve6 } from "node:path";
+import { join as join11, resolve as resolve6 } from "node:path";
 var PLAN_TTL_MS = 5 * 6e4;
 
 // packages/local-hub/src/update-engine.ts
 import { execFile as execFile3, spawn } from "node:child_process";
 import {
-  existsSync as existsSync13,
+  existsSync as existsSync14,
   lstatSync as lstatSync5,
   mkdirSync as mkdirSync6,
   readdirSync as readdirSync2,
-  readFileSync as readFileSync8,
+  readFileSync as readFileSync9,
   rmSync as rmSync2,
   unlinkSync as unlinkSync6
 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
-import { basename as basename4, join as join12, resolve as resolve8 } from "node:path";
+import { basename as basename4, join as join13, resolve as resolve8 } from "node:path";
 
 // packages/local-hub/src/updater-worker.ts
 import {
-  existsSync as existsSync12,
+  existsSync as existsSync13,
   lstatSync as lstatSync4,
   mkdirSync as mkdirSync5,
   readdirSync,
-  readFileSync as readFileSync7,
+  readFileSync as readFileSync8,
   rmSync,
   unlinkSync as unlinkSync5
 } from "node:fs";
-import { basename as basename3, dirname as dirname6, join as join11, relative, resolve as resolve7, sep as sep3 } from "node:path";
+import { basename as basename3, dirname as dirname6, join as join12, relative, resolve as resolve7, sep as sep3 } from "node:path";
 
 // packages/local-hub/src/update-engine.ts
 var SHARED_UPDATE_LOCK_STALE_MS = 10 * 60 * 1e3;
@@ -73456,7 +74047,7 @@ var MAX_ASSET_DOWNLOAD_BYTES = 64 * 1024 * 1024;
 import {
   closeSync as closeSync2,
   constants,
-  existsSync as existsSync14,
+  existsSync as existsSync15,
   fstatSync as fstatSync2,
   openSync as openSync2,
   readdirSync as readdirSync3,
@@ -73466,7 +74057,7 @@ import {
   watch
 } from "node:fs";
 import { homedir as homedir4, hostname as hostname5 } from "node:os";
-import { basename as basename5, dirname as dirname7, isAbsolute as isAbsolute3, join as join13, relative as relative2, resolve as resolve9, sep as sep4 } from "node:path";
+import { basename as basename5, dirname as dirname7, isAbsolute as isAbsolute3, join as join14, relative as relative2, resolve as resolve9, sep as sep4 } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 var MAX_SWARM_JSON_BYTES = 64 * 1024;
 var MAX_SWARM_BOARD_TAIL_BYTES = 64 * 1024;
@@ -73478,7 +74069,7 @@ var MAX_INCREMENTAL_READ_PER_TICK_BYTES = 512 * 1024;
 var DEFAULT_SESSION_STREAM_MAX_BYTES = 512 * 1024;
 
 // packages/local-hub/src/ipc-server.ts
-import { randomBytes as randomBytes6 } from "node:crypto";
+import { randomBytes as randomBytes7 } from "node:crypto";
 
 // packages/local-hub/src/launcher.ts
 import { spawn as spawn2 } from "node:child_process";
@@ -73486,16 +74077,16 @@ import {
   accessSync,
   closeSync as closeSync3,
   constants as constants2,
-  existsSync as existsSync16,
+  existsSync as existsSync17,
   openSync as openSync3,
   renameSync as renameSync2,
   statSync as statSync4,
   unlinkSync as unlinkSync7
 } from "node:fs";
 import { homedir as homedir5 } from "node:os";
-import { dirname as dirname9, join as join15, posix, resolve as resolve10, win32 } from "node:path";
+import { dirname as dirname9, join as join16, posix, resolve as resolve10, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-var DEFAULT_LOCAL_HUB_VERSION = "7.0.0";
+var DEFAULT_LOCAL_HUB_VERSION = "8.0.0";
 var LOCAL_HUB_LOG_FILENAME = "local-hub.log";
 var LOCAL_HUB_PREV_LOG_FILENAME = "local-hub.prev.log";
 var MAX_LOCAL_HUB_LOG_BYTES = 256 * 1024;
@@ -73504,7 +74095,7 @@ function sleep(ms) {
 }
 function defaultIsExecutableFile(candidate, platform) {
   try {
-    if (!existsSync16(candidate) || !statSync4(candidate).isFile()) return false;
+    if (!existsSync17(candidate) || !statSync4(candidate).isFile()) return false;
     if (platform !== "win32") {
       accessSync(candidate, constants2.X_OK);
     }
@@ -73567,30 +74158,30 @@ function resolveNodeExecutable(opts = {}) {
 }
 function resolveDefaultHubScript(hereOverride) {
   const envOverride = process.env["ANTIGRAVITY_REMOTE_HUB_SCRIPT"]?.trim();
-  if (envOverride && existsSync16(envOverride)) return resolve10(envOverride);
+  if (envOverride && existsSync17(envOverride)) return resolve10(envOverride);
   const here = hereOverride ? resolve10(hereOverride) : dirname9(fileURLToPath(import.meta.url));
   const candidates = [
-    join15(here, "local-hub.mjs"),
+    join16(here, "local-hub.mjs"),
     resolve10(here, "..", "..", "mcp", "remote_hub", "local-hub.mjs"),
     resolve10(here, "..", "plugins", "antigravity-remote", "mcp", "remote_hub", "local-hub.mjs"),
-    join15(homedir5(), ".gemini", "config", "plugins", "antigravity-remote", "mcp", "remote_hub", "local-hub.mjs"),
-    join15(here, "index.js")
+    join16(homedir5(), ".gemini", "config", "plugins", "antigravity-remote", "mcp", "remote_hub", "local-hub.mjs"),
+    join16(here, "index.js")
   ];
   for (const c of candidates) {
-    if (existsSync16(c)) return c;
+    if (existsSync17(c)) return c;
   }
   return candidates[0];
 }
 function prepareLocalHubLogFd(configDir, maxBytes = MAX_LOCAL_HUB_LOG_BYTES) {
   try {
     ensureOwnerOnlyDir(configDir);
-    const logPath = join15(configDir, LOCAL_HUB_LOG_FILENAME);
-    const prevPath = join15(configDir, LOCAL_HUB_PREV_LOG_FILENAME);
-    if (existsSync16(logPath)) {
+    const logPath = join16(configDir, LOCAL_HUB_LOG_FILENAME);
+    const prevPath = join16(configDir, LOCAL_HUB_PREV_LOG_FILENAME);
+    if (existsSync17(logPath)) {
       const size = statSync4(logPath).size;
       if (size > maxBytes) {
         try {
-          if (existsSync16(prevPath)) unlinkSync7(prevPath);
+          if (existsSync17(prevPath)) unlinkSync7(prevPath);
         } catch {
         }
         try {
@@ -73655,7 +74246,7 @@ async function ensureLocalHubRunning(opts = {}) {
     }
   }
   const scriptPath = opts.hubScriptPath ?? resolveDefaultHubScript();
-  if (!existsSync16(scriptPath)) {
+  if (!existsSync17(scriptPath)) {
     throw new Error(`Cannot auto-start Local Hub Daemon: script not found at ${scriptPath}`);
   }
   const nodeExec = resolveNodeExecutable({ nodeExecPath: opts.nodeExecPath });
@@ -73696,7 +74287,7 @@ async function ensureLocalHubRunning(opts = {}) {
     await sleep(150);
   }
   throw new Error(
-    `Timed out waiting for Local Hub Daemon to start (${scriptPath}). See ${join15(configDir, LOCAL_HUB_LOG_FILENAME)} for stderr.`
+    `Timed out waiting for Local Hub Daemon to start (${scriptPath}). See ${join16(configDir, LOCAL_HUB_LOG_FILENAME)} for stderr.`
   );
 }
 async function connectToLocalHub(clientKind, opts = {}) {
@@ -74283,6 +74874,14 @@ ${preview.text}`
 // packages/mcp-server/src/handlers-app.ts
 import { randomUUID as randomUUID10 } from "node:crypto";
 import { isAbsolute as isAbsolute4 } from "node:path";
+function assertOnlyKeys(obj, allowed, toolName) {
+  const allowSet = new Set(allowed);
+  for (const key of Object.keys(obj)) {
+    if (!allowSet.has(key)) {
+      throw new Error(`Unexpected parameter "${key}" for ${toolName}.`);
+    }
+  }
+}
 async function resolveSessionHostId(hub, sessionId, explicitHostId) {
   const trimmed = explicitHostId?.trim();
   if (trimmed) return trimmed;
@@ -74336,11 +74935,14 @@ async function handleAppToolCall(name, rawArgs, hub) {
           args
         );
         const alertCount = res.healthAlerts?.length ?? 0;
+        const hostCount = Array.isArray(res.hosts) ? res.hosts.length : 0;
+        const sessionCount = Array.isArray(res.sessions) ? res.sessions.length : 0;
+        const approvalCount = Array.isArray(res.pendingApprovals) ? res.pendingApprovals.length : 0;
         return {
           content: [
             {
               type: "text",
-              text: `Loaded fleet state (${res.hosts.length} hosts, ${res.sessions.length} sessions, ${res.pendingApprovals.length} pending approvals${alertCount > 0 ? `, ${alertCount} health alert(s)` : ""}).`
+              text: `Loaded fleet state (${hostCount} hosts, ${sessionCount} sessions, ${approvalCount} pending approvals${alertCount > 0 ? `, ${alertCount} health alert(s)` : ""}).`
             }
           ],
           structuredContent: res
@@ -74353,7 +74955,7 @@ async function handleAppToolCall(name, rawArgs, hub) {
           args
         );
         return {
-          content: [{ type: "text", text: `Polled ${res.events.length} event(s).` }],
+          content: [{ type: "text", text: `Polled ${Array.isArray(res.events) ? res.events.length : 0} event(s).` }],
           structuredContent: res
         };
       }
@@ -74615,7 +75217,7 @@ async function handleAppToolCall(name, rawArgs, hub) {
           content: [
             {
               type: "text",
-              text: `Loaded ${res.swarms.length} swarm workstream(s).`
+              text: `Loaded ${Array.isArray(res.swarms) ? res.swarms.length : 0} swarm workstream(s).`
             }
           ],
           structuredContent: res
@@ -74677,6 +75279,7 @@ async function handleAppToolCall(name, rawArgs, hub) {
           {
             planHash,
             ...args.includeAdminElevation !== void 0 ? { includeAdminElevation: args.includeAdminElevation } : {},
+            ...args.confirmTurbo !== void 0 ? { confirmTurbo: args.confirmTurbo } : {},
             ...args.options !== void 0 ? { options: args.options } : {}
           },
           18e4
@@ -74838,16 +75441,29 @@ async function handleAppToolCall(name, rawArgs, hub) {
         };
       }
       case "app_update_hub_config": {
-        const args = UiToolInputSchemas.app_update_hub_config.parse(obj);
+        const rawObj = obj;
+        const rawPatch = rawObj["patch"] && typeof rawObj["patch"] === "object" && !Array.isArray(rawObj["patch"]) ? { ...rawObj["patch"] } : void 0;
+        const clearedFields = {};
+        if (rawPatch) {
+          for (const key of ["defaultBrokerUrl", "autoRolloutHubId"]) {
+            if (rawPatch[key] === null || rawPatch[key] === "") {
+              delete rawPatch[key];
+              clearedFields[key] = null;
+            }
+          }
+        }
+        const args = UiToolInputSchemas.app_update_hub_config.parse(
+          rawPatch ? { ...rawObj, patch: rawPatch } : obj
+        );
         const res = await hub.request(
           "hub/updateHubConfig",
-          { patch: args.patch, actor: "human_mcp_app" }
+          { patch: { ...args.patch, ...clearedFields }, actor: "human_mcp_app" }
         );
         return {
           content: [
             {
               type: "text",
-              text: `Updated local hub config (${res.updatedFields.join(", ") || "no fields"}).`
+              text: `Updated local hub config (${(res.updatedFields ?? []).join(", ") || "no fields"}).`
             }
           ],
           structuredContent: res
@@ -75155,11 +75771,15 @@ async function handleAppToolCall(name, rawArgs, hub) {
           },
           3e4
         );
+        const changedCount = Array.isArray(res.changedFiles) ? res.changedFiles.length : 0;
         return {
           content: [
-            { type: "text", text: `Exported patch (${res.changedFiles.length} file(s)).` }
+            { type: "text", text: `Exported patch (${changedCount} file(s)).` }
           ],
-          structuredContent: res
+          structuredContent: {
+            ...res,
+            changedFiles: Array.isArray(res.changedFiles) ? res.changedFiles : []
+          }
         };
       }
       case "app_push_ephemeral_branch": {
@@ -75215,7 +75835,7 @@ async function handleAppToolCall(name, rawArgs, hub) {
           content: [
             {
               type: "text",
-              text: `Discovered ${res.discoveredCount} federated swarm(s) (${res.swarms.length} workstream(s)).`
+              text: `Discovered ${res.discoveredCount ?? 0} federated swarm(s) (${Array.isArray(res.swarms) ? res.swarms.length : 0} workstream(s)).`
             }
           ],
           structuredContent: res
@@ -75269,6 +75889,278 @@ async function handleAppToolCall(name, rawArgs, hub) {
           structuredContent: out
         };
       }
+      case "app_get_hub_diagnostics": {
+        const rec = obj;
+        assertOnlyKeys(rec, [], name);
+        const res = await hub.request("hub/getDiagnostics", {}, 2e4);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Local Hub v${String(res["version"] ?? "?")} (pid=${String(res["pid"] ?? "?")}, uptime=${String(res["uptimeSec"] ?? 0)}s).`
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_get_hub_logs": {
+        const rec = obj;
+        assertOnlyKeys(rec, ["lines"], name);
+        let lines;
+        if (rec["lines"] !== void 0) {
+          if (typeof rec["lines"] !== "number" || !Number.isInteger(rec["lines"]) || rec["lines"] < 1 || rec["lines"] > 1e3) {
+            throw new Error("lines must be an integer between 1 and 1000.");
+          }
+          lines = rec["lines"];
+        }
+        const res = await hub.request(
+          "hub/getLogs",
+          lines !== void 0 ? { lines } : {},
+          15e3
+        );
+        return {
+          content: [{ type: "text", text: `Loaded ${(res.lines ?? []).length} Local Hub log line(s).` }],
+          structuredContent: res
+        };
+      }
+      case "app_hub_lifecycle": {
+        const rec = obj;
+        assertOnlyKeys(rec, ["action", "confirm"], name);
+        const action = rec["action"];
+        if (action !== "restart" && action !== "stop") {
+          throw new Error('action must be "restart" or "stop".');
+        }
+        if (rec["confirm"] !== true) {
+          throw new Error("confirm: true is required to restart or stop Local Hub.");
+        }
+        const res = await hub.request(
+          action === "restart" ? "hub/restart" : "hub/stop",
+          { confirm: true },
+          15e3
+        );
+        return {
+          content: [{ type: "text", text: `Scheduled Local Hub ${action}.` }],
+          structuredContent: res
+        };
+      }
+      case "app_hub_sync_now": {
+        const rec = obj;
+        assertOnlyKeys(rec, ["force", "direction"], name);
+        if (rec["force"] !== void 0 && typeof rec["force"] !== "boolean") {
+          throw new Error("force must be a boolean.");
+        }
+        if (rec["direction"] !== void 0 && rec["direction"] !== "auto" && rec["direction"] !== "pull" && rec["direction"] !== "push") {
+          throw new Error('direction must be "auto", "pull", or "push".');
+        }
+        const res = await hub.request(
+          "hub/syncNow",
+          {
+            ...rec["force"] !== void 0 ? { force: rec["force"] } : {},
+            ...rec["direction"] !== void 0 ? { direction: rec["direction"] } : {}
+          },
+          3e4
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Hub sync ${String(res["status"] ?? "done")} (rev=${String(res["revision"] ?? 0)}).`
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_hub_set_sync_enabled": {
+        const rec = obj;
+        assertOnlyKeys(rec, ["enabled"], name);
+        if (typeof rec["enabled"] !== "boolean") {
+          throw new Error("enabled (boolean) is required.");
+        }
+        const res = await hub.request(
+          "hub/setSyncEnabled",
+          { enabled: rec["enabled"] },
+          15e3
+        );
+        return {
+          content: [
+            { type: "text", text: `Local Hub sync ${res.syncEnabled ? "enabled" : "disabled"}.` }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_get_remote_hub_status": {
+        const rec = obj;
+        assertOnlyKeys(rec, [], name);
+        const res = await hub.request("hub/getRemoteHubStatus", {}, 2e4);
+        return {
+          content: [
+            {
+              type: "text",
+              text: res["configured"] === true ? `Remote Hub status fetched (${String(res["brokerUrl"] ?? "broker")}).` : "Remote Hub is not configured."
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_get_hub_metrics": {
+        const rec = obj;
+        assertOnlyKeys(rec, ["range", "sourceId"], name);
+        const range = rec["range"] !== void 0 ? HubMetricsRangeSchema.parse(rec["range"]) : void 0;
+        let sourceId;
+        if (rec["sourceId"] !== void 0) {
+          if (typeof rec["sourceId"] !== "string" || !rec["sourceId"].trim() || rec["sourceId"].length > 64) {
+            throw new Error("sourceId must be a non-empty string (max 64 chars).");
+          }
+          sourceId = rec["sourceId"].trim();
+        }
+        const res = await hub.request(
+          "hub/getMetrics",
+          {
+            ...range !== void 0 ? { range } : {},
+            ...sourceId !== void 0 ? { sourceId } : {}
+          },
+          2e4
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Loaded ${Array.isArray(res.buckets) ? res.buckets.length : 0} metric bucket(s) (${res.range ?? range ?? "24h"}).`
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_remote_relay_disconnect": {
+        const parsed = RelayDisconnectRequestSchema.parse(obj);
+        const res = await hub.request(
+          "hub/remoteRelayDisconnect",
+          parsed,
+          2e4
+        );
+        return {
+          content: [{ type: "text", text: `Disconnected host ${parsed.hostId} from relay.` }],
+          structuredContent: res
+        };
+      }
+      case "app_remote_deregister_host": {
+        const rec = obj;
+        assertOnlyKeys(rec, ["hostId"], name);
+        const hostId = typeof rec["hostId"] === "string" ? rec["hostId"].trim() : "";
+        if (!hostId || hostId.length > 128) {
+          throw new Error("hostId (1-128 chars) is required.");
+        }
+        const res = await hub.request(
+          "hub/remoteDeregisterHost",
+          { hostId },
+          2e4
+        );
+        return {
+          content: [{ type: "text", text: `Deregistered host ${hostId} from broker.` }],
+          structuredContent: res
+        };
+      }
+      case "app_remote_remove_revocation": {
+        const parsed = RemoveRevocationRequestSchema.parse(obj);
+        const res = await hub.request(
+          "hub/remoteRemoveRevocation",
+          parsed,
+          2e4
+        );
+        return {
+          content: [{ type: "text", text: `Removed revocation for ${parsed.targetId}.` }],
+          structuredContent: res
+        };
+      }
+      case "app_remote_prune_swarm": {
+        const parsed = PruneSwarmRequestSchema.parse(obj);
+        const res = await hub.request(
+          "hub/remotePruneSwarm",
+          parsed,
+          3e4
+        );
+        return {
+          content: [{ type: "text", text: `Pruned remote swarm ${parsed.swarmId}.` }],
+          structuredContent: res
+        };
+      }
+      case "app_get_headscale_overview": {
+        const rec = obj;
+        assertOnlyKeys(rec, [], name);
+        const res = await hub.request("hub/getHeadscaleOverview", {}, 2e4);
+        return {
+          content: [
+            {
+              type: "text",
+              text: res["configured"] === true ? "Loaded Headscale overview." : "Headscale Admin API is not configured."
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_headscale_node_action": {
+        const rec = obj;
+        assertOnlyKeys(rec, ["nodeId", "action"], name);
+        const { nodeId } = HeadscaleNodeActionRequestSchema.parse({ nodeId: rec["nodeId"] });
+        const action = rec["action"];
+        if (action !== "expire" && action !== "delete") {
+          throw new Error('action must be "expire" or "delete".');
+        }
+        const res = await hub.request(
+          "hub/headscaleNodeAction",
+          { nodeId, action },
+          2e4
+        );
+        return {
+          content: [{ type: "text", text: `Headscale node ${nodeId} ${action}d.` }],
+          structuredContent: res
+        };
+      }
+      case "app_headscale_route_action": {
+        const rec = obj;
+        assertOnlyKeys(rec, ["routeId", "action"], name);
+        const routeId = typeof rec["routeId"] === "string" ? rec["routeId"].trim() : "";
+        if (!/^[0-9]{1,20}$/.test(routeId)) {
+          throw new Error("routeId must be 1-20 ASCII digits.");
+        }
+        const action = rec["action"];
+        if (action !== "enable" && action !== "disable") {
+          throw new Error('action must be "enable" or "disable".');
+        }
+        const res = await hub.request(
+          "hub/headscaleRouteAction",
+          { routeId, action },
+          2e4
+        );
+        return {
+          content: [{ type: "text", text: `Headscale route ${routeId} ${action}d.` }],
+          structuredContent: res
+        };
+      }
+      case "app_headscale_create_preauth_key": {
+        const parsed = HeadscaleCreatePreauthKeyRequestSchema.parse(obj);
+        const res = await hub.request(
+          "hub/headscaleCreatePreauthKey",
+          parsed,
+          2e4
+        );
+        return {
+          content: [{ type: "text", text: `Created Headscale pre-auth key for user ${parsed.user}.` }],
+          structuredContent: res
+        };
+      }
+      case "app_headscale_expire_preauth_key": {
+        const parsed = HeadscaleExpirePreauthKeyRequestSchema.parse(obj);
+        const res = await hub.request(
+          "hub/headscaleExpirePreauthKey",
+          parsed,
+          2e4
+        );
+        return {
+          content: [{ type: "text", text: `Expired Headscale pre-auth key for user ${parsed.user}.` }],
+          structuredContent: res
+        };
+      }
       default:
         return makeToolError(`Unknown UI tool: ${name}`);
     }
@@ -75280,7 +76172,7 @@ async function handleAppToolCall(name, rawArgs, hub) {
 // packages/mcp-server/src/tool-registry.ts
 var MCP_SERVER_INFO = {
   name: "antigravity-remote-hub",
-  version: "7.0.0"
+  version: "8.0.0"
 };
 var DEFAULT_MCP_PROTOCOL_VERSION = "2025-03-26";
 var UI_EXTENSION_ID = "io.modelcontextprotocol/ui";
@@ -75617,7 +76509,7 @@ var UI_TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
-        tab: { type: "string", enum: ["fleet", "swarm", "sessions", "approvals", "audit", "setup"] },
+        tab: { type: "string", enum: ["fleet", "hub", "swarm", "sessions", "approvals", "audit", "setup"] },
         hostId: { type: "string" },
         sessionId: { type: "string" }
       },
@@ -75947,7 +76839,10 @@ var UI_TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         swarmId: { type: "string", minLength: 1 },
-        includeDisposed: { type: "boolean" }
+        includeDisposed: { type: "boolean" },
+        includePosts: { type: "boolean" },
+        limit: { type: "integer", minimum: 1, maximum: 500 },
+        offset: { type: "integer", minimum: 0 }
       },
       additionalProperties: false
     },
@@ -76581,6 +77476,242 @@ var UI_TOOL_DEFINITIONS = [
       additionalProperties: false
     },
     _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_get_hub_diagnostics",
+    title: "Get Local Hub Diagnostics (Human UI Only)",
+    description: "App-only read-only UI helper returning Local Hub PID, uptime, version, memory, IPC/SSE clients, sync status, peer hubs, and competing auto-rollout hubs.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_get_hub_logs",
+    title: "Get Local Hub Log Tail (Human UI Only)",
+    description: "App-only read-only UI helper reading a bounded tail of local-hub.log (default 200, max 1000 lines).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        lines: { type: "integer", minimum: 1, maximum: 1e3 }
+      },
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_hub_lifecycle",
+    title: "Restart or Stop Local Hub (Human UI Only)",
+    description: "App-only confirmed human action scheduling a graceful restart or stop of the headless Local Hub daemon.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["restart", "stop"] },
+        confirm: { type: "boolean", const: true }
+      },
+      required: ["action", "confirm"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_hub_sync_now",
+    title: "Trigger E2EE Hub State Sync (Human UI Only)",
+    description: "App-only human action triggering an immediate E2EE Hub-to-Hub state sync with the configured AuthBroker.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        force: { type: "boolean" },
+        direction: { type: "string", enum: ["auto", "pull", "push"] }
+      },
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_hub_set_sync_enabled",
+    title: "Toggle Local Hub State Sync (Human UI Only)",
+    description: "App-only human action enabling or disabling automatic E2EE Hub-to-Hub state sync locally (flag is never synced).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" }
+      },
+      required: ["enabled"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_get_remote_hub_status",
+    title: "Get Remote Hub (Broker & Relay) Status (Human UI Only)",
+    description: "App-only read-only UI helper probing AuthBroker GET /v1/status and RelayGateway /health RTT.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_get_hub_metrics",
+    title: "Get Hub 5-Minute Time-Series Metrics (Human UI Only)",
+    description: "App-only read-only UI helper returning merged Firestore and live in-memory 5-minute metric buckets.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        range: { type: "string", enum: ["1h", "24h", "7d", "14d"] },
+        sourceId: { type: "string", minLength: 1, maxLength: 64 }
+      },
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_remote_relay_disconnect",
+    title: "Force-Disconnect Relay Session (Human UI Only)",
+    description: "App-only confirmed human action disconnecting a host or caller from RelayGateway without revoking its attestation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1, maxLength: 128 },
+        connIdHex: { type: "string", pattern: "^[a-fA-F0-9]{32}$" },
+        reason: { type: "string", maxLength: 256 }
+      },
+      required: ["hostId"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_remote_deregister_host",
+    title: "Deregister Host from AuthBroker (Human UI Only)",
+    description: "App-only confirmed human action deleting a stale registered host entry from AuthBroker.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1, maxLength: 128 }
+      },
+      required: ["hostId"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_remote_remove_revocation",
+    title: "Remove Broker Device Revocation (Human UI Only)",
+    description: "App-only confirmed human action removing a revocation entry from AuthBroker.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        targetId: { type: "string", minLength: 1, maxLength: 128 }
+      },
+      required: ["targetId"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_remote_prune_swarm",
+    title: "Prune Remote Swarm Board & Registry (Human UI Only)",
+    description: "App-only confirmed human action pruning a swarm registry entry and distributed board from AuthBroker/Firestore.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarmId: { type: "string", minLength: 1, maxLength: 128 }
+      },
+      required: ["swarmId"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_get_headscale_overview",
+    title: "Get Headscale Mesh Overview (Human UI Only)",
+    description: "App-only read-only UI helper proxying AuthBroker GET /v1/headscale/overview (returns configured=false cleanly when unset).",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_headscale_node_action",
+    title: "Expire or Delete Headscale Node (Human UI Only)",
+    description: "App-only confirmed human action expiring or deleting a Headscale node via AuthBroker admin proxy.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        nodeId: { type: "string", pattern: "^[0-9]{1,20}$" },
+        action: { type: "string", enum: ["expire", "delete"] }
+      },
+      required: ["nodeId", "action"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_headscale_route_action",
+    title: "Enable or Disable Headscale Route (Human UI Only)",
+    description: "App-only confirmed human action enabling or disabling an advertised Headscale route via AuthBroker admin proxy.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        routeId: { type: "string", pattern: "^[0-9]{1,20}$" },
+        action: { type: "string", enum: ["enable", "disable"] }
+      },
+      required: ["routeId", "action"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_headscale_create_preauth_key",
+    title: "Create Headscale Pre-Auth Key (Human UI Only)",
+    description: "App-only human action creating a new Headscale pre-auth key (returned once).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        user: { type: "string", minLength: 1, maxLength: 128 },
+        reusable: { type: "boolean" },
+        ephemeral: { type: "boolean" },
+        expiration: { type: "string", minLength: 10, maxLength: 64 },
+        aclTags: { type: "array", items: { type: "string", minLength: 1, maxLength: 64 }, maxItems: 32 }
+      },
+      required: ["user"],
+      additionalProperties: false
+    },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_headscale_expire_preauth_key",
+    title: "Expire Headscale Pre-Auth Key (Human UI Only)",
+    description: "App-only confirmed human action expiring an existing Headscale pre-auth key.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        user: { type: "string", minLength: 1, maxLength: 128 },
+        key: { type: "string", minLength: 1, maxLength: 256 }
+      },
+      required: ["user", "key"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } }
   }
 ];
 var MANAGE_FLEET_TOOL_DEFINITION = {
@@ -76694,10 +77825,10 @@ function getVisibleResources(supportsUiExtension) {
 var __filename = fileURLToPath2(import.meta.url);
 var __dirname2 = dirname10(__filename);
 function readAgentControlPolicyFromConfigDir(configDir) {
-  const hubConfigPath = join16(resolve11(configDir), "hub-config.json");
-  if (!existsSync17(hubConfigPath)) return "standard";
+  const hubConfigPath = join17(resolve11(configDir), "hub-config.json");
+  if (!existsSync19(hubConfigPath)) return "standard";
   try {
-    const raw = JSON.parse(readFileSync10(hubConfigPath, "utf8"));
+    const raw = JSON.parse(readFileSync11(hubConfigPath, "utf8"));
     return normalizeAgentControlPolicy(raw?.agentControlPolicy);
   } catch {
     return "standard";
@@ -76713,11 +77844,11 @@ function detectUiExtension(params) {
 function resolveUiHtmlPath(override) {
   if (override) return override;
   if (process.env.ANTIGRAVITY_REMOTE_UI_HTML) return process.env.ANTIGRAVITY_REMOTE_UI_HTML;
-  return join16(__dirname2, "dist", "fleet.html");
+  return join17(__dirname2, "dist", "fleet.html");
 }
 function createMcpSession(opts = {}) {
   let supportsUiExtension = false;
-  const uiSessionNonce = opts.uiSessionNonce ?? randomBytes7(32).toString("base64url");
+  const uiSessionNonce = opts.uiSessionNonce ?? randomBytes8(32).toString("base64url");
   const agentSlot = { promise: null, client: null, unsubClose: null };
   const appSlot = { promise: null, client: null, unsubClose: null };
   let sessionClosed = false;
@@ -76894,7 +78025,7 @@ function createMcpSession(opts = {}) {
             const argsObj = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : void 0;
             if (isAppOnlyTool(toolName)) {
               const metaObj = params?.["_meta"] && typeof params["_meta"] === "object" && !Array.isArray(params["_meta"]) ? params["_meta"] : void 0;
-              const providedNonce = typeof argsObj?.["_uiSessionNonce"] === "string" ? argsObj["_uiSessionNonce"] : typeof metaObj?.["uiSessionNonce"] === "string" ? metaObj["uiSessionNonce"] : "";
+              const providedNonce = typeof metaObj?.["uiSessionNonce"] === "string" ? metaObj["uiSessionNonce"] : typeof argsObj?.["_uiSessionNonce"] === "string" ? argsObj["_uiSessionNonce"] : "";
               if (!providedNonce || !timingSafeEqualStrings(providedNonce, uiSessionNonce)) {
                 return fail(
                   -32001,
@@ -76932,14 +78063,14 @@ function createMcpSession(opts = {}) {
             return fail(-32602, `Unknown resource URI: ${uri}`);
           }
           const htmlPath = resolveUiHtmlPath(opts.uiHtmlPath);
-          if (!existsSync17(htmlPath)) {
+          if (!existsSync19(htmlPath)) {
             return fail(-32603, `MCP App UI bundle not found: ${htmlPath}`);
           }
           const st = lstatSync6(htmlPath);
           if (!st.isFile() || st.isSymbolicLink() || st.size > 2 * 1024 * 1024) {
             return fail(-32603, `MCP App UI bundle invalid or oversized: ${htmlPath}`);
           }
-          const rawHtml = readFileSync10(htmlPath, "utf8");
+          const rawHtml = readFileSync11(htmlPath, "utf8");
           const nonceMeta = `<meta name="ag-ui-nonce" content="${uiSessionNonce}">`;
           const html = /<head(\s[^>]*)?>/i.test(rawHtml) ? rawHtml.replace(/<head(\s[^>]*)?>/i, `$&${nonceMeta}`) : `${nonceMeta}${rawHtml}`;
           return ok({

@@ -6,7 +6,7 @@ var __export = (target, all) => {
 };
 
 // packages/sidecar-board/src/main.ts
-import { createHash as createHash6, randomBytes as randomBytes6, randomUUID as randomUUID4 } from "node:crypto";
+import { createHash as createHash7, randomBytes as randomBytes6, randomUUID as randomUUID4 } from "node:crypto";
 import { existsSync as existsSync8, mkdirSync as mkdirSync4, readFileSync as readFileSync3 } from "node:fs";
 import {
   createServer as createServer2
@@ -20499,7 +20499,13 @@ var AuthHealthWarningKindSchema = external_exports.enum([
   "attestation_expired",
   "relay_quota_exhausted",
   "transport_degraded",
-  "plugin_update_available"
+  "plugin_update_available",
+  "local_host_daemon_stopped",
+  "broker_version_mismatch",
+  "legacy_peer_missing_owner_identity",
+  "low_disk_space",
+  "competing_auto_rollout_hubs",
+  "hub_sync_conflict"
 ]);
 var SessionStreamEntryTypeSchema = external_exports.enum([
   "turn.delta",
@@ -20825,7 +20831,14 @@ var HostResourcesSchema = external_exports.object({
 }).strict();
 var EnvVarNameSchema = external_exports.string().min(1).max(128).regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
 var CertFingerprintSha256Schema = external_exports.string().regex(/^(?:[a-fA-F0-9]{64}|(?:[a-fA-F0-9]{2}:){31}[a-fA-F0-9]{2})$/);
+var A2A_PROTOCOL_VERSION_RE = /^1\.\d+(?:\.\d+)?$/;
 var A2aProtocolBindingSchema = external_exports.enum(["JSONRPC", "HTTP+JSON", "GRPC"]);
+var A2aSupportedInterfaceSchema = external_exports.object({
+  url: external_exports.string().min(1).max(512),
+  protocolBinding: A2aProtocolBindingSchema,
+  protocolVersion: external_exports.string().regex(A2A_PROTOCOL_VERSION_RE),
+  tenant: external_exports.string().min(1).max(128).optional()
+}).strict();
 var A2aTargetAuthModeSchema = external_exports.enum(["header", "bearer", "mtls", "pop", "oauth2"]);
 var A2aOAuth2ConfigSchema = external_exports.object({
   tokenUrl: external_exports.string().min(1).max(2048),
@@ -21337,7 +21350,8 @@ var KnownHostEntrySchema = external_exports.object({
   lastSeenAt: IsoTimestamp.optional(),
   cachedCard: HostCardSchema.optional(),
   agentCard: external_exports.record(external_exports.string(), external_exports.unknown()).optional(),
-  a2aBinding: A2aProtocolBindingSchema.optional()
+  a2aBinding: A2aProtocolBindingSchema.optional(),
+  supportedInterfaces: external_exports.array(A2aSupportedInterfaceSchema).max(16).optional()
 }).strict();
 var KnownHostsFileSchema = external_exports.object({
   schemaVersion: external_exports.union([external_exports.literal(1), external_exports.literal(2)]),
@@ -21536,7 +21550,10 @@ var HubConfigSchema = external_exports.object({
   agentControlPolicy: AgentControlPolicySchema.optional(),
   failbackProbeIntervalMs: external_exports.number().int().min(0).optional(),
   allowedIdentitiesByHost: external_exports.record(external_exports.string().min(1).max(128), external_exports.array(external_exports.string().min(1).max(320))).optional(),
-  mirrorToDesktopConversations: DesktopBookmarkMirrorModeSchema.optional()
+  mirrorToDesktopConversations: DesktopBookmarkMirrorModeSchema.optional(),
+  syncEnabled: external_exports.boolean().optional(),
+  autoRolloutHubId: external_exports.string().min(1).max(128).optional(),
+  preferredA2aBindings: external_exports.array(A2aProtocolBindingSchema).min(1).max(3).optional()
 }).strict();
 var HubConfigPatchSchema = HubConfigSchema;
 var KnownHostPatchSchema = external_exports.object({
@@ -21684,7 +21701,7 @@ var HostApplyUpdateParamsSchema = ApplyUpdateInputSchema.extend({
 }).strict();
 var UiToolInputSchemas = {
   open_remote_fleet: external_exports.object({
-    tab: external_exports.enum(["fleet", "swarm", "sessions", "approvals", "audit", "setup"]).optional(),
+    tab: external_exports.enum(["fleet", "swarm", "sessions", "approvals", "audit", "setup", "hub"]).optional(),
     hostId: NonEmptyId.optional(),
     sessionId: NonEmptyId.optional()
   }).strict(),
@@ -21793,7 +21810,10 @@ var UiToolInputSchemas = {
   }).strict(),
   app_get_swarm_workstreams: external_exports.object({
     swarmId: NonEmptyId.optional(),
-    includeDisposed: external_exports.boolean().optional()
+    includeDisposed: external_exports.boolean().optional(),
+    includePosts: external_exports.boolean().optional(),
+    limit: external_exports.number().int().min(1).max(500).optional(),
+    offset: external_exports.number().int().nonnegative().optional()
   }).strict(),
   app_get_session_stream: external_exports.object({
     hostId: NonEmptyId.optional(),
@@ -23194,6 +23214,379 @@ var DesktopBookmarkSyncer = class {
   }
 };
 
+// packages/protocol/src/hub-telemetry.ts
+var HUB_SYNC_MAX_CIPHERTEXT_BYTES = 512 * 1024;
+var HUB_SYNC_MAX_WRAPPED_KEYS = 64;
+var HUB_METRICS_BUCKET_MS = 3e5;
+var HUB_METRICS_MAX_BUCKETS = 4032;
+var NonEmptyId3 = external_exports.string().min(1).max(128);
+var IsoTimestamp3 = external_exports.string().min(10).max(64);
+var NonNegInt = external_exports.number().int().nonnegative();
+var NonNegNum = external_exports.number().nonnegative();
+var PeerLocalHubStatusSchema = external_exports.object({
+  running: external_exports.boolean(),
+  pid: external_exports.number().int().positive().optional(),
+  version: external_exports.string().min(1).max(64).optional(),
+  startedAtMs: NonNegInt.optional(),
+  uptimeSec: NonNegNum.optional(),
+  autoRolloutFleet: external_exports.boolean().optional(),
+  syncEnabled: external_exports.boolean().optional(),
+  syncRevision: NonNegInt.optional()
+}).strict();
+var DesktopBookmarkRecordSchema = external_exports.object({
+  key: external_exports.string().min(1).max(256),
+  conversationId: external_exports.string().min(1).max(256),
+  title: external_exports.string().min(1).max(200),
+  createdAt: IsoTimestamp3,
+  updatedAt: IsoTimestamp3
+}).strict();
+var RelayInternalCountersSchema = external_exports.object({
+  framesRelayed: NonNegInt,
+  bytesRelayed: NonNegInt,
+  hostConnects: NonNegInt,
+  callerConnects: NonNegInt,
+  ticketRejects: NonNegInt,
+  ticketReplays: NonNegInt,
+  authErrors: NonNegInt
+}).strict();
+var RelayInternalHostStatusSchema = external_exports.object({
+  hostId: NonEmptyId3,
+  connectedAtMs: NonNegInt,
+  lastActivityAtMs: NonNegInt,
+  callerCount: NonNegInt,
+  framesRelayed: NonNegInt,
+  bytesRelayed: NonNegInt
+}).strict();
+var RelayInternalStatusSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  service: external_exports.string().min(1).max(128),
+  channel: external_exports.string().min(1).max(64),
+  version: external_exports.string().min(1).max(64),
+  relayOrigin: external_exports.string().min(1).max(512),
+  uptimeSec: NonNegNum,
+  startedAtMs: NonNegInt,
+  memoryRssBytes: NonNegInt,
+  heapUsedBytes: NonNegInt,
+  maxCallersPerHost: NonNegInt,
+  counters: RelayInternalCountersSchema,
+  hosts: external_exports.array(RelayInternalHostStatusSchema),
+  swarmSocketsByScope: external_exports.record(external_exports.string().min(1).max(128), NonNegInt),
+  activeHosts: NonNegInt,
+  activeCallers: NonNegInt,
+  activeSwarmSockets: NonNegInt,
+  timestamp: external_exports.union([IsoTimestamp3, NonNegInt])
+}).strict();
+var RemoteHubBrokerInfoSchema = external_exports.object({
+  service: external_exports.string().min(1).max(128),
+  channel: external_exports.string().min(1).max(64),
+  version: external_exports.string().min(1).max(64),
+  activeKeyId: external_exports.string().min(1).max(128),
+  relayOrigin: external_exports.string().min(1).max(512),
+  uptimeSec: NonNegNum,
+  startedAtMs: NonNegInt,
+  memoryRssBytes: NonNegInt,
+  allowedEmails: external_exports.array(external_exports.string().max(320)),
+  allowedDomains: external_exports.array(external_exports.string().max(255)),
+  timestamp: external_exports.union([IsoTimestamp3, NonNegInt])
+}).strict();
+var RemoteHubJwksKeySchema = external_exports.object({
+  kid: external_exports.string().min(1).max(128),
+  kty: external_exports.string().min(1).max(32),
+  crv: external_exports.string().min(1).max(32),
+  active: external_exports.boolean(),
+  status: external_exports.enum(["active", "retiring"]).optional()
+}).strict();
+var RemoteHubCountsSchema = external_exports.object({
+  registeredHosts: NonNegInt,
+  onlineHosts: NonNegInt,
+  staleHosts: NonNegInt,
+  attestedDevices: NonNegInt,
+  swarmRegistry: NonNegInt,
+  swarmBoards: NonNegInt,
+  revocations: NonNegInt,
+  pendingOauthSessions: NonNegInt
+}).strict();
+var RemoteHubHostEntrySchema = external_exports.object({
+  hostId: NonEmptyId3,
+  label: external_exports.string().max(128).optional(),
+  ownerEmail: external_exports.string().max(320).optional(),
+  lastSeenAtMs: NonNegInt,
+  online: external_exports.boolean(),
+  connectedAtMs: NonNegInt.optional(),
+  callerCount: NonNegInt.optional(),
+  supportedInterfaces: external_exports.array(A2aSupportedInterfaceSchema).max(8).optional(),
+  a2aVersion: external_exports.string().regex(A2A_PROTOCOL_VERSION_RE).optional(),
+  version: external_exports.string().min(1).max(64).optional()
+}).strict();
+var RemoteHubRelayErrorSchema = external_exports.object({
+  ok: external_exports.literal(false),
+  error: external_exports.string().min(1).max(1024)
+}).strict();
+var RemoteHubRelayStatusSchema = external_exports.union([
+  RelayInternalStatusSchema,
+  RemoteHubRelayErrorSchema
+]);
+var RemoteHubStatusSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  broker: RemoteHubBrokerInfoSchema,
+  jwksKeys: external_exports.array(RemoteHubJwksKeySchema),
+  counts: RemoteHubCountsSchema,
+  hosts: external_exports.array(RemoteHubHostEntrySchema),
+  relay: RemoteHubRelayStatusSchema,
+  headscaleConfigured: external_exports.boolean(),
+  headscaleUrl: external_exports.string().min(1).max(512).optional()
+}).strict();
+var HubSyncEnvelopeSchema = external_exports.object({
+  alg: external_exports.string().min(1).max(64),
+  ivB64u: external_exports.string().min(12).max(64),
+  ciphertextB64u: external_exports.string().min(1).max(Math.ceil(HUB_SYNC_MAX_CIPHERTEXT_BYTES * 4 / 3) + 64),
+  wrappedKeys: external_exports.record(external_exports.string().min(1).max(128), external_exports.string().min(1).max(2048)).refine((rec) => Object.keys(rec).length <= HUB_SYNC_MAX_WRAPPED_KEYS, {
+    message: `wrappedKeys may contain at most ${HUB_SYNC_MAX_WRAPPED_KEYS} entries.`
+  }),
+  aad: external_exports.string().max(4096).optional()
+}).strict();
+var HubStateUpdateConfigSchema = external_exports.object({
+  channel: UpdateChannelSchema.optional(),
+  autoCheck: external_exports.boolean().optional(),
+  checkIntervalHours: external_exports.number().min(1).max(720).optional(),
+  autoApply: external_exports.boolean().optional(),
+  autoRolloutFleet: external_exports.boolean().optional()
+}).loose();
+var HubStateSharedConfigSchema = external_exports.object({
+  defaultBrokerUrl: external_exports.string().min(1).max(512).optional(),
+  defaultTransportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional(),
+  autoRolloutHubId: NonEmptyId3.optional(),
+  agentControlPolicy: AgentControlPolicySchema.optional(),
+  updateConfig: HubStateUpdateConfigSchema.optional()
+}).strict();
+var HubStatePayloadSchema = external_exports.object({
+  version: external_exports.literal(1),
+  updatedAtMs: NonNegInt,
+  updatedByHostId: NonEmptyId3,
+  knownHosts: external_exports.array(KnownHostEntrySchema),
+  desktopBookmarks: external_exports.array(DesktopBookmarkRecordSchema),
+  sharedConfig: HubStateSharedConfigSchema,
+  tombstones: external_exports.record(external_exports.string().min(1).max(256), NonNegInt)
+}).strict();
+var HubStateGetResponseSchema = external_exports.discriminatedUnion("exists", [
+  external_exports.object({
+    exists: external_exports.literal(false),
+    revision: external_exports.literal(0)
+  }).strict(),
+  external_exports.object({
+    exists: external_exports.literal(true),
+    revision: external_exports.number().int().positive(),
+    updatedAtMs: NonNegInt,
+    updatedByHostId: NonEmptyId3,
+    envelope: HubSyncEnvelopeSchema
+  }).strict()
+]);
+var HubStatePutRequestSchema = external_exports.object({
+  expectedRevision: NonNegInt,
+  updatedByHostId: NonEmptyId3,
+  envelope: HubSyncEnvelopeSchema
+}).strict();
+var HubStatePutResponseSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  revision: external_exports.number().int().positive(),
+  updatedAtMs: NonNegInt
+}).strict();
+var HubStateConflictResponseSchema = external_exports.object({
+  ok: external_exports.literal(false),
+  error: external_exports.literal("HUB_STATE_CONFLICT"),
+  currentRevision: NonNegInt,
+  updatedAtMs: NonNegInt.optional(),
+  updatedByHostId: NonEmptyId3.optional(),
+  envelope: HubSyncEnvelopeSchema.optional()
+}).strict();
+var HubMetricsRangeSchema = external_exports.enum(["1h", "24h", "7d", "14d"]);
+var HubMetricsSourceKindSchema = external_exports.enum(["local_hub", "relay"]);
+var HubMetricsValuesSchema = external_exports.object({
+  ipcRequests: NonNegInt.optional(),
+  ipcErrors: NonNegInt.optional(),
+  rpcLatencyAvgMs: NonNegNum.optional(),
+  rpcLatencyP95Ms: NonNegNum.optional(),
+  relayRttAvgMs: NonNegNum.optional(),
+  directRttAvgMs: NonNegNum.optional(),
+  transportFailovers: NonNegInt.optional(),
+  sessionsCreated: NonNegInt.optional(),
+  sessionsCompleted: NonNegInt.optional(),
+  sessionsFailed: NonNegInt.optional(),
+  framesRelayed: NonNegInt.optional(),
+  bytesRelayed: NonNegInt.optional(),
+  hostConnects: NonNegInt.optional(),
+  callerConnects: NonNegInt.optional(),
+  ticketRejects: NonNegInt.optional(),
+  ticketReplays: NonNegInt.optional(),
+  authErrors: NonNegInt.optional(),
+  activeHosts: NonNegInt.optional(),
+  activeCallers: NonNegInt.optional(),
+  activeSwarmSockets: NonNegInt.optional(),
+  eventCount: NonNegInt.optional(),
+  memoryRssBytes: NonNegInt.optional()
+}).catchall(external_exports.number().finite());
+var HubMetricsBucketSchema = external_exports.object({
+  sourceKind: HubMetricsSourceKindSchema,
+  sourceId: external_exports.string().min(1).max(64),
+  bucketStartMs: NonNegInt,
+  metrics: HubMetricsValuesSchema,
+  updatedAtMs: NonNegInt.optional()
+}).strict();
+var HubMetricsPostRequestSchema = external_exports.object({
+  sourceKind: HubMetricsSourceKindSchema,
+  sourceId: external_exports.string().min(1).max(64),
+  bucketStartMs: NonNegInt.optional(),
+  metrics: HubMetricsValuesSchema
+}).strict();
+var HubMetricsPostResponseSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  bucketStartMs: NonNegInt
+}).strict();
+var HubMetricsQueryResponseSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  range: HubMetricsRangeSchema,
+  bucketMs: external_exports.literal(HUB_METRICS_BUCKET_MS),
+  buckets: external_exports.array(HubMetricsBucketSchema).max(HUB_METRICS_MAX_BUCKETS)
+}).strict();
+var HeadscaleUserSchema = external_exports.object({
+  id: external_exports.union([external_exports.string(), external_exports.number()]).optional(),
+  name: external_exports.string(),
+  createdAt: external_exports.string().optional(),
+  displayName: external_exports.string().optional(),
+  email: external_exports.string().optional()
+}).loose();
+var HeadscaleNodeSchema = external_exports.object({
+  id: external_exports.union([external_exports.string(), external_exports.number()]),
+  name: external_exports.string(),
+  givenName: external_exports.string().optional(),
+  ipAddresses: external_exports.array(external_exports.string()).optional(),
+  user: HeadscaleUserSchema.optional(),
+  online: external_exports.boolean().optional(),
+  lastSeen: external_exports.string().nullable().optional(),
+  expiry: external_exports.string().nullable().optional(),
+  createdAt: external_exports.string().optional(),
+  forcedTags: external_exports.array(external_exports.string()).optional(),
+  validTags: external_exports.array(external_exports.string()).optional(),
+  approvedRoutes: external_exports.array(external_exports.string()).optional(),
+  availableRoutes: external_exports.array(external_exports.string()).optional()
+}).loose();
+var HeadscaleRouteSchema = external_exports.object({
+  id: external_exports.union([external_exports.string(), external_exports.number()]),
+  prefix: external_exports.string(),
+  advertised: external_exports.boolean().optional(),
+  enabled: external_exports.boolean().optional(),
+  isPrimary: external_exports.boolean().optional(),
+  node: HeadscaleNodeSchema.optional()
+}).loose();
+var HeadscalePreauthKeySummarySchema = external_exports.object({
+  id: external_exports.union([external_exports.string(), external_exports.number()]).optional(),
+  user: external_exports.union([external_exports.string(), HeadscaleUserSchema]).optional(),
+  reusable: external_exports.boolean().optional(),
+  ephemeral: external_exports.boolean().optional(),
+  used: external_exports.boolean().optional(),
+  expiration: external_exports.string().nullable().optional(),
+  createdAt: external_exports.string().optional(),
+  aclTags: external_exports.array(external_exports.string()).optional(),
+  prefix: external_exports.string().optional()
+}).loose();
+var HeadscaleApiKeySummarySchema = external_exports.object({
+  id: external_exports.union([external_exports.string(), external_exports.number()]).optional(),
+  prefix: external_exports.string().optional(),
+  expiration: external_exports.string().nullable().optional(),
+  createdAt: external_exports.string().optional(),
+  lastSeen: external_exports.string().nullable().optional()
+}).loose();
+var HeadscaleOverviewSchema = external_exports.union([
+  external_exports.object({
+    ok: external_exports.literal(true),
+    configured: external_exports.literal(true),
+    headscaleUrl: external_exports.string().min(1).max(512),
+    healthy: external_exports.boolean(),
+    nodes: external_exports.array(HeadscaleNodeSchema),
+    users: external_exports.array(HeadscaleUserSchema),
+    routes: external_exports.array(HeadscaleRouteSchema),
+    preauthKeys: external_exports.array(HeadscalePreauthKeySummarySchema),
+    apiKeys: external_exports.array(HeadscaleApiKeySummarySchema),
+    policy: external_exports.unknown().optional(),
+    error: external_exports.string().optional()
+  }).loose(),
+  external_exports.object({
+    ok: external_exports.literal(false),
+    configured: external_exports.literal(false),
+    error: external_exports.string().min(1).max(1024)
+  }).strict()
+]);
+var HeadscaleNodeActionRequestSchema = external_exports.object({
+  nodeId: external_exports.string().regex(/^[0-9]{1,20}$/)
+}).strict();
+var HeadscaleRouteActionRequestSchema = external_exports.object({
+  routeId: external_exports.string().regex(/^[0-9]{1,20}$/),
+  enabled: external_exports.boolean()
+}).strict();
+var HeadscaleCreatePreauthKeyRequestSchema = external_exports.object({
+  user: external_exports.string().min(1).max(128),
+  reusable: external_exports.boolean().optional(),
+  ephemeral: external_exports.boolean().optional(),
+  expiration: IsoTimestamp3.optional(),
+  aclTags: external_exports.array(external_exports.string().min(1).max(64)).max(32).optional()
+}).strict();
+var HeadscaleCreatePreauthKeyResponseSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  preAuthKey: HeadscalePreauthKeySummarySchema.extend({
+    key: external_exports.string().min(1).max(512).optional()
+  }).loose()
+}).loose();
+var HeadscaleExpirePreauthKeyRequestSchema = external_exports.object({
+  user: external_exports.string().min(1).max(128),
+  key: external_exports.string().min(1).max(256)
+}).strict();
+var RelayDisconnectRequestSchema = external_exports.object({
+  hostId: NonEmptyId3,
+  connIdHex: external_exports.string().regex(/^[a-fA-F0-9]{32}$/).optional(),
+  reason: external_exports.string().max(256).optional()
+}).strict();
+var RemoveRevocationRequestSchema = external_exports.object({
+  targetId: NonEmptyId3
+}).strict();
+var PruneSwarmRequestSchema = external_exports.object({
+  swarmId: NonEmptyId3
+}).strict();
+var LocalHubSyncStatusSchema = external_exports.object({
+  enabled: external_exports.boolean(),
+  revision: NonNegInt,
+  lastSyncedAtMs: NonNegInt.optional(),
+  lastError: external_exports.string().max(1024).optional(),
+  conflict: external_exports.boolean().optional(),
+  brokerUrl: external_exports.string().max(512).optional()
+}).strict();
+var LocalHubInMemoryCountsSchema = external_exports.object({
+  hosts: NonNegInt,
+  sessions: NonNegInt,
+  pendingApprovals: NonNegInt,
+  swarms: NonNegInt,
+  events: NonNegInt.optional()
+}).strict();
+var LocalHubStatusSchema = external_exports.object({
+  pid: external_exports.number().int().positive(),
+  uptimeSec: NonNegNum,
+  startedAtMs: NonNegInt,
+  version: external_exports.string().min(1).max(64),
+  nodeVersion: external_exports.string().min(1).max(64),
+  memoryRssBytes: NonNegInt,
+  heapUsedBytes: NonNegInt,
+  pipePath: external_exports.string().min(1).max(1024),
+  connectedIpcClients: NonNegInt,
+  ipcClientsByKind: external_exports.record(external_exports.string().min(1).max(64), NonNegInt),
+  sseSubscribers: NonNegInt,
+  activeAdapters: NonNegInt,
+  inMemoryCounts: LocalHubInMemoryCountsSchema,
+  localDaemonAttached: external_exports.boolean(),
+  localDaemonError: external_exports.string().max(1024).optional(),
+  syncStatus: LocalHubSyncStatusSchema,
+  autoRolloutFleet: external_exports.boolean(),
+  agentControlPolicy: AgentControlPolicySchema
+}).strict();
+
 // packages/local-hub/src/store.ts
 import { createPrivateKey as createPrivateKey7, createPublicKey as createPublicKey9 } from "node:crypto";
 import {
@@ -23289,6 +23682,7 @@ var LocalHubStore = class {
   leasesPath;
   sessionsCachePath;
   endpointPath;
+  logFilePath;
   auditFilePath;
   #lastAuditHash = "0".repeat(64);
   #lastAuditSeq = 0;
@@ -23311,6 +23705,7 @@ var LocalHubStore = class {
     this.leasesPath = join5(this.configDir, "leases.json");
     this.sessionsCachePath = join5(this.configDir, "sessions-cache.json");
     this.endpointPath = join5(this.configDir, "hub-endpoint.json");
+    this.logFilePath = join5(this.configDir, "local-hub.log");
     this.auditFilePath = join5(this.auditDir, "hub.jsonl");
   }
   ensureDirs() {
@@ -23440,7 +23835,20 @@ var LocalHubStore = class {
         ...agentControlPolicy !== void 0 ? { agentControlPolicy } : {},
         ...failbackMs !== void 0 ? { failbackProbeIntervalMs: failbackMs } : {},
         ...allowedIdentitiesByHost !== void 0 ? { allowedIdentitiesByHost } : {},
-        ...mirrorToDesktopConversations !== void 0 ? { mirrorToDesktopConversations } : {}
+        ...mirrorToDesktopConversations !== void 0 ? { mirrorToDesktopConversations } : {},
+        ...typeof raw["syncEnabled"] === "boolean" ? { syncEnabled: raw["syncEnabled"] } : {},
+        ...parsePath(raw["autoRolloutHubId"]) !== void 0 ? { autoRolloutHubId: parsePath(raw["autoRolloutHubId"]) } : {},
+        ...(() => {
+          if (!Array.isArray(raw["preferredA2aBindings"])) return {};
+          const bindings = [];
+          for (const item of raw["preferredA2aBindings"]) {
+            const parsedBinding = A2aProtocolBindingSchema.safeParse(item);
+            if (parsedBinding.success && !bindings.includes(parsedBinding.data)) {
+              bindings.push(parsedBinding.data);
+            }
+          }
+          return bindings.length > 0 ? { preferredA2aBindings: bindings.slice(0, 3) } : {};
+        })()
       };
     } catch {
       return {};
@@ -23451,7 +23859,15 @@ var LocalHubStore = class {
     writeFileAtomic(this.hubConfigPath, JSON.stringify(config2, null, 2) + "\n", { ownerOnly: true });
   }
   updateHubConfig(patch) {
-    const validated = HubConfigPatchSchema.parse(patch);
+    const rawPatch = patch && typeof patch === "object" && !Array.isArray(patch) ? { ...patch } : {};
+    const clearedKeys = [];
+    for (const clearable of ["defaultBrokerUrl", "autoRolloutHubId"]) {
+      if (Object.prototype.hasOwnProperty.call(rawPatch, clearable) && (rawPatch[clearable] === null || rawPatch[clearable] === "")) {
+        delete rawPatch[clearable];
+        clearedKeys.push(clearable);
+      }
+    }
+    const validated = HubConfigPatchSchema.parse(rawPatch);
     const current = this.loadHubConfig();
     const dedupeTransportOrder = (order) => {
       const seen = [];
@@ -23469,11 +23885,23 @@ var LocalHubStore = class {
     };
     const merged = { ...current };
     const updatedFields = [];
+    for (const clearable of clearedKeys) {
+      if (merged[clearable] !== void 0) {
+        delete merged[clearable];
+        updatedFields.push(clearable);
+      }
+    }
     for (const [key, rawValue] of Object.entries(validated)) {
       if (rawValue === void 0) continue;
       let nextValue = rawValue;
       if (key === "defaultTransportOrder" && Array.isArray(rawValue)) {
         nextValue = dedupeTransportOrder(rawValue);
+      } else if (key === "preferredA2aBindings" && Array.isArray(rawValue)) {
+        const seenBindings = [];
+        for (const item of rawValue) {
+          if (!seenBindings.includes(item)) seenBindings.push(item);
+        }
+        nextValue = seenBindings.slice(0, 3);
       } else if (key === "allowedIdentitiesByHost" && rawValue && typeof rawValue === "object" && !Array.isArray(rawValue)) {
         nextValue = normalizeAllowedIdentities(
           rawValue
@@ -23891,6 +24319,34 @@ var LocalHubStore = class {
     appendFileSync(this.auditFilePath, JSON.stringify(full) + "\n", { encoding: "utf8", mode: 384 });
     return full;
   }
+  readHubLogTail(maxLines = 200) {
+    const clamped = Math.max(1, Math.min(1e3, Math.floor(Number.isFinite(maxLines) ? maxLines : 200)));
+    if (!existsSync5(this.logFilePath)) {
+      return { ok: true, lines: [], path: this.logFilePath, truncated: false };
+    }
+    let truncatedByBytes = false;
+    try {
+      const fd = openSync(this.logFilePath, "r");
+      try {
+        const st = fstatSync(fd);
+        truncatedByBytes = st.isFile() && st.size > MAX_AUDIT_TAIL_READ_BYTES;
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      return { ok: true, lines: [], path: this.logFilePath, truncated: false };
+    }
+    const allLines = readTailLinesFromFile(this.logFilePath, MAX_AUDIT_TAIL_READ_BYTES);
+    const truncatedByLines = allLines.length > clamped;
+    const rawLines = truncatedByLines ? allLines.slice(allLines.length - clamped) : allLines;
+    const lines = rawLines.length === 0 ? [] : redactHubLogText(rawLines.join("\n")).split("\n");
+    return {
+      ok: true,
+      lines,
+      path: this.logFilePath,
+      truncated: truncatedByBytes || truncatedByLines
+    };
+  }
   readAuditTail(limit = 100) {
     const clampedLimit = Math.max(1, Math.min(2e3, Math.floor(limit)));
     const lines = readTailLinesFromFile(this.auditFilePath, MAX_AUDIT_TAIL_READ_BYTES);
@@ -23905,9 +24361,18 @@ var LocalHubStore = class {
     return out;
   }
 };
+function redactHubLogText(raw) {
+  return raw.replace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    "[REDACTED_PRIVATE_KEY]"
+  ).replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g, "[REDACTED_PRIVATE_KEY]").replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]").replace(/\bBasic\s+[A-Za-z0-9+/=]{8,}/gi, "Basic [REDACTED]").replace(/\bya29\.[A-Za-z0-9._-]{8,}/g, "[REDACTED]").replace(/\b1\/\/[A-Za-z0-9._-]{8,}/g, "[REDACTED]").replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{35}\b/g, "[REDACTED]").replace(/\bsk-(?:ant-|or-v1-)?[A-Za-z0-9_-]{20,}\b/g, "[REDACTED]").replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]").replace(/\btskey-[a-z]+-[A-Za-z0-9-]+\b/g, "[REDACTED]").replace(/\bag(?:ba|rp|rt|st|dt)1\.[A-Za-z0-9._-]{12,}/g, "[REDACTED]").replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]").replace(/(https?:\/\/)[^:@\s/]+:[^@\s/]+@/gi, "$1[REDACTED]@").replace(
+    /\b(x-sidecar-token|x-codeium-csrf-token|x-ag-attestation|x-ag-signature|brokerSessionHandle|bootToken|agentBootToken|boardKeyB64u|AG_REMOTE_SWARM_TOKEN|ANTIGRAVITY_CSRF_TOKEN|ANTIGRAVITY_SIDECAR_UI_TOKEN|githubToken|csrfToken|uiToken|pairingToken|leaseToken|idToken|access[_-]?token|refresh[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|secret|password|passwd|authorization)['"]?\s*([:=])\s*(?:"[^"\r\n]{6,}"|'[^'\r\n]{6,}'|[^\s'",;}\]]{6,})/gi,
+    (_m, key, sep4) => `${key}${sep4}[REDACTED]`
+  );
+}
 
 // packages/local-hub/src/launcher.ts
-var DEFAULT_LOCAL_HUB_VERSION = "7.0.0";
+var DEFAULT_LOCAL_HUB_VERSION = "8.0.0";
 var LOCAL_HUB_LOG_FILENAME = "local-hub.log";
 var LOCAL_HUB_PREV_LOG_FILENAME = "local-hub.prev.log";
 var MAX_LOCAL_HUB_LOG_BYTES = 256 * 1024;
@@ -24114,6 +24579,7 @@ async function ensureLocalHubRunning(opts = {}) {
 
 // packages/sidecar-board/src/ag2-platform.ts
 import { execFile } from "node:child_process";
+import { createHash as createHash6 } from "node:crypto";
 import { existsSync as existsSync7, readFileSync as readFileSync2, statSync as statSync3 } from "node:fs";
 import { homedir as homedir4 } from "node:os";
 import { basename as basename3, dirname as dirname6, join as join7, resolve as resolve6 } from "node:path";
@@ -24269,8 +24735,21 @@ function computeAg2PluginDrift(opts) {
       try {
         const rs = statSync3(repoFile);
         const is = statSync3(instFile);
-        if (rs.mtimeMs > is.mtimeMs + 1e3 || rs.size !== is.size) {
-          staleFiles.push(rel);
+        const MAX_HASH_BYTES = 20 * 1024 * 1024;
+        if (rs.size > MAX_HASH_BYTES || is.size > MAX_HASH_BYTES) {
+          if (rs.size !== is.size) {
+            staleFiles.push(rel);
+          }
+        } else {
+          const normalizeBuf = (buf) => {
+            if (buf.includes(0)) return buf;
+            return Buffer.from(buf.toString("utf8").replace(/\r\n/g, "\n"), "utf8");
+          };
+          const repoHash = createHash6("sha256").update(normalizeBuf(readFileSync2(repoFile))).digest("hex");
+          const instHash = createHash6("sha256").update(normalizeBuf(readFileSync2(instFile))).digest("hex");
+          if (repoHash !== instHash) {
+            staleFiles.push(rel);
+          }
         }
       } catch {
         staleFiles.push(rel);
@@ -25150,6 +25629,61 @@ function createLocalIpcHubBridge(opts = {}) {
     listHostDrivers(input2) {
       return callHub("hub/listHostDrivers", input2 ? { ...input2 } : {}, 3e4);
     },
+    getAgentCard(input2) {
+      return callHub("hub/getAgentCard", { ...input2 }, 2e4);
+    },
+    getHubDiagnostics() {
+      return callHub("hub/getDiagnostics", {}, 2e4);
+    },
+    getHubLogs(input2) {
+      return callHub("hub/getLogs", input2 ? { ...input2 } : {}, 15e3);
+    },
+    hubLifecycle(input2) {
+      return callHub(
+        input2.action === "restart" ? "hub/restart" : "hub/stop",
+        { confirm: true },
+        15e3
+      );
+    },
+    hubSyncNow(input2) {
+      return callHub("hub/syncNow", input2 ? { ...input2 } : {}, 3e4);
+    },
+    hubSetSyncEnabled(input2) {
+      return callHub("hub/setSyncEnabled", { enabled: input2.enabled }, 15e3);
+    },
+    getRemoteHubStatus() {
+      return callHub("hub/getRemoteHubStatus", {}, 2e4);
+    },
+    getHubMetrics(input2) {
+      return callHub("hub/getMetrics", input2 ? { ...input2 } : {}, 2e4);
+    },
+    remoteRelayDisconnect(input2) {
+      return callHub("hub/remoteRelayDisconnect", { ...input2 }, 2e4);
+    },
+    remoteDeregisterHost(input2) {
+      return callHub("hub/remoteDeregisterHost", { hostId: input2.hostId }, 2e4);
+    },
+    remoteRemoveRevocation(input2) {
+      return callHub("hub/remoteRemoveRevocation", { targetId: input2.targetId }, 2e4);
+    },
+    remotePruneSwarm(input2) {
+      return callHub("hub/remotePruneSwarm", { swarmId: input2.swarmId }, 3e4);
+    },
+    getHeadscaleOverview() {
+      return callHub("hub/getHeadscaleOverview", {}, 2e4);
+    },
+    headscaleNodeAction(input2) {
+      return callHub("hub/headscaleNodeAction", { ...input2 }, 2e4);
+    },
+    headscaleRouteAction(input2) {
+      return callHub("hub/headscaleRouteAction", { ...input2 }, 2e4);
+    },
+    headscaleCreatePreauthKey(input2) {
+      return callHub("hub/headscaleCreatePreauthKey", { ...input2 }, 2e4);
+    },
+    headscaleExpirePreauthKey(input2) {
+      return callHub("hub/headscaleExpirePreauthKey", { ...input2 }, 2e4);
+    },
     getHubConfig() {
       return callHub("hub/getHubConfig", {});
     },
@@ -25333,7 +25867,13 @@ var VALID_HEALTH_KINDS = /* @__PURE__ */ new Set([
   "attestation_expired",
   "relay_quota_exhausted",
   "transport_degraded",
-  "plugin_update_available"
+  "plugin_update_available",
+  "local_host_daemon_stopped",
+  "broker_version_mismatch",
+  "legacy_peer_missing_owner_identity",
+  "low_disk_space",
+  "competing_auto_rollout_hubs",
+  "hub_sync_conflict"
 ]);
 var VALID_STREAM_ENTRY_TYPES = /* @__PURE__ */ new Set([
   "turn.delta",
@@ -25430,6 +25970,11 @@ function sanitizeSidecarSwarmWorker(raw) {
     commitSha: String(rawEphemeral["commitSha"]),
     remoteName: redactSidecarText(String(rawEphemeral["remoteName"]))
   } : void 0;
+  const rawLifecycle = obj["lifecycle"];
+  const lifecycle = rawLifecycle === "creating" || rawLifecycle === "running" || rawLifecycle === "idle" || rawLifecycle === "needs_input" || rawLifecycle === "completed" || rawLifecycle === "failed" || rawLifecycle === "cancelled" || rawLifecycle === "disposed" || rawLifecycle === "disconnected" ? rawLifecycle : void 0;
+  const rawDriverKind = obj["driverKind"];
+  const driverKind = rawDriverKind === "agy-acp" || rawDriverKind === "a2a-v1.0" || rawDriverKind === "agy-sdk" || rawDriverKind === "ahp-v1.1" ? rawDriverKind : void 0;
+  const driverProfile = typeof obj["driverProfile"] === "string" && obj["driverProfile"].trim() ? redactSidecarText(obj["driverProfile"].trim()).slice(0, 128) : void 0;
   return {
     workerName: redactSidecarText(workerName),
     ...typeof obj["role"] === "string" && obj["role"] ? { role: redactSidecarText(obj["role"]) } : {},
@@ -25441,6 +25986,9 @@ function sanitizeSidecarSwarmWorker(raw) {
     ...typeof obj["conversationId"] === "string" && obj["conversationId"] ? { conversationId: obj["conversationId"] } : {},
     ...typeof obj["threadId"] === "string" && obj["threadId"] ? { threadId: obj["threadId"] } : {},
     status,
+    ...lifecycle !== void 0 ? { lifecycle } : {},
+    ...driverKind !== void 0 ? { driverKind } : {},
+    ...driverProfile !== void 0 ? { driverProfile } : {},
     ...activeTransport !== void 0 ? { activeTransport } : {},
     pendingApprovals: typeof obj["pendingApprovals"] === "number" && Number.isFinite(obj["pendingApprovals"]) ? Math.max(0, Math.floor(obj["pendingApprovals"])) : 0,
     ...obj["landingMode"] === "patch" || obj["landingMode"] === "ephemeral_branch" ? { landingMode: obj["landingMode"] } : {},
@@ -25508,7 +26056,8 @@ function sanitizeSidecarSwarmWorkstreams(raw) {
           text: typeof p["text"] === "string" ? redactSidecarText(p["text"]) : "",
           time: typeof p["time"] === "string" ? p["time"] : "1970-01-01T00:00:00.000Z",
           createdAt: typeof p["createdAt"] === "string" ? p["createdAt"] : "1970-01-01T00:00:00.000Z",
-          backend
+          backend,
+          ...p["verifiedActor"] === "human_cli" || p["verifiedActor"] === "human_mcp_app" || p["verifiedActor"] === "human_sidecar" || p["verifiedActor"] === "mcp_agent" ? { verifiedActor: p["verifiedActor"] } : {}
         })) : [];
         return {
           distributedBoard: {
@@ -25586,6 +26135,10 @@ function projectRedactedSidecarSnapshot(overview) {
   const redactedAuth = overview.authStatus !== void 0 ? redactSidecarAuthStatus(overview.authStatus) : void 0;
   const healthAlerts = sanitizeSidecarHealthAlerts(overview.healthAlerts);
   const swarmWorkstreams = overview.swarmWorkstreams !== void 0 ? sanitizeSidecarSwarmWorkstreams(overview.swarmWorkstreams) : void 0;
+  const rawOverview = overview;
+  const a2aBindingByHostId = rawOverview["a2aBindingByHostId"] && typeof rawOverview["a2aBindingByHostId"] === "object" && !Array.isArray(rawOverview["a2aBindingByHostId"]) ? rawOverview["a2aBindingByHostId"] : void 0;
+  const agentCardsByHostId = rawOverview["agentCardsByHostId"] && typeof rawOverview["agentCardsByHostId"] === "object" && !Array.isArray(rawOverview["agentCardsByHostId"]) ? rawOverview["agentCardsByHostId"] : void 0;
+  const hostStatusById = rawOverview["hostStatusById"] && typeof rawOverview["hostStatusById"] === "object" && !Array.isArray(rawOverview["hostStatusById"]) ? rawOverview["hostStatusById"] : void 0;
   return redactPayloadValue({
     ...overview.localHostId !== void 0 ? { localHostId: overview.localHostId } : {},
     ...overview.localHostCard !== void 0 ? { localHostCard: overview.localHostCard } : {},
@@ -25595,6 +26148,9 @@ function projectRedactedSidecarSnapshot(overview) {
     cursors: overview.cursors && typeof overview.cursors === "object" ? overview.cursors : {},
     ...transportStatus !== void 0 ? { transportStatus } : {},
     transportSummaryByHostId,
+    ...hostStatusById !== void 0 ? { hostStatusById } : {},
+    ...a2aBindingByHostId !== void 0 ? { a2aBindingByHostId } : {},
+    ...agentCardsByHostId !== void 0 ? { agentCardsByHostId } : {},
     ...redactedAuth !== void 0 ? { authStatus: redactedAuth } : {},
     healthAlerts,
     ...swarmWorkstreams !== void 0 ? { swarmWorkstreams } : {}
@@ -26216,7 +26772,7 @@ async function createStandaloneSidecarServer(opts) {
             }
           }
           const snapshot = projectRedactedSidecarSnapshot(overview);
-          const etagHash = createHash6("sha256").update(JSON.stringify(snapshot)).digest("hex").slice(0, 32);
+          const etagHash = createHash7("sha256").update(JSON.stringify(snapshot)).digest("hex").slice(0, 32);
           const etag = `"${etagHash}"`;
           const sinceParam = url2.searchParams.get("since");
           const deltaEvents = sinceParam !== null ? filterDeltaEventsSince(eventBuffer, sinceParam) : [];
@@ -26253,6 +26809,14 @@ async function createStandaloneSidecarServer(opts) {
           const swarmId = url2.searchParams.get("swarmId")?.trim() || void 0;
           const includeDisposedParam = url2.searchParams.get("includeDisposed");
           const includeDisposed = includeDisposedParam === "true" ? true : includeDisposedParam === "false" ? false : void 0;
+          const includePostsParam = url2.searchParams.get("includePosts");
+          const includePosts = includePostsParam === "true" ? true : includePostsParam === "false" ? false : void 0;
+          const limitRaw = url2.searchParams.get("limit");
+          const parsedLimit = limitRaw !== null ? Number.parseInt(limitRaw, 10) : NaN;
+          const limit = Number.isInteger(parsedLimit) && parsedLimit >= 1 ? Math.min(500, parsedLimit) : void 0;
+          const offsetRaw = url2.searchParams.get("offset");
+          const parsedOffset = offsetRaw !== null ? Number.parseInt(offsetRaw, 10) : NaN;
+          const offset = Number.isInteger(parsedOffset) && parsedOffset >= 0 ? parsedOffset : void 0;
           if (!opts.bridge.getSwarmWorkstreams) {
             sendJson(res, 200, { swarms: [], updatedAt: (/* @__PURE__ */ new Date()).toISOString() });
             return;
@@ -26260,11 +26824,16 @@ async function createStandaloneSidecarServer(opts) {
           try {
             const swarmRes = await opts.bridge.getSwarmWorkstreams({
               ...swarmId !== void 0 ? { swarmId } : {},
-              ...includeDisposed !== void 0 ? { includeDisposed } : {}
+              ...includeDisposed !== void 0 ? { includeDisposed } : {},
+              ...includePosts !== void 0 ? { includePosts } : {},
+              ...limit !== void 0 ? { limit } : {},
+              ...offset !== void 0 ? { offset } : {}
             });
             sendJson(res, 200, {
               swarms: sanitizeSidecarSwarmWorkstreams(swarmRes.swarms),
-              updatedAt: typeof swarmRes.updatedAt === "string" && swarmRes.updatedAt ? swarmRes.updatedAt : (/* @__PURE__ */ new Date()).toISOString()
+              updatedAt: typeof swarmRes.updatedAt === "string" && swarmRes.updatedAt ? swarmRes.updatedAt : (/* @__PURE__ */ new Date()).toISOString(),
+              ...typeof swarmRes.totalCount === "number" ? { totalCount: swarmRes.totalCount } : {},
+              ...typeof swarmRes.hasMore === "boolean" ? { hasMore: swarmRes.hasMore } : {}
             });
           } catch (err) {
             if (isUnsupportedHubMethodError(err)) {
@@ -27155,8 +27724,15 @@ async function createStandaloneSidecarServer(opts) {
             return;
           }
           const body = await readJsonBody(req);
-          const candidatePatch = body["patch"] && typeof body["patch"] === "object" && !Array.isArray(body["patch"]) ? body["patch"] : body;
-          const parsed = HubConfigPatchSchema.safeParse(candidatePatch);
+          const rawCandidate = body["patch"] && typeof body["patch"] === "object" && !Array.isArray(body["patch"]) ? { ...body["patch"] } : { ...body };
+          const clearedFields = {};
+          for (const key of ["defaultBrokerUrl", "autoRolloutHubId"]) {
+            if (rawCandidate[key] === null || rawCandidate[key] === "") {
+              delete rawCandidate[key];
+              clearedFields[key] = null;
+            }
+          }
+          const parsed = HubConfigPatchSchema.safeParse(rawCandidate);
           if (!parsed.success) {
             sendJson(res, 400, { error: `Invalid hub config patch: ${parsed.error.message}` });
             return;
@@ -27165,7 +27741,7 @@ async function createStandaloneSidecarServer(opts) {
             res,
             200,
             await opts.bridge.updateHubConfig({
-              patch: parsed.data,
+              patch: { ...parsed.data, ...clearedFields },
               actor: "human_sidecar"
             })
           );
@@ -27211,7 +27787,7 @@ async function createStandaloneSidecarServer(opts) {
           );
           return;
         }
-        const hostRouteMatch = /^\/api\/hosts\/([^/]+)\/(config|policy|daemon-config|reload-or-restart|diagnostics|logs|step-up-status)$/.exec(pathname);
+        const hostRouteMatch = /^\/api\/hosts\/([^/]+)\/(config|policy|daemon-config|reload-or-restart|diagnostics|logs|step-up-status|agent-card)$/.exec(pathname);
         if (hostRouteMatch) {
           const hostId = decodeRouteParam(hostRouteMatch[1]);
           const subroute = hostRouteMatch[2];
@@ -27276,6 +27852,27 @@ async function createStandaloneSidecarServer(opts) {
               return;
             }
             sendJson(res, 200, await opts.bridge.getTurboStepUpStatus({ hostId }));
+            return;
+          }
+          if (subroute === "agent-card") {
+            if (method !== "GET") {
+              sendJson(res, 405, { error: "Method Not Allowed" });
+              return;
+            }
+            if (!opts.bridge.getAgentCard) {
+              sendJson(res, 501, { error: "AgentCard retrieval is not supported by this hub bridge." });
+              return;
+            }
+            const refreshParam = url2.searchParams.get("refresh");
+            const refresh = refreshParam === "true" ? true : void 0;
+            sendJson(
+              res,
+              200,
+              await opts.bridge.getAgentCard({
+                hostId,
+                ...refresh !== void 0 ? { refresh } : {}
+              })
+            );
             return;
           }
           if (method !== "POST") {
@@ -27852,6 +28449,365 @@ async function createStandaloneSidecarServer(opts) {
             redactText: redactSidecarText
           });
           sendJson(res, 200, result);
+          return;
+        }
+        if (pathname === "/api/hub/diagnostics") {
+          if (method !== "GET") {
+            sendJson(res, 405, { error: "Method Not Allowed" });
+            return;
+          }
+          if (!opts.bridge.getHubDiagnostics) {
+            sendJson(res, 501, { error: "Hub diagnostics are not supported by this hub bridge." });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.getHubDiagnostics());
+          return;
+        }
+        if (pathname === "/api/hub/logs") {
+          if (method !== "GET") {
+            sendJson(res, 405, { error: "Method Not Allowed" });
+            return;
+          }
+          if (!opts.bridge.getHubLogs) {
+            sendJson(res, 501, { error: "Hub logs are not supported by this hub bridge." });
+            return;
+          }
+          const linesRaw = url2.searchParams.get("lines");
+          const parsedLines = linesRaw !== null ? Number.parseInt(linesRaw, 10) : 200;
+          const lines = Number.isInteger(parsedLines) ? Math.max(1, Math.min(1e3, parsedLines)) : 200;
+          const logRes = await opts.bridge.getHubLogs({ lines });
+          const rawLines = Array.isArray(logRes["lines"]) ? logRes["lines"] : [];
+          sendJson(res, 200, {
+            ...logRes,
+            ok: true,
+            lines: rawLines.map((l) => redactSidecarText(String(l)))
+          });
+          return;
+        }
+        if (pathname === "/api/hub/lifecycle") {
+          if (method !== "POST") {
+            sendJson(res, 405, { error: "Method Not Allowed" });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, "content-type"))) {
+            sendJson(res, 415, {
+              error: "Unsupported Media Type: Content-Type must be application/json."
+            });
+            return;
+          }
+          if (!opts.bridge.hubLifecycle) {
+            sendJson(res, 501, { error: "Hub lifecycle control is not supported by this hub bridge." });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const parsed = external_exports.object({
+            action: external_exports.enum(["restart", "stop"]),
+            confirm: external_exports.literal(true)
+          }).strict().safeParse(body);
+          if (!parsed.success) {
+            sendJson(res, 400, { error: `Invalid hub lifecycle payload: ${parsed.error.message}` });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.hubLifecycle(parsed.data));
+          return;
+        }
+        if (pathname === "/api/hub/sync") {
+          if (method !== "POST") {
+            sendJson(res, 405, { error: "Method Not Allowed" });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, "content-type"))) {
+            sendJson(res, 415, {
+              error: "Unsupported Media Type: Content-Type must be application/json."
+            });
+            return;
+          }
+          if (!opts.bridge.hubSyncNow) {
+            sendJson(res, 501, { error: "Hub sync is not supported by this hub bridge." });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const parsed = external_exports.object({
+            force: external_exports.boolean().optional(),
+            direction: external_exports.enum(["auto", "pull", "push"]).optional()
+          }).strict().safeParse(body);
+          if (!parsed.success) {
+            sendJson(res, 400, { error: `Invalid hub sync payload: ${parsed.error.message}` });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.hubSyncNow(parsed.data));
+          return;
+        }
+        if (pathname === "/api/hub/sync-enabled") {
+          if (method !== "POST") {
+            sendJson(res, 405, { error: "Method Not Allowed" });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, "content-type"))) {
+            sendJson(res, 415, {
+              error: "Unsupported Media Type: Content-Type must be application/json."
+            });
+            return;
+          }
+          if (!opts.bridge.hubSetSyncEnabled) {
+            sendJson(res, 501, { error: "Hub sync toggle is not supported by this hub bridge." });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const parsed = external_exports.object({ enabled: external_exports.boolean() }).strict().safeParse(body);
+          if (!parsed.success) {
+            sendJson(res, 400, { error: `Invalid sync-enabled payload: ${parsed.error.message}` });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.hubSetSyncEnabled(parsed.data));
+          return;
+        }
+        if (pathname === "/api/hub/remote-status") {
+          if (method !== "GET") {
+            sendJson(res, 405, { error: "Method Not Allowed" });
+            return;
+          }
+          if (!opts.bridge.getRemoteHubStatus) {
+            sendJson(res, 501, { error: "Remote hub status is not supported by this hub bridge." });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.getRemoteHubStatus());
+          return;
+        }
+        if (pathname === "/api/hub/metrics") {
+          if (method !== "GET") {
+            sendJson(res, 405, { error: "Method Not Allowed" });
+            return;
+          }
+          if (!opts.bridge.getHubMetrics) {
+            sendJson(res, 501, { error: "Hub metrics are not supported by this hub bridge." });
+            return;
+          }
+          const rawRange = url2.searchParams.get("range")?.trim() || "24h";
+          const rangeParsed = HubMetricsRangeSchema.safeParse(rawRange);
+          if (!rangeParsed.success) {
+            sendJson(res, 400, { error: "Invalid range query parameter (expected 1h|24h|7d|14d)." });
+            return;
+          }
+          const sourceId = url2.searchParams.get("sourceId")?.trim() || void 0;
+          if (sourceId !== void 0 && sourceId.length > 64) {
+            sendJson(res, 400, { error: "Invalid sourceId query parameter." });
+            return;
+          }
+          sendJson(
+            res,
+            200,
+            await opts.bridge.getHubMetrics({
+              range: rangeParsed.data,
+              ...sourceId !== void 0 ? { sourceId } : {}
+            })
+          );
+          return;
+        }
+        if (pathname === "/api/hub/remote/disconnect") {
+          if (method !== "POST") {
+            sendJson(res, 405, { error: "Method Not Allowed" });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, "content-type"))) {
+            sendJson(res, 415, {
+              error: "Unsupported Media Type: Content-Type must be application/json."
+            });
+            return;
+          }
+          if (!opts.bridge.remoteRelayDisconnect) {
+            sendJson(res, 501, { error: "Remote relay disconnect is not supported by this hub bridge." });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const parsed = RelayDisconnectRequestSchema.safeParse(body);
+          if (!parsed.success) {
+            sendJson(res, 400, { error: `Invalid relay disconnect payload: ${parsed.error.message}` });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.remoteRelayDisconnect(parsed.data));
+          return;
+        }
+        const remoteHostDeleteMatch = /^\/api\/hub\/remote\/hosts\/([^/]+)$/.exec(pathname);
+        if (remoteHostDeleteMatch) {
+          if (method !== "DELETE") {
+            sendJson(res, 405, { error: "Method Not Allowed" });
+            return;
+          }
+          if (!opts.bridge.remoteDeregisterHost) {
+            sendJson(res, 501, { error: "Remote host deregistration is not supported by this hub bridge." });
+            return;
+          }
+          const hostId = decodeRouteParam(remoteHostDeleteMatch[1]);
+          if (!hostId || !/^[a-zA-Z0-9._-]{1,128}$/.test(hostId)) {
+            sendJson(res, 400, { error: "Invalid hostId parameter." });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.remoteDeregisterHost({ hostId }));
+          return;
+        }
+        if (pathname === "/api/hub/remote/revocations/remove") {
+          if (method !== "POST") {
+            sendJson(res, 405, { error: "Method Not Allowed" });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, "content-type"))) {
+            sendJson(res, 415, {
+              error: "Unsupported Media Type: Content-Type must be application/json."
+            });
+            return;
+          }
+          if (!opts.bridge.remoteRemoveRevocation) {
+            sendJson(res, 501, { error: "Remote revocation removal is not supported by this hub bridge." });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const parsed = RemoveRevocationRequestSchema.safeParse(body);
+          if (!parsed.success) {
+            sendJson(res, 400, { error: `Invalid remove-revocation payload: ${parsed.error.message}` });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.remoteRemoveRevocation(parsed.data));
+          return;
+        }
+        if (pathname === "/api/hub/remote/swarms/prune") {
+          if (method !== "POST") {
+            sendJson(res, 405, { error: "Method Not Allowed" });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, "content-type"))) {
+            sendJson(res, 415, {
+              error: "Unsupported Media Type: Content-Type must be application/json."
+            });
+            return;
+          }
+          if (!opts.bridge.remotePruneSwarm) {
+            sendJson(res, 501, { error: "Remote swarm prune is not supported by this hub bridge." });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const parsed = PruneSwarmRequestSchema.safeParse(body);
+          if (!parsed.success) {
+            sendJson(res, 400, { error: `Invalid prune-swarm payload: ${parsed.error.message}` });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.remotePruneSwarm(parsed.data));
+          return;
+        }
+        if (pathname === "/api/hub/headscale/overview") {
+          if (method !== "GET") {
+            sendJson(res, 405, { error: "Method Not Allowed" });
+            return;
+          }
+          if (!opts.bridge.getHeadscaleOverview) {
+            sendJson(res, 501, { error: "Headscale overview is not supported by this hub bridge." });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.getHeadscaleOverview());
+          return;
+        }
+        const hsNodeMatch = /^\/api\/hub\/headscale\/nodes\/([^/]+)\/(expire|delete)$/.exec(pathname);
+        if (hsNodeMatch) {
+          if (method !== "POST") {
+            sendJson(res, 405, { error: "Method Not Allowed" });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, "content-type"))) {
+            sendJson(res, 415, {
+              error: "Unsupported Media Type: Content-Type must be application/json."
+            });
+            return;
+          }
+          if (!opts.bridge.headscaleNodeAction) {
+            sendJson(res, 501, { error: "Headscale node actions are not supported by this hub bridge." });
+            return;
+          }
+          const nodeId = decodeRouteParam(hsNodeMatch[1]);
+          const action = hsNodeMatch[2];
+          if (!nodeId || !/^[0-9]{1,20}$/.test(nodeId)) {
+            sendJson(res, 400, { error: "Invalid Headscale nodeId parameter." });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.headscaleNodeAction({ nodeId, action }));
+          return;
+        }
+        const hsRouteMatch = /^\/api\/hub\/headscale\/routes\/([^/]+)\/(enable|disable)$/.exec(pathname);
+        if (hsRouteMatch) {
+          if (method !== "POST") {
+            sendJson(res, 405, { error: "Method Not Allowed" });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, "content-type"))) {
+            sendJson(res, 415, {
+              error: "Unsupported Media Type: Content-Type must be application/json."
+            });
+            return;
+          }
+          if (!opts.bridge.headscaleRouteAction) {
+            sendJson(res, 501, { error: "Headscale route actions are not supported by this hub bridge." });
+            return;
+          }
+          const routeId = decodeRouteParam(hsRouteMatch[1]);
+          const action = hsRouteMatch[2];
+          if (!routeId || !/^[0-9]{1,20}$/.test(routeId)) {
+            sendJson(res, 400, { error: "Invalid Headscale routeId parameter." });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.headscaleRouteAction({ routeId, action }));
+          return;
+        }
+        if (pathname === "/api/hub/headscale/preauthkeys") {
+          if (method !== "POST") {
+            sendJson(res, 405, { error: "Method Not Allowed" });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, "content-type"))) {
+            sendJson(res, 415, {
+              error: "Unsupported Media Type: Content-Type must be application/json."
+            });
+            return;
+          }
+          if (!opts.bridge.headscaleCreatePreauthKey) {
+            sendJson(res, 501, { error: "Headscale pre-auth key creation is not supported by this hub bridge." });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const parsed = HeadscaleCreatePreauthKeyRequestSchema.safeParse(body);
+          if (!parsed.success) {
+            sendJson(res, 400, { error: `Invalid pre-auth key payload: ${parsed.error.message}` });
+            return;
+          }
+          const created = await opts.bridge.headscaleCreatePreauthKey(parsed.data);
+          res.writeHead(200, {
+            ...BASE_SECURITY_HEADERS,
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store"
+          });
+          res.end(JSON.stringify(created));
+          return;
+        }
+        if (pathname === "/api/hub/headscale/preauthkeys/expire") {
+          if (method !== "POST") {
+            sendJson(res, 405, { error: "Method Not Allowed" });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, "content-type"))) {
+            sendJson(res, 415, {
+              error: "Unsupported Media Type: Content-Type must be application/json."
+            });
+            return;
+          }
+          if (!opts.bridge.headscaleExpirePreauthKey) {
+            sendJson(res, 501, { error: "Headscale pre-auth key expiry is not supported by this hub bridge." });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const parsed = HeadscaleExpirePreauthKeyRequestSchema.safeParse(body);
+          if (!parsed.success) {
+            sendJson(res, 400, { error: `Invalid expire pre-auth key payload: ${parsed.error.message}` });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.headscaleExpirePreauthKey(parsed.data));
           return;
         }
       }

@@ -45611,7 +45611,13 @@ var AuthHealthWarningKindSchema = external_exports.enum([
   "attestation_expired",
   "relay_quota_exhausted",
   "transport_degraded",
-  "plugin_update_available"
+  "plugin_update_available",
+  "local_host_daemon_stopped",
+  "broker_version_mismatch",
+  "legacy_peer_missing_owner_identity",
+  "low_disk_space",
+  "competing_auto_rollout_hubs",
+  "hub_sync_conflict"
 ]);
 var SessionStreamEntryTypeSchema = external_exports.enum([
   "turn.delta",
@@ -45937,7 +45943,14 @@ var HostResourcesSchema = external_exports.object({
 }).strict();
 var EnvVarNameSchema = external_exports.string().min(1).max(128).regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
 var CertFingerprintSha256Schema = external_exports.string().regex(/^(?:[a-fA-F0-9]{64}|(?:[a-fA-F0-9]{2}:){31}[a-fA-F0-9]{2})$/);
+var A2A_PROTOCOL_VERSION_RE = /^1\.\d+(?:\.\d+)?$/;
 var A2aProtocolBindingSchema = external_exports.enum(["JSONRPC", "HTTP+JSON", "GRPC"]);
+var A2aSupportedInterfaceSchema = external_exports.object({
+  url: external_exports.string().min(1).max(512),
+  protocolBinding: A2aProtocolBindingSchema,
+  protocolVersion: external_exports.string().regex(A2A_PROTOCOL_VERSION_RE),
+  tenant: external_exports.string().min(1).max(128).optional()
+}).strict();
 var A2aTargetAuthModeSchema = external_exports.enum(["header", "bearer", "mtls", "pop", "oauth2"]);
 var A2aOAuth2ConfigSchema = external_exports.object({
   tokenUrl: external_exports.string().min(1).max(2048),
@@ -46449,7 +46462,8 @@ var KnownHostEntrySchema = external_exports.object({
   lastSeenAt: IsoTimestamp.optional(),
   cachedCard: HostCardSchema.optional(),
   agentCard: external_exports.record(external_exports.string(), external_exports.unknown()).optional(),
-  a2aBinding: A2aProtocolBindingSchema.optional()
+  a2aBinding: A2aProtocolBindingSchema.optional(),
+  supportedInterfaces: external_exports.array(A2aSupportedInterfaceSchema).max(16).optional()
 }).strict();
 var KnownHostsFileSchema = external_exports.object({
   schemaVersion: external_exports.union([external_exports.literal(1), external_exports.literal(2)]),
@@ -46648,7 +46662,10 @@ var HubConfigSchema = external_exports.object({
   agentControlPolicy: AgentControlPolicySchema.optional(),
   failbackProbeIntervalMs: external_exports.number().int().min(0).optional(),
   allowedIdentitiesByHost: external_exports.record(external_exports.string().min(1).max(128), external_exports.array(external_exports.string().min(1).max(320))).optional(),
-  mirrorToDesktopConversations: DesktopBookmarkMirrorModeSchema.optional()
+  mirrorToDesktopConversations: DesktopBookmarkMirrorModeSchema.optional(),
+  syncEnabled: external_exports.boolean().optional(),
+  autoRolloutHubId: external_exports.string().min(1).max(128).optional(),
+  preferredA2aBindings: external_exports.array(A2aProtocolBindingSchema).min(1).max(3).optional()
 }).strict();
 var HubConfigPatchSchema = HubConfigSchema;
 var KnownHostPatchSchema = external_exports.object({
@@ -46796,7 +46813,7 @@ var HostApplyUpdateParamsSchema = ApplyUpdateInputSchema.extend({
 }).strict();
 var UiToolInputSchemas = {
   open_remote_fleet: external_exports.object({
-    tab: external_exports.enum(["fleet", "swarm", "sessions", "approvals", "audit", "setup"]).optional(),
+    tab: external_exports.enum(["fleet", "swarm", "sessions", "approvals", "audit", "setup", "hub"]).optional(),
     hostId: NonEmptyId.optional(),
     sessionId: NonEmptyId.optional()
   }).strict(),
@@ -46905,7 +46922,10 @@ var UiToolInputSchemas = {
   }).strict(),
   app_get_swarm_workstreams: external_exports.object({
     swarmId: NonEmptyId.optional(),
-    includeDisposed: external_exports.boolean().optional()
+    includeDisposed: external_exports.boolean().optional(),
+    includePosts: external_exports.boolean().optional(),
+    limit: external_exports.number().int().min(1).max(500).optional(),
+    offset: external_exports.number().int().nonnegative().optional()
   }).strict(),
   app_get_session_stream: external_exports.object({
     hostId: NonEmptyId.optional(),
@@ -48067,6 +48087,148 @@ var E2eeProtocolError = class extends Error {
     this.code = code;
   }
 };
+var MAX_TUNNEL_RPC_HEADERS = 32;
+var MAX_TUNNEL_RPC_HEADER_NAME_BYTES = 128;
+var MAX_TUNNEL_RPC_HEADER_VALUE_BYTES = 4096;
+var MAX_TUNNEL_RPC_ID_CHARS = 128;
+var MAX_TUNNEL_RPC_METHOD_CHARS = 128;
+var TUNNEL_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+function isPlainRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function validateTunnelRpcError(raw) {
+  if (!isPlainRecord(raw)) {
+    throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "Tunnel RPC error must be an object.");
+  }
+  if (typeof raw["code"] !== "number" || !Number.isInteger(raw["code"])) {
+    throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "Tunnel RPC error.code must be an integer.");
+  }
+  if (typeof raw["message"] !== "string") {
+    throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "Tunnel RPC error.message must be a string.");
+  }
+  return { code: raw["code"], message: raw["message"] };
+}
+function validateTunnelRpcHeaders(raw) {
+  if (!isPlainRecord(raw)) {
+    throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_req.headers must be a plain object.");
+  }
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_TUNNEL_RPC_HEADERS) {
+    throw new E2eeProtocolError(
+      "INVALID_INNER_MESSAGE",
+      `rpc_req.headers exceeds maximum of ${MAX_TUNNEL_RPC_HEADERS} entries.`
+    );
+  }
+  const out = {};
+  for (const [name, value] of entries) {
+    if (name.length === 0 || name === "__proto__" || name === "constructor" || name === "prototype" || Buffer.byteLength(name, "utf8") > MAX_TUNNEL_RPC_HEADER_NAME_BYTES || !TUNNEL_HEADER_NAME_RE.test(name)) {
+      throw new E2eeProtocolError(
+        "INVALID_INNER_MESSAGE",
+        `Invalid or oversized rpc_req header name "${name.slice(0, 64)}".`
+      );
+    }
+    if (typeof value !== "string" || /[\r\n\0]/.test(value) || Buffer.byteLength(value, "utf8") > MAX_TUNNEL_RPC_HEADER_VALUE_BYTES) {
+      throw new E2eeProtocolError(
+        "INVALID_INNER_MESSAGE",
+        `Invalid or oversized rpc_req header value for "${name}".`
+      );
+    }
+    out[name] = value;
+  }
+  return out;
+}
+function validateTunnelInnerMessage(raw) {
+  if (!isPlainRecord(raw) || typeof raw["t"] !== "string") {
+    throw new E2eeProtocolError("INVALID_INNER_MESSAGE", 'Tunnel inner message must be an object with string "t".');
+  }
+  const t = raw["t"];
+  switch (t) {
+    case "host_card": {
+      if (!isPlainRecord(raw["card"])) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", 'host_card requires an object "card".');
+      }
+      return { t: "host_card", card: raw["card"] };
+    }
+    case "client_finish": {
+      const finish = raw["finish"];
+      if (!isPlainRecord(finish) || finish["v"] !== 1 || finish["type"] !== "client_finish") {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "client_finish requires a valid E2eeClientFinish.");
+      }
+      return { t: "client_finish", finish };
+    }
+    case "rpc_req": {
+      const id = raw["id"];
+      const method = raw["method"];
+      const params = raw["params"];
+      if (typeof id !== "string" || id.length === 0 || id.length > MAX_TUNNEL_RPC_ID_CHARS) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_req.id must be a non-empty bounded string.");
+      }
+      if (typeof method !== "string" || method.length === 0 || method.length > MAX_TUNNEL_RPC_METHOD_CHARS) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_req.method must be a non-empty bounded string.");
+      }
+      if (!isPlainRecord(params)) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_req.params must be a plain object.");
+      }
+      if (raw["lease"] !== void 0 && !isPlainRecord(raw["lease"])) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_req.lease must be an object when provided.");
+      }
+      const headers = raw["headers"] !== void 0 ? validateTunnelRpcHeaders(raw["headers"]) : void 0;
+      return {
+        t: "rpc_req",
+        id,
+        method,
+        params,
+        ...raw["lease"] !== void 0 ? { lease: raw["lease"] } : {},
+        ...headers !== void 0 ? { headers } : {}
+      };
+    }
+    case "rpc_res": {
+      const id = raw["id"];
+      if (typeof id !== "string" || id.length === 0 || id.length > MAX_TUNNEL_RPC_ID_CHARS) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_res.id must be a non-empty bounded string.");
+      }
+      const error62 = raw["error"] !== void 0 ? validateTunnelRpcError(raw["error"]) : void 0;
+      return {
+        t: "rpc_res",
+        id,
+        ...raw["result"] !== void 0 ? { result: raw["result"] } : {},
+        ...error62 !== void 0 ? { error: error62 } : {}
+      };
+    }
+    case "rpc_stream_chunk": {
+      const id = raw["id"];
+      const seq = raw["seq"];
+      if (typeof id !== "string" || id.length === 0 || id.length > MAX_TUNNEL_RPC_ID_CHARS) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_stream_chunk.id must be a non-empty bounded string.");
+      }
+      if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_stream_chunk.seq must be a non-negative safe integer.");
+      }
+      return { t: "rpc_stream_chunk", id, seq, payload: raw["payload"] };
+    }
+    case "rpc_stream_end": {
+      const id = raw["id"];
+      if (typeof id !== "string" || id.length === 0 || id.length > MAX_TUNNEL_RPC_ID_CHARS) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_stream_end.id must be a non-empty bounded string.");
+      }
+      const error62 = raw["error"] !== void 0 ? validateTunnelRpcError(raw["error"]) : void 0;
+      return {
+        t: "rpc_stream_end",
+        id,
+        ...error62 !== void 0 ? { error: error62 } : {}
+      };
+    }
+    case "rpc_stream_cancel": {
+      const id = raw["id"];
+      if (typeof id !== "string" || id.length === 0 || id.length > MAX_TUNNEL_RPC_ID_CHARS) {
+        throw new E2eeProtocolError("INVALID_INNER_MESSAGE", "rpc_stream_cancel.id must be a non-empty bounded string.");
+      }
+      return { t: "rpc_stream_cancel", id };
+    }
+    default:
+      throw new E2eeProtocolError("INVALID_INNER_MESSAGE", `Unsupported tunnel inner message type "${t.slice(0, 64)}".`);
+  }
+}
 function isSupportedRelayFrameKind(kind) {
   return kind === RelayFrameKind.Handshake || kind === RelayFrameKind.EncryptedData || kind === RelayFrameKind.Control;
 }
@@ -49298,6 +49460,9 @@ async function registerHost(opts) {
       ...opts.encryptionPublicKeyPem !== void 0 ? { encryptionPublicKeyPem: opts.encryptionPublicKeyPem } : {},
       ...opts.allowedIdentities !== void 0 ? { allowedIdentities: opts.allowedIdentities } : {},
       ...opts.transports !== void 0 ? { transports: opts.transports } : {},
+      ...opts.supportedInterfaces !== void 0 ? { supportedInterfaces: opts.supportedInterfaces } : {},
+      ...opts.a2aVersion !== void 0 ? { a2aVersion: opts.a2aVersion } : {},
+      ...opts.version !== void 0 ? { version: opts.version } : {},
       autoEnrollMaxMode
     },
     fetchImpl: opts.fetchImpl,
@@ -51870,30 +52035,30 @@ var AG_A2A_METHOD_PARAM_SCHEMAS = {
     limit: external_exports.number().int().min(1).max(1e4).optional()
   }).strict()
 };
-function isPlainRecord(value) {
+function isPlainRecord2(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function serializeAgentCardJson(card) {
   const json2 = AgentCard.toJSON(card);
-  if (!isPlainRecord(json2)) {
+  if (!isPlainRecord2(json2)) {
     throw new Error("AgentCard.toJSON did not return a JSON object.");
   }
   return json2;
 }
 function parseAgentCardJson(raw) {
-  if (!isPlainRecord(raw)) {
+  if (!isPlainRecord2(raw)) {
     throw new Error("AgentCard JSON must be a plain object.");
   }
   return AgentCard.fromJSON(raw);
 }
 function isTsShapedAgentCard(raw) {
   const schemes = raw["securitySchemes"];
-  if (!isPlainRecord(schemes)) return false;
+  if (!isPlainRecord2(schemes)) return false;
   for (const entry of Object.values(schemes)) {
-    if (!isPlainRecord(entry)) continue;
+    if (!isPlainRecord2(entry)) continue;
     if (Object.prototype.hasOwnProperty.call(entry, "scheme")) {
       const inner = entry["scheme"];
-      if (inner === void 0 || isPlainRecord(inner) && typeof inner["$case"] === "string") {
+      if (inner === void 0 || isPlainRecord2(inner) && typeof inner["$case"] === "string") {
         return true;
       }
     }
@@ -51902,14 +52067,14 @@ function isTsShapedAgentCard(raw) {
 }
 function extractSelfAssertedPublicKeyPem(protoJson) {
   const caps = protoJson["capabilities"];
-  if (!isPlainRecord(caps)) return void 0;
+  if (!isPlainRecord2(caps)) return void 0;
   const exts = caps["extensions"];
   if (!Array.isArray(exts)) return void 0;
   for (const ext of exts) {
-    if (!isPlainRecord(ext)) continue;
+    if (!isPlainRecord2(ext)) continue;
     if (ext["uri"] !== AG_A2A_EXT.HOST_TELEMETRY) continue;
     const params = ext["params"];
-    if (isPlainRecord(params) && typeof params["publicKeyPem"] === "string") {
+    if (isPlainRecord2(params) && typeof params["publicKeyPem"] === "string") {
       const pem = params["publicKeyPem"].trim();
       if (pem.length >= 32) return pem;
     }
@@ -51922,7 +52087,7 @@ function decodeJwsProtectedHeaderUnsafe(protectedB64u) {
   }
   try {
     const parsed = JSON.parse(Buffer.from(protectedB64u, "base64url").toString("utf8"));
-    if (!isPlainRecord(parsed)) return null;
+    if (!isPlainRecord2(parsed)) return null;
     return {
       ...typeof parsed["alg"] === "string" ? { alg: parsed["alg"] } : {},
       ...typeof parsed["kid"] === "string" ? { kid: parsed["kid"] } : {},
@@ -51933,7 +52098,7 @@ function decodeJwsProtectedHeaderUnsafe(protectedB64u) {
   }
 }
 async function verifyFleetAgentCard(card, expectedPublicKeyPem, expectedHostId) {
-  if (!isPlainRecord(card)) {
+  if (!isPlainRecord2(card)) {
     return { valid: false, reason: "AgentCard must be a non-null JSON object." };
   }
   let protoJson;
@@ -51978,7 +52143,7 @@ async function verifyFleetAgentCard(card, expectedPublicKeyPem, expectedHostId) 
   let sawMismatchedKid = false;
   let sawDisallowedAlgOrTyp = false;
   for (const entry of rawSignatures) {
-    if (!isPlainRecord(entry)) continue;
+    if (!isPlainRecord2(entry)) continue;
     if (typeof entry["protected"] !== "string" || typeof entry["signature"] !== "string") continue;
     const hdr = decodeJwsProtectedHeaderUnsafe(entry["protected"]);
     if (!hdr || !hdr.alg || !hdr.kid || !hdr.typ) continue;
@@ -52073,11 +52238,11 @@ function validateRemoteA2aUrl(rawUrl, opts = {}) {
 }
 function assertSameOriginAgentCardInterfaces(baseUrl, card, opts = {}) {
   const allowHttp = opts.allowInsecureLoopbackHttp ?? baseUrl.protocol === "http:";
-  const rawIfaces = isPlainRecord(card) ? card["supportedInterfaces"] : card.supportedInterfaces;
+  const rawIfaces = isPlainRecord2(card) ? card["supportedInterfaces"] : card.supportedInterfaces;
   if (!Array.isArray(rawIfaces)) return;
   const baseHost = normalizeHostForCompare(baseUrl.hostname);
   for (const item of rawIfaces) {
-    if (!isPlainRecord(item) && (typeof item !== "object" || item === null)) {
+    if (!isPlainRecord2(item) && (typeof item !== "object" || item === null)) {
       throw new Error("Invalid AgentCard supportedInterfaces entry.");
     }
     const iface = item;
@@ -53896,22 +54061,393 @@ var SwarmBoardClient = class {
   }
 };
 
+// packages/protocol/src/hub-telemetry.ts
+var HUB_SYNC_MAX_CIPHERTEXT_BYTES = 512 * 1024;
+var HUB_SYNC_MAX_WRAPPED_KEYS = 64;
+var HUB_METRICS_BUCKET_MS = 3e5;
+var HUB_METRICS_MAX_BUCKETS = 4032;
+var NonEmptyId3 = external_exports.string().min(1).max(128);
+var IsoTimestamp3 = external_exports.string().min(10).max(64);
+var NonNegInt = external_exports.number().int().nonnegative();
+var NonNegNum = external_exports.number().nonnegative();
+var PeerLocalHubStatusSchema = external_exports.object({
+  running: external_exports.boolean(),
+  pid: external_exports.number().int().positive().optional(),
+  version: external_exports.string().min(1).max(64).optional(),
+  startedAtMs: NonNegInt.optional(),
+  uptimeSec: NonNegNum.optional(),
+  autoRolloutFleet: external_exports.boolean().optional(),
+  syncEnabled: external_exports.boolean().optional(),
+  syncRevision: NonNegInt.optional()
+}).strict();
+var DesktopBookmarkRecordSchema = external_exports.object({
+  key: external_exports.string().min(1).max(256),
+  conversationId: external_exports.string().min(1).max(256),
+  title: external_exports.string().min(1).max(200),
+  createdAt: IsoTimestamp3,
+  updatedAt: IsoTimestamp3
+}).strict();
+var RelayInternalCountersSchema = external_exports.object({
+  framesRelayed: NonNegInt,
+  bytesRelayed: NonNegInt,
+  hostConnects: NonNegInt,
+  callerConnects: NonNegInt,
+  ticketRejects: NonNegInt,
+  ticketReplays: NonNegInt,
+  authErrors: NonNegInt
+}).strict();
+var RelayInternalHostStatusSchema = external_exports.object({
+  hostId: NonEmptyId3,
+  connectedAtMs: NonNegInt,
+  lastActivityAtMs: NonNegInt,
+  callerCount: NonNegInt,
+  framesRelayed: NonNegInt,
+  bytesRelayed: NonNegInt
+}).strict();
+var RelayInternalStatusSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  service: external_exports.string().min(1).max(128),
+  channel: external_exports.string().min(1).max(64),
+  version: external_exports.string().min(1).max(64),
+  relayOrigin: external_exports.string().min(1).max(512),
+  uptimeSec: NonNegNum,
+  startedAtMs: NonNegInt,
+  memoryRssBytes: NonNegInt,
+  heapUsedBytes: NonNegInt,
+  maxCallersPerHost: NonNegInt,
+  counters: RelayInternalCountersSchema,
+  hosts: external_exports.array(RelayInternalHostStatusSchema),
+  swarmSocketsByScope: external_exports.record(external_exports.string().min(1).max(128), NonNegInt),
+  activeHosts: NonNegInt,
+  activeCallers: NonNegInt,
+  activeSwarmSockets: NonNegInt,
+  timestamp: external_exports.union([IsoTimestamp3, NonNegInt])
+}).strict();
+var RemoteHubBrokerInfoSchema = external_exports.object({
+  service: external_exports.string().min(1).max(128),
+  channel: external_exports.string().min(1).max(64),
+  version: external_exports.string().min(1).max(64),
+  activeKeyId: external_exports.string().min(1).max(128),
+  relayOrigin: external_exports.string().min(1).max(512),
+  uptimeSec: NonNegNum,
+  startedAtMs: NonNegInt,
+  memoryRssBytes: NonNegInt,
+  allowedEmails: external_exports.array(external_exports.string().max(320)),
+  allowedDomains: external_exports.array(external_exports.string().max(255)),
+  timestamp: external_exports.union([IsoTimestamp3, NonNegInt])
+}).strict();
+var RemoteHubJwksKeySchema = external_exports.object({
+  kid: external_exports.string().min(1).max(128),
+  kty: external_exports.string().min(1).max(32),
+  crv: external_exports.string().min(1).max(32),
+  active: external_exports.boolean(),
+  status: external_exports.enum(["active", "retiring"]).optional()
+}).strict();
+var RemoteHubCountsSchema = external_exports.object({
+  registeredHosts: NonNegInt,
+  onlineHosts: NonNegInt,
+  staleHosts: NonNegInt,
+  attestedDevices: NonNegInt,
+  swarmRegistry: NonNegInt,
+  swarmBoards: NonNegInt,
+  revocations: NonNegInt,
+  pendingOauthSessions: NonNegInt
+}).strict();
+var RemoteHubHostEntrySchema = external_exports.object({
+  hostId: NonEmptyId3,
+  label: external_exports.string().max(128).optional(),
+  ownerEmail: external_exports.string().max(320).optional(),
+  lastSeenAtMs: NonNegInt,
+  online: external_exports.boolean(),
+  connectedAtMs: NonNegInt.optional(),
+  callerCount: NonNegInt.optional(),
+  supportedInterfaces: external_exports.array(A2aSupportedInterfaceSchema).max(8).optional(),
+  a2aVersion: external_exports.string().regex(A2A_PROTOCOL_VERSION_RE).optional(),
+  version: external_exports.string().min(1).max(64).optional()
+}).strict();
+var RemoteHubRelayErrorSchema = external_exports.object({
+  ok: external_exports.literal(false),
+  error: external_exports.string().min(1).max(1024)
+}).strict();
+var RemoteHubRelayStatusSchema = external_exports.union([
+  RelayInternalStatusSchema,
+  RemoteHubRelayErrorSchema
+]);
+var RemoteHubStatusSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  broker: RemoteHubBrokerInfoSchema,
+  jwksKeys: external_exports.array(RemoteHubJwksKeySchema),
+  counts: RemoteHubCountsSchema,
+  hosts: external_exports.array(RemoteHubHostEntrySchema),
+  relay: RemoteHubRelayStatusSchema,
+  headscaleConfigured: external_exports.boolean(),
+  headscaleUrl: external_exports.string().min(1).max(512).optional()
+}).strict();
+var HubSyncEnvelopeSchema = external_exports.object({
+  alg: external_exports.string().min(1).max(64),
+  ivB64u: external_exports.string().min(12).max(64),
+  ciphertextB64u: external_exports.string().min(1).max(Math.ceil(HUB_SYNC_MAX_CIPHERTEXT_BYTES * 4 / 3) + 64),
+  wrappedKeys: external_exports.record(external_exports.string().min(1).max(128), external_exports.string().min(1).max(2048)).refine((rec) => Object.keys(rec).length <= HUB_SYNC_MAX_WRAPPED_KEYS, {
+    message: `wrappedKeys may contain at most ${HUB_SYNC_MAX_WRAPPED_KEYS} entries.`
+  }),
+  aad: external_exports.string().max(4096).optional()
+}).strict();
+var HubStateUpdateConfigSchema = external_exports.object({
+  channel: UpdateChannelSchema.optional(),
+  autoCheck: external_exports.boolean().optional(),
+  checkIntervalHours: external_exports.number().min(1).max(720).optional(),
+  autoApply: external_exports.boolean().optional(),
+  autoRolloutFleet: external_exports.boolean().optional()
+}).loose();
+var HubStateSharedConfigSchema = external_exports.object({
+  defaultBrokerUrl: external_exports.string().min(1).max(512).optional(),
+  defaultTransportOrder: external_exports.array(TransportKindSchema).min(1).max(8).optional(),
+  autoRolloutHubId: NonEmptyId3.optional(),
+  agentControlPolicy: AgentControlPolicySchema.optional(),
+  updateConfig: HubStateUpdateConfigSchema.optional()
+}).strict();
+var HubStatePayloadSchema = external_exports.object({
+  version: external_exports.literal(1),
+  updatedAtMs: NonNegInt,
+  updatedByHostId: NonEmptyId3,
+  knownHosts: external_exports.array(KnownHostEntrySchema),
+  desktopBookmarks: external_exports.array(DesktopBookmarkRecordSchema),
+  sharedConfig: HubStateSharedConfigSchema,
+  tombstones: external_exports.record(external_exports.string().min(1).max(256), NonNegInt)
+}).strict();
+var HubStateGetResponseSchema = external_exports.discriminatedUnion("exists", [
+  external_exports.object({
+    exists: external_exports.literal(false),
+    revision: external_exports.literal(0)
+  }).strict(),
+  external_exports.object({
+    exists: external_exports.literal(true),
+    revision: external_exports.number().int().positive(),
+    updatedAtMs: NonNegInt,
+    updatedByHostId: NonEmptyId3,
+    envelope: HubSyncEnvelopeSchema
+  }).strict()
+]);
+var HubStatePutRequestSchema = external_exports.object({
+  expectedRevision: NonNegInt,
+  updatedByHostId: NonEmptyId3,
+  envelope: HubSyncEnvelopeSchema
+}).strict();
+var HubStatePutResponseSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  revision: external_exports.number().int().positive(),
+  updatedAtMs: NonNegInt
+}).strict();
+var HubStateConflictResponseSchema = external_exports.object({
+  ok: external_exports.literal(false),
+  error: external_exports.literal("HUB_STATE_CONFLICT"),
+  currentRevision: NonNegInt,
+  updatedAtMs: NonNegInt.optional(),
+  updatedByHostId: NonEmptyId3.optional(),
+  envelope: HubSyncEnvelopeSchema.optional()
+}).strict();
+var HubMetricsRangeSchema = external_exports.enum(["1h", "24h", "7d", "14d"]);
+var HubMetricsSourceKindSchema = external_exports.enum(["local_hub", "relay"]);
+var HubMetricsValuesSchema = external_exports.object({
+  ipcRequests: NonNegInt.optional(),
+  ipcErrors: NonNegInt.optional(),
+  rpcLatencyAvgMs: NonNegNum.optional(),
+  rpcLatencyP95Ms: NonNegNum.optional(),
+  relayRttAvgMs: NonNegNum.optional(),
+  directRttAvgMs: NonNegNum.optional(),
+  transportFailovers: NonNegInt.optional(),
+  sessionsCreated: NonNegInt.optional(),
+  sessionsCompleted: NonNegInt.optional(),
+  sessionsFailed: NonNegInt.optional(),
+  framesRelayed: NonNegInt.optional(),
+  bytesRelayed: NonNegInt.optional(),
+  hostConnects: NonNegInt.optional(),
+  callerConnects: NonNegInt.optional(),
+  ticketRejects: NonNegInt.optional(),
+  ticketReplays: NonNegInt.optional(),
+  authErrors: NonNegInt.optional(),
+  activeHosts: NonNegInt.optional(),
+  activeCallers: NonNegInt.optional(),
+  activeSwarmSockets: NonNegInt.optional(),
+  eventCount: NonNegInt.optional(),
+  memoryRssBytes: NonNegInt.optional()
+}).catchall(external_exports.number().finite());
+var HubMetricsBucketSchema = external_exports.object({
+  sourceKind: HubMetricsSourceKindSchema,
+  sourceId: external_exports.string().min(1).max(64),
+  bucketStartMs: NonNegInt,
+  metrics: HubMetricsValuesSchema,
+  updatedAtMs: NonNegInt.optional()
+}).strict();
+var HubMetricsPostRequestSchema = external_exports.object({
+  sourceKind: HubMetricsSourceKindSchema,
+  sourceId: external_exports.string().min(1).max(64),
+  bucketStartMs: NonNegInt.optional(),
+  metrics: HubMetricsValuesSchema
+}).strict();
+var HubMetricsPostResponseSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  bucketStartMs: NonNegInt
+}).strict();
+var HubMetricsQueryResponseSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  range: HubMetricsRangeSchema,
+  bucketMs: external_exports.literal(HUB_METRICS_BUCKET_MS),
+  buckets: external_exports.array(HubMetricsBucketSchema).max(HUB_METRICS_MAX_BUCKETS)
+}).strict();
+var HeadscaleUserSchema = external_exports.object({
+  id: external_exports.union([external_exports.string(), external_exports.number()]).optional(),
+  name: external_exports.string(),
+  createdAt: external_exports.string().optional(),
+  displayName: external_exports.string().optional(),
+  email: external_exports.string().optional()
+}).loose();
+var HeadscaleNodeSchema = external_exports.object({
+  id: external_exports.union([external_exports.string(), external_exports.number()]),
+  name: external_exports.string(),
+  givenName: external_exports.string().optional(),
+  ipAddresses: external_exports.array(external_exports.string()).optional(),
+  user: HeadscaleUserSchema.optional(),
+  online: external_exports.boolean().optional(),
+  lastSeen: external_exports.string().nullable().optional(),
+  expiry: external_exports.string().nullable().optional(),
+  createdAt: external_exports.string().optional(),
+  forcedTags: external_exports.array(external_exports.string()).optional(),
+  validTags: external_exports.array(external_exports.string()).optional(),
+  approvedRoutes: external_exports.array(external_exports.string()).optional(),
+  availableRoutes: external_exports.array(external_exports.string()).optional()
+}).loose();
+var HeadscaleRouteSchema = external_exports.object({
+  id: external_exports.union([external_exports.string(), external_exports.number()]),
+  prefix: external_exports.string(),
+  advertised: external_exports.boolean().optional(),
+  enabled: external_exports.boolean().optional(),
+  isPrimary: external_exports.boolean().optional(),
+  node: HeadscaleNodeSchema.optional()
+}).loose();
+var HeadscalePreauthKeySummarySchema = external_exports.object({
+  id: external_exports.union([external_exports.string(), external_exports.number()]).optional(),
+  user: external_exports.union([external_exports.string(), HeadscaleUserSchema]).optional(),
+  reusable: external_exports.boolean().optional(),
+  ephemeral: external_exports.boolean().optional(),
+  used: external_exports.boolean().optional(),
+  expiration: external_exports.string().nullable().optional(),
+  createdAt: external_exports.string().optional(),
+  aclTags: external_exports.array(external_exports.string()).optional(),
+  prefix: external_exports.string().optional()
+}).loose();
+var HeadscaleApiKeySummarySchema = external_exports.object({
+  id: external_exports.union([external_exports.string(), external_exports.number()]).optional(),
+  prefix: external_exports.string().optional(),
+  expiration: external_exports.string().nullable().optional(),
+  createdAt: external_exports.string().optional(),
+  lastSeen: external_exports.string().nullable().optional()
+}).loose();
+var HeadscaleOverviewSchema = external_exports.union([
+  external_exports.object({
+    ok: external_exports.literal(true),
+    configured: external_exports.literal(true),
+    headscaleUrl: external_exports.string().min(1).max(512),
+    healthy: external_exports.boolean(),
+    nodes: external_exports.array(HeadscaleNodeSchema),
+    users: external_exports.array(HeadscaleUserSchema),
+    routes: external_exports.array(HeadscaleRouteSchema),
+    preauthKeys: external_exports.array(HeadscalePreauthKeySummarySchema),
+    apiKeys: external_exports.array(HeadscaleApiKeySummarySchema),
+    policy: external_exports.unknown().optional(),
+    error: external_exports.string().optional()
+  }).loose(),
+  external_exports.object({
+    ok: external_exports.literal(false),
+    configured: external_exports.literal(false),
+    error: external_exports.string().min(1).max(1024)
+  }).strict()
+]);
+var HeadscaleNodeActionRequestSchema = external_exports.object({
+  nodeId: external_exports.string().regex(/^[0-9]{1,20}$/)
+}).strict();
+var HeadscaleRouteActionRequestSchema = external_exports.object({
+  routeId: external_exports.string().regex(/^[0-9]{1,20}$/),
+  enabled: external_exports.boolean()
+}).strict();
+var HeadscaleCreatePreauthKeyRequestSchema = external_exports.object({
+  user: external_exports.string().min(1).max(128),
+  reusable: external_exports.boolean().optional(),
+  ephemeral: external_exports.boolean().optional(),
+  expiration: IsoTimestamp3.optional(),
+  aclTags: external_exports.array(external_exports.string().min(1).max(64)).max(32).optional()
+}).strict();
+var HeadscaleCreatePreauthKeyResponseSchema = external_exports.object({
+  ok: external_exports.literal(true),
+  preAuthKey: HeadscalePreauthKeySummarySchema.extend({
+    key: external_exports.string().min(1).max(512).optional()
+  }).loose()
+}).loose();
+var HeadscaleExpirePreauthKeyRequestSchema = external_exports.object({
+  user: external_exports.string().min(1).max(128),
+  key: external_exports.string().min(1).max(256)
+}).strict();
+var RelayDisconnectRequestSchema = external_exports.object({
+  hostId: NonEmptyId3,
+  connIdHex: external_exports.string().regex(/^[a-fA-F0-9]{32}$/).optional(),
+  reason: external_exports.string().max(256).optional()
+}).strict();
+var RemoveRevocationRequestSchema = external_exports.object({
+  targetId: NonEmptyId3
+}).strict();
+var PruneSwarmRequestSchema = external_exports.object({
+  swarmId: NonEmptyId3
+}).strict();
+var LocalHubSyncStatusSchema = external_exports.object({
+  enabled: external_exports.boolean(),
+  revision: NonNegInt,
+  lastSyncedAtMs: NonNegInt.optional(),
+  lastError: external_exports.string().max(1024).optional(),
+  conflict: external_exports.boolean().optional(),
+  brokerUrl: external_exports.string().max(512).optional()
+}).strict();
+var LocalHubInMemoryCountsSchema = external_exports.object({
+  hosts: NonNegInt,
+  sessions: NonNegInt,
+  pendingApprovals: NonNegInt,
+  swarms: NonNegInt,
+  events: NonNegInt.optional()
+}).strict();
+var LocalHubStatusSchema = external_exports.object({
+  pid: external_exports.number().int().positive(),
+  uptimeSec: NonNegNum,
+  startedAtMs: NonNegInt,
+  version: external_exports.string().min(1).max(64),
+  nodeVersion: external_exports.string().min(1).max(64),
+  memoryRssBytes: NonNegInt,
+  heapUsedBytes: NonNegInt,
+  pipePath: external_exports.string().min(1).max(1024),
+  connectedIpcClients: NonNegInt,
+  ipcClientsByKind: external_exports.record(external_exports.string().min(1).max(64), NonNegInt),
+  sseSubscribers: NonNegInt,
+  activeAdapters: NonNegInt,
+  inMemoryCounts: LocalHubInMemoryCountsSchema,
+  localDaemonAttached: external_exports.boolean(),
+  localDaemonError: external_exports.string().max(1024).optional(),
+  syncStatus: LocalHubSyncStatusSchema,
+  autoRolloutFleet: external_exports.boolean(),
+  agentControlPolicy: AgentControlPolicySchema
+}).strict();
+
+// packages/local-hub/src/index.ts
+import { spawn as spawn3 } from "node:child_process";
+import { closeSync as closeSync4, existsSync as existsSync18 } from "node:fs";
+
 // packages/local-hub/src/hub-service.ts
 import { randomUUID as randomUUID9 } from "node:crypto";
-import { existsSync as existsSync15, mkdirSync as mkdirSync7, readFileSync as readFileSync9, statSync as statSync3 } from "node:fs";
+import { existsSync as existsSync16, mkdirSync as mkdirSync7, readFileSync as readFileSync10, statSync as statSync3 } from "node:fs";
 import { createConnection as createConnection4 } from "node:net";
 import { arch as osArch2, cpus as osCpus, freemem as osFreemem, platform as osPlatform, totalmem as osTotalmem } from "node:os";
-import { dirname as dirname8, join as join14 } from "node:path";
+import { dirname as dirname8, join as join15 } from "node:path";
 
 // packages/transport/src/https-mtls-adapter.ts
-import { createHash as createHash6 } from "node:crypto";
 import { existsSync as existsSync5, readFileSync } from "node:fs";
-import { request as httpsRequest } from "node:http";
-import { request as tlsHttpsRequest } from "node:https";
 import { join as join5 } from "node:path";
-import {
-  checkServerIdentity as defaultCheckServerIdentity
-} from "node:tls";
 
 // packages/transport/src/adapter.ts
 var STRICT_NO_ENVELOPE_PARAM_METHODS = /* @__PURE__ */ new Set([
@@ -71517,7 +72053,7 @@ function fromJsonRpcErrorResponse2(response) {
 var JSON_CONTENT_TYPE2 = "application/json";
 var MAX_LIST_TASKS_PAGES = 20;
 function throwableFromFailedFleetTask(task, method) {
-  const agErr = isPlainRecord2(task.metadata?.["agError"]) ? task.metadata["agError"] : void 0;
+  const agErr = isPlainRecord3(task.metadata?.["agError"]) ? task.metadata["agError"] : void 0;
   const rawFromMsg = task.status?.message ? extractTextFromA2aMessage(task.status.message) : "";
   const strippedMsg = rawFromMsg.replace(/^Agent execution error:\s*/i, "").trim();
   const message2 = typeof agErr?.["message"] === "string" && agErr["message"].trim() || strippedMsg || `A2A ${method} task failed.`;
@@ -71541,7 +72077,7 @@ var CLIENT_METHOD_TO_GRPC_RPC = {
   listTaskPushNotificationConfig: "ListTaskPushNotificationConfigs",
   deleteTaskPushNotificationConfig: "DeleteTaskPushNotificationConfig"
 };
-function isPlainRecord2(value) {
+function isPlainRecord3(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function isA2aTask(result) {
@@ -71553,7 +72089,7 @@ function encodeLeaseHeader(lease) {
 function decodeLeaseHeader(raw) {
   try {
     const parsed = JSON.parse(Buffer.from(raw.trim(), "base64url").toString("utf8"));
-    return isPlainRecord2(parsed) ? parsed : void 0;
+    return isPlainRecord3(parsed) ? parsed : void 0;
   } catch {
     return void 0;
   }
@@ -71581,11 +72117,11 @@ function normalizeA2aProtocolBinding(raw) {
   return void 0;
 }
 function selectPreferredA2aBinding(card, preferredBindings) {
-  const rawIfaces = isPlainRecord2(card) ? card["supportedInterfaces"] : card.supportedInterfaces;
+  const rawIfaces = isPlainRecord3(card) ? card["supportedInterfaces"] : card.supportedInterfaces;
   const bindings = [];
   if (Array.isArray(rawIfaces)) {
     for (const item of rawIfaces) {
-      if (!isPlainRecord2(item) && (typeof item !== "object" || item === null)) continue;
+      if (!isPlainRecord3(item) && (typeof item !== "object" || item === null)) continue;
       const iface = item;
       const version2 = typeof iface.protocolVersion === "string" ? iface.protocolVersion.trim() : "";
       if (version2 && version2 !== A2A_PROTOCOL_VERSION) continue;
@@ -71713,7 +72249,7 @@ function decodeJwsKid(protectedB64u) {
   }
   try {
     const parsed = JSON.parse(Buffer.from(protectedB64u, "base64url").toString("utf8"));
-    return isPlainRecord2(parsed) && typeof parsed["kid"] === "string" ? parsed["kid"] : void 0;
+    return isPlainRecord3(parsed) && typeof parsed["kid"] === "string" ? parsed["kid"] : void 0;
   } catch {
     return void 0;
   }
@@ -71723,7 +72259,7 @@ function extractFirstJwsSignature(protoJson, preferredHostId) {
   if (!Array.isArray(sigs)) return void 0;
   let fallback;
   for (const entry of sigs) {
-    if (!isPlainRecord2(entry)) continue;
+    if (!isPlainRecord3(entry)) continue;
     const sig2 = entry["signature"];
     if (typeof sig2 !== "string" || sig2.length < 16 || sig2.length > 512) continue;
     if (preferredHostId !== void 0 && decodeJwsKid(entry["protected"]) === preferredHostId) {
@@ -71734,9 +72270,9 @@ function extractFirstJwsSignature(protoJson, preferredHostId) {
   return fallback;
 }
 function toProtoAgentCardRecord(card) {
-  if (isPlainRecord2(card)) {
+  if (isPlainRecord3(card)) {
     const caps = card["capabilities"];
-    if (caps === void 0 || isPlainRecord2(caps)) {
+    if (caps === void 0 || isPlainRecord3(caps)) {
       return card;
     }
   }
@@ -71750,20 +72286,20 @@ function extractHostCardFromAgentCard(agentCardJson, fallbackPublicKeyPem) {
   const protoJson = toProtoAgentCardRecord(agentCardJson);
   if (!protoJson) return null;
   const caps = protoJson["capabilities"];
-  if (!isPlainRecord2(caps)) return null;
+  if (!isPlainRecord3(caps)) return null;
   const exts = caps["extensions"];
   if (!Array.isArray(exts)) return null;
   let telemetryParams = null;
   for (const ext of exts) {
-    if (!isPlainRecord2(ext)) continue;
+    if (!isPlainRecord3(ext)) continue;
     if (ext["uri"] !== AG_A2A_EXT.HOST_TELEMETRY) continue;
-    if (isPlainRecord2(ext["params"])) {
+    if (isPlainRecord3(ext["params"])) {
       telemetryParams = ext["params"];
       break;
     }
   }
   if (!telemetryParams) return null;
-  if (isPlainRecord2(telemetryParams["hostCard"])) {
+  if (isPlainRecord3(telemetryParams["hostCard"])) {
     const parsedNested = HostCardSchema.safeParse(telemetryParams["hostCard"]);
     if (parsedNested.success) return parsedNested.data;
   }
@@ -71838,7 +72374,7 @@ function buildRelayHeaders(options) {
   return headers;
 }
 function toJsonRpcErrorEnvelope(id, rawError) {
-  if (!isPlainRecord2(rawError)) return null;
+  if (!isPlainRecord3(rawError)) return null;
   const code = rawError["code"];
   const message2 = rawError["message"];
   if (typeof code !== "number" || typeof message2 !== "string") return null;
@@ -71846,7 +72382,7 @@ function toJsonRpcErrorEnvelope(id, rawError) {
   const error62 = { code, message: message2 };
   if (Array.isArray(data)) {
     error62.data = data;
-  } else if (isPlainRecord2(data)) {
+  } else if (isPlainRecord3(data)) {
     error62.data = data;
   }
   return {
@@ -71856,7 +72392,7 @@ function toJsonRpcErrorEnvelope(id, rawError) {
   };
 }
 function unwrapStreamPayload(raw) {
-  if (isPlainRecord2(raw) && raw["jsonrpc"] === "2.0") {
+  if (isPlainRecord3(raw) && raw["jsonrpc"] === "2.0") {
     if ("error" in raw && raw["error"] !== void 0) {
       const id = typeof raw["id"] === "string" || typeof raw["id"] === "number" ? raw["id"] : null;
       const env = toJsonRpcErrorEnvelope(id, raw["error"]);
@@ -71869,7 +72405,7 @@ function unwrapStreamPayload(raw) {
   return raw;
 }
 function toRecordParams(value) {
-  return isPlainRecord2(value) ? value : {};
+  return isPlainRecord3(value) ? value : {};
 }
 var RelayJsonRpcA2aTransport = class {
   #channel;
@@ -72113,7 +72649,7 @@ function stripEnvelopeKeysForStrictExtension(params, optsLease, optsRequestId) {
   let extractedRequestId = optsRequestId;
   for (const [key, value] of Object.entries(params)) {
     if (key === "lease") {
-      if (extractedLease === void 0 && isPlainRecord2(value)) {
+      if (extractedLease === void 0 && isPlainRecord3(value)) {
         extractedLease = value;
       }
       continue;
@@ -72256,6 +72792,18 @@ var A2aFleetClient = class {
     return this.#guardedFetch ?? void 0;
   }
   /**
+   * Releases any underlying transport handle (e.g. an open gRPC HTTP/2 client channel).
+   */
+  close() {
+    const transport = this.#client?.transport;
+    try {
+      transport?.grpcClient?.close?.();
+      transport?.base?.grpcClient?.close?.();
+    } catch {
+    }
+    this.#client = null;
+  }
+  /**
    * Fetches and verifies the minimal public `AgentCard` at `GET /.well-known/agent-card.json`.
    */
   async fetchPublicAgentCard(opts = {}) {
@@ -72284,7 +72832,7 @@ var A2aFleetClient = class {
     } catch {
       throw new A2aHttpError(res.status, res.statusText, text, "GET /.well-known/agent-card.json");
     }
-    if (!isPlainRecord2(parsed)) {
+    if (!isPlainRecord3(parsed)) {
       throw new AgentCardVerificationError(
         opts.expectedHostId ?? this.#opts.targetHostId,
         "Public AgentCard response is not a JSON object."
@@ -72328,7 +72876,7 @@ var A2aFleetClient = class {
         ...opts.signal !== void 0 ? { signal: opts.signal } : {}
       }
     );
-    if (!isPlainRecord2(rawCard)) {
+    if (!isPlainRecord3(rawCard)) {
       throw new AgentCardVerificationError(
         expectedHostId,
         "GetExtendedAgentCard did not return a JSON object."
@@ -72467,7 +73015,7 @@ var A2aFleetClient = class {
         parseOk = false;
       }
     }
-    if (parseOk && isPlainRecord2(parsed) && parsed["jsonrpc"] === "2.0" && "error" in parsed) {
+    if (parseOk && isPlainRecord3(parsed) && parsed["jsonrpc"] === "2.0" && "error" in parsed) {
       const envId = typeof parsed["id"] === "string" || typeof parsed["id"] === "number" ? parsed["id"] : null;
       const env = toJsonRpcErrorEnvelope(envId, parsed["error"]);
       if (env) {
@@ -72477,7 +73025,7 @@ var A2aFleetClient = class {
     if (!res.ok) {
       throw new A2aHttpError(res.status, res.statusText, text, method);
     }
-    if (!parseOk || !isPlainRecord2(parsed) || parsed["jsonrpc"] !== "2.0") {
+    if (!parseOk || !isPlainRecord3(parsed) || parsed["jsonrpc"] !== "2.0") {
       throw new A2aHttpError(res.status, "Invalid JSON-RPC response", text, method);
     }
     if (parsed["id"] !== requestId) {
@@ -72649,7 +73197,8 @@ var A2aFleetClient = class {
           [HTTP_EXTENSION_HEADER]: extHeader
         },
         ...lease !== void 0 ? { lease } : {},
-        ...opts.signal !== void 0 ? { signal: opts.signal } : {}
+        ...opts.signal !== void 0 ? { signal: opts.signal } : {},
+        ...opts.onOpen !== void 0 ? { onOpen: opts.onOpen } : {}
       })) {
         yield item;
       }
@@ -72683,7 +73232,7 @@ var A2aFleetClient = class {
       const text = await res.text();
       try {
         const parsed = JSON.parse(text);
-        if (isPlainRecord2(parsed) && "error" in parsed) {
+        if (isPlainRecord3(parsed) && "error" in parsed) {
           const env = toJsonRpcErrorEnvelope(requestId, parsed["error"]);
           if (env) throw fromJsonRpcErrorResponse2(env);
         }
@@ -72695,6 +73244,15 @@ var A2aFleetClient = class {
     const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
     if (!contentType.includes("text/event-stream")) {
       const text = await res.text();
+      try {
+        const parsed = JSON.parse(text);
+        if (isPlainRecord3(parsed) && "error" in parsed) {
+          const env = toJsonRpcErrorEnvelope(requestId, parsed["error"]);
+          if (env) throw fromJsonRpcErrorResponse2(env);
+        }
+      } catch (inner) {
+        if (isJsonRpcError(inner)) throw inner;
+      }
       throw new A2aHttpError(
         res.status,
         `Expected text/event-stream for ${method}, got ${contentType || "none"}`,
@@ -72702,6 +73260,7 @@ var A2aFleetClient = class {
         method
       );
     }
+    opts.onOpen?.();
     for await (const sseEvent of parseSseStream(res, DEFAULT_MAX_SSE_EVENT_BYTES)) {
       if (!sseEvent.data.trim()) continue;
       let parsed;
@@ -72713,7 +73272,7 @@ var A2aFleetClient = class {
       if (sseEvent.type === "error") {
         const env = toJsonRpcErrorEnvelope(
           requestId,
-          isPlainRecord2(parsed) && "error" in parsed ? parsed["error"] : parsed
+          isPlainRecord3(parsed) && "error" in parsed ? parsed["error"] : parsed
         );
         if (env) throw fromJsonRpcErrorResponse2(env);
         throw new RemoteRpcError(`SSE error from ${method}: ${sseEvent.data.slice(0, 512)}`);
@@ -72722,7 +73281,7 @@ var A2aFleetClient = class {
     }
   }
   async invokeLegacyMapped(method, rawParams, opts = {}) {
-    const params = isPlainRecord2(rawParams) ? rawParams : {};
+    const params = isPlainRecord3(rawParams) ? rawParams : {};
     switch (method) {
       case "host/card": {
         const res = await this.connectAndVerifyCard({
@@ -72739,7 +73298,7 @@ var A2aFleetClient = class {
       }
       case "session/create": {
         const requestId = opts.requestId || (typeof params["requestId"] === "string" && params["requestId"] ? params["requestId"] : void 0) || randomUUID4();
-        const lease = opts.lease ?? (isPlainRecord2(params["lease"]) ? params["lease"] : void 0);
+        const lease = opts.lease ?? (isPlainRecord3(params["lease"]) ? params["lease"] : void 0);
         const extensions = [AG_A2A_EXT.WORKSPACE_ISOLATION];
         if (Array.isArray(params["delegationChain"]) && params["delegationChain"].length > 0) {
           extensions.push(AG_A2A_EXT.DELEGATION);
@@ -72785,7 +73344,7 @@ var A2aFleetClient = class {
           throw throwableFromFailedFleetTask(result, "session/create");
         }
         const payload = result.metadata?.[AG_A2A_EXT.WORKSPACE_ISOLATION];
-        if (!isPlainRecord2(payload)) {
+        if (!isPlainRecord3(payload)) {
           throw new Error(
             "A2A SendMessage(create_session) Task missing workspace-isolation result metadata."
           );
@@ -72797,7 +73356,7 @@ var A2aFleetClient = class {
         const text = typeof params["message"] === "string" ? params["message"] : "";
         const mode = params["mode"];
         const requestId = opts.requestId || (typeof params["requestId"] === "string" && params["requestId"] ? params["requestId"] : void 0) || randomUUID4();
-        const lease = opts.lease ?? (isPlainRecord2(params["lease"]) ? params["lease"] : void 0);
+        const lease = opts.lease ?? (isPlainRecord3(params["lease"]) ? params["lease"] : void 0);
         const sendReq = {
           tenant: "",
           message: {
@@ -72835,7 +73394,7 @@ var A2aFleetClient = class {
           throw throwableFromFailedFleetTask(result, "session/message");
         }
         const payload = result.metadata?.[AG_A2A_EXT.SESSION_CONTROL];
-        if (!isPlainRecord2(payload)) {
+        if (!isPlainRecord3(payload)) {
           throw new Error(
             "A2A SendMessage(session/message) Task missing session-control result metadata."
           );
@@ -72854,8 +73413,8 @@ var A2aFleetClient = class {
           extensions
         });
         const meta3 = task.metadata?.[AG_A2A_EXT.SESSION_CONTROL];
-        if (isPlainRecord2(meta3)) {
-          if (isPlainRecord2(meta3["session"]) && !("sessionId" in meta3)) {
+        if (isPlainRecord3(meta3)) {
+          if (isPlainRecord3(meta3["session"]) && !("sessionId" in meta3)) {
             return meta3["session"];
           }
           return meta3;
@@ -72884,8 +73443,8 @@ var A2aFleetClient = class {
           });
           for (const task of resp.tasks) {
             const meta3 = task.metadata?.[AG_A2A_EXT.SESSION_CONTROL];
-            if (isPlainRecord2(meta3)) {
-              if (isPlainRecord2(meta3["session"])) {
+            if (isPlainRecord3(meta3)) {
+              if (isPlainRecord3(meta3["session"])) {
                 sessions.push(meta3["session"]);
               } else if (typeof meta3["sessionId"] === "string") {
                 sessions.push(meta3);
@@ -72909,7 +73468,7 @@ var A2aFleetClient = class {
           extensions: [AG_A2A_EXT.SESSION_CONTROL]
         });
         const meta3 = task.metadata?.[AG_A2A_EXT.SESSION_CONTROL];
-        if (isPlainRecord2(meta3) && (meta3["status"] === "cancelling" || meta3["status"] === "idle") && typeof meta3["sessionId"] === "string") {
+        if (isPlainRecord3(meta3) && (meta3["status"] === "cancelling" || meta3["status"] === "idle") && typeof meta3["sessionId"] === "string") {
           return meta3;
         }
         return {
@@ -72944,7 +73503,11 @@ var HttpsRpcHttpError = class extends Error {
     this.responseBody = responseBody;
   }
 };
-var MAX_HTTPS_SSE_BUFFER_BYTES = 4 * 1024 * 1024;
+var DEFAULT_PREFERRED_A2A_BINDINGS = [
+  "JSONRPC",
+  "HTTP+JSON",
+  "GRPC"
+];
 function normalizeFingerprint(hex3) {
   return hex3.replace(/:/g, "").trim().toLowerCase();
 }
@@ -72954,16 +73517,6 @@ function validateSha256Fingerprint(raw, contextLabel) {
     throw new Error(`Invalid TLS SHA-256 certificate fingerprint in ${contextLabel}.`);
   }
   return norm;
-}
-function getCertSha256(cert) {
-  if (!cert) return null;
-  if (typeof cert.fingerprint256 === "string" && cert.fingerprint256.length > 0) {
-    return normalizeFingerprint(cert.fingerprint256);
-  }
-  if (cert.raw && cert.raw.length > 0) {
-    return createHash6("sha256").update(cert.raw).digest("hex").toLowerCase();
-  }
-  return null;
 }
 var HttpsMtlsTransportAdapter = class {
   kind = "https-mtls";
@@ -72977,7 +73530,7 @@ var HttpsMtlsTransportAdapter = class {
   #closed = false;
   #lastEventSeq = 0;
   #lastCard = null;
-  #sseReq = null;
+  #sseAbort = null;
   #sseReconnectTimer = null;
   #sseAttempt = 0;
   #clientCert;
@@ -73055,6 +73608,7 @@ var HttpsMtlsTransportAdapter = class {
     return this.#useA2a;
   }
   #resetA2aState() {
+    this.#a2aClient?.close();
     this.#useA2a = false;
     this.#a2aClient = null;
     this.#agentCardJson = void 0;
@@ -73073,6 +73627,7 @@ var HttpsMtlsTransportAdapter = class {
       ...this.#tlsMode === "mtls" && this.#clientCert !== void 0 ? { clientCertPem: this.#clientCert } : {},
       ...this.#tlsMode === "mtls" && this.#clientKey !== void 0 ? { clientKeyPem: this.#clientKey } : {},
       tlsMode: this.#tlsMode,
+      preferredBindings: this.#config.preferredBindings && this.#config.preferredBindings.length > 0 ? [...this.#config.preferredBindings] : [...DEFAULT_PREFERRED_A2A_BINDINGS],
       allowInsecureLoopbackHttp: this.#baseUrl.protocol === "http:"
     });
     this.#a2aClient = client;
@@ -73098,7 +73653,7 @@ var HttpsMtlsTransportAdapter = class {
       const errMsg = err instanceof Error ? err.message : String(err);
       const errEnvelopeCode = err?.envelopeCode ?? err?.code;
       const errDataCode = (err?.data ?? void 0)?.code;
-      const isUntrustedPeer = err instanceof A2aHttpError && err.statusCode === 403 && /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(err.responseBody) || errDataCode === "UNTRUSTED_PEER" || (errEnvelopeCode === 403 || errEnvelopeCode === -32e3 || errEnvelopeCode === -32004) && /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(errMsg) || /\bUNTRUSTED_PEER\b/.test(errMsg);
+      const isUntrustedPeer = err instanceof A2aHttpError && err.statusCode === 403 && /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(err.responseBody) || errDataCode === "UNTRUSTED_PEER" || (errEnvelopeCode === 403 || errEnvelopeCode === -32e3 || errEnvelopeCode === -32003 || errEnvelopeCode === -32004) && /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(errMsg) || /\bUNTRUSTED_PEER\b/.test(errMsg);
       if (isUntrustedPeer) {
         if (this.#config.identityAttestation && this.#config.localIdentity) {
           try {
@@ -73138,7 +73693,7 @@ var HttpsMtlsTransportAdapter = class {
     this.#useA2a = true;
     this.#connected = true;
     this.#lastCard = a2aRes.hostCard;
-    if (this.#subs.size > 0 && !this.#sseReq) {
+    if (this.#subs.size > 0 && !this.#sseAbort) {
       this.#openSseStream();
     }
     return a2aRes.hostCard;
@@ -73151,9 +73706,9 @@ var HttpsMtlsTransportAdapter = class {
       clearTimeout(this.#sseReconnectTimer);
       this.#sseReconnectTimer = null;
     }
-    if (this.#sseReq) {
-      this.#sseReq.destroy();
-      this.#sseReq = null;
+    if (this.#sseAbort) {
+      this.#sseAbort.abort();
+      this.#sseAbort = null;
     }
   }
   async invoke(req) {
@@ -73193,238 +73748,95 @@ var HttpsMtlsTransportAdapter = class {
       onGap
     };
     this.#subs.add(sub);
-    if (!this.#closed && !this.#sseReq) {
+    if (!this.#closed && !this.#sseAbort) {
       this.#openSseStream();
     }
     return () => {
       this.#subs.delete(sub);
-      if (this.#subs.size === 0 && this.#sseReq) {
-        this.#sseReq.destroy();
-        this.#sseReq = null;
+      if (this.#subs.size === 0 && this.#sseAbort) {
+        this.#sseAbort.abort();
+        this.#sseAbort = null;
       }
     };
-  }
-  #buildPopHeaders(method, pathAndQuery, body) {
-    const localId = this.#config.localIdentity;
-    if (localId) {
-      return signHttpPopHeaders({
-        method,
-        pathAndQuery,
-        targetHostId: this.hostId,
-        peerHostId: localId.hostId,
-        privateKeyPem: localId.privateKeyPem,
-        body
-      });
-    }
-    if (this.#tlsMode !== "mtls") {
-      throw new Error(
-        `HttpsMtlsTransportAdapter in tlsMode="${this.#tlsMode}" requires localIdentity for Ed25519 PoP.`
-      );
-    }
-    return {};
-  }
-  #buildRequestOptions(url2, method, headers) {
-    const isHttps = url2.protocol === "https:";
-    const expectedFp = this.#expectedFingerprint;
-    const rejectUnauthorized = this.#tlsMode === "system-ca-pop" ? true : this.#tlsMode === "pinned-pop" ? false : this.#caCert ? true : !expectedFp;
-    return {
-      protocol: url2.protocol,
-      hostname: url2.hostname,
-      port: url2.port ? Number(url2.port) : isHttps ? 443 : 80,
-      path: `${url2.pathname}${url2.search}`,
-      method,
-      headers,
-      ...isHttps ? {
-        minVersion: "TLSv1.3",
-        // Never pool sockets through https.globalAgent when pinning with rejectUnauthorized=false
-        // so different pins/modes can never cross-reuse TLS sockets or cached sessions.
-        ...expectedFp && !rejectUnauthorized ? { agent: false } : {},
-        ...this.#tlsMode === "mtls" && this.#clientCert ? { cert: this.#clientCert } : {},
-        ...this.#tlsMode === "mtls" && this.#clientKey ? { key: this.#clientKey } : {},
-        ...this.#caCert ? { ca: this.#caCert } : {},
-        rejectUnauthorized,
-        ...expectedFp ? {
-          checkServerIdentity: (hostname6, cert) => {
-            const actual = getCertSha256(cert);
-            if (!actual || !timingSafeEqualStrings(actual, expectedFp)) {
-              return new Error(
-                `TLS certificate fingerprint mismatch for ${this.hostId}: expected ${expectedFp}, got ${actual ?? "none"}`
-              );
-            }
-            if (this.#tlsMode === "system-ca-pop" || this.#caCert) {
-              return defaultCheckServerIdentity(hostname6, cert);
-            }
-            return void 0;
-          }
-        } : {}
-      } : {}
-    };
-  }
-  /**
-   * Enforces SHA-256 leaf certificate pinning on the live `TLSSocket` BEFORE any HTTP
-   * request bytes (headers, PoP signatures, or RPC bodies) can flush over the wire.
-   * Critical because Node.js `node:tls` skips `checkServerIdentity` whenever `rejectUnauthorized: false`
-   * (used by `tlsMode: 'pinned-pop'` and CA-less pinned `mtls`).
-   */
-  #attachPinCheck(req) {
-    if (this.#baseUrl.protocol !== "https:") return;
-    const expectedFp = this.#expectedFingerprint;
-    if (!expectedFp) return;
-    req.on("socket", (rawSock) => {
-      const sock = rawSock;
-      if (sock.destroyed) return;
-      sock.cork();
-      let settled = false;
-      const verifyAndRelease = () => {
-        if (settled) return;
-        settled = true;
-        if (sock.destroyed) return;
-        const peerCert = typeof sock.getPeerCertificate === "function" ? sock.getPeerCertificate(false) : void 0;
-        const actual = getCertSha256(peerCert);
-        if (!actual || !timingSafeEqualStrings(actual, expectedFp)) {
-          const err = new Error(
-            `TLS certificate fingerprint mismatch for ${this.hostId}: expected ${expectedFp}, got ${actual ?? "none"}`
-          );
-          sock.destroy(err);
-          return;
-        }
-        sock.uncork();
-      };
-      if (sock.encrypted && !sock.connecting) {
-        verifyAndRelease();
-      } else {
-        sock.prependOnceListener("secureConnect", verifyAndRelease);
-        sock.once("close", () => {
-          settled = true;
-        });
-      }
-    });
   }
   #computeLowestSubSeq() {
-    let minSeq = this.#lastEventSeq;
+    if (this.#subs.size === 0) return this.#lastEventSeq;
+    let minSeq = Number.POSITIVE_INFINITY;
     for (const s of this.#subs) {
       if (s.afterEventSeq < minSeq) minSeq = s.afterEventSeq;
     }
-    return minSeq;
+    return Number.isFinite(minSeq) ? minSeq : this.#lastEventSeq;
   }
   #openSseStream() {
-    if (this.#closed || this.#sseReq || this.#subs.size === 0) return;
-    const eventsUrl = new URL("/events", this.#baseUrl);
+    if (this.#closed || this.#sseAbort || this.#subs.size === 0) return;
+    const ac = new AbortController();
+    this.#sseAbort = ac;
     const cursor = this.#computeLowestSubSeq();
-    const pathAndQuery = `${eventsUrl.pathname}${eventsUrl.search}`;
-    const popHeaders = this.#buildPopHeaders("GET", pathAndQuery);
-    const headers = {
-      Accept: "text/event-stream",
-      "Cache-Control": "no-cache",
-      ...popHeaders
-    };
-    if (cursor > 0) {
-      headers["Last-Event-ID"] = `${this.hostId}:${cursor}`;
-    }
-    const opts = this.#buildRequestOptions(eventsUrl, "GET", headers);
-    const req = eventsUrl.protocol === "https:" ? tlsHttpsRequest(opts, (res) => this.#consumeSseResponse(res)) : httpsRequest(opts, (res) => this.#consumeSseResponse(res));
-    this.#sseReq = req;
-    this.#attachPinCheck(req);
-    req.on("error", (err) => {
-      if (this.#sseReq === req) this.#sseReq = null;
-      this.#connected = false;
-      if (!this.#closed) {
-        this.#config.onTransportDrop?.(`HTTPS SSE error: ${err.message}`);
-        this.#scheduleSseReconnect();
+    const client = this.#getOrCreateA2aClient();
+    void (async () => {
+      let dropReason = null;
+      try {
+        for await (const frame of client.streamExtension(
+          "ag.events/subscribe",
+          { afterEventSeq: cursor },
+          {
+            signal: ac.signal,
+            onOpen: () => {
+              if (!ac.signal.aborted && !this.#closed) {
+                this.#sseAttempt = 0;
+                this.#connected = true;
+              }
+            }
+          }
+        )) {
+          if (ac.signal.aborted || this.#closed) return;
+          this.#dispatchEventStreamFrame(frame);
+        }
+        dropReason = "HTTPS ag.events/subscribe stream closed";
+      } catch (err) {
+        if (ac.signal.aborted || this.#closed) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        dropReason = `HTTPS ag.events/subscribe error: ${msg}`;
+      } finally {
+        if (this.#sseAbort === ac) {
+          this.#sseAbort = null;
+        }
       }
-    });
-    req.end();
+      if (!ac.signal.aborted && !this.#closed) {
+        this.#connected = false;
+        if (this.#subs.size > 0) {
+          this.#config.onTransportDrop?.(dropReason ?? "HTTPS ag.events/subscribe stream closed");
+          this.#scheduleSseReconnect();
+        }
+      }
+    })();
   }
-  #consumeSseResponse(res) {
-    if ((res.statusCode ?? 500) >= 400) {
-      res.resume();
-      this.#sseReq = null;
-      this.#connected = false;
-      if (!this.#closed) {
-        this.#config.onTransportDrop?.(`HTTPS SSE HTTP ${res.statusCode ?? 500}`);
-        this.#scheduleSseReconnect();
+  #dispatchEventStreamFrame(frame) {
+    if (!frame || typeof frame !== "object" || Array.isArray(frame)) return;
+    const rec = frame;
+    const gap = rec["ev_gap"];
+    if (gap && typeof gap === "object" && !Array.isArray(gap)) {
+      const oldestRaw = gap["oldestAvailableSeq"];
+      const oldest = typeof oldestRaw === "number" && Number.isFinite(oldestRaw) ? oldestRaw : 0;
+      for (const sub of this.#subs) {
+        sub.onGap?.(oldest);
       }
       return;
     }
-    this.#sseAttempt = 0;
-    this.#connected = true;
-    let buf = "";
-    let eventName = "message";
-    let dataLines = [];
-    let dataBytes = 0;
-    const flushEvent = () => {
-      if (dataLines.length === 0) {
-        eventName = "message";
-        dataBytes = 0;
-        return;
+    const rawEnv = rec["envelope"];
+    if (rawEnv === void 0) return;
+    const parsedEv = EventEnvelopeSchema.safeParse(rawEnv);
+    if (!parsedEv.success) return;
+    const ev = parsedEv.data;
+    if (ev.eventSeq > this.#lastEventSeq) {
+      this.#lastEventSeq = ev.eventSeq;
+    }
+    for (const sub of this.#subs) {
+      if (ev.eventSeq > sub.afterEventSeq) {
+        sub.afterEventSeq = ev.eventSeq;
+        sub.onEvent(ev);
       }
-      const rawData = dataLines.join("\n");
-      dataLines = [];
-      dataBytes = 0;
-      const curName = eventName;
-      eventName = "message";
-      try {
-        const parsedJson = JSON.parse(rawData);
-        if (curName === "gap") {
-          const oldest = typeof parsedJson["oldestAvailableSeq"] === "number" ? parsedJson["oldestAvailableSeq"] : 0;
-          for (const sub of this.#subs) {
-            sub.onGap?.(oldest);
-          }
-          return;
-        }
-        const parsedEv = EventEnvelopeSchema.safeParse(parsedJson);
-        if (!parsedEv.success) return;
-        const ev = parsedEv.data;
-        if (ev.eventSeq > this.#lastEventSeq) {
-          this.#lastEventSeq = ev.eventSeq;
-        }
-        for (const sub of this.#subs) {
-          if (ev.eventSeq > sub.afterEventSeq) {
-            sub.afterEventSeq = ev.eventSeq;
-            sub.onEvent(ev);
-          }
-        }
-      } catch {
-      }
-    };
-    res.setEncoding("utf8");
-    res.on("data", (chunk) => {
-      buf += chunk;
-      if (Buffer.byteLength(buf, "utf8") > MAX_HTTPS_SSE_BUFFER_BYTES) {
-        res.destroy(new Error(`HTTPS SSE buffer exceeded ${MAX_HTTPS_SSE_BUFFER_BYTES} byte limit.`));
-        return;
-      }
-      while (true) {
-        const idx = buf.indexOf("\n");
-        if (idx === -1) break;
-        const line = buf.slice(0, idx).replace(/\r$/, "");
-        buf = buf.slice(idx + 1);
-        if (line === "") {
-          flushEvent();
-        } else if (line.startsWith(":")) {
-        } else if (line.startsWith("event:")) {
-          eventName = line.slice("event:".length).trim();
-        } else if (line.startsWith("data:")) {
-          const part = line.slice("data:".length).trimStart();
-          dataBytes += Buffer.byteLength(part, "utf8") + 1;
-          if (dataBytes > MAX_HTTPS_SSE_BUFFER_BYTES) {
-            res.destroy(new Error(`HTTPS SSE event exceeded ${MAX_HTTPS_SSE_BUFFER_BYTES} byte limit.`));
-            return;
-          }
-          dataLines.push(part);
-        }
-      }
-    });
-    const onClose = () => {
-      this.#sseReq = null;
-      this.#connected = false;
-      if (!this.#closed && this.#subs.size > 0) {
-        this.#config.onTransportDrop?.("HTTPS SSE stream closed");
-        this.#scheduleSseReconnect();
-      }
-    };
-    res.once("end", onClose);
-    res.once("error", onClose);
+    }
   }
   #scheduleSseReconnect() {
     if (this.#closed || this.#sseReconnectTimer || this.#subs.size === 0) return;
@@ -73942,10 +74354,10 @@ import { join as join7 } from "node:path";
 
 // packages/transport/src/overlay-discovery.ts
 import { execFile } from "node:child_process";
-import { createHash as createHash7, randomUUID as randomUUID5 } from "node:crypto";
+import { createHash as createHash6, randomUUID as randomUUID5 } from "node:crypto";
 import { existsSync as existsSync6, readFileSync as readFileSync2 } from "node:fs";
 import { request as httpRequest } from "node:http";
-import { request as httpsRequest2 } from "node:https";
+import { request as httpsRequest } from "node:https";
 import { isIP as isIP2, isIPv4 as isIPv42, isIPv6 as isIPv62 } from "node:net";
 import { join as join6 } from "node:path";
 var WINDOWS_TAILSCALED_PIPE = "\\\\.\\pipe\\ProtectedPrefix\\Administrators\\Tailscale\\tailscaled";
@@ -74334,7 +74746,7 @@ function certSha256Hex(cert) {
     return cert.fingerprint256.replace(/:/g, "").trim().toLowerCase();
   }
   if (cert.raw && cert.raw.length > 0) {
-    return createHash7("sha256").update(cert.raw).digest("hex").toLowerCase();
+    return createHash6("sha256").update(cert.raw).digest("hex").toLowerCase();
   }
   return void 0;
 }
@@ -74410,7 +74822,7 @@ function postOverlayDiscoveryJsonRpc(opts) {
       clearTimeout(timer);
       resolvePromise(res);
     };
-    const req = httpsRequest2(reqOpts, (res) => {
+    const req = httpsRequest(reqOpts, (res) => {
       const tlsSock = res.socket;
       if (typeof tlsSock.getPeerCertificate === "function") {
         presentedFingerprint = certSha256Hex(tlsSock.getPeerCertificate(false));
@@ -74863,6 +75275,9 @@ var RelayWssTransportAdapter = class {
   #a2aClient = null;
   #agentCardJson = void 0;
   #activeA2aBinding = void 0;
+  #eventStreamAbort = null;
+  #eventStreamReconnectTimer = null;
+  #eventStreamAttempt = 0;
   constructor(config2, opts = {}) {
     this.#config = config2;
     this.hostId = config2.hostId;
@@ -75073,9 +75488,6 @@ var RelayWssTransportAdapter = class {
         this.#quotaCooldownUntilMs = 0;
         this.#attachActiveHandlers(ws);
         this.#startKeepalive(ws);
-        if (this.#subs.size > 0) {
-          this.#sendEventSubscribe(this.#computeLowestSubSeq());
-        }
         resolveConnect(verifiedCard);
       };
       const timer = setTimeout(() => {
@@ -75241,6 +75653,9 @@ var RelayWssTransportAdapter = class {
     }
     const probedCard = await this.#probeA2aAfterHandshake(card, connectTimeoutMs);
     this.#lastCard = probedCard;
+    if (this.#subs.size > 0 && this.isConnected() && this.#a2aClient) {
+      await this.#startEventStream(this.#computeLowestSubSeq());
+    }
     return probedCard;
   }
   async #probeA2aAfterHandshake(handshakeCard, connectTimeoutMs) {
@@ -75331,7 +75746,7 @@ var RelayWssTransportAdapter = class {
       }
       let msg;
       try {
-        msg = this.#cipher.decryptJson(frame);
+        msg = validateTunnelInnerMessage(this.#cipher.decryptJson(frame));
       } catch (err) {
         const decErr = err instanceof Error ? err : new Error(String(err));
         this.#handleActiveDrop(decErr, `Relay E2EE decryption error: ${decErr.message}`);
@@ -75424,28 +75839,6 @@ var RelayWssTransportAdapter = class {
       } else {
         pendingStream.end();
       }
-      return;
-    }
-    if (msg.t === "ev") {
-      const parsed = EventEnvelopeSchema.safeParse(msg.envelope);
-      if (!parsed.success) return;
-      const ev = parsed.data;
-      if (ev.eventSeq > this.#lastEventSeq) {
-        this.#lastEventSeq = ev.eventSeq;
-      }
-      for (const sub of this.#subs) {
-        if (ev.eventSeq > sub.afterEventSeq) {
-          sub.afterEventSeq = ev.eventSeq;
-          sub.onEvent(ev);
-        }
-      }
-      return;
-    }
-    if (msg.t === "ev_gap") {
-      const oldest = typeof msg.oldestAvailableSeq === "number" && Number.isFinite(msg.oldestAvailableSeq) ? msg.oldestAvailableSeq : 0;
-      for (const sub of this.#subs) {
-        sub.onGap?.(oldest);
-      }
     }
   }
   #startKeepalive(ws) {
@@ -75494,6 +75887,8 @@ var RelayWssTransportAdapter = class {
     }
   }
   #cleanupSocket(rejectReason, sendClose) {
+    this.#eventStreamAttempt = 0;
+    this.#stopEventStream();
     this.#stopKeepalive();
     this.#connected = false;
     const ws = this.#ws;
@@ -75539,16 +75934,106 @@ var RelayWssTransportAdapter = class {
     const frame = this.#cipher.encryptJson(msg);
     this.#ws.send(frame);
   }
-  #sendEventSubscribe(afterEventSeq) {
-    if (!this.isConnected()) return;
-    try {
-      this.#sendEncrypted({ t: "ev_sub", afterEventSeq: Math.max(0, afterEventSeq) });
-    } catch {
+  #stopEventStream() {
+    if (this.#eventStreamReconnectTimer) {
+      clearTimeout(this.#eventStreamReconnectTimer);
+      this.#eventStreamReconnectTimer = null;
     }
+    if (this.#eventStreamAbort) {
+      const ac = this.#eventStreamAbort;
+      this.#eventStreamAbort = null;
+      ac.abort();
+    }
+  }
+  #scheduleEventStreamReconnect() {
+    if (this.#closed || this.#eventStreamReconnectTimer || !this.isConnected() || !this.#a2aClient || this.#subs.size === 0) {
+      return;
+    }
+    const delay = computeBackoffDelay(this.#eventStreamAttempt);
+    this.#eventStreamAttempt += 1;
+    this.#eventStreamReconnectTimer = setTimeout(() => {
+      this.#eventStreamReconnectTimer = null;
+      if (!this.#closed && this.isConnected() && this.#a2aClient && this.#subs.size > 0) {
+        void this.#startEventStream(this.#computeLowestSubSeq());
+      }
+    }, delay);
+    this.#eventStreamReconnectTimer.unref();
+  }
+  #dispatchEventStreamFrame(frame) {
+    if (!frame || typeof frame !== "object" || Array.isArray(frame)) return;
+    const rec = frame;
+    const gap = rec["ev_gap"];
+    if (gap && typeof gap === "object" && !Array.isArray(gap)) {
+      const oldestRaw = gap["oldestAvailableSeq"];
+      const oldest = typeof oldestRaw === "number" && Number.isFinite(oldestRaw) ? oldestRaw : 0;
+      for (const sub of this.#subs) {
+        sub.onGap?.(oldest);
+      }
+      return;
+    }
+    const rawEnv = rec["envelope"];
+    if (rawEnv === void 0) return;
+    const parsed = EventEnvelopeSchema.safeParse(rawEnv);
+    if (!parsed.success) return;
+    const ev = parsed.data;
+    if (ev.eventSeq > this.#lastEventSeq) {
+      this.#lastEventSeq = ev.eventSeq;
+    }
+    for (const sub of this.#subs) {
+      if (ev.eventSeq > sub.afterEventSeq) {
+        sub.afterEventSeq = ev.eventSeq;
+        sub.onEvent(ev);
+      }
+    }
+  }
+  #startEventStream(afterEventSeq) {
+    this.#stopEventStream();
+    const client = this.#a2aClient;
+    if (!this.isConnected() || !client || this.#subs.size === 0) {
+      return Promise.resolve();
+    }
+    const ac = new AbortController();
+    this.#eventStreamAbort = ac;
+    const cursor = Math.max(0, afterEventSeq);
+    return new Promise((resolveOpen) => {
+      let resolved = false;
+      const markReady = () => {
+        if (resolved) return;
+        resolved = true;
+        resolveOpen();
+      };
+      void (async () => {
+        try {
+          for await (const frame of client.streamExtension(
+            "ag.events/subscribe",
+            { afterEventSeq: cursor },
+            {
+              signal: ac.signal,
+              onOpen: markReady
+            }
+          )) {
+            if (ac.signal.aborted || this.#closed) return;
+            this.#eventStreamAttempt = 0;
+            this.#dispatchEventStreamFrame(frame);
+          }
+        } catch {
+        } finally {
+          markReady();
+          if (this.#eventStreamAbort === ac) {
+            this.#eventStreamAbort = null;
+          }
+        }
+        if (!ac.signal.aborted && !this.#closed && this.isConnected() && this.#subs.size > 0) {
+          this.#scheduleEventStreamReconnect();
+        }
+      })();
+    });
   }
   async disconnect() {
     this.#closed = true;
     this.#subs.clear();
+    this.#eventStreamAttempt = 0;
+    this.#stopEventStream();
     this.#cleanupSocket(new Error(`Relay transport for ${this.hostId} disconnected.`), true);
   }
   async #ensureConnectedForRequest() {
@@ -75637,8 +76122,21 @@ var RelayWssTransportAdapter = class {
     const id = opts.requestId || randomUUID6();
     const stream = new PendingRelayStream();
     this.#pendingStreams.set(id, stream);
+    let sentRequest = false;
+    let cancelSent = false;
+    const sendCancelIfNeeded = () => {
+      if (cancelSent || !sentRequest || !this.isConnected()) return;
+      cancelSent = true;
+      try {
+        this.#sendEncrypted({ t: "rpc_stream_cancel", id });
+      } catch {
+      }
+    };
     const onAbort = () => {
-      this.#pendingStreams.delete(id);
+      const wasPending = this.#pendingStreams.delete(id);
+      if (wasPending) {
+        sendCancelIfNeeded();
+      }
       const reason = opts.signal?.reason;
       stream.end(
         reason instanceof Error ? reason : new DOMException(`Relay RPC stream "${method}" aborted.`, "AbortError")
@@ -75656,15 +76154,20 @@ var RelayWssTransportAdapter = class {
         ...opts.lease !== void 0 ? { lease: opts.lease } : {},
         ...opts.headers !== void 0 ? { headers: opts.headers } : {}
       });
+      sentRequest = true;
+      opts.onOpen?.();
       while (true) {
         const next = await stream.next();
         if (next.done) break;
         yield next.value;
       }
     } finally {
-      this.#pendingStreams.delete(id);
+      const wasPending = this.#pendingStreams.delete(id);
       if (opts.signal) {
         opts.signal.removeEventListener("abort", onAbort);
+      }
+      if (wasPending) {
+        sendCancelIfNeeded();
       }
     }
   }
@@ -75702,11 +76205,14 @@ var RelayWssTransportAdapter = class {
       onGap
     };
     this.#subs.add(sub);
-    if (this.isConnected()) {
-      this.#sendEventSubscribe(sub.afterEventSeq);
+    if (this.isConnected() && this.#a2aClient) {
+      await this.#startEventStream(this.#computeLowestSubSeq());
     }
     return () => {
       this.#subs.delete(sub);
+      if (this.#subs.size === 0) {
+        this.#stopEventStream();
+      }
     };
   }
 };
@@ -75934,6 +76440,7 @@ var LocalHubStore = class {
   leasesPath;
   sessionsCachePath;
   endpointPath;
+  logFilePath;
   auditFilePath;
   #lastAuditHash = "0".repeat(64);
   #lastAuditSeq = 0;
@@ -75956,6 +76463,7 @@ var LocalHubStore = class {
     this.leasesPath = join8(this.configDir, "leases.json");
     this.sessionsCachePath = join8(this.configDir, "sessions-cache.json");
     this.endpointPath = join8(this.configDir, "hub-endpoint.json");
+    this.logFilePath = join8(this.configDir, "local-hub.log");
     this.auditFilePath = join8(this.auditDir, "hub.jsonl");
   }
   ensureDirs() {
@@ -76085,7 +76593,20 @@ var LocalHubStore = class {
         ...agentControlPolicy !== void 0 ? { agentControlPolicy } : {},
         ...failbackMs !== void 0 ? { failbackProbeIntervalMs: failbackMs } : {},
         ...allowedIdentitiesByHost !== void 0 ? { allowedIdentitiesByHost } : {},
-        ...mirrorToDesktopConversations !== void 0 ? { mirrorToDesktopConversations } : {}
+        ...mirrorToDesktopConversations !== void 0 ? { mirrorToDesktopConversations } : {},
+        ...typeof raw["syncEnabled"] === "boolean" ? { syncEnabled: raw["syncEnabled"] } : {},
+        ...parsePath(raw["autoRolloutHubId"]) !== void 0 ? { autoRolloutHubId: parsePath(raw["autoRolloutHubId"]) } : {},
+        ...(() => {
+          if (!Array.isArray(raw["preferredA2aBindings"])) return {};
+          const bindings = [];
+          for (const item of raw["preferredA2aBindings"]) {
+            const parsedBinding = A2aProtocolBindingSchema.safeParse(item);
+            if (parsedBinding.success && !bindings.includes(parsedBinding.data)) {
+              bindings.push(parsedBinding.data);
+            }
+          }
+          return bindings.length > 0 ? { preferredA2aBindings: bindings.slice(0, 3) } : {};
+        })()
       };
     } catch {
       return {};
@@ -76096,7 +76617,15 @@ var LocalHubStore = class {
     writeFileAtomic(this.hubConfigPath, JSON.stringify(config2, null, 2) + "\n", { ownerOnly: true });
   }
   updateHubConfig(patch) {
-    const validated = HubConfigPatchSchema.parse(patch);
+    const rawPatch = patch && typeof patch === "object" && !Array.isArray(patch) ? { ...patch } : {};
+    const clearedKeys = [];
+    for (const clearable of ["defaultBrokerUrl", "autoRolloutHubId"]) {
+      if (Object.prototype.hasOwnProperty.call(rawPatch, clearable) && (rawPatch[clearable] === null || rawPatch[clearable] === "")) {
+        delete rawPatch[clearable];
+        clearedKeys.push(clearable);
+      }
+    }
+    const validated = HubConfigPatchSchema.parse(rawPatch);
     const current = this.loadHubConfig();
     const dedupeTransportOrder = (order) => {
       const seen = [];
@@ -76114,11 +76643,23 @@ var LocalHubStore = class {
     };
     const merged = { ...current };
     const updatedFields = [];
+    for (const clearable of clearedKeys) {
+      if (merged[clearable] !== void 0) {
+        delete merged[clearable];
+        updatedFields.push(clearable);
+      }
+    }
     for (const [key, rawValue] of Object.entries(validated)) {
       if (rawValue === void 0) continue;
       let nextValue = rawValue;
       if (key === "defaultTransportOrder" && Array.isArray(rawValue)) {
         nextValue = dedupeTransportOrder(rawValue);
+      } else if (key === "preferredA2aBindings" && Array.isArray(rawValue)) {
+        const seenBindings = [];
+        for (const item of rawValue) {
+          if (!seenBindings.includes(item)) seenBindings.push(item);
+        }
+        nextValue = seenBindings.slice(0, 3);
       } else if (key === "allowedIdentitiesByHost" && rawValue && typeof rawValue === "object" && !Array.isArray(rawValue)) {
         nextValue = normalizeAllowedIdentities(
           rawValue
@@ -76536,6 +77077,34 @@ var LocalHubStore = class {
     appendFileSync(this.auditFilePath, JSON.stringify(full) + "\n", { encoding: "utf8", mode: 384 });
     return full;
   }
+  readHubLogTail(maxLines = 200) {
+    const clamped = Math.max(1, Math.min(1e3, Math.floor(Number.isFinite(maxLines) ? maxLines : 200)));
+    if (!existsSync8(this.logFilePath)) {
+      return { ok: true, lines: [], path: this.logFilePath, truncated: false };
+    }
+    let truncatedByBytes = false;
+    try {
+      const fd = openSync(this.logFilePath, "r");
+      try {
+        const st = fstatSync(fd);
+        truncatedByBytes = st.isFile() && st.size > MAX_AUDIT_TAIL_READ_BYTES;
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      return { ok: true, lines: [], path: this.logFilePath, truncated: false };
+    }
+    const allLines = readTailLinesFromFile(this.logFilePath, MAX_AUDIT_TAIL_READ_BYTES);
+    const truncatedByLines = allLines.length > clamped;
+    const rawLines = truncatedByLines ? allLines.slice(allLines.length - clamped) : allLines;
+    const lines = rawLines.length === 0 ? [] : redactHubLogText(rawLines.join("\n")).split("\n");
+    return {
+      ok: true,
+      lines,
+      path: this.logFilePath,
+      truncated: truncatedByBytes || truncatedByLines
+    };
+  }
   readAuditTail(limit = 100) {
     const clampedLimit = Math.max(1, Math.min(2e3, Math.floor(limit)));
     const lines = readTailLinesFromFile(this.auditFilePath, MAX_AUDIT_TAIL_READ_BYTES);
@@ -76550,6 +77119,15 @@ var LocalHubStore = class {
     return out;
   }
 };
+function redactHubLogText(raw) {
+  return raw.replace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    "[REDACTED_PRIVATE_KEY]"
+  ).replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g, "[REDACTED_PRIVATE_KEY]").replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]").replace(/\bBasic\s+[A-Za-z0-9+/=]{8,}/gi, "Basic [REDACTED]").replace(/\bya29\.[A-Za-z0-9._-]{8,}/g, "[REDACTED]").replace(/\b1\/\/[A-Za-z0-9._-]{8,}/g, "[REDACTED]").replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b/g, "[REDACTED]").replace(/\bAIza[0-9A-Za-z_-]{35}\b/g, "[REDACTED]").replace(/\bsk-(?:ant-|or-v1-)?[A-Za-z0-9_-]{20,}\b/g, "[REDACTED]").replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]").replace(/\btskey-[a-z]+-[A-Za-z0-9-]+\b/g, "[REDACTED]").replace(/\bag(?:ba|rp|rt|st|dt)1\.[A-Za-z0-9._-]{12,}/g, "[REDACTED]").replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]").replace(/(https?:\/\/)[^:@\s/]+:[^@\s/]+@/gi, "$1[REDACTED]@").replace(
+    /\b(x-sidecar-token|x-codeium-csrf-token|x-ag-attestation|x-ag-signature|brokerSessionHandle|bootToken|agentBootToken|boardKeyB64u|AG_REMOTE_SWARM_TOKEN|ANTIGRAVITY_CSRF_TOKEN|ANTIGRAVITY_SIDECAR_UI_TOKEN|githubToken|csrfToken|uiToken|pairingToken|leaseToken|idToken|access[_-]?token|refresh[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|secret|password|passwd|authorization)['"]?\s*([:=])\s*(?:"[^"\r\n]{6,}"|'[^'\r\n]{6,}'|[^\s'",;}\]]{6,})/gi,
+    (_m, key, sep5) => `${key}${sep5}[REDACTED]`
+  );
+}
 
 // packages/local-hub/src/local-attach-client.ts
 import { randomUUID as randomUUID7 } from "node:crypto";
@@ -76945,13 +77523,1425 @@ var LocalHostAttachClient = class {
   }
 };
 
+// packages/local-hub/src/hub-metrics.ts
+var MAX_LATENCY_SAMPLES = 512;
+var DEFAULT_RING_CAPACITY = 24;
+var DEFAULT_FLUSH_TICK_MS = 6e4;
+var MAX_PENDING_BUCKET_AGE_MS = 14 * 864e5;
+var METRICS_RANGE_WINDOW_MS = {
+  "1h": 36e5,
+  "24h": 864e5,
+  "7d": 7 * 864e5,
+  "14d": 14 * 864e5
+};
+function createAccumulator(bucketStartMs) {
+  return {
+    bucketStartMs,
+    ipcRequests: 0,
+    ipcErrors: 0,
+    rpcLatencies: [],
+    relayRttSum: 0,
+    relayRttCount: 0,
+    directRttSum: 0,
+    directRttCount: 0,
+    transportFailovers: 0,
+    sessionsCreated: 0,
+    sessionsCompleted: 0,
+    sessionsFailed: 0,
+    eventCount: 0
+  };
+}
+function alignBucketStartMs(nowMs) {
+  return Math.floor(nowMs / HUB_METRICS_BUCKET_MS) * HUB_METRICS_BUCKET_MS;
+}
+function round2(n) {
+  return Math.round(n * 100) / 100;
+}
+function computeAvgAndP95(samples) {
+  if (samples.length === 0) return {};
+  let sum = 0;
+  for (const v of samples) sum += v;
+  const sorted = [...samples].sort((a, b) => a - b);
+  const p95Idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * 0.95) - 1));
+  return {
+    avg: round2(sum / samples.length),
+    p95: round2(sorted[p95Idx])
+  };
+}
+var HubMetricsCollector = class {
+  sourceId;
+  #ringCapacity;
+  #flushTickMs;
+  #nowMs;
+  #memoryRssFn;
+  #flushBucket;
+  #current;
+  #ring = [];
+  #pendingFlush = [];
+  #timer;
+  #flushing = false;
+  constructor(opts) {
+    this.sourceId = opts.sourceId.slice(0, 64);
+    this.#ringCapacity = Math.max(1, opts.ringCapacity ?? DEFAULT_RING_CAPACITY);
+    this.#flushTickMs = Math.max(1e3, opts.flushTickMs ?? DEFAULT_FLUSH_TICK_MS);
+    this.#nowMs = opts.nowMs ?? (() => Date.now());
+    this.#memoryRssFn = opts.memoryRssFn ?? (() => process.memoryUsage().rss);
+    this.#flushBucket = opts.flushBucket;
+    this.#current = createAccumulator(alignBucketStartMs(this.#nowMs()));
+  }
+  start() {
+    if (this.#timer) return;
+    this.#timer = setInterval(() => {
+      this.#rolloverIfNeeded(this.#nowMs());
+      void this.flushPending();
+    }, this.#flushTickMs);
+    this.#timer.unref();
+  }
+  stop() {
+    if (this.#timer) {
+      clearInterval(this.#timer);
+      this.#timer = void 0;
+    }
+  }
+  #snapshotAccumulator(acc, updatedAtMs) {
+    const { avg: rpcLatencyAvgMs, p95: rpcLatencyP95Ms } = computeAvgAndP95(acc.rpcLatencies);
+    const rss = Math.max(0, Math.floor(this.#memoryRssFn()));
+    const metrics = {
+      ipcRequests: acc.ipcRequests,
+      ipcErrors: acc.ipcErrors,
+      ...rpcLatencyAvgMs !== void 0 ? { rpcLatencyAvgMs } : {},
+      ...rpcLatencyP95Ms !== void 0 ? { rpcLatencyP95Ms } : {},
+      ...acc.relayRttCount > 0 ? { relayRttAvgMs: round2(acc.relayRttSum / acc.relayRttCount) } : {},
+      ...acc.directRttCount > 0 ? { directRttAvgMs: round2(acc.directRttSum / acc.directRttCount) } : {},
+      transportFailovers: acc.transportFailovers,
+      sessionsCreated: acc.sessionsCreated,
+      sessionsCompleted: acc.sessionsCompleted,
+      sessionsFailed: acc.sessionsFailed,
+      eventCount: acc.eventCount,
+      memoryRssBytes: rss
+    };
+    return {
+      sourceKind: "local_hub",
+      sourceId: this.sourceId,
+      bucketStartMs: acc.bucketStartMs,
+      metrics,
+      updatedAtMs
+    };
+  }
+  #rolloverIfNeeded(nowMs) {
+    const targetStart = alignBucketStartMs(nowMs);
+    if (targetStart <= this.#current.bucketStartMs) return false;
+    const finalized = this.#snapshotAccumulator(
+      this.#current,
+      this.#current.bucketStartMs + HUB_METRICS_BUCKET_MS
+    );
+    this.#ring.push(finalized);
+    while (this.#ring.length > this.#ringCapacity) {
+      this.#ring.shift();
+    }
+    this.#pendingFlush.push(finalized);
+    while (this.#pendingFlush.length > this.#ringCapacity) {
+      this.#pendingFlush.shift();
+    }
+    this.#current = createAccumulator(targetStart);
+    return true;
+  }
+  recordIpcRequest(latencyMs, isError = false) {
+    const now = this.#nowMs();
+    this.#rolloverIfNeeded(now);
+    this.#current.ipcRequests += 1;
+    if (isError) this.#current.ipcErrors += 1;
+    if (Number.isFinite(latencyMs) && latencyMs >= 0) {
+      if (this.#current.rpcLatencies.length >= MAX_LATENCY_SAMPLES) {
+        this.#current.rpcLatencies.shift();
+      }
+      this.#current.rpcLatencies.push(latencyMs);
+    }
+  }
+  recordTransportRtt(kind, rttMs) {
+    if (!Number.isFinite(rttMs) || rttMs < 0) return;
+    this.#rolloverIfNeeded(this.#nowMs());
+    if (kind === "relay-wss-e2ee") {
+      this.#current.relayRttSum += rttMs;
+      this.#current.relayRttCount += 1;
+    } else {
+      this.#current.directRttSum += rttMs;
+      this.#current.directRttCount += 1;
+    }
+  }
+  recordTransportFailover() {
+    this.#rolloverIfNeeded(this.#nowMs());
+    this.#current.transportFailovers += 1;
+  }
+  recordSessionCreated() {
+    this.#rolloverIfNeeded(this.#nowMs());
+    this.#current.sessionsCreated += 1;
+  }
+  recordSessionCompleted() {
+    this.#rolloverIfNeeded(this.#nowMs());
+    this.#current.sessionsCompleted += 1;
+  }
+  recordSessionFailed() {
+    this.#rolloverIfNeeded(this.#nowMs());
+    this.#current.sessionsFailed += 1;
+  }
+  recordEvent() {
+    this.#rolloverIfNeeded(this.#nowMs());
+    this.#current.eventCount += 1;
+  }
+  getLiveBucket(nowMs = this.#nowMs()) {
+    this.#rolloverIfNeeded(nowMs);
+    return this.#snapshotAccumulator(this.#current, nowMs);
+  }
+  getLocalBuckets(sinceMs = 0) {
+    this.#rolloverIfNeeded(this.#nowMs());
+    return this.#ring.filter((b) => b.bucketStartMs >= sinceMs);
+  }
+  getPendingFlushCount() {
+    return this.#pendingFlush.length;
+  }
+  async flushPending() {
+    this.#rolloverIfNeeded(this.#nowMs());
+    if (!this.#flushBucket || this.#flushing || this.#pendingFlush.length === 0) {
+      return 0;
+    }
+    this.#flushing = true;
+    let flushed = 0;
+    const removeBucket = (target) => {
+      if (this.#pendingFlush[0] === target) {
+        this.#pendingFlush.shift();
+        return;
+      }
+      const idx = this.#pendingFlush.indexOf(target);
+      if (idx >= 0) {
+        this.#pendingFlush.splice(idx, 1);
+      }
+    };
+    try {
+      while (this.#pendingFlush.length > 0) {
+        const next = this.#pendingFlush[0];
+        if (this.#nowMs() - next.bucketStartMs > MAX_PENDING_BUCKET_AGE_MS) {
+          removeBucket(next);
+          continue;
+        }
+        try {
+          await this.#flushBucket(next);
+          removeBucket(next);
+          flushed += 1;
+        } catch (err) {
+          const errObj = err && typeof err === "object" ? err : null;
+          const status = typeof errObj?.["status"] === "number" ? errObj["status"] : typeof errObj?.["statusCode"] === "number" ? errObj["statusCode"] : void 0;
+          if (status === 400 || status === 413 || status === 422) {
+            removeBucket(next);
+            continue;
+          }
+          break;
+        }
+      }
+    } finally {
+      this.#flushing = false;
+    }
+    return flushed;
+  }
+  mergeBuckets(opts) {
+    const now = opts.nowMs ?? this.#nowMs();
+    this.#rolloverIfNeeded(now);
+    const windowMs = METRICS_RANGE_WINDOW_MS[opts.range] ?? METRICS_RANGE_WINDOW_MS["24h"];
+    const sinceMs = alignBucketStartMs(now - windowMs);
+    const filterSource = opts.sourceId?.trim() || void 0;
+    const byKey = /* @__PURE__ */ new Map();
+    const add = (bucket) => {
+      if (bucket.bucketStartMs < sinceMs) return;
+      if (filterSource && bucket.sourceId !== filterSource) return;
+      const key = `${bucket.sourceKind}\0${bucket.sourceId}\0${bucket.bucketStartMs}`;
+      const existing = byKey.get(key);
+      if (!existing || (bucket.updatedAtMs ?? 0) >= (existing.updatedAtMs ?? 0)) {
+        byKey.set(key, bucket);
+      }
+    };
+    for (const b of opts.remoteBuckets ?? []) add(b);
+    for (const b of this.#ring) add(b);
+    const liveBucket = !filterSource || filterSource === this.sourceId ? this.getLiveBucket(now) : void 0;
+    if (liveBucket) {
+      add(liveBucket);
+    }
+    const buckets = [...byKey.values()].sort(
+      (a, b) => a.bucketStartMs - b.bucketStartMs || a.sourceId.localeCompare(b.sourceId)
+    );
+    return {
+      buckets,
+      ...liveBucket !== void 0 ? { liveBucket } : {}
+    };
+  }
+};
+
+// packages/local-hub/src/hub-sync.ts
+import { createCipheriv as createCipheriv3, createDecipheriv as createDecipheriv3, randomBytes as randomBytes6 } from "node:crypto";
+import { existsSync as existsSync10, readFileSync as readFileSync5 } from "node:fs";
+import { join as join10 } from "node:path";
+
+// packages/local-hub/src/remote-hub-client.ts
+var HEADSCALE_NUMERIC_ID_RE = /^[0-9]{1,20}$/;
+var SAFE_HOST_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+async function readBoundedText(res, maxBytes) {
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const fallback = await res.text();
+    if (Buffer.byteLength(fallback, "utf8") > maxBytes) {
+      throw new BrokerHttpError(
+        res.status,
+        `Broker response exceeded ${maxBytes} byte limit.`,
+        "response_too_large"
+      );
+    }
+    return fallback;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        void reader.cancel().catch(() => {
+        });
+        throw new BrokerHttpError(
+          res.status,
+          `Broker response exceeded ${maxBytes} byte limit.`,
+          "response_too_large"
+        );
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+function parseJsonObject(text) {
+  if (!text.trim()) return null;
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+function buildBrokerError(status, bodyText) {
+  const parsed = parseJsonObject(bodyText);
+  const code = typeof parsed?.["error"] === "string" ? parsed["error"] : void 0;
+  const message2 = typeof parsed?.["message"] === "string" && parsed["message"].trim() ? parsed["message"].trim() : code ? `Broker HTTP ${status}: ${code}` : `Broker HTTP ${status}: ${bodyText.slice(0, 256)}`;
+  return new BrokerHttpError(status, message2, code, bodyText);
+}
+function encodeAttestationHeader(attestation) {
+  return Buffer.from(JSON.stringify(attestation), "utf8").toString("base64url");
+}
+async function signedBrokerRequest(opts) {
+  const origin = normalizeBrokerOrigin(opts.brokerUrl);
+  const attOrigin = normalizeBrokerOrigin(opts.attestation.brokerUrl);
+  if (attOrigin !== origin) {
+    throw new Error(
+      `Security refusal: attestation broker "${attOrigin}" does not match target broker origin "${origin}".`
+    );
+  }
+  const reqUrl = new URL(opts.pathAndQuery, origin);
+  if (reqUrl.origin !== origin) {
+    throw new Error(
+      `Security refusal: request path resolved to unexpected origin "${reqUrl.origin}" (expected "${origin}").`
+    );
+  }
+  const canonicalPathAndQuery = `${reqUrl.pathname}${reqUrl.search}`;
+  const bodyStr = opts.bodyObj !== void 0 ? JSON.stringify(opts.bodyObj) : void 0;
+  const popHeaders = signHttpPopHeaders({
+    method: opts.method,
+    pathAndQuery: canonicalPathAndQuery,
+    targetHostId: origin,
+    peerHostId: opts.identity.hostId,
+    privateKeyPem: opts.identity.privateKeyPem,
+    ...bodyStr !== void 0 ? { body: bodyStr } : {}
+  });
+  const headers = {
+    accept: "application/json",
+    ...bodyStr !== void 0 ? { "content-type": "application/json; charset=utf-8" } : {},
+    [POP_HEADER_ATTESTATION]: encodeAttestationHeader(opts.attestation),
+    ...popHeaders
+  };
+  const doFetch = opts.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_BROKER_TIMEOUT_MS;
+  const signal = typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(timeoutMs) : void 0;
+  const startedAt = performance.now();
+  const res = await doFetch(reqUrl.toString(), {
+    method: opts.method,
+    headers,
+    redirect: "error",
+    ...bodyStr !== void 0 ? { body: bodyStr } : {},
+    ...signal !== void 0 ? { signal } : {}
+  });
+  const text = await readBoundedText(res, MAX_BROKER_RESPONSE_BYTES);
+  const rttMs = Math.max(0, Math.round(performance.now() - startedAt));
+  const allowed = res.ok || (opts.allowedStatuses?.includes(res.status) ?? false);
+  if (!allowed) {
+    throw buildBrokerError(res.status, text);
+  }
+  let data = null;
+  if (text.trim().length > 0) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new BrokerHttpError(
+        res.status,
+        `Broker returned malformed JSON (HTTP ${res.status}).`,
+        "invalid_json",
+        text
+      );
+    }
+  }
+  return { status: res.status, data, rttMs };
+}
+async function probeServiceHealth(rawOrigin, opts = {}) {
+  const startedAt = performance.now();
+  let origin;
+  try {
+    origin = normalizeRelayOrigin(rawOrigin, {
+      allowLoopbackPlaintext: opts.allowLoopbackPlaintext ?? isLoopbackOrigin(rawOrigin)
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      rttMs: 0,
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+  const doFetch = opts.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = opts.timeoutMs ?? 5e3;
+  const signal = typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(timeoutMs) : void 0;
+  try {
+    const res = await doFetch(`${origin}/health`, {
+      method: "GET",
+      headers: { accept: "application/json" },
+      redirect: "error",
+      ...signal !== void 0 ? { signal } : {}
+    });
+    const text = await readBoundedText(res, 64 * 1024);
+    const rttMs = Math.max(0, Math.round(performance.now() - startedAt));
+    const parsed = parseJsonObject(text);
+    const service = typeof parsed?.["service"] === "string" ? parsed["service"] : void 0;
+    const version2 = typeof parsed?.["version"] === "string" ? parsed["version"] : void 0;
+    const activeKeyId = typeof parsed?.["activeKeyId"] === "string" ? parsed["activeKeyId"] : void 0;
+    const relayOrigin = typeof parsed?.["relayOrigin"] === "string" ? parsed["relayOrigin"] : void 0;
+    const bodyOk = parsed && "ok" in parsed ? parsed["ok"] === true : res.ok;
+    const ok = res.ok && bodyOk;
+    return {
+      ok,
+      statusCode: res.status,
+      rttMs,
+      ...service !== void 0 ? { service } : {},
+      ...version2 !== void 0 ? { version: version2 } : {},
+      ...activeKeyId !== void 0 ? { activeKeyId } : {},
+      ...relayOrigin !== void 0 ? { relayOrigin } : {},
+      ...parsed !== null ? { data: parsed } : {},
+      ...!ok ? {
+        error: typeof parsed?.["error"] === "string" ? parsed["error"] : `Health check returned HTTP ${res.status}`
+      } : {}
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      rttMs: Math.max(0, Math.round(performance.now() - startedAt)),
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+}
+async function fetchRemoteHubStatus(opts) {
+  const { data, rttMs } = await signedBrokerRequest({
+    ...opts,
+    method: "GET",
+    pathAndQuery: "/v1/status"
+  });
+  return {
+    status: RemoteHubStatusSchema.parse(data),
+    rttMs
+  };
+}
+async function getBrokerHubState(opts) {
+  const { data } = await signedBrokerRequest({
+    ...opts,
+    method: "GET",
+    pathAndQuery: "/v1/hub-state"
+  });
+  return HubStateGetResponseSchema.parse(data);
+}
+async function putBrokerHubState(opts) {
+  const { status, data } = await signedBrokerRequest({
+    ...opts,
+    method: "PUT",
+    pathAndQuery: "/v1/hub-state",
+    bodyObj: {
+      expectedRevision: opts.expectedRevision,
+      updatedByHostId: opts.updatedByHostId,
+      envelope: opts.envelope
+    },
+    allowedStatuses: [409]
+  });
+  if (status === 409) {
+    return { conflict: true, result: HubStateConflictResponseSchema.parse(data) };
+  }
+  return { conflict: false, result: HubStatePutResponseSchema.parse(data) };
+}
+async function postBrokerMetrics(opts) {
+  const { data } = await signedBrokerRequest({
+    ...opts,
+    method: "POST",
+    pathAndQuery: "/v1/metrics",
+    bodyObj: opts.bucket
+  });
+  return HubMetricsPostResponseSchema.parse(data);
+}
+async function getBrokerMetrics(opts) {
+  const qs = new URLSearchParams();
+  if (opts.range) qs.set("range", opts.range);
+  if (opts.sourceId) qs.set("sourceId", opts.sourceId);
+  const query = qs.toString();
+  const { data } = await signedBrokerRequest({
+    ...opts,
+    method: "GET",
+    pathAndQuery: query ? `/v1/metrics?${query}` : "/v1/metrics"
+  });
+  return HubMetricsQueryResponseSchema.parse(data);
+}
+function assertSafeHostId(raw) {
+  const trimmed = raw.trim();
+  if (!SAFE_HOST_ID_RE.test(trimmed) || trimmed === "." || trimmed === "..") {
+    throw new Error(`Invalid hostId "${raw}".`);
+  }
+  return trimmed;
+}
+function assertHeadscaleNumericId(raw, label) {
+  const trimmed = raw.trim();
+  if (!HEADSCALE_NUMERIC_ID_RE.test(trimmed)) {
+    throw new Error(`Invalid Headscale ${label} "${raw}" (expected 1-20 ASCII digits).`);
+  }
+  return trimmed;
+}
+async function postRemoteRelayDisconnect(opts) {
+  const hostId = assertSafeHostId(opts.hostId);
+  const { data } = await signedBrokerRequest({
+    ...opts,
+    method: "POST",
+    pathAndQuery: "/v1/relay/disconnect",
+    bodyObj: {
+      hostId,
+      ...opts.connIdHex !== void 0 ? { connIdHex: opts.connIdHex } : {},
+      ...opts.reason !== void 0 ? { reason: opts.reason } : {}
+    }
+  });
+  return data && typeof data === "object" ? data : { ok: true };
+}
+async function deleteRemoteHost(opts) {
+  const hostId = assertSafeHostId(opts.hostId);
+  const { data } = await signedBrokerRequest({
+    ...opts,
+    method: "DELETE",
+    pathAndQuery: `/v1/hosts/${encodeURIComponent(hostId)}`
+  });
+  return data && typeof data === "object" ? data : { ok: true, deleted: true, hostId };
+}
+async function postRemoteRemoveRevocation(opts) {
+  const targetId = assertSafeHostId(opts.targetId);
+  const { data } = await signedBrokerRequest({
+    ...opts,
+    method: "POST",
+    pathAndQuery: "/v1/revocations/remove",
+    bodyObj: { targetId }
+  });
+  return data && typeof data === "object" ? data : { ok: true, removed: true, targetId };
+}
+async function postRemotePruneSwarm(opts) {
+  const swarmId = opts.swarmId.trim();
+  if (!swarmId || swarmId.length > 128 || swarmId.includes("..") || swarmId.includes("/")) {
+    throw new Error(`Invalid swarmId "${opts.swarmId}".`);
+  }
+  const { data } = await signedBrokerRequest({
+    ...opts,
+    method: "POST",
+    pathAndQuery: "/v1/swarms/prune",
+    bodyObj: { swarmId }
+  });
+  return data && typeof data === "object" ? data : { ok: true, swarmId };
+}
+async function getHeadscaleOverview(opts) {
+  const { status, data } = await signedBrokerRequest({
+    ...opts,
+    method: "GET",
+    pathAndQuery: "/v1/headscale/overview",
+    allowedStatuses: [503]
+  });
+  if (status === 503) {
+    const rec = data && typeof data === "object" && !Array.isArray(data) ? data : null;
+    const error62 = typeof rec?.["error"] === "string" && rec["error"].trim() ? rec["error"].trim() : "Headscale Admin API is not configured on this AuthBroker.";
+    return { ok: false, configured: false, error: error62 };
+  }
+  return HeadscaleOverviewSchema.parse(data);
+}
+async function postHeadscaleNodeAction(opts) {
+  const nodeId = assertHeadscaleNumericId(opts.nodeId, "nodeId");
+  const isDelete = opts.action === "delete";
+  const { data } = await signedBrokerRequest({
+    ...opts,
+    method: isDelete ? "DELETE" : "POST",
+    pathAndQuery: isDelete ? `/v1/headscale/nodes/${encodeURIComponent(nodeId)}` : `/v1/headscale/nodes/${encodeURIComponent(nodeId)}/expire`
+  });
+  return data && typeof data === "object" ? data : { ok: true, nodeId };
+}
+async function postHeadscaleRouteAction(opts) {
+  const routeId = assertHeadscaleNumericId(opts.routeId, "routeId");
+  const { data } = await signedBrokerRequest({
+    ...opts,
+    method: "POST",
+    pathAndQuery: `/v1/headscale/routes/${encodeURIComponent(routeId)}/${opts.action}`
+  });
+  return data && typeof data === "object" ? data : { ok: true, routeId, enabled: opts.action === "enable" };
+}
+async function postHeadscaleCreatePreauthKey(opts) {
+  const { data } = await signedBrokerRequest({
+    ...opts,
+    method: "POST",
+    pathAndQuery: "/v1/headscale/preauthkeys",
+    bodyObj: {
+      user: opts.user,
+      ...opts.reusable !== void 0 ? { reusable: opts.reusable } : {},
+      ...opts.ephemeral !== void 0 ? { ephemeral: opts.ephemeral } : {},
+      ...opts.expiration !== void 0 ? { expiration: opts.expiration } : {},
+      ...opts.aclTags !== void 0 ? { aclTags: [...opts.aclTags] } : {}
+    }
+  });
+  return HeadscaleCreatePreauthKeyResponseSchema.parse(data);
+}
+async function postHeadscaleExpirePreauthKey(opts) {
+  const { data } = await signedBrokerRequest({
+    ...opts,
+    method: "POST",
+    pathAndQuery: "/v1/headscale/preauthkeys/expire",
+    bodyObj: {
+      user: opts.user,
+      key: opts.key
+    }
+  });
+  return data && typeof data === "object" ? data : { ok: true };
+}
+
+// packages/local-hub/src/hub-sync.ts
+var HUB_SYNC_STATE_FILENAME = "hub-sync-state.json";
+var HUB_SYNC_KEY_WRAP_CONTEXT = "ag-hub-state-sync-v1";
+var HUB_SYNC_ENVELOPE_ALG = "aes-256-gcm+x25519-hkdf-sha256";
+var AES_GCM_IV_BYTES = 12;
+var AES_GCM_TAG_BYTES = 16;
+var MAX_TOMBSTONES = 1e3;
+var TOMBSTONE_RETENTION_MS = 90 * 864e5;
+var DEFAULT_STARTUP_DELAY_MS = 5e3;
+var DEFAULT_PERIODIC_INTERVAL_MS = 5 * 6e4;
+var DEFAULT_DEBOUNCE_MS = 3e3;
+function isForbiddenObjectKey(key) {
+  return !key || key === "__proto__" || key === "constructor" || key === "prototype";
+}
+function buildHubStateAad(updatedByHostId) {
+  return canonicalJson({
+    v: 1,
+    purpose: HUB_SYNC_KEY_WRAP_CONTEXT,
+    updatedByHostId
+  });
+}
+function encryptHubStatePayload(opts) {
+  const validated = HubStatePayloadSchema.parse(opts.payload);
+  const plaintext = Buffer.from(JSON.stringify(validated), "utf8");
+  const dek = randomBytes6(32);
+  const dekB64u = dek.toString("base64url");
+  const iv = randomBytes6(AES_GCM_IV_BYTES);
+  const aad = buildHubStateAad(validated.updatedByHostId);
+  const cipher = createCipheriv3("aes-256-gcm", dek, iv);
+  cipher.setAAD(Buffer.from(aad, "utf8"));
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag2 = cipher.getAuthTag();
+  const combined = Buffer.concat([encrypted, tag2]);
+  if (combined.byteLength > HUB_SYNC_MAX_CIPHERTEXT_BYTES) {
+    throw new Error(
+      `Encrypted hub state exceeds ${HUB_SYNC_MAX_CIPHERTEXT_BYTES} byte limit (${combined.byteLength} bytes).`
+    );
+  }
+  const wrappedKeys = {};
+  for (const recipient of opts.recipients) {
+    if (isForbiddenObjectKey(recipient.hostId)) continue;
+    if (Object.keys(wrappedKeys).length >= HUB_SYNC_MAX_WRAPPED_KEYS && !Object.prototype.hasOwnProperty.call(wrappedKeys, recipient.hostId)) {
+      break;
+    }
+    try {
+      const wrapped = wrapSwarmBoardKeyForRecipient({
+        boardKeyB64u: dekB64u,
+        swarmId: HUB_SYNC_KEY_WRAP_CONTEXT,
+        recipientHostId: recipient.hostId,
+        recipientX25519PublicKeyPem: recipient.encryptionPublicKeyPem
+      });
+      wrappedKeys[recipient.hostId] = Buffer.from(JSON.stringify(wrapped), "utf8").toString(
+        "base64url"
+      );
+    } catch {
+    }
+  }
+  if (Object.keys(wrappedKeys).length === 0) {
+    throw new Error("Cannot encrypt hub state: no valid X25519 recipient keys available.");
+  }
+  return HubSyncEnvelopeSchema.parse({
+    alg: HUB_SYNC_ENVELOPE_ALG,
+    ivB64u: iv.toString("base64url"),
+    ciphertextB64u: combined.toString("base64url"),
+    wrappedKeys,
+    aad
+  });
+}
+function decryptHubStatePayload(opts) {
+  const envelope = HubSyncEnvelopeSchema.parse(opts.envelope);
+  if (envelope.alg !== HUB_SYNC_ENVELOPE_ALG) {
+    throw new Error(`Unsupported hub state envelope algorithm "${envelope.alg}".`);
+  }
+  let dekB64u = null;
+  for (const hostId of opts.selfHostIds) {
+    if (!Object.prototype.hasOwnProperty.call(envelope.wrappedKeys, hostId)) continue;
+    const rawWrapped = envelope.wrappedKeys[hostId];
+    if (typeof rawWrapped !== "string" || !rawWrapped) continue;
+    try {
+      const parsedWrapped = WrappedSwarmBoardKeySchema.parse(
+        JSON.parse(Buffer.from(rawWrapped, "base64url").toString("utf8"))
+      );
+      dekB64u = unwrapSwarmBoardKey({
+        wrapped: parsedWrapped,
+        swarmId: HUB_SYNC_KEY_WRAP_CONTEXT,
+        recipientHostId: hostId,
+        recipientX25519PrivateKeyPem: opts.x25519PrivateKeyPem
+      });
+      break;
+    } catch {
+    }
+  }
+  if (!dekB64u) {
+    throw new Error("Unable to unwrap hub state sync key for this host.");
+  }
+  const dek = Buffer.from(dekB64u, "base64url");
+  const iv = Buffer.from(envelope.ivB64u, "base64url");
+  const combined = Buffer.from(envelope.ciphertextB64u, "base64url");
+  if (iv.byteLength !== AES_GCM_IV_BYTES || combined.byteLength <= AES_GCM_TAG_BYTES) {
+    throw new Error("Malformed hub state ciphertext or IV length.");
+  }
+  const ciphertext = combined.subarray(0, combined.byteLength - AES_GCM_TAG_BYTES);
+  const tag2 = combined.subarray(combined.byteLength - AES_GCM_TAG_BYTES);
+  if (typeof envelope.aad !== "string" || envelope.aad.length === 0) {
+    throw new Error("Hub state envelope is missing required authenticated AAD.");
+  }
+  const decipher = createDecipheriv3("aes-256-gcm", dek, iv);
+  decipher.setAAD(Buffer.from(envelope.aad, "utf8"));
+  decipher.setAuthTag(tag2);
+  const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+  const parsed = HubStatePayloadSchema.parse(JSON.parse(plaintext));
+  const expectedAad = buildHubStateAad(parsed.updatedByHostId);
+  if (envelope.aad !== expectedAad) {
+    throw new Error("Hub state envelope AAD does not match payload writer metadata.");
+  }
+  if (opts.expectedUpdatedByHostId !== void 0 && parsed.updatedByHostId !== opts.expectedUpdatedByHostId) {
+    throw new Error(
+      `Hub state payload updatedByHostId "${parsed.updatedByHostId}" does not match expected writer "${opts.expectedUpdatedByHostId}".`
+    );
+  }
+  return parsed;
+}
+function parseTimestampMs(iso) {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : 0;
+}
+function pruneTombstones(raw, nowMs) {
+  const cutoff = nowMs - TOMBSTONE_RETENTION_MS;
+  const entries = Object.entries(raw).filter(([k, v]) => !isForbiddenObjectKey(k) && Number.isFinite(v) && v >= cutoff).sort((a, b) => b[1] - a[1]).slice(0, MAX_TOMBSTONES);
+  const out = {};
+  for (const [k, v] of entries) out[k] = Math.floor(v);
+  return out;
+}
+function hostEntryTimestampMs(entry) {
+  return Math.max(parseTimestampMs(entry.lastSeenAt), parseTimestampMs(entry.pairedAt));
+}
+function stripEphemeralHostFields(entry) {
+  const { cachedCard: _cachedCard, agentCard: _agentCard, fallbackTransports, ...rest } = entry;
+  return {
+    ...rest,
+    ...fallbackTransports !== void 0 ? { fallbackTransports: [...fallbackTransports] } : {}
+  };
+}
+function mergeHubStatePayloads(opts) {
+  const { local, remote, selfHostId, nowMs } = opts;
+  const tombstonesRaw = { ...local.tombstones };
+  for (const [k, v] of Object.entries(remote.tombstones)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    tombstonesRaw[k] = Math.max(tombstonesRaw[k] ?? 0, Math.floor(v));
+  }
+  const tombstones = pruneTombstones(tombstonesRaw, nowMs);
+  const localHosts = new Map(local.knownHosts.map((h) => [h.hostId, stripEphemeralHostFields(h)]));
+  const remoteHosts = new Map(
+    remote.knownHosts.map((h) => [h.hostId, stripEphemeralHostFields(h)])
+  );
+  const allHostIds = /* @__PURE__ */ new Set([...localHosts.keys(), ...remoteHosts.keys()]);
+  const mergedHosts = [];
+  for (const hostId of [...allHostIds].sort()) {
+    const l = localHosts.get(hostId);
+    const r = remoteHosts.get(hostId);
+    const tomb = tombstones[`host:${hostId}`] ?? 0;
+    const lTs = l ? hostEntryTimestampMs(l) : -1;
+    const rTs = r ? hostEntryTimestampMs(r) : -1;
+    if (tomb > lTs && tomb > rTs) continue;
+    if (l && !r) {
+      mergedHosts.push(l);
+    } else if (r && !l) {
+      mergedHosts.push(r);
+    } else if (l && r) {
+      const winner = rTs > lTs ? r : lTs > rTs ? l : remote.updatedAtMs >= local.updatedAtMs ? r : l;
+      const loser = winner === r ? l : r;
+      mergedHosts.push({
+        ...loser,
+        ...winner,
+        // Preserve encryption key if only one side knows it.
+        ...winner.encryptionPublicKeyPem ?? loser.encryptionPublicKeyPem ? {
+          encryptionPublicKeyPem: winner.encryptionPublicKeyPem ?? loser.encryptionPublicKeyPem
+        } : {}
+      });
+    }
+  }
+  const localBookmarks = new Map(local.desktopBookmarks.map((b) => [b.key, b]));
+  const remoteBookmarks = new Map(remote.desktopBookmarks.map((b) => [b.key, b]));
+  const allBookmarkKeys = /* @__PURE__ */ new Set([...localBookmarks.keys(), ...remoteBookmarks.keys()]);
+  const mergedBookmarks = [];
+  for (const key of [...allBookmarkKeys].sort()) {
+    const l = localBookmarks.get(key);
+    const r = remoteBookmarks.get(key);
+    const tomb = tombstones[`bookmark:${key}`] ?? 0;
+    const lTs = l ? parseTimestampMs(l.updatedAt || l.createdAt) : -1;
+    const rTs = r ? parseTimestampMs(r.updatedAt || r.createdAt) : -1;
+    if (tomb > lTs && tomb > rTs) continue;
+    if (l && !r) mergedBookmarks.push(l);
+    else if (r && !l) mergedBookmarks.push(r);
+    else if (l && r) mergedBookmarks.push(rTs >= lTs ? r : l);
+  }
+  const preferRemote = opts.preferRemoteSharedConfig ?? (remote.updatedAtMs > local.updatedAtMs || local.updatedAtMs === 0);
+  const pickShared = (lVal, rVal) => preferRemote ? rVal !== void 0 ? rVal : lVal : lVal !== void 0 ? lVal : rVal;
+  const mergedUpdateConfig = local.sharedConfig.updateConfig || remote.sharedConfig.updateConfig ? {
+    ...preferRemote ? local.sharedConfig.updateConfig : remote.sharedConfig.updateConfig,
+    ...preferRemote ? remote.sharedConfig.updateConfig : local.sharedConfig.updateConfig
+  } : void 0;
+  const pickClearableShared = (field, lVal, rVal) => {
+    const tombKey = `config:${field}`;
+    const tomb = Object.prototype.hasOwnProperty.call(tombstones, tombKey) ? tombstones[tombKey] : 0;
+    const lAlive = lVal !== void 0 && (tomb === 0 || local.updatedAtMs > tomb);
+    const rAlive = rVal !== void 0 && (tomb === 0 || remote.updatedAtMs > tomb);
+    if (!lAlive && !rAlive) return void 0;
+    if (lAlive && !rAlive) return lVal;
+    if (!lAlive && rAlive) return rVal;
+    return preferRemote ? rVal : lVal;
+  };
+  const defaultBrokerUrl = pickClearableShared(
+    "defaultBrokerUrl",
+    local.sharedConfig.defaultBrokerUrl,
+    remote.sharedConfig.defaultBrokerUrl
+  );
+  const defaultTransportOrder = pickShared(
+    local.sharedConfig.defaultTransportOrder,
+    remote.sharedConfig.defaultTransportOrder
+  );
+  const autoRolloutHubId = pickClearableShared(
+    "autoRolloutHubId",
+    local.sharedConfig.autoRolloutHubId,
+    remote.sharedConfig.autoRolloutHubId
+  );
+  const agentControlPolicy = pickShared(
+    local.sharedConfig.agentControlPolicy,
+    remote.sharedConfig.agentControlPolicy
+  );
+  const sharedConfig = {
+    ...defaultBrokerUrl !== void 0 ? { defaultBrokerUrl } : {},
+    ...defaultTransportOrder !== void 0 ? { defaultTransportOrder } : {},
+    ...autoRolloutHubId !== void 0 ? { autoRolloutHubId } : {},
+    ...agentControlPolicy !== void 0 ? { agentControlPolicy } : {},
+    ...mergedUpdateConfig !== void 0 ? { updateConfig: mergedUpdateConfig } : {}
+  };
+  const appliedRemotePolicy = remote.sharedConfig.agentControlPolicy !== void 0 && agentControlPolicy === remote.sharedConfig.agentControlPolicy && agentControlPolicy !== local.sharedConfig.agentControlPolicy ? {
+    previousPolicy: local.sharedConfig.agentControlPolicy,
+    nextPolicy: agentControlPolicy
+  } : void 0;
+  const localComparable = canonicalJson({
+    knownHosts: [...localHosts.values()].sort((a, b) => a.hostId.localeCompare(b.hostId)),
+    desktopBookmarks: [...localBookmarks.values()].sort((a, b) => a.key.localeCompare(b.key)),
+    sharedConfig: local.sharedConfig,
+    tombstones: pruneTombstones(local.tombstones, nowMs)
+  });
+  const remoteComparable = canonicalJson({
+    knownHosts: [...remoteHosts.values()].sort((a, b) => a.hostId.localeCompare(b.hostId)),
+    desktopBookmarks: [...remoteBookmarks.values()].sort((a, b) => a.key.localeCompare(b.key)),
+    sharedConfig: remote.sharedConfig,
+    tombstones: pruneTombstones(remote.tombstones, nowMs)
+  });
+  const mergedComparable = canonicalJson({
+    knownHosts: mergedHosts,
+    desktopBookmarks: mergedBookmarks,
+    sharedConfig,
+    tombstones
+  });
+  const localChanged = mergedComparable !== localComparable;
+  const remoteChanged = mergedComparable !== remoteComparable;
+  const updatedAtMs = Math.max(
+    local.updatedAtMs,
+    remote.updatedAtMs,
+    remoteChanged ? nowMs : 0
+  );
+  const merged = {
+    version: 1,
+    updatedAtMs,
+    updatedByHostId: remoteChanged ? selfHostId : remote.updatedByHostId || selfHostId,
+    knownHosts: mergedHosts,
+    desktopBookmarks: mergedBookmarks,
+    sharedConfig,
+    tombstones
+  };
+  return {
+    merged,
+    localChanged,
+    remoteChanged,
+    ...appliedRemotePolicy !== void 0 ? { appliedRemotePolicy } : {}
+  };
+}
+var HubSyncManager = class {
+  stateFilePath;
+  #deps;
+  #nowMs;
+  #startupDelayMs;
+  #periodicIntervalMs;
+  #debounceMs;
+  #startupTimer;
+  #periodicTimer;
+  #debounceTimer;
+  #inFlight = null;
+  #stopped = false;
+  constructor(deps) {
+    this.#deps = deps;
+    this.stateFilePath = join10(deps.store.configDir, HUB_SYNC_STATE_FILENAME);
+    this.#nowMs = deps.nowMs ?? (() => Date.now());
+    this.#startupDelayMs = deps.startupDelayMs ?? DEFAULT_STARTUP_DELAY_MS;
+    this.#periodicIntervalMs = deps.periodicIntervalMs ?? DEFAULT_PERIODIC_INTERVAL_MS;
+    this.#debounceMs = deps.debounceMs ?? DEFAULT_DEBOUNCE_MS;
+  }
+  start() {
+    this.#stopped = false;
+    if (!this.#startupTimer && this.#startupDelayMs >= 0) {
+      this.#startupTimer = setTimeout(() => {
+        this.#startupTimer = void 0;
+        if (!this.#stopped && this.isEnabled()) {
+          void this.syncNow({ direction: "auto" }).catch(() => {
+          });
+        }
+      }, this.#startupDelayMs);
+      this.#startupTimer.unref();
+    }
+    if (!this.#periodicTimer && this.#periodicIntervalMs > 0) {
+      this.#periodicTimer = setInterval(() => {
+        if (!this.#stopped && this.isEnabled()) {
+          void this.syncNow({ direction: "auto" }).catch(() => {
+          });
+        }
+      }, this.#periodicIntervalMs);
+      this.#periodicTimer.unref();
+    }
+  }
+  stop() {
+    this.#stopped = true;
+    if (this.#startupTimer) {
+      clearTimeout(this.#startupTimer);
+      this.#startupTimer = void 0;
+    }
+    if (this.#periodicTimer) {
+      clearInterval(this.#periodicTimer);
+      this.#periodicTimer = void 0;
+    }
+    if (this.#debounceTimer) {
+      clearTimeout(this.#debounceTimer);
+      this.#debounceTimer = void 0;
+    }
+  }
+  isEnabled() {
+    const cfg = this.#deps.store.loadHubConfig();
+    return cfg.syncEnabled !== false;
+  }
+  setEnabled(enabled) {
+    this.#deps.store.updateHubConfig({ syncEnabled: enabled });
+    if (!enabled && this.#debounceTimer) {
+      clearTimeout(this.#debounceTimer);
+      this.#debounceTimer = void 0;
+    }
+    return { ok: true, syncEnabled: enabled };
+  }
+  loadState() {
+    if (!existsSync10(this.stateFilePath)) {
+      return { schemaVersion: 1, revision: 0 };
+    }
+    try {
+      const raw = JSON.parse(readFileSync5(this.stateFilePath, "utf8"));
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        return { schemaVersion: 1, revision: 0 };
+      }
+      const rev = typeof raw["revision"] === "number" && Number.isInteger(raw["revision"]) && raw["revision"] >= 0 ? raw["revision"] : 0;
+      const numOrUndef = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : void 0;
+      const strOrUndef = (v) => typeof v === "string" && v.length > 0 ? v : void 0;
+      const tombstones = raw["tombstones"] && typeof raw["tombstones"] === "object" && !Array.isArray(raw["tombstones"]) ? Object.fromEntries(
+        Object.entries(raw["tombstones"]).filter(
+          ([k, v]) => k !== "__proto__" && typeof v === "number" && Number.isFinite(v) && v >= 0
+        )
+      ) : void 0;
+      const lastPolicy = raw["lastSyncedAgentControlPolicy"];
+      const validPolicy = lastPolicy === "standard" || lastPolicy === "updates" || lastPolicy === "admin" || lastPolicy === "unrestricted" ? lastPolicy : void 0;
+      return {
+        schemaVersion: 1,
+        revision: rev,
+        ...numOrUndef(raw["lastSyncedAtMs"]) !== void 0 ? { lastSyncedAtMs: numOrUndef(raw["lastSyncedAtMs"]) } : {},
+        ...strOrUndef(raw["lastError"]) !== void 0 ? { lastError: strOrUndef(raw["lastError"]).slice(0, 1024) } : {},
+        ...raw["conflict"] === true ? { conflict: true } : {},
+        ...strOrUndef(raw["brokerUrl"]) !== void 0 ? { brokerUrl: strOrUndef(raw["brokerUrl"]) } : {},
+        ...tombstones !== void 0 ? { tombstones } : {},
+        ...numOrUndef(raw["localUpdatedAtMs"]) !== void 0 ? { localUpdatedAtMs: numOrUndef(raw["localUpdatedAtMs"]) } : {},
+        ...raw["dirty"] === true ? { dirty: true } : {},
+        ...raw["localPolicyUpdatedByHuman"] === true ? { localPolicyUpdatedByHuman: true } : {},
+        ...validPolicy !== void 0 ? { lastSyncedAgentControlPolicy: validPolicy } : {}
+      };
+    } catch {
+      return { schemaVersion: 1, revision: 0 };
+    }
+  }
+  saveState(state) {
+    this.#deps.store.ensureDirs();
+    writeFileAtomic(this.stateFilePath, JSON.stringify(state, null, 2) + "\n", { ownerOnly: true });
+  }
+  getStatus() {
+    const state = this.loadState();
+    const auth = this.#deps.getAuthContext();
+    const cfg = this.#deps.store.loadHubConfig();
+    const brokerUrl = state.brokerUrl ?? auth?.brokerUrl ?? cfg.defaultBrokerUrl;
+    return {
+      enabled: cfg.syncEnabled !== false,
+      revision: state.revision,
+      ...state.lastSyncedAtMs !== void 0 ? { lastSyncedAtMs: state.lastSyncedAtMs } : {},
+      ...state.lastError !== void 0 ? { lastError: state.lastError } : {},
+      ...state.conflict === true ? { conflict: true } : {},
+      ...brokerUrl !== void 0 ? { brokerUrl } : {}
+    };
+  }
+  markLocalChange(opts = {}) {
+    const prev = this.loadState();
+    const tombstones = { ...prev.tombstones ?? {} };
+    let now = this.#nowMs();
+    for (const clearKey of opts.clearTombstoneKeys ?? []) {
+      if (isForbiddenObjectKey(clearKey)) continue;
+      if (Object.prototype.hasOwnProperty.call(tombstones, clearKey)) {
+        const prevTomb = tombstones[clearKey];
+        if (Number.isFinite(prevTomb) && now <= prevTomb) {
+          now = Math.floor(prevTomb) + 1;
+        }
+        delete tombstones[clearKey];
+      }
+    }
+    const keysToAdd = [];
+    if (opts.tombstoneKey) keysToAdd.push(opts.tombstoneKey);
+    if (opts.tombstoneKeys) keysToAdd.push(...opts.tombstoneKeys);
+    for (const key of keysToAdd) {
+      if (!isForbiddenObjectKey(key)) {
+        tombstones[key] = now;
+      }
+    }
+    let localPolicyUpdatedByHuman = prev.localPolicyUpdatedByHuman;
+    if (opts.agentControlPolicyChanged) {
+      localPolicyUpdatedByHuman = opts.byHuman === true;
+    }
+    this.saveState({
+      ...prev,
+      tombstones: pruneTombstones(tombstones, now),
+      localUpdatedAtMs: now,
+      dirty: true,
+      ...localPolicyUpdatedByHuman !== void 0 ? { localPolicyUpdatedByHuman } : {}
+    });
+    if (opts.schedule !== false && !this.#stopped && this.isEnabled() && this.#deps.getAuthContext()) {
+      if (this.#debounceTimer) clearTimeout(this.#debounceTimer);
+      this.#debounceTimer = setTimeout(() => {
+        this.#debounceTimer = void 0;
+        if (!this.#stopped && this.isEnabled()) {
+          void this.syncNow({ direction: "auto" }).catch(() => {
+          });
+        }
+      }, this.#debounceMs);
+      this.#debounceTimer.unref();
+    }
+  }
+  #buildLocalPayload(state, nowMs, forPush) {
+    const cfg = this.#deps.store.loadHubConfig();
+    const knownHosts = this.#deps.store.loadKnownHosts().map(stripEphemeralHostFields);
+    const desktopBookmarks = Object.values(this.#deps.store.loadDesktopBookmarks());
+    const updateConfig = this.#deps.getSharedUpdateConfig();
+    let agentControlPolicy = cfg.agentControlPolicy;
+    if (forPush && agentControlPolicy !== void 0 && agentControlPolicy !== state.lastSyncedAgentControlPolicy && state.localPolicyUpdatedByHuman !== true) {
+      agentControlPolicy = state.lastSyncedAgentControlPolicy;
+    }
+    const sharedConfig = {
+      ...cfg.defaultBrokerUrl !== void 0 ? { defaultBrokerUrl: cfg.defaultBrokerUrl } : {},
+      ...cfg.defaultTransportOrder !== void 0 ? { defaultTransportOrder: [...cfg.defaultTransportOrder] } : {},
+      ...cfg.autoRolloutHubId !== void 0 ? { autoRolloutHubId: cfg.autoRolloutHubId } : {},
+      ...agentControlPolicy !== void 0 ? { agentControlPolicy } : {},
+      ...updateConfig && Object.keys(updateConfig).length > 0 ? { updateConfig } : {}
+    };
+    return {
+      version: 1,
+      updatedAtMs: state.localUpdatedAtMs ?? 0,
+      updatedByHostId: this.#deps.identity.hostId,
+      knownHosts,
+      desktopBookmarks,
+      sharedConfig,
+      tombstones: pruneTombstones(state.tombstones ?? {}, nowMs)
+    };
+  }
+  #applyPayloadLocally(payload, revision, updatedByHostId, appliedRemotePolicy) {
+    const existingHostsById = new Map(
+      this.#deps.store.loadKnownHosts().map((h) => [h.hostId, h])
+    );
+    const nextHosts = payload.knownHosts.map((h) => {
+      const existing = existingHostsById.get(h.hostId);
+      return {
+        ...h,
+        ...existing?.cachedCard !== void 0 ? { cachedCard: existing.cachedCard } : {},
+        ...existing?.agentCard !== void 0 ? { agentCard: existing.agentCard } : {},
+        ...existing?.a2aBinding !== void 0 ? { a2aBinding: existing.a2aBinding } : {}
+      };
+    });
+    this.#deps.store.saveKnownHosts(nextHosts);
+    const nextBookmarks = {};
+    for (const b of payload.desktopBookmarks) {
+      if (b.key === "__proto__" || b.key === "constructor" || b.key === "prototype") continue;
+      nextBookmarks[b.key] = b;
+    }
+    this.#deps.store.ensureDirs();
+    writeFileAtomic(
+      this.#deps.store.desktopBookmarksPath,
+      JSON.stringify({ schemaVersion: 1, bookmarks: nextBookmarks }, null, 2) + "\n",
+      { ownerOnly: true }
+    );
+    const currentCfg = this.#deps.store.loadHubConfig();
+    const sc = payload.sharedConfig;
+    const nextCfgRec = {
+      ...currentCfg,
+      ...sc.defaultBrokerUrl !== void 0 ? { defaultBrokerUrl: sc.defaultBrokerUrl } : {},
+      ...sc.defaultTransportOrder !== void 0 ? { defaultTransportOrder: [...sc.defaultTransportOrder] } : {},
+      ...sc.autoRolloutHubId !== void 0 ? { autoRolloutHubId: sc.autoRolloutHubId } : {},
+      ...sc.agentControlPolicy !== void 0 ? { agentControlPolicy: sc.agentControlPolicy } : {},
+      // Explicitly keep local-only syncEnabled untouched!
+      ...currentCfg.syncEnabled !== void 0 ? { syncEnabled: currentCfg.syncEnabled } : {}
+    };
+    for (const clearable of ["defaultBrokerUrl", "autoRolloutHubId"]) {
+      if (sc[clearable] === void 0 && Object.prototype.hasOwnProperty.call(payload.tombstones, `config:${clearable}`)) {
+        delete nextCfgRec[clearable];
+      }
+    }
+    const nextCfg = nextCfgRec;
+    this.#deps.store.saveHubConfig(nextCfg);
+    if (sc.updateConfig && Object.keys(sc.updateConfig).length > 0) {
+      this.#deps.applySharedUpdateConfig(sc.updateConfig);
+    }
+    if (appliedRemotePolicy) {
+      this.#deps.onAppliedRemotePolicy({
+        previousPolicy: appliedRemotePolicy.previousPolicy,
+        nextPolicy: appliedRemotePolicy.nextPolicy,
+        updatedByHostId,
+        revision
+      });
+    }
+    this.#deps.onStateApplied?.({ revision });
+  }
+  async syncNow(opts = {}) {
+    if (this.#inFlight) return this.#inFlight;
+    const run = this.#executeSync(opts).finally(() => {
+      if (this.#inFlight === run) {
+        this.#inFlight = null;
+      }
+    });
+    this.#inFlight = run;
+    return run;
+  }
+  async #executeSync(opts) {
+    const now = this.#nowMs();
+    const state = this.loadState();
+    const direction = opts.direction ?? "auto";
+    if (!this.isEnabled() && opts.force !== true) {
+      return {
+        ok: true,
+        revision: state.revision,
+        updatedAtMs: state.lastSyncedAtMs ?? now,
+        status: "disabled"
+      };
+    }
+    const auth = this.#deps.getAuthContext();
+    if (!auth) {
+      return {
+        ok: true,
+        revision: state.revision,
+        updatedAtMs: state.lastSyncedAtMs ?? now,
+        status: "unauthenticated"
+      };
+    }
+    const selfHostIds = [.../* @__PURE__ */ new Set([this.#deps.identity.hostId, ...this.#deps.getSelfHostIds()])];
+    const reqBase = {
+      brokerUrl: auth.brokerUrl,
+      identity: auth.identity,
+      attestation: auth.attestation,
+      fetchImpl: this.#deps.fetchImpl
+    };
+    try {
+      const remoteGet = await getBrokerHubState(reqBase);
+      let currentRevision = remoteGet.revision;
+      let remotePayload = null;
+      let remoteUpdatedBy = this.#deps.identity.hostId;
+      let remoteUpdatedAtMs = 0;
+      if (remoteGet.exists) {
+        remotePayload = decryptHubStatePayload({
+          envelope: remoteGet.envelope,
+          selfHostIds,
+          x25519PrivateKeyPem: this.#deps.x25519Identity.privateKeyPem,
+          ...remoteGet.updatedByHostId ? { expectedUpdatedByHostId: remoteGet.updatedByHostId } : {}
+        });
+        remoteUpdatedBy = remoteGet.updatedByHostId;
+        remoteUpdatedAtMs = remoteGet.updatedAtMs;
+      }
+      const localForMerge = this.#buildLocalPayload(state, now, direction !== "pull");
+      const localForPush = this.#buildLocalPayload(state, now, true);
+      if (direction === "pull") {
+        if (!remotePayload) {
+          this.saveState({
+            ...state,
+            revision: 0,
+            lastSyncedAtMs: now,
+            lastError: void 0,
+            conflict: false,
+            brokerUrl: auth.brokerUrl
+          });
+          return { ok: true, revision: 0, updatedAtMs: now, status: "no_change" };
+        }
+        const mergeRes = mergeHubStatePayloads({
+          local: localForMerge,
+          remote: remotePayload,
+          selfHostId: this.#deps.identity.hostId,
+          nowMs: now,
+          preferRemoteSharedConfig: true
+        });
+        if (mergeRes.localChanged || currentRevision !== state.revision) {
+          this.#applyPayloadLocally(
+            mergeRes.merged,
+            currentRevision,
+            remoteUpdatedBy,
+            mergeRes.appliedRemotePolicy
+          );
+        }
+        this.saveState({
+          schemaVersion: 1,
+          revision: currentRevision,
+          lastSyncedAtMs: now,
+          brokerUrl: auth.brokerUrl,
+          tombstones: mergeRes.merged.tombstones,
+          localUpdatedAtMs: Math.max(state.localUpdatedAtMs ?? 0, remoteUpdatedAtMs),
+          dirty: false,
+          ...mergeRes.merged.sharedConfig.agentControlPolicy !== void 0 ? { lastSyncedAgentControlPolicy: mergeRes.merged.sharedConfig.agentControlPolicy } : {}
+        });
+        return {
+          ok: true,
+          revision: currentRevision,
+          updatedAtMs: remoteUpdatedAtMs || now,
+          status: mergeRes.localChanged ? "pulled" : "no_change"
+        };
+      }
+      let toPush;
+      let shouldPush = false;
+      let pulledChanges = false;
+      let appliedRemotePolicy;
+      if (!remotePayload) {
+        toPush = { ...localForPush, updatedAtMs: Math.max(localForPush.updatedAtMs, now) };
+        const hasAnyData = toPush.knownHosts.length > 0 || toPush.desktopBookmarks.length > 0 || Object.keys(toPush.sharedConfig).length > 0 || Object.keys(toPush.tombstones).length > 0;
+        shouldPush = hasAnyData || opts.force === true || direction === "push";
+      } else {
+        const mergeRes = mergeHubStatePayloads({
+          local: localForMerge,
+          remote: remotePayload,
+          selfHostId: this.#deps.identity.hostId,
+          nowMs: now,
+          preferRemoteSharedConfig: direction === "push" ? false : remotePayload.updatedAtMs > localForMerge.updatedAtMs || !state.dirty
+        });
+        toPush = mergeRes.merged;
+        pulledChanges = mergeRes.localChanged;
+        appliedRemotePolicy = mergeRes.appliedRemotePolicy;
+        shouldPush = mergeRes.remoteChanged || opts.force === true || direction === "push" || state.dirty === true && currentRevision === state.revision && mergeRes.remoteChanged;
+        if (pulledChanges) {
+          this.#applyPayloadLocally(toPush, currentRevision, remoteUpdatedBy, appliedRemotePolicy);
+        }
+      }
+      if (!shouldPush) {
+        this.saveState({
+          schemaVersion: 1,
+          revision: currentRevision,
+          lastSyncedAtMs: now,
+          brokerUrl: auth.brokerUrl,
+          tombstones: toPush.tombstones,
+          localUpdatedAtMs: Math.max(state.localUpdatedAtMs ?? 0, remoteUpdatedAtMs),
+          dirty: false,
+          ...toPush.sharedConfig.agentControlPolicy !== void 0 ? { lastSyncedAgentControlPolicy: toPush.sharedConfig.agentControlPolicy } : {}
+        });
+        return {
+          ok: true,
+          revision: currentRevision,
+          updatedAtMs: remoteUpdatedAtMs || now,
+          status: pulledChanges ? "pulled" : "no_change"
+        };
+      }
+      const enforcePushGuard = (candidate) => {
+        const currentCfgPolicy = candidate.sharedConfig.agentControlPolicy;
+        if (currentCfgPolicy !== void 0 && currentCfgPolicy !== state.lastSyncedAgentControlPolicy && currentCfgPolicy !== remotePayload?.sharedConfig.agentControlPolicy && state.localPolicyUpdatedByHuman !== true) {
+          const fallbackPolicy = remotePayload?.sharedConfig.agentControlPolicy ?? state.lastSyncedAgentControlPolicy;
+          const { agentControlPolicy: _drop, ...restShared } = candidate.sharedConfig;
+          return {
+            ...candidate,
+            sharedConfig: {
+              ...restShared,
+              ...fallbackPolicy !== void 0 ? { agentControlPolicy: fallbackPolicy } : {}
+            }
+          };
+        }
+        return candidate;
+      };
+      const recipients = this.#deps.getRecipients();
+      let payloadToSend = enforcePushGuard({
+        ...toPush,
+        updatedAtMs: Math.max(toPush.updatedAtMs, now),
+        updatedByHostId: this.#deps.identity.hostId
+      });
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const envelope = encryptHubStatePayload({
+          payload: payloadToSend,
+          recipients
+        });
+        if (!Object.prototype.hasOwnProperty.call(envelope.wrappedKeys, this.#deps.identity.hostId)) {
+          throw new Error(
+            "Refusing to push hub state envelope: missing wrapped key for local hub hostId."
+          );
+        }
+        const putRes = await putBrokerHubState({
+          ...reqBase,
+          expectedRevision: currentRevision,
+          updatedByHostId: this.#deps.identity.hostId,
+          envelope
+        });
+        if (!putRes.conflict) {
+          this.saveState({
+            schemaVersion: 1,
+            revision: putRes.result.revision,
+            lastSyncedAtMs: putRes.result.updatedAtMs,
+            brokerUrl: auth.brokerUrl,
+            tombstones: payloadToSend.tombstones,
+            localUpdatedAtMs: putRes.result.updatedAtMs,
+            dirty: false,
+            ...payloadToSend.sharedConfig.agentControlPolicy !== void 0 ? { lastSyncedAgentControlPolicy: payloadToSend.sharedConfig.agentControlPolicy } : {}
+          });
+          return {
+            ok: true,
+            revision: putRes.result.revision,
+            updatedAtMs: putRes.result.updatedAtMs,
+            status: pulledChanges ? "synced" : "pushed"
+          };
+        }
+        currentRevision = putRes.result.currentRevision;
+        if (attempt === 0 && putRes.result.envelope) {
+          const latestRemote = decryptHubStatePayload({
+            envelope: putRes.result.envelope,
+            selfHostIds,
+            x25519PrivateKeyPem: this.#deps.x25519Identity.privateKeyPem,
+            ...putRes.result.updatedByHostId ? { expectedUpdatedByHostId: putRes.result.updatedByHostId } : {}
+          });
+          const retryMerge = mergeHubStatePayloads({
+            local: payloadToSend,
+            remote: latestRemote,
+            selfHostId: this.#deps.identity.hostId,
+            nowMs: now
+          });
+          if (retryMerge.localChanged) {
+            this.#applyPayloadLocally(
+              retryMerge.merged,
+              currentRevision,
+              putRes.result.updatedByHostId ?? latestRemote.updatedByHostId,
+              retryMerge.appliedRemotePolicy
+            );
+          }
+          pulledChanges = pulledChanges || retryMerge.localChanged;
+          remotePayload = latestRemote;
+          payloadToSend = enforcePushGuard({
+            ...retryMerge.merged,
+            updatedAtMs: Math.max(retryMerge.merged.updatedAtMs, now),
+            updatedByHostId: this.#deps.identity.hostId
+          });
+          continue;
+        }
+        const errMsg = `Hub state sync conflict at revision ${currentRevision}.`;
+        this.saveState({
+          ...state,
+          revision: currentRevision,
+          lastError: errMsg,
+          conflict: true,
+          brokerUrl: auth.brokerUrl
+        });
+        return {
+          ok: true,
+          revision: currentRevision,
+          updatedAtMs: putRes.result.updatedAtMs ?? now,
+          status: "conflict",
+          conflict: true,
+          error: errMsg
+        };
+      }
+      return {
+        ok: true,
+        revision: currentRevision,
+        updatedAtMs: now,
+        status: "conflict",
+        conflict: true
+      };
+    } catch (err) {
+      const msg = (err instanceof Error ? err.message : String(err)).slice(0, 1024);
+      this.saveState({
+        ...state,
+        lastError: msg,
+        brokerUrl: auth.brokerUrl
+      });
+      return {
+        ok: true,
+        revision: state.revision,
+        updatedAtMs: state.lastSyncedAtMs ?? now,
+        status: "error",
+        error: msg
+      };
+    }
+  }
+};
+
 // packages/local-hub/src/fleet-upgrade.ts
-import { createHash as createHash8 } from "node:crypto";
-import { copyFileSync, existsSync as existsSync10, mkdirSync as mkdirSync4, readFileSync as readFileSync5 } from "node:fs";
+import { createHash as createHash7 } from "node:crypto";
+import { copyFileSync, existsSync as existsSync11, mkdirSync as mkdirSync4, readFileSync as readFileSync6 } from "node:fs";
 import { dirname as dirname5, resolve as resolve5 } from "node:path";
 function sha256FileHex(filePath) {
-  const bytes = readFileSync5(filePath);
-  return createHash8("sha256").update(bytes).digest("hex");
+  const bytes = readFileSync6(filePath);
+  return createHash7("sha256").update(bytes).digest("hex");
 }
 function inferPlatformFromKnownHost(host) {
   const cached2 = host.cachedCard?.resources?.platform;
@@ -77070,7 +79060,7 @@ async function runFleetUpgrade(opts) {
   }
   const resolvedSourceHost = opts.sourceHostPath ? resolve5(opts.sourceHostPath) : void 0;
   let localBundleSha256;
-  if (resolvedSourceHost && existsSync10(resolvedSourceHost)) {
+  if (resolvedSourceHost && existsSync11(resolvedSourceHost)) {
     localBundleSha256 = sha256FileHex(resolvedSourceHost);
   }
   let aborted2 = false;
@@ -77099,7 +79089,7 @@ async function runFleetUpgrade(opts) {
       try {
         emitProgress(host, i, "staging", { detail: "Preparing local hub/host upgrade." });
         if (resolvedSourceHost) {
-          if (!existsSync10(resolvedSourceHost)) {
+          if (!existsSync11(resolvedSourceHost)) {
             throw new Error(`Local upgrade source bundle not found: ${resolvedSourceHost}`);
           }
           if (opts.localTargetHostPath) {
@@ -77264,15 +79254,15 @@ async function runFleetUpgrade(opts) {
 import { execFile as execFile2 } from "node:child_process";
 import { randomUUID as randomUUID8 } from "node:crypto";
 import {
-  existsSync as existsSync11,
+  existsSync as existsSync12,
   lstatSync as lstatSync3,
-  readFileSync as readFileSync6,
+  readFileSync as readFileSync7,
   unlinkSync as unlinkSync4,
   writeFileSync as writeFileSync2
 } from "node:fs";
 import { createConnection as createConnection3, isIPv4 as isIPv43 } from "node:net";
 import { arch as osArch, hostname as hostname4, networkInterfaces } from "node:os";
-import { join as join10, resolve as resolve6 } from "node:path";
+import { join as join11, resolve as resolve6 } from "node:path";
 var ALL_SETUP_CARD_MODES = [
   "core",
   "relay",
@@ -77398,9 +79388,9 @@ function normalizeArch(raw) {
   return raw === "arm64" ? "arm64" : "x64";
 }
 function safeReadJson(filePath) {
-  if (!existsSync11(filePath)) return null;
+  if (!existsSync12(filePath)) return null;
   try {
-    return JSON.parse(readFileSync6(filePath, "utf8"));
+    return JSON.parse(readFileSync7(filePath, "utf8"));
   } catch {
     return null;
   }
@@ -77526,7 +79516,7 @@ var SetupEngine = class {
     return { ok: true, detail: `macOS firewall detected; ensure incoming TCP ${port} is permitted.` };
   }
   #readDaemonConfig() {
-    const p = join10(this.#store.configDir, "daemon-config.json");
+    const p = join11(this.#store.configDir, "daemon-config.json");
     return safeReadJson(p) ?? {};
   }
   #resolveBrokerUrl(override) {
@@ -77663,7 +79653,7 @@ var SetupEngine = class {
         fixable: false
       });
     }
-    const hostIdentityPath = join10(this.#store.configDir, "host-identity.json");
+    const hostIdentityPath = join11(this.#store.configDir, "host-identity.json");
     const hostIdentity = safeReadJson(hostIdentityPath);
     if (hostIdentity?.hostId === this.#identity.hostId) {
       checks.push({
@@ -77690,12 +79680,12 @@ var SetupEngine = class {
         fixable: true
       });
     }
-    const policyPath = join10(this.#store.configDir, "host-policy.json");
+    const policyPath = join11(this.#store.configDir, "host-policy.json");
     const hostEndpoint = safeReadJson(
-      join10(this.#store.configDir, "host-endpoint.json")
+      join11(this.#store.configDir, "host-endpoint.json")
     );
     const daemonRunning = Boolean(hostEndpoint?.pid && isProcessAlive(hostEndpoint.pid));
-    const hasPolicy = existsSync11(policyPath);
+    const hasPolicy = existsSync12(policyPath);
     const hasDaemonCfg = Object.keys(daemonCfg).length > 0;
     if (hasPolicy && daemonRunning) {
       checks.push({
@@ -77751,16 +79741,33 @@ var SetupEngine = class {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
         timer.unref();
-        const [healthRes, jwksRes] = await Promise.all([
-          this.#fetchImpl(`${brokerUrl}/health`, { signal: controller.signal }),
+        const [brokerHealth, jwksRes] = await Promise.all([
+          probeServiceHealth(brokerUrl, {
+            fetchImpl: this.#fetchImpl,
+            timeoutMs: PROBE_TIMEOUT_MS
+          }),
           this.#fetchImpl(`${brokerUrl}/.well-known/ag-broker-jwks.json`, { signal: controller.signal })
         ]).finally(() => clearTimeout(timer));
-        if (healthRes.ok && jwksRes.ok) {
+        let jwksRelayOrigin;
+        if (jwksRes.ok) {
+          try {
+            const jwksJson = await jwksRes.json();
+            if (typeof jwksJson?.relayOrigin === "string" && jwksJson.relayOrigin.trim()) {
+              jwksRelayOrigin = jwksJson.relayOrigin.trim();
+            }
+          } catch {
+          }
+        }
+        if (brokerHealth.ok && jwksRes.ok) {
+          const metaParts = [];
+          if (brokerHealth.version) metaParts.push(`v${brokerHealth.version}`);
+          if (brokerHealth.activeKeyId) metaParts.push(`kid=${brokerHealth.activeKeyId}`);
+          const metaSuffix = metaParts.length > 0 ? ` (${metaParts.join(", ")})` : "";
           checks.push({
             id: "relay.broker_health",
             label: "Broker Health & JWKS",
             status: "pass",
-            detail: `Broker /health (${healthRes.status}) and JWKS (${jwksRes.status}) reachable.`,
+            detail: `Broker /health (${brokerHealth.statusCode ?? 200}, ${brokerHealth.rttMs}ms)${metaSuffix} and JWKS (${jwksRes.status}) reachable.`,
             fixable: false
           });
         } else {
@@ -77768,9 +79775,34 @@ var SetupEngine = class {
             id: "relay.broker_health",
             label: "Broker Health & JWKS",
             status: "fail",
-            detail: `Broker returned /health=${healthRes.status}, jwks=${jwksRes.status}.`,
+            detail: brokerHealth.error ? `Broker health check failed: ${brokerHealth.error} (jwks=${jwksRes.status}).` : `Broker returned /health=${brokerHealth.statusCode ?? "err"}, jwks=${jwksRes.status}.`,
             fixable: false
           });
+        }
+        const resolvedRelayOrigin = brokerHealth.relayOrigin ?? jwksRelayOrigin;
+        if (resolvedRelayOrigin) {
+          const relayHealth = await probeServiceHealth(resolvedRelayOrigin, {
+            fetchImpl: this.#fetchImpl,
+            timeoutMs: PROBE_TIMEOUT_MS
+          });
+          if (relayHealth.ok) {
+            const relayVer = relayHealth.version ? ` v${relayHealth.version}` : "";
+            checks.push({
+              id: "relay.relay_health",
+              label: "Relay Gateway Health",
+              status: "pass",
+              detail: `Relay ${resolvedRelayOrigin}${relayVer} reachable (${relayHealth.rttMs}ms).`,
+              fixable: false
+            });
+          } else {
+            checks.push({
+              id: "relay.relay_health",
+              label: "Relay Gateway Health",
+              status: "warn",
+              detail: `Relay ${resolvedRelayOrigin} health probe failed: ${relayHealth.error ?? "unreachable"}.`,
+              fixable: false
+            });
+          }
         }
       } catch (err) {
         checks.push({
@@ -77811,7 +79843,7 @@ var SetupEngine = class {
         fixable: false
       });
     }
-    const hostAttPath = join10(this.#store.keysDir, "host-attestation.json");
+    const hostAttPath = join11(this.#store.keysDir, "host-attestation.json");
     const hostAtt = safeReadJson(hostAttPath);
     if (hostAtt?.expiresAt && Date.parse(hostAtt.expiresAt) > now) {
       checks.push({
@@ -77831,7 +79863,7 @@ var SetupEngine = class {
       });
     }
     const policy = safeReadJson(
-      join10(this.#store.configDir, "host-policy.json")
+      join11(this.#store.configDir, "host-policy.json")
     );
     const relayEnabled = daemonCfg.relay?.enabled === true;
     const enrollmentEnabled = policy?.enrollment?.enabled === true;
@@ -77869,21 +79901,21 @@ var SetupEngine = class {
   async #probeLanMtlsCard(httpsPort, lanIps, daemonCfg) {
     const checks = [];
     const missingPrereqs = [];
-    const caCertPath = daemonCfg.tlsCa || daemonCfg.tlsCaPath || join10(this.#store.certsDir, "ca.crt");
-    const caKeyPath = join10(this.#store.certsDir, "ca.key");
-    const hostCertPath = daemonCfg.tlsCert || daemonCfg.tlsCertPath || join10(this.#store.certsDir, "host.crt");
-    const hostKeyPath = daemonCfg.tlsKey || daemonCfg.tlsKeyPath || join10(this.#store.certsDir, "host.key");
+    const caCertPath = daemonCfg.tlsCa || daemonCfg.tlsCaPath || join11(this.#store.certsDir, "ca.crt");
+    const caKeyPath = join11(this.#store.certsDir, "ca.key");
+    const hostCertPath = daemonCfg.tlsCert || daemonCfg.tlsCertPath || join11(this.#store.certsDir, "host.crt");
+    const hostKeyPath = daemonCfg.tlsKey || daemonCfg.tlsKeyPath || join11(this.#store.certsDir, "host.key");
     let caPem;
-    if (existsSync11(caCertPath)) {
+    if (existsSync12(caCertPath)) {
       try {
-        caPem = readFileSync6(caCertPath, "utf8");
+        caPem = readFileSync7(caCertPath, "utf8");
         const info = inspectX509Cert(caPem, { nowMs: this.#nowMs() });
         if (!info.expired && info.isCa && info.daysRemaining > 14) {
           checks.push({
             id: "lan_mtls.ca_cert",
             label: "Fleet Root CA (ca.crt)",
             status: "pass",
-            detail: `Valid Fleet CA (${info.daysRemaining}d remaining, ${existsSync11(caKeyPath) ? "signing key present" : "cert only"}).`,
+            detail: `Valid Fleet CA (${info.daysRemaining}d remaining, ${existsSync12(caKeyPath) ? "signing key present" : "cert only"}).`,
             fixable: false
           });
         } else {
@@ -77913,9 +79945,9 @@ var SetupEngine = class {
         fixable: true
       });
     }
-    if (existsSync11(hostCertPath) && existsSync11(hostKeyPath)) {
+    if (existsSync12(hostCertPath) && existsSync12(hostKeyPath)) {
       try {
-        const certPem = readFileSync6(hostCertPath, "utf8");
+        const certPem = readFileSync7(hostCertPath, "utf8");
         const info = inspectX509Cert(certPem, { caCertPem: caPem, nowMs: this.#nowMs() });
         const sanMatchesLan = lanIps.length === 0 || lanIps.some((ip) => info.ipAddresses.includes(ip));
         if (!info.expired && info.daysRemaining > 14 && (caPem ? info.issuedByCa !== false : true) && sanMatchesLan) {
@@ -78057,9 +80089,9 @@ var SetupEngine = class {
         fixable: false
       });
     }
-    const overlayCertPath = join10(this.#store.certsDir, "overlay-self.crt");
-    const hostCertPath = join10(this.#store.certsDir, "host.crt");
-    const hasOverlayCert = existsSync11(overlayCertPath) || existsSync11(hostCertPath);
+    const overlayCertPath = join11(this.#store.certsDir, "overlay-self.crt");
+    const hostCertPath = join11(this.#store.certsDir, "host.crt");
+    const hasOverlayCert = existsSync12(overlayCertPath) || existsSync12(hostCertPath);
     if (daemonCfg.overlayEnabled === true && hasOverlayCert) {
       checks.push({
         id: "overlay.daemon_config",
@@ -78137,9 +80169,9 @@ var SetupEngine = class {
     const checkPassed = (mode, id) => cardByMode.get(mode)?.checks.find((c) => c.id === id)?.status === "pass";
     const httpsPort = sanitizeSafePort(options.httpsPort, status.detectedEndpoints.httpsPort);
     const planDaemonCfg = this.#readDaemonConfig();
-    const grpcEnabled = planDaemonCfg.grpcEnabled === true || planDaemonCfg.inboundA2a?.grpcEnabled === true;
+    const grpcEnabled = options.enableGrpc === true || planDaemonCfg.grpcEnabled === true || planDaemonCfg.inboundA2a?.grpcEnabled === true;
     const grpcPort = sanitizeSafePort(
-      planDaemonCfg.grpcPort ?? planDaemonCfg.inboundA2a?.grpcPort,
+      options.grpcPort ?? planDaemonCfg.grpcPort ?? planDaemonCfg.inboundA2a?.grpcPort,
       DEFAULT_A2A_GRPC_PORT
     );
     const tlsMode = options.tlsMode ?? "mtls";
@@ -78177,8 +80209,8 @@ var SetupEngine = class {
         adminCommands.push(depsCmd);
       }
       const identityOk = checkPassed("core", "core.identity");
-      const policyExists = existsSync11(join10(this.#store.configDir, "host-policy.json"));
-      const daemonCfgExists = existsSync11(join10(this.#store.configDir, "daemon-config.json"));
+      const policyExists = existsSync12(join11(this.#store.configDir, "host-policy.json"));
+      const daemonCfgExists = existsSync12(join11(this.#store.configDir, "daemon-config.json"));
       const initSatisfied = identityOk && policyExists && daemonCfgExists;
       steps.push({
         stepId: "core.init_host_data",
@@ -78188,10 +80220,10 @@ var SetupEngine = class {
         scope: "user",
         alreadySatisfied: initSatisfied,
         filesTouched: [
-          join10(this.#store.configDir, "host-identity.json"),
-          join10(this.#store.keysDir, "host.key"),
-          join10(this.#store.configDir, "host-policy.json"),
-          join10(this.#store.configDir, "daemon-config.json")
+          join11(this.#store.configDir, "host-identity.json"),
+          join11(this.#store.keysDir, "host.key"),
+          join11(this.#store.configDir, "host-policy.json"),
+          join11(this.#store.configDir, "daemon-config.json")
         ],
         requiresRestart: false
       });
@@ -78210,8 +80242,8 @@ var SetupEngine = class {
         alreadySatisfied: brokerCfgOk,
         filesTouched: [
           this.#store.hubConfigPath,
-          join10(this.#store.configDir, "daemon-config.json"),
-          join10(this.#store.configDir, "host-policy.json")
+          join11(this.#store.configDir, "daemon-config.json"),
+          join11(this.#store.configDir, "host-policy.json")
         ],
         requiresRestart: true
       });
@@ -78225,8 +80257,8 @@ var SetupEngine = class {
         scope: "user",
         alreadySatisfied: attOk || !activeAuth,
         filesTouched: [
-          join10(this.#store.keysDir, "host-attestation.json"),
-          join10(this.#store.configDir, "host-policy.json")
+          join11(this.#store.keysDir, "host-attestation.json"),
+          join11(this.#store.configDir, "host-policy.json")
         ],
         requiresRestart: true
       });
@@ -78242,8 +80274,8 @@ var SetupEngine = class {
           scope: "user",
           alreadySatisfied: caOk,
           filesTouched: [
-            join10(this.#store.certsDir, "ca.crt"),
-            join10(this.#store.certsDir, "ca.key")
+            join11(this.#store.certsDir, "ca.crt"),
+            join11(this.#store.certsDir, "ca.key")
           ],
           requiresRestart: false
         });
@@ -78257,8 +80289,8 @@ var SetupEngine = class {
         scope: "user",
         alreadySatisfied: hostCertOk,
         filesTouched: [
-          join10(this.#store.certsDir, "host.crt"),
-          join10(this.#store.certsDir, "host.key")
+          join11(this.#store.certsDir, "host.crt"),
+          join11(this.#store.certsDir, "host.key")
         ],
         requiresRestart: true
       });
@@ -78273,7 +80305,7 @@ var SetupEngine = class {
         scope: "user",
         alreadySatisfied: tlsConfigured,
         filesTouched: [
-          join10(this.#store.configDir, "daemon-config.json"),
+          join11(this.#store.configDir, "daemon-config.json"),
           this.#store.hubConfigPath
         ],
         requiresRestart: true
@@ -78341,9 +80373,9 @@ var SetupEngine = class {
         scope: "user",
         alreadySatisfied: overlayCfgOk,
         filesTouched: [
-          join10(this.#store.configDir, "daemon-config.json"),
-          join10(this.#store.certsDir, "overlay-self.crt"),
-          join10(this.#store.certsDir, "overlay-self.key")
+          join11(this.#store.configDir, "daemon-config.json"),
+          join11(this.#store.certsDir, "overlay-self.crt"),
+          join11(this.#store.certsDir, "overlay-self.key")
         ],
         requiresRestart: true
       });
@@ -78714,15 +80746,15 @@ var SetupEngine = class {
   async #executeUserStep(stepId, options, addLog) {
     this.#store.ensureDirs();
     const configDir = this.#store.configDir;
-    const daemonCfgPath = join10(configDir, "daemon-config.json");
-    const policyPath = join10(configDir, "host-policy.json");
+    const daemonCfgPath = join11(configDir, "daemon-config.json");
+    const policyPath = join11(configDir, "host-policy.json");
     switch (stepId) {
       case "core.init_host_data": {
         ensureOwnerOnlyDir(this.#store.keysDir);
-        const hostIdPath = join10(configDir, "host-identity.json");
-        const hostKeyPath = join10(this.#store.keysDir, "host.key");
-        const hostPubPath = join10(this.#store.keysDir, "host.pub");
-        if (!existsSync11(hostIdPath) || !existsSync11(hostKeyPath)) {
+        const hostIdPath = join11(configDir, "host-identity.json");
+        const hostKeyPath = join11(this.#store.keysDir, "host.key");
+        const hostPubPath = join11(this.#store.keysDir, "host.pub");
+        if (!existsSync12(hostIdPath) || !existsSync12(hostKeyPath)) {
           writeFileAtomic(hostKeyPath, this.#identity.privateKeyPem, { ownerOnly: true });
           writeFileAtomic(hostPubPath, this.#identity.publicKeyPem, { ownerOnly: false });
           writeFileAtomic(
@@ -78740,7 +80772,7 @@ var SetupEngine = class {
             { ownerOnly: true }
           );
         }
-        if (!existsSync11(policyPath)) {
+        if (!existsSync12(policyPath)) {
           const unrestricted = options.unrestrictedTurbo === true;
           const starterPolicy = {
             schemaVersion: 1,
@@ -78770,13 +80802,26 @@ var SetupEngine = class {
             ownerOnly: true
           });
         }
-        if (!existsSync11(daemonCfgPath)) {
+        if (!existsSync12(daemonCfgPath)) {
           const starterDaemonCfg = {
             httpsHost: "0.0.0.0",
             httpsPort: sanitizeSafePort(options.httpsPort, 8443),
-            overlayTlsMode: options.tlsMode ?? "mtls"
+            overlayTlsMode: options.tlsMode ?? "mtls",
+            ...options.enableGrpc === true ? {
+              grpcEnabled: true,
+              grpcPort: sanitizeSafePort(options.grpcPort, DEFAULT_A2A_GRPC_PORT)
+            } : {}
           };
           writeFileAtomic(daemonCfgPath, JSON.stringify(starterDaemonCfg, null, 2) + "\n", {
+            ownerOnly: true
+          });
+        } else if (options.enableGrpc === true || options.grpcPort !== void 0) {
+          const existingDaemonCfg = this.#readDaemonConfig();
+          if (options.enableGrpc === true) existingDaemonCfg.grpcEnabled = true;
+          if (options.grpcPort !== void 0) {
+            existingDaemonCfg.grpcPort = sanitizeSafePort(options.grpcPort, DEFAULT_A2A_GRPC_PORT);
+          }
+          writeFileAtomic(daemonCfgPath, JSON.stringify(existingDaemonCfg, null, 2) + "\n", {
             ownerOnly: true
           });
         }
@@ -78816,7 +80861,7 @@ var SetupEngine = class {
         if (!authSession) {
           return "Skipped host attestation sync (not signed in with Google yet).";
         }
-        const hostAttPath = join10(this.#store.keysDir, "host-attestation.json");
+        const hostAttPath = join11(this.#store.keysDir, "host-attestation.json");
         writeFileAtomic(hostAttPath, JSON.stringify(authSession.attestation, null, 2) + "\n", {
           ownerOnly: true
         });
@@ -78850,8 +80895,8 @@ var SetupEngine = class {
           validDays: 3650,
           nowMs: this.#nowMs()
         });
-        writeFileAtomic(join10(this.#store.certsDir, "ca.crt"), ca.certPem, { ownerOnly: false });
-        writeFileAtomic(join10(this.#store.certsDir, "ca.key"), ca.keyPem, { ownerOnly: true });
+        writeFileAtomic(join11(this.#store.certsDir, "ca.crt"), ca.certPem, { ownerOnly: false });
+        writeFileAtomic(join11(this.#store.certsDir, "ca.key"), ca.keyPem, { ownerOnly: true });
         return `Generated 10-year pure-Node Fleet Root CA (fingerprint=${ca.certFingerprintSha256.slice(0, 16)}...).`;
       }
       case "lan_mtls.generate_host_cert": {
@@ -78859,13 +80904,13 @@ var SetupEngine = class {
         const tlsMode = options.tlsMode ?? "mtls";
         const dnsNames = [this.#hostname, "localhost", ...options.sanDnsNames ?? []];
         const ipAddresses = ["127.0.0.1", ...this.#lanIps(), ...options.sanIpAddresses ?? []];
-        const caCertPath = join10(this.#store.certsDir, "ca.crt");
-        const caKeyPath = join10(this.#store.certsDir, "ca.key");
+        const caCertPath = join11(this.#store.certsDir, "ca.crt");
+        const caKeyPath = join11(this.#store.certsDir, "ca.key");
         let generated;
-        if (tlsMode === "mtls" && existsSync11(caCertPath) && existsSync11(caKeyPath)) {
+        if (tlsMode === "mtls" && existsSync12(caCertPath) && existsSync12(caKeyPath)) {
           generated = issueCaSignedTlsCert({
-            caCertPem: readFileSync6(caCertPath, "utf8"),
-            caKeyPem: readFileSync6(caKeyPath, "utf8"),
+            caCertPem: readFileSync7(caCertPath, "utf8"),
+            caKeyPem: readFileSync7(caKeyPath, "utf8"),
             commonName: this.#hostname,
             dnsNames,
             ipAddresses,
@@ -78884,23 +80929,29 @@ var SetupEngine = class {
             nowMs: this.#nowMs()
           });
         }
-        writeFileAtomic(join10(this.#store.certsDir, "host.crt"), generated.certPem, { ownerOnly: false });
-        writeFileAtomic(join10(this.#store.certsDir, "host.key"), generated.keyPem, { ownerOnly: true });
+        writeFileAtomic(join11(this.#store.certsDir, "host.crt"), generated.certPem, { ownerOnly: false });
+        writeFileAtomic(join11(this.#store.certsDir, "host.key"), generated.keyPem, { ownerOnly: true });
         return `Issued host TLS certificate (fingerprint=${generated.certFingerprintSha256.slice(0, 16)}..., validTo=${generated.validTo}).`;
       }
       case "lan_mtls.configure_daemon_tls": {
         const httpsPort = sanitizeSafePort(options.httpsPort, 8443);
         const tlsMode = options.tlsMode ?? "mtls";
-        const caCertPath = join10(this.#store.certsDir, "ca.crt");
-        const hostCertPath = join10(this.#store.certsDir, "host.crt");
-        const hostKeyPath = join10(this.#store.certsDir, "host.key");
+        const caCertPath = join11(this.#store.certsDir, "ca.crt");
+        const hostCertPath = join11(this.#store.certsDir, "host.crt");
+        const hostKeyPath = join11(this.#store.certsDir, "host.key");
         const daemonCfg = this.#readDaemonConfig();
         daemonCfg.httpsHost = daemonCfg.httpsHost || "0.0.0.0";
         daemonCfg.httpsPort = httpsPort;
+        if (options.enableGrpc === true) {
+          daemonCfg.grpcEnabled = true;
+          daemonCfg.grpcPort = sanitizeSafePort(options.grpcPort, DEFAULT_A2A_GRPC_PORT);
+        } else if (options.grpcPort !== void 0) {
+          daemonCfg.grpcPort = sanitizeSafePort(options.grpcPort, DEFAULT_A2A_GRPC_PORT);
+        }
         daemonCfg.overlayTlsMode = tlsMode;
         daemonCfg.tlsCert = hostCertPath;
         daemonCfg.tlsKey = hostKeyPath;
-        if (existsSync11(caCertPath)) {
+        if (existsSync12(caCertPath)) {
           daemonCfg.tlsCa = caCertPath;
         }
         delete daemonCfg.tlsCertPath;
@@ -78915,7 +80966,7 @@ var SetupEngine = class {
           ...hubCfg,
           tlsCertPath: hostCertPath,
           tlsKeyPath: hostKeyPath,
-          ...existsSync11(caCertPath) ? { tlsCaPath: caCertPath } : {}
+          ...existsSync12(caCertPath) ? { tlsCaPath: caCertPath } : {}
         });
         return `Configured HTTPS (${tlsMode}) on port ${httpsPort} in daemon-config.json and hub-config.json.`;
       }
@@ -78938,9 +80989,9 @@ var SetupEngine = class {
           ...overlayProbe.self?.tailscaleIps ?? [],
           ...options.sanIpAddresses ?? []
         ];
-        const overlayCertPath = join10(this.#store.certsDir, "overlay-self.crt");
-        const overlayKeyPath = join10(this.#store.certsDir, "overlay-self.key");
-        if (!existsSync11(overlayCertPath) || !existsSync11(overlayKeyPath)) {
+        const overlayCertPath = join11(this.#store.certsDir, "overlay-self.crt");
+        const overlayKeyPath = join11(this.#store.certsDir, "overlay-self.key");
+        if (!existsSync12(overlayCertPath) || !existsSync12(overlayKeyPath)) {
           const cert = generateSelfSignedTlsCert({
             commonName: overlayProbe.self?.dnsName || this.#hostname,
             dnsNames,
@@ -78968,7 +81019,7 @@ var SetupEngine = class {
     }
   }
   async #runAdminScriptWithConsent(jobId, adminScript, shell, isAlreadyElevated) {
-    const tmpDir = join10(this.#store.configDir, "tmp");
+    const tmpDir = join11(this.#store.configDir, "tmp");
     ensureOwnerOnlyDir(tmpDir);
     const ext = shell === "pwsh" ? "ps1" : "sh";
     const scriptPath = resolve6(tmpDir, `setup-admin-${jobId}.${ext}`);
@@ -78981,7 +81032,7 @@ var SetupEngine = class {
       if (!st.isFile() || st.isSymbolicLink()) {
         throw new Error(`Refusing to execute non-regular or symlinked admin script: ${scriptPath}`);
       }
-      const actualSha = sha256Hex(readFileSync6(scriptPath));
+      const actualSha = sha256Hex(readFileSync7(scriptPath));
       if (!timingSafeEqualStrings(actualSha, expectedScriptSha)) {
         throw new Error(`Admin setup script SHA-256 verification failed before execution: ${scriptPath}`);
       }
@@ -79060,7 +81111,7 @@ var SetupEngine = class {
       };
     } finally {
       try {
-        if (existsSync11(scriptPath)) unlinkSync4(scriptPath);
+        if (existsSync12(scriptPath)) unlinkSync4(scriptPath);
       } catch {
       }
     }
@@ -79070,36 +81121,36 @@ var SetupEngine = class {
 // packages/local-hub/src/update-engine.ts
 import { execFile as execFile3, spawn } from "node:child_process";
 import {
-  existsSync as existsSync13,
+  existsSync as existsSync14,
   lstatSync as lstatSync5,
   mkdirSync as mkdirSync6,
   readdirSync as readdirSync2,
-  readFileSync as readFileSync8,
+  readFileSync as readFileSync9,
   rmSync as rmSync2,
   unlinkSync as unlinkSync6
 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
-import { basename as basename4, join as join12, resolve as resolve8 } from "node:path";
+import { basename as basename4, join as join13, resolve as resolve8 } from "node:path";
 
 // packages/local-hub/src/updater-worker.ts
 import {
-  existsSync as existsSync12,
+  existsSync as existsSync13,
   lstatSync as lstatSync4,
   mkdirSync as mkdirSync5,
   readdirSync,
-  readFileSync as readFileSync7,
+  readFileSync as readFileSync8,
   rmSync,
   unlinkSync as unlinkSync5
 } from "node:fs";
-import { basename as basename3, dirname as dirname6, join as join11, relative, resolve as resolve7, sep as sep3 } from "node:path";
+import { basename as basename3, dirname as dirname6, join as join12, relative, resolve as resolve7, sep as sep3 } from "node:path";
 function walkRegularFilesStrict(rootDir, opts = {}) {
   const root = resolve7(rootDir);
-  if (!existsSync12(root)) return [];
+  if (!existsSync13(root)) return [];
   const results = [];
   const visit2 = (dir) => {
     const entries = readdirSync(dir, { withFileTypes: true });
     for (const entry of entries) {
-      const fullPath = join11(dir, entry.name);
+      const fullPath = join12(dir, entry.name);
       const stat = lstatSync4(fullPath);
       if (stat.isSymbolicLink()) {
         throw new Error(`Security error: symlink detected inside plugin tree: ${fullPath}`);
@@ -79126,14 +81177,14 @@ function syncDirectoryAtomic(sourceDir, destDir) {
   const dstRoot = resolve7(destDir);
   const srcFiles = walkRegularFilesStrict(srcRoot);
   const srcSet = new Set(srcFiles.map((f) => f.replace(/\\/g, "/")));
-  if (!existsSync12(dstRoot)) {
+  if (!existsSync13(dstRoot)) {
     mkdirSync5(dstRoot, { recursive: true });
   }
   let written = 0;
   for (const rel of srcFiles) {
-    const srcPath = join11(srcRoot, rel);
-    const dstPath = join11(dstRoot, rel);
-    const content = readFileSync7(srcPath);
+    const srcPath = join12(srcRoot, rel);
+    const dstPath = join12(dstRoot, rel);
+    const content = readFileSync8(srcPath);
     writeFileAtomic(dstPath, content, { ownerOnly: false });
     written += 1;
   }
@@ -79142,7 +81193,7 @@ function syncDirectoryAtomic(sourceDir, destDir) {
   for (const rel of existingDstFiles) {
     const norm = rel.replace(/\\/g, "/");
     if (!srcSet.has(norm)) {
-      const stalePath = join11(dstRoot, rel);
+      const stalePath = join12(dstRoot, rel);
       try {
         unlinkSync5(stalePath);
         removed += 1;
@@ -79154,24 +81205,24 @@ function syncDirectoryAtomic(sourceDir, destDir) {
 }
 function snapshotCurrentInstallation(opts) {
   let pluginFiles = 0;
-  if (opts.targetPluginDir && existsSync12(opts.targetPluginDir)) {
-    if (existsSync12(opts.rollbackPluginDir)) {
+  if (opts.targetPluginDir && existsSync13(opts.targetPluginDir)) {
+    if (existsSync13(opts.rollbackPluginDir)) {
       rmSync(opts.rollbackPluginDir, { recursive: true, force: true });
     }
     const res = syncDirectoryAtomic(opts.targetPluginDir, opts.rollbackPluginDir);
     pluginFiles = res.written;
   }
   let binFiles = 0;
-  if (opts.targetBinDir && existsSync12(opts.targetBinDir)) {
-    if (existsSync12(opts.rollbackBinDir)) {
+  if (opts.targetBinDir && existsSync13(opts.targetBinDir)) {
+    if (existsSync13(opts.rollbackBinDir)) {
       rmSync(opts.rollbackBinDir, { recursive: true, force: true });
     }
     mkdirSync5(opts.rollbackBinDir, { recursive: true });
     const names = opts.binFileNames ?? ["antigravity-remote-host.mjs", "antigravity-remote-cli.mjs"];
     for (const name of names) {
-      const src = join11(opts.targetBinDir, name);
-      if (existsSync12(src)) {
-        writeFileAtomic(join11(opts.rollbackBinDir, name), readFileSync7(src), { ownerOnly: false });
+      const src = join12(opts.targetBinDir, name);
+      if (existsSync13(src)) {
+        writeFileAtomic(join12(opts.rollbackBinDir, name), readFileSync8(src), { ownerOnly: false });
         binFiles += 1;
       }
     }
@@ -79180,17 +81231,17 @@ function snapshotCurrentInstallation(opts) {
 }
 function restoreRollbackSnapshot(opts) {
   let restoredPluginFiles = 0;
-  if (opts.targetPluginDir && existsSync12(opts.rollbackPluginDir)) {
+  if (opts.targetPluginDir && existsSync13(opts.rollbackPluginDir)) {
     const res = syncDirectoryAtomic(opts.rollbackPluginDir, opts.targetPluginDir);
     restoredPluginFiles = res.written;
   }
   let restoredBinFiles = 0;
-  if (opts.targetBinDir && existsSync12(opts.rollbackBinDir)) {
+  if (opts.targetBinDir && existsSync13(opts.rollbackBinDir)) {
     mkdirSync5(opts.targetBinDir, { recursive: true });
     for (const name of readdirSync(opts.rollbackBinDir)) {
-      const src = join11(opts.rollbackBinDir, name);
+      const src = join12(opts.rollbackBinDir, name);
       if (lstatSync4(src).isFile()) {
-        writeFileAtomic(join11(opts.targetBinDir, name), readFileSync7(src), { ownerOnly: false });
+        writeFileAtomic(join12(opts.targetBinDir, name), readFileSync8(src), { ownerOnly: false });
         restoredBinFiles += 1;
       }
     }
@@ -79218,8 +81269,8 @@ async function performAtomicPluginSwap(opts) {
         if (!st.isFile() || st.isSymbolicLink()) {
           throw new Error(`Security error: staged bin file is not a regular non-symlink file: "${bf.sourcePath}"`);
         }
-        const dest = join11(opts.targetBinDir, safeName);
-        writeFileAtomic(dest, readFileSync7(bf.sourcePath), { ownerOnly: false });
+        const dest = join12(opts.targetBinDir, safeName);
+        writeFileAtomic(dest, readFileSync8(bf.sourcePath), { ownerOnly: false });
         swappedBinFiles += 1;
       }
     }
@@ -79465,9 +81516,9 @@ function defaultExecFile2(file2, args, opts = {}) {
   });
 }
 function safeReadJson2(filePath) {
-  if (!existsSync13(filePath)) return null;
+  if (!existsSync14(filePath)) return null;
   try {
-    return JSON.parse(readFileSync8(filePath, "utf8"));
+    return JSON.parse(readFileSync9(filePath, "utf8"));
   } catch {
     return null;
   }
@@ -79502,9 +81553,9 @@ var UpdateEngine = class {
     this.#currentVersion = deps.currentVersion;
     this.#platform = deps.platform ?? process.platform;
     this.#pluginInstallDir = resolve8(
-      deps.pluginInstallDir ?? join12(homedir3(), ".gemini", "config", "plugins", "antigravity-remote")
+      deps.pluginInstallDir ?? join13(homedir3(), ".gemini", "config", "plugins", "antigravity-remote")
     );
-    this.#binInstallDir = resolve8(deps.binInstallDir ?? join12(this.#store.configDir, "bin"));
+    this.#binInstallDir = resolve8(deps.binInstallDir ?? join13(this.#store.configDir, "bin"));
     this.#env = deps.env ?? process.env;
     this.#nowMs = deps.nowMs ?? (() => Date.now());
     this.#fetchImpl = deps.fetchImpl ?? fetch;
@@ -79513,13 +81564,13 @@ var UpdateEngine = class {
     this.#extractArchiveImpl = deps.extractArchiveImpl;
     this.#spawnRestartWorker = deps.spawnRestartWorker ?? true;
     this.#onAutoRolloutFleet = deps.onAutoRolloutFleet;
-    this.#configPath = join12(this.#store.configDir, "update-config.json");
-    this.#checkCachePath = join12(this.#store.configDir, "update-check.json");
-    this.#statePath = join12(this.#store.configDir, "update-state.json");
-    this.#updatesDir = join12(this.#store.configDir, "updates");
-    this.#stagingRootDir = join12(this.#updatesDir, "staging");
-    this.#rollbackRootDir = join12(this.#updatesDir, "rollback");
-    this.#lockPath = join12(this.#updatesDir, "update.lock");
+    this.#configPath = join13(this.#store.configDir, "update-config.json");
+    this.#checkCachePath = join13(this.#store.configDir, "update-check.json");
+    this.#statePath = join13(this.#store.configDir, "update-state.json");
+    this.#updatesDir = join13(this.#store.configDir, "updates");
+    this.#stagingRootDir = join13(this.#updatesDir, "staging");
+    this.#rollbackRootDir = join13(this.#updatesDir, "rollback");
+    this.#lockPath = join13(this.#updatesDir, "update.lock");
   }
   // -------------------------------------------------------------------------
   // Configuration (Owner-Only Storage; PAT Never Echoed Back)
@@ -79664,7 +81715,7 @@ var UpdateEngine = class {
   // Status & Release Checking
   // -------------------------------------------------------------------------
   #listRollbackVersions() {
-    if (!existsSync13(this.#rollbackRootDir)) return [];
+    if (!existsSync14(this.#rollbackRootDir)) return [];
     try {
       return readdirSync2(this.#rollbackRootDir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort((a, b) => compareSemver(b, a));
     } catch {
@@ -79891,7 +81942,7 @@ var UpdateEngine = class {
   }
   #acquireSharedLock() {
     ensureOwnerOnlyDir(this.#updatesDir);
-    if (existsSync13(this.#lockPath)) {
+    if (existsSync14(this.#lockPath)) {
       const raw = safeReadJson2(this.#lockPath);
       const ageMs = raw?.startedAt ? this.#nowMs() - Date.parse(raw.startedAt) : SHARED_UPDATE_LOCK_STALE_MS + 1;
       const alive = typeof raw?.pid === "number" && raw.pid > 0 && isProcessAlive(raw.pid);
@@ -79916,7 +81967,7 @@ var UpdateEngine = class {
   }
   #releaseSharedLock() {
     try {
-      if (existsSync13(this.#lockPath)) unlinkSync6(this.#lockPath);
+      if (existsSync14(this.#lockPath)) unlinkSync6(this.#lockPath);
     } catch {
     }
   }
@@ -80000,13 +82051,13 @@ var UpdateEngine = class {
     const auth = await this.resolveGitHubAuth();
     this.#inProgressState = "downloading";
     this.#emitEvent?.("update.status", { snapshot: this.getUpdateStatus() });
-    const stagingDir = join12(this.#stagingRootDir, release.version);
-    const extractedDir = join12(stagingDir, "plugin-extracted");
+    const stagingDir = join13(this.#stagingRootDir, release.version);
+    const extractedDir = join13(stagingDir, "plugin-extracted");
     try {
       ensureOwnerOnlyDir(this.#updatesDir);
       ensureOwnerOnlyDir(this.#stagingRootDir);
       ensureOwnerOnlyDir(this.#rollbackRootDir);
-      if (existsSync13(stagingDir)) {
+      if (existsSync14(stagingDir)) {
         rmSync2(stagingDir, { recursive: true, force: true });
       }
       mkdirSync6(stagingDir, { recursive: true });
@@ -80015,7 +82066,7 @@ var UpdateEngine = class {
         throw new Error(`Release v${release.version} is missing mandatory SHA256SUMS.txt checksum manifest.`);
       }
       const sumsBytes = await this.#downloadAssetBytes(sumsAsset.downloadUrl, auth.token);
-      writeFileAtomic(join12(stagingDir, "SHA256SUMS.txt"), sumsBytes, { ownerOnly: true });
+      writeFileAtomic(join13(stagingDir, "SHA256SUMS.txt"), sumsBytes, { ownerOnly: true });
       const expectedSums = parseSha256Sums(sumsBytes.toString("utf8"));
       if (expectedSums.size === 0) {
         throw new Error("SHA256SUMS.txt is empty or invalid.");
@@ -80041,7 +82092,7 @@ var UpdateEngine = class {
         const safeAssetName = assertSafeAssetFileName(pluginAsset.name);
         const archiveBytes = await this.#downloadAssetBytes(pluginAsset.downloadUrl, auth.token);
         verifyAssetBytes(safeAssetName, archiveBytes);
-        const archivePath = join12(stagingDir, safeAssetName);
+        const archivePath = join13(stagingDir, safeAssetName);
         writeFileAtomic(archivePath, archiveBytes, { ownerOnly: true });
         mkdirSync6(extractedDir, { recursive: true });
         await this.#extractAndValidatePluginArchive(archivePath, extractedDir);
@@ -80057,7 +82108,7 @@ var UpdateEngine = class {
           const safeHostName = assertSafeAssetFileName(hostAsset.name);
           const bytes = await this.#downloadAssetBytes(hostAsset.downloadUrl, auth.token);
           verifyAssetBytes(safeHostName, bytes);
-          const dest = join12(stagingDir, safeHostName);
+          const dest = join13(stagingDir, safeHostName);
           writeFileAtomic(dest, bytes, { ownerOnly: true });
           await this.#checkNodeSyntax(dest);
           stagedBinFiles.push({ fileName: safeHostName, sourcePath: dest });
@@ -80070,7 +82121,7 @@ var UpdateEngine = class {
           const safeCliName = assertSafeAssetFileName(cliAsset.name);
           const bytes = await this.#downloadAssetBytes(cliAsset.downloadUrl, auth.token);
           verifyAssetBytes(safeCliName, bytes);
-          const dest = join12(stagingDir, safeCliName);
+          const dest = join13(stagingDir, safeCliName);
           writeFileAtomic(dest, bytes, { ownerOnly: true });
           await this.#checkNodeSyntax(dest);
           stagedBinFiles.push({ fileName: safeCliName, sourcePath: dest });
@@ -80079,9 +82130,9 @@ var UpdateEngine = class {
       }
       this.#inProgressState = "applying";
       this.#emitEvent?.("update.status", { snapshot: this.getUpdateStatus() });
-      const rollbackDir = join12(this.#rollbackRootDir, this.#currentVersion);
-      const rollbackPluginDir = join12(rollbackDir, "plugin");
-      const rollbackBinDir = join12(rollbackDir, "bin");
+      const rollbackDir = join13(this.#rollbackRootDir, this.#currentVersion);
+      const rollbackPluginDir = join13(rollbackDir, "plugin");
+      const rollbackBinDir = join13(rollbackDir, "bin");
       snapshotCurrentInstallation({
         targetPluginDir: updatePlugin ? this.#pluginInstallDir : void 0,
         targetBinDir: stagedBinFiles.length > 0 ? this.#binInstallDir : void 0,
@@ -80089,7 +82140,7 @@ var UpdateEngine = class {
         rollbackBinDir
       });
       writeFileAtomic(
-        join12(rollbackDir, "rollback-meta.json"),
+        join13(rollbackDir, "rollback-meta.json"),
         JSON.stringify(
           {
             schemaVersion: 1,
@@ -80111,11 +82162,11 @@ var UpdateEngine = class {
         rollbackBinDir,
         validateAfterSwap: updatePlugin ? async (targetDir) => this.#validatePluginDirectory(targetDir) : void 0
       });
-      const workerScriptPath = join12(this.#updatesDir, "apply-update.mjs");
+      const workerScriptPath = join13(this.#updatesDir, "apply-update.mjs");
       writeFileAtomic(workerScriptPath, generateDetachedRestartWorkerScript(), { ownerOnly: true });
       if (this.#spawnRestartWorker && updateHostDaemon) {
-        const hostBundlePath = join12(this.#binInstallDir, "antigravity-remote-host.mjs");
-        if (existsSync13(hostBundlePath)) {
+        const hostBundlePath = join13(this.#binInstallDir, "antigravity-remote-host.mjs");
+        if (existsSync14(hostBundlePath)) {
           const child = spawn(
             process.execPath,
             [
@@ -80196,9 +82247,9 @@ var UpdateEngine = class {
         error: "Rollback snapshot not found."
       };
     }
-    const rollbackDir = join12(this.#rollbackRootDir, targetVer);
-    const rollbackPluginDir = join12(rollbackDir, "plugin");
-    const rollbackBinDir = join12(rollbackDir, "bin");
+    const rollbackDir = join13(this.#rollbackRootDir, targetVer);
+    const rollbackPluginDir = join13(rollbackDir, "plugin");
+    const rollbackBinDir = join13(rollbackDir, "bin");
     try {
       restoreRollbackSnapshot({
         rollbackPluginDir,
@@ -80354,8 +82405,8 @@ var UpdateEngine = class {
     throw new Error(`Unable to extract archive "${archivePath}" (tar unavailable).`);
   }
   #locateExtractedPluginRoot(extractedDir) {
-    const directManifest = join12(extractedDir, "plugin.json");
-    if (existsSync13(directManifest)) {
+    const directManifest = join13(extractedDir, "plugin.json");
+    if (existsSync14(directManifest)) {
       if (lstatSync5(directManifest).isSymbolicLink()) {
         throw new Error("Security error: extracted plugin.json is a symlink.");
       }
@@ -80363,12 +82414,12 @@ var UpdateEngine = class {
     }
     const entries = readdirSync2(extractedDir, { withFileTypes: true }).filter((d) => d.isDirectory());
     if (entries.length === 1) {
-      const nested = join12(extractedDir, entries[0].name);
+      const nested = join13(extractedDir, entries[0].name);
       if (lstatSync5(nested).isSymbolicLink()) {
         throw new Error(`Security error: extracted plugin root directory is a symlink: ${nested}`);
       }
-      const nestedManifest = join12(nested, "plugin.json");
-      if (existsSync13(nestedManifest)) {
+      const nestedManifest = join13(nested, "plugin.json");
+      if (existsSync14(nestedManifest)) {
         if (lstatSync5(nestedManifest).isSymbolicLink()) {
           throw new Error("Security error: extracted plugin.json is a symlink.");
         }
@@ -80385,8 +82436,8 @@ var UpdateEngine = class {
   }
   async #validatePluginDirectory(pluginDir) {
     const files = walkRegularFilesStrict(pluginDir);
-    const manifestPath = join12(pluginDir, "plugin.json");
-    if (!existsSync13(manifestPath)) {
+    const manifestPath = join13(pluginDir, "plugin.json");
+    if (!existsSync14(manifestPath)) {
       throw new Error("Staged plugin directory is missing plugin.json.");
     }
     const manifest = safeReadJson2(manifestPath);
@@ -80397,7 +82448,7 @@ var UpdateEngine = class {
     }
     for (const rel of files) {
       if (rel.endsWith(".mjs")) {
-        await this.#checkNodeSyntax(join12(pluginDir, rel));
+        await this.#checkNodeSyntax(join13(pluginDir, rel));
       }
     }
     const agyRes = await this.#execFile("agy", ["plugin", "validate", "--strict", pluginDir], {
@@ -80451,7 +82502,7 @@ var UpdateEngine = class {
 import {
   closeSync as closeSync2,
   constants,
-  existsSync as existsSync14,
+  existsSync as existsSync15,
   fstatSync as fstatSync2,
   openSync as openSync2,
   readdirSync as readdirSync3,
@@ -80461,7 +82512,7 @@ import {
   watch
 } from "node:fs";
 import { homedir as homedir4, hostname as hostname5 } from "node:os";
-import { basename as basename5, dirname as dirname7, isAbsolute as isAbsolute3, join as join13, relative as relative2, resolve as resolve9, sep as sep4 } from "node:path";
+import { basename as basename5, dirname as dirname7, isAbsolute as isAbsolute3, join as join14, relative as relative2, resolve as resolve9, sep as sep4 } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 var MAX_SWARM_JSON_BYTES = 64 * 1024;
 var MAX_SWARM_BOARD_TAIL_BYTES = 64 * 1024;
@@ -80559,7 +82610,7 @@ function resolveBrainDirs(opts = {}) {
   const candidates = [];
   const sidecarAppData = env["ANTIGRAVITY_SIDECAR_APP_DATA_DIR"]?.trim();
   if (sidecarAppData) {
-    candidates.push(join13(resolve9(sidecarAppData), "brain"));
+    candidates.push(join14(resolve9(sidecarAppData), "brain"));
   }
   const execDataDir = env["ANTIGRAVITY_EXECUTABLE_DATA_DIR"]?.trim();
   if (execDataDir) {
@@ -80572,10 +82623,10 @@ function resolveBrainDirs(opts = {}) {
         break;
       }
     }
-    candidates.push(join13(appDataRoot ?? resolvedExec, "brain"));
+    candidates.push(join14(appDataRoot ?? resolvedExec, "brain"));
   }
   if (candidates.length === 0) {
-    candidates.push(join13(resolve9(home), ".gemini", "antigravity", "brain"));
+    candidates.push(join14(resolve9(home), ".gemini", "antigravity", "brain"));
   }
   const deduped = [];
   const seen = /* @__PURE__ */ new Set();
@@ -80638,13 +82689,13 @@ function readBoundedFileUtf8(fileReal, maxBytes) {
 }
 function resolveContainedSwarmSubdir(brainDir, swarmId) {
   assertValidSwarmId(swarmId);
-  if (!existsSync14(brainDir)) return null;
+  if (!existsSync15(brainDir)) return null;
   const brainReal = realpathSync3(brainDir);
   const segments = swarmId.split("/");
   let cursor = brainReal;
   for (const segment of segments) {
-    cursor = join13(cursor, segment);
-    if (!existsSync14(cursor)) return null;
+    cursor = join14(cursor, segment);
+    if (!existsSync15(cursor)) return null;
     const cursorReal = realpathSync3(cursor);
     if (!isPathStrictlyInside(brainReal, cursorReal)) {
       throw new SwarmContainmentError(
@@ -80654,8 +82705,8 @@ function resolveContainedSwarmSubdir(brainDir, swarmId) {
     }
     cursor = cursorReal;
   }
-  const swarmDir = join13(cursor, ".system_generated", "swarm");
-  if (!existsSync14(swarmDir)) return null;
+  const swarmDir = join14(cursor, ".system_generated", "swarm");
+  if (!existsSync15(swarmDir)) return null;
   const swarmDirReal = realpathSync3(swarmDir);
   if (!isPathStrictlyInside(brainReal, swarmDirReal)) {
     throw new SwarmContainmentError(
@@ -80669,8 +82720,8 @@ function readContainedSwarmJson(brainDir, swarmId, fileName, maxBytes = MAX_SWAR
   const contained = resolveContainedSwarmSubdir(brainDir, swarmId);
   if (!contained) return null;
   const { brainReal, swarmDirReal } = contained;
-  const targetPath = join13(swarmDirReal, fileName);
-  if (!existsSync14(targetPath)) return null;
+  const targetPath = join14(swarmDirReal, fileName);
+  if (!existsSync15(targetPath)) return null;
   const targetReal = realpathSync3(targetPath);
   if (!isPathStrictlyInside(brainReal, targetReal) || !isPathStrictlyInside(swarmDirReal, targetReal)) {
     throw new SwarmContainmentError(
@@ -80902,14 +82953,14 @@ function discoverLocalSwarmIds(opts = {}) {
   const brainDirs = resolveBrainDirs(opts);
   const found = /* @__PURE__ */ new Set();
   const hasValidSwarmDir = (brainReal, candidateReal) => {
-    const swarmDir = join13(candidateReal, ".system_generated", "swarm");
-    if (!existsSync14(swarmDir)) return false;
+    const swarmDir = join14(candidateReal, ".system_generated", "swarm");
+    if (!existsSync15(swarmDir)) return false;
     const swarmDirReal = realpathSync3(swarmDir);
     if (!isPathStrictlyInside(brainReal, swarmDirReal)) return false;
-    return existsSync14(join13(swarmDirReal, "members.json")) || existsSync14(join13(swarmDirReal, "plan.json")) || existsSync14(join13(swarmDirReal, "board.jsonl"));
+    return existsSync15(join14(swarmDirReal, "members.json")) || existsSync15(join14(swarmDirReal, "plan.json")) || existsSync15(join14(swarmDirReal, "board.jsonl"));
   };
   for (const brainDir of brainDirs) {
-    if (!existsSync14(brainDir)) continue;
+    if (!existsSync15(brainDir)) continue;
     let brainReal;
     try {
       brainReal = realpathSync3(brainDir);
@@ -80926,21 +82977,21 @@ function discoverLocalSwarmIds(opts = {}) {
       if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
       if (ent.name === "v1") {
         try {
-          const v1Real = realpathSync3(join13(brainReal, "v1"));
+          const v1Real = realpathSync3(join14(brainReal, "v1"));
           if (!isPathStrictlyInside(brainReal, v1Real)) continue;
           const realms = readdirSync3(v1Real, { withFileTypes: true });
           for (const realmEnt of realms) {
             if (!realmEnt.isDirectory() && !realmEnt.isSymbolicLink()) continue;
             if (!V1_REALM_RE.test(realmEnt.name)) continue;
             try {
-              const realmReal = realpathSync3(join13(v1Real, realmEnt.name));
+              const realmReal = realpathSync3(join14(v1Real, realmEnt.name));
               if (!isPathStrictlyInside(brainReal, realmReal)) continue;
               const actors = readdirSync3(realmReal, { withFileTypes: true });
               for (const actorEnt of actors) {
                 if (!actorEnt.isDirectory() && !actorEnt.isSymbolicLink()) continue;
                 if (!V1_ACTOR_RE.test(actorEnt.name)) continue;
                 try {
-                  const actorReal = realpathSync3(join13(realmReal, actorEnt.name));
+                  const actorReal = realpathSync3(join14(realmReal, actorEnt.name));
                   if (!isPathStrictlyInside(brainReal, actorReal)) continue;
                   const leaves = readdirSync3(actorReal, { withFileTypes: true });
                   for (const leafEnt of leaves) {
@@ -80948,7 +82999,7 @@ function discoverLocalSwarmIds(opts = {}) {
                     const fullId = `v1/${realmEnt.name}/${actorEnt.name}/${leafEnt.name}`;
                     if (!validateSwarmId(fullId)) continue;
                     try {
-                      const leafReal = realpathSync3(join13(actorReal, leafEnt.name));
+                      const leafReal = realpathSync3(join14(actorReal, leafEnt.name));
                       if (!isPathStrictlyInside(brainReal, leafReal)) continue;
                       if (hasValidSwarmDir(brainReal, leafReal)) {
                         found.add(fullId);
@@ -80968,7 +83019,7 @@ function discoverLocalSwarmIds(opts = {}) {
       }
       if (!validateSwarmId(ent.name)) continue;
       try {
-        const candidateReal = realpathSync3(join13(brainReal, ent.name));
+        const candidateReal = realpathSync3(join14(brainReal, ent.name));
         if (!isPathStrictlyInside(brainReal, candidateReal)) continue;
         if (hasValidSwarmDir(brainReal, candidateReal)) {
           found.add(ent.name);
@@ -81300,7 +83351,7 @@ var SwarmCorrelator = class {
     });
     let needFallbackPoll = false;
     for (const brainDir of brainDirs) {
-      if (!existsSync14(brainDir)) {
+      if (!existsSync15(brainDir)) {
         needFallbackPoll = true;
         continue;
       }
@@ -81430,8 +83481,8 @@ var SwarmCorrelator = class {
         const contained = resolveContainedSwarmSubdir(brainDir, swarmId);
         if (!contained) continue;
         const statTag = (name) => {
-          const p = join13(contained.swarmDirReal, name);
-          if (!existsSync14(p)) return "0:0";
+          const p = join14(contained.swarmDirReal, name);
+          if (!existsSync15(p)) return "0:0";
           const realP = realpathSync3(p);
           if (!isPathStrictlyInside(contained.swarmDirReal, realP)) return "escaped";
           const st = statSync2(realP);
@@ -81490,8 +83541,8 @@ var SwarmCorrelator = class {
       };
     }
     const { brainReal, swarmDirReal } = contained;
-    const boardPath = join13(swarmDirReal, "board.jsonl");
-    if (!existsSync14(boardPath)) {
+    const boardPath = join14(swarmDirReal, "board.jsonl");
+    if (!existsSync15(boardPath)) {
       return {
         messages: [],
         localBoardPosts: [],
@@ -81668,7 +83719,7 @@ var SwarmCorrelator = class {
       homeDir: this.#opts.homeDir
     });
     for (const brainDir of brainDirs) {
-      if (!existsSync14(brainDir)) continue;
+      if (!existsSync15(brainDir)) continue;
       const planRaw = readContainedSwarmJson(brainDir, swarmId, "plan.json", maxBytes);
       const membersRaw = readContainedSwarmJson(brainDir, swarmId, "members.json", maxBytes);
       const board = this.#readBoardTailIncremental(brainDir, swarmId);
@@ -82147,25 +84198,25 @@ function defaultLocalHostPolicy(hostId) {
   });
 }
 function readLocalHostPolicyFile(configDir, hostId) {
-  const p = join14(configDir, "host-policy.json");
-  if (!existsSync15(p)) return defaultLocalHostPolicy(hostId);
+  const p = join15(configDir, "host-policy.json");
+  if (!existsSync16(p)) return defaultLocalHostPolicy(hostId);
   try {
-    return HostPolicySchema.parse(JSON.parse(readFileSync9(p, "utf8")));
+    return HostPolicySchema.parse(JSON.parse(readFileSync10(p, "utf8")));
   } catch {
     return defaultLocalHostPolicy(hostId);
   }
 }
 function readLocalDaemonConfigRaw(configDir) {
-  const p = join14(configDir, "daemon-config.json");
-  if (!existsSync15(p)) return {};
+  const p = join15(configDir, "daemon-config.json");
+  if (!existsSync16(p)) return {};
   try {
-    const parsed = JSON.parse(readFileSync9(p, "utf8"));
+    const parsed = JSON.parse(readFileSync10(p, "utf8"));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
   } catch {
     return {};
   }
 }
-function isPlainRecord3(val) {
+function isPlainRecord4(val) {
   return Boolean(val) && typeof val === "object" && !Array.isArray(val);
 }
 function mergeNestedDaemonConfigPatch(base, patch, diffOut, prefix = "") {
@@ -82175,7 +84226,7 @@ function mergeNestedDaemonConfigPatch(base, patch, diffOut, prefix = "") {
     if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
     const pathKey = prefix ? `${prefix}.${key}` : key;
     const prev = next[key];
-    if (isPlainRecord3(value) && isPlainRecord3(prev) && (key === "relay" || key === "drivers" || key === "inboundA2a" || key === "a2a" || key === "agySdk" || key === "ahp")) {
+    if (isPlainRecord4(value) && isPlainRecord4(prev) && (key === "relay" || key === "drivers" || key === "inboundA2a" || key === "a2a" || key === "agySdk" || key === "ahp")) {
       next[key] = mergeNestedDaemonConfigPatch(prev, value, diffOut, pathKey);
     } else {
       if (canonicalJson(prev ?? null) !== canonicalJson(value ?? null)) {
@@ -82187,11 +84238,11 @@ function mergeNestedDaemonConfigPatch(base, patch, diffOut, prefix = "") {
   return next;
 }
 async function tryInvokeLocalHostAttachRpc(configDir, method, params) {
-  const descPath = join14(configDir, "host-endpoint.json");
-  if (!existsSync15(descPath)) return { handled: false };
+  const descPath = join15(configDir, "host-endpoint.json");
+  if (!existsSync16(descPath)) return { handled: false };
   let rawJson;
   try {
-    rawJson = JSON.parse(readFileSync9(descPath, "utf8"));
+    rawJson = JSON.parse(readFileSync10(descPath, "utf8"));
   } catch {
     return { handled: false };
   }
@@ -82402,24 +84453,24 @@ function sessionKey(hostId, sessionId) {
   return `${hostId}:${sessionId}`;
 }
 function readLocalHostDaemonPublicKeyPem(configDir) {
-  const identityPath = join14(configDir, "host-identity.json");
-  if (!existsSync15(identityPath)) return void 0;
+  const identityPath = join15(configDir, "host-identity.json");
+  if (!existsSync16(identityPath)) return void 0;
   try {
     const st = statSync3(identityPath);
     if (!st.isFile() || st.size <= 0 || st.size > 16384) return void 0;
-    const parsed = JSON.parse(readFileSync9(identityPath, "utf8"));
+    const parsed = JSON.parse(readFileSync10(identityPath, "utf8"));
     return typeof parsed.publicKeyPem === "string" && parsed.publicKeyPem.trim().length >= 32 ? parsed.publicKeyPem.trim() : void 0;
   } catch {
     return void 0;
   }
 }
 function readLocalHostDaemonId(configDir) {
-  const identityPath = join14(configDir, "host-identity.json");
-  if (!existsSync15(identityPath)) return void 0;
+  const identityPath = join15(configDir, "host-identity.json");
+  if (!existsSync16(identityPath)) return void 0;
   try {
     const st = statSync3(identityPath);
     if (!st.isFile() || st.size <= 0 || st.size > 16384) return void 0;
-    const parsed = JSON.parse(readFileSync9(identityPath, "utf8"));
+    const parsed = JSON.parse(readFileSync10(identityPath, "utf8"));
     return typeof parsed.hostId === "string" && parsed.hostId.trim().length > 0 ? parsed.hostId.trim() : void 0;
   } catch {
     return void 0;
@@ -82465,6 +84516,9 @@ var LocalHubService = class {
   hubVersion;
   setupEngine;
   updateEngine;
+  metrics;
+  syncManager;
+  #startedAtMs = Date.now();
   #transportFactory;
   #fetchImpl;
   #swarmCorrelator;
@@ -82513,11 +84567,17 @@ var LocalHubService = class {
   #localAttachSyncInFlight = null;
   #swarmRegistryEntries = /* @__PURE__ */ new Map();
   #swarmDiscoveryLastAt = 0;
+  #verifiedHumanBoardPosts = /* @__PURE__ */ new Map();
+  #cachedHostDiagnostics = /* @__PURE__ */ new Map();
+  #localDaemonError;
+  #lastBrokerVersion;
+  #lastRelayVersion;
+  #ipcStatsProvider;
   constructor(opts = {}) {
     this.store = opts.store ?? new LocalHubStore();
     this.identity = this.store.loadOrCreateIdentity();
     this.x25519Identity = this.store.loadOrCreateX25519KeyPair();
-    this.hubVersion = opts.hubVersion ?? "7.0.0";
+    this.hubVersion = opts.hubVersion ?? "8.0.0";
     this.#transportFactory = opts.transportFactory ?? createTransportAdapter;
     this.#fetchImpl = opts.fetchImpl;
     this.#trustedDelegationSignerPublicKeys = [...opts.trustedDelegationSignerPublicKeys ?? []];
@@ -82546,6 +84606,10 @@ var LocalHubService = class {
       fetchImpl: this.#fetchImpl,
       emitEvent: emitLocal,
       onAutoRolloutFleet: async (version2) => {
+        const hubCfg = this.store.loadHubConfig();
+        if (hubCfg.autoRolloutHubId && !this.#isLocalHostId(hubCfg.autoRolloutHubId)) {
+          return;
+        }
         const remotes = this.store.loadKnownHosts().filter((h) => h.hostId !== this.identity.hostId);
         if (remotes.length === 0) return;
         await this.runFleetUpgrade({
@@ -82554,6 +84618,76 @@ var LocalHubService = class {
           actor: "human_cli"
         });
       }
+    });
+    this.metrics = new HubMetricsCollector({
+      sourceId: this.identity.hostId,
+      flushBucket: async (bucket) => {
+        const auth = this.#resolveSignedBrokerAuth();
+        if (!auth) throw new Error("unauthenticated");
+        await postBrokerMetrics({
+          ...auth,
+          fetchImpl: this.#fetchImpl,
+          bucket: {
+            sourceKind: bucket.sourceKind,
+            sourceId: bucket.sourceId,
+            bucketStartMs: bucket.bucketStartMs,
+            metrics: bucket.metrics
+          }
+        });
+      }
+    });
+    this.syncManager = new HubSyncManager({
+      store: this.store,
+      identity: this.identity,
+      x25519Identity: this.x25519Identity,
+      getSelfHostIds: () => {
+        const ids = [this.identity.hostId];
+        if (this.#localHostCard?.hostId) ids.push(this.#localHostCard.hostId);
+        const diskDaemonId = readLocalHostDaemonId(this.store.configDir);
+        if (diskDaemonId) ids.push(diskDaemonId);
+        return ids;
+      },
+      getRecipients: () => this.#collectSameOwnerRecipientKeys(),
+      getAuthContext: () => this.#resolveSignedBrokerAuth(),
+      getSharedUpdateConfig: () => {
+        const cfg = this.updateEngine.getPublicConfig();
+        return {
+          channel: cfg.channel,
+          autoCheck: cfg.autoCheck,
+          checkIntervalHours: cfg.checkIntervalHours,
+          autoApply: cfg.autoApply,
+          autoRolloutFleet: cfg.autoRolloutFleet
+        };
+      },
+      applySharedUpdateConfig: (cfg) => {
+        this.updateEngine.setConfig({
+          ...cfg.autoCheck !== void 0 ? { autoCheck: cfg.autoCheck } : {},
+          ...cfg.checkIntervalHours !== void 0 ? { checkIntervalHours: Math.max(1, Math.min(168, Math.floor(cfg.checkIntervalHours))) } : {},
+          ...cfg.autoApply !== void 0 ? { autoApply: cfg.autoApply } : {},
+          ...cfg.autoRolloutFleet !== void 0 ? { autoRolloutFleet: cfg.autoRolloutFleet } : {}
+        });
+        this.#scheduleAutoUpdateInterval();
+      },
+      onAppliedRemotePolicy: ({ previousPolicy, nextPolicy, updatedByHostId, revision }) => {
+        this.store.appendAudit({
+          hostId: this.identity.hostId,
+          event: "hub.sync_applied_policy",
+          details: {
+            previousPolicy: previousPolicy ?? null,
+            nextPolicy,
+            updatedByHostId,
+            revision
+          }
+        });
+      },
+      onStateApplied: ({ revision }) => {
+        this.#emitLocalEvent("host.config_updated", {
+          scope: "hub_sync",
+          hostId: this.identity.hostId,
+          revision
+        });
+      },
+      fetchImpl: this.#fetchImpl
     });
     this.#leases = this.store.loadLeases();
     for (const host of this.store.loadKnownHosts()) {
@@ -82583,6 +84717,12 @@ var LocalHubService = class {
       this.#autoUpdateStartupTimer.unref();
       this.#scheduleAutoUpdateInterval();
     }
+    if (opts.enableBackgroundSync !== false && this.#autoUpdateTimerEnabled) {
+      this.syncManager.start();
+    }
+    if (opts.enableMetricsFlush !== false && this.#autoUpdateTimerEnabled) {
+      this.metrics.start();
+    }
   }
   #scheduleAutoUpdateInterval() {
     if (this.#autoUpdateIntervalTimer) {
@@ -82606,6 +84746,8 @@ var LocalHubService = class {
       clearInterval(this.#autoUpdateIntervalTimer);
       this.#autoUpdateIntervalTimer = void 0;
     }
+    this.syncManager.stop();
+    this.metrics.stop();
     for (const waiter of this.#waiters) {
       if (waiter.timer) clearTimeout(waiter.timer);
       waiter.resolve([]);
@@ -82689,7 +84831,13 @@ var LocalHubService = class {
       ...primary,
       transportOrder,
       ...hubConfig.failbackProbeIntervalMs !== void 0 ? { failbackProbeIntervalMs: hubConfig.failbackProbeIntervalMs } : {},
-      ...remaining.length > 0 ? { candidateTransports: remaining, fallbackTransports: remaining } : {}
+      ...hubConfig.preferredA2aBindings !== void 0 && hubConfig.preferredA2aBindings.length > 0 ? { preferredBindings: [...hubConfig.preferredA2aBindings] } : {},
+      ...remaining.length > 0 ? {
+        candidateTransports: remaining.map(
+          (r) => hubConfig.preferredA2aBindings !== void 0 && hubConfig.preferredA2aBindings.length > 0 ? { ...r, preferredBindings: [...hubConfig.preferredA2aBindings] } : r
+        ),
+        fallbackTransports: remaining
+      } : {}
     };
   }
   #isLocalHostId(hostId) {
@@ -82788,8 +84936,10 @@ var LocalHubService = class {
         if (!connected) {
           this.#localHostCard = null;
           this.#localAttachAdapter = null;
+          this.#localDaemonError = "Co-located HostDaemon pipe unavailable.";
           return null;
         }
+        this.#localDaemonError = void 0;
         const card = await this.#localAttachClient.invoke("host/card", {});
         this.#localHostCard = card;
         this.#cards.set(card.hostId, card);
@@ -82805,7 +84955,8 @@ var LocalHubService = class {
         this.#localAttachAdapter = this.#buildLocalAttachAdapter(card);
         await this.#resyncLocalHostSessions();
         return card;
-      } catch {
+      } catch (err) {
+        this.#localDaemonError = err instanceof Error ? err.message : String(err);
         return null;
       } finally {
         this.#localAttachSyncInFlight = null;
@@ -82960,6 +85111,14 @@ var LocalHubService = class {
     this.#eventRing.push(ev);
     if (this.#eventRing.length > MAX_EVENT_RING) {
       this.#eventRing.splice(0, this.#eventRing.length - MAX_EVENT_RING);
+    }
+    this.metrics.recordEvent();
+    if (ev.type === "session.created") {
+      this.metrics.recordSessionCreated();
+    } else if (ev.type === "turn.completed") {
+      this.metrics.recordSessionCompleted();
+    } else if (ev.type === "turn.failed") {
+      this.metrics.recordSessionFailed();
     }
     const payload = ev.payload ?? {};
     if (ev.sessionId) {
@@ -83137,6 +85296,9 @@ var LocalHubService = class {
     const prev = byKind.get(kind);
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     const trimmedErr = errorMessage ? errorMessage.slice(0, 1024) : void 0;
+    if (healthy && rttMs !== void 0) {
+      this.metrics.recordTransportRtt(kind, rttMs);
+    }
     byKind.set(kind, {
       transport: kind,
       healthy,
@@ -83200,6 +85362,9 @@ var LocalHubService = class {
         this.#recordTransportOutcome(hostId, activeKind, true);
       }
       if (configuredKinds.length > 1 && activeKind !== preferredKind) {
+        if (!this.#degradedTransports.has(hostId) || prevKind && prevKind !== activeKind) {
+          this.metrics.recordTransportFailover();
+        }
         const reason = `active transport failed over from ${preferredKind} to ${activeKind}`;
         this.#degradedTransports.set(hostId, {
           fromKind: prevKind && prevKind !== activeKind ? prevKind : preferredKind,
@@ -83520,6 +85685,7 @@ var LocalHubService = class {
           });
         }
         this.store.upsertKnownHost(nextEntry);
+        this.syncManager.markLocalChange();
         const hasValidLease = this.#leases.some(
           (l) => l.subjectHostId === card.hostId && !isLeaseExpired(l, nowMs) && verifyCapabilityLease(l, { expectedSubjectHostId: card.hostId, nowMs }).valid
         );
@@ -83891,13 +86057,13 @@ var LocalHubService = class {
       const earliestExpiresAt = Number.isFinite(attExpMs) && Number.isFinite(sessExpMs) ? attExpMs <= sessExpMs ? authSession.attestation.expiresAt : authSession.expiresAt : Number.isFinite(attExpMs) ? authSession.attestation.expiresAt : authSession.expiresAt;
       checkExpiry(earliestExpiresAt, "local", authSession.hostId);
     }
-    const hostAttestationPath = join14(this.store.keysDir, "host-attestation.json");
-    if (existsSync15(hostAttestationPath)) {
+    const hostAttestationPath = join15(this.store.keysDir, "host-attestation.json");
+    if (existsSync16(hostAttestationPath)) {
       try {
         const st = statSync3(hostAttestationPath);
         if (st.isFile() && st.size <= MAX_SWARM_JSON_BYTES) {
           const parsed = GoogleOidcBrokerAttestationSchema.safeParse(
-            JSON.parse(readFileSync9(hostAttestationPath, "utf8"))
+            JSON.parse(readFileSync10(hostAttestationPath, "utf8"))
           );
           if (parsed.success) {
             checkExpiry(parsed.data.expiresAt, "host_daemon", parsed.data.deviceHostId);
@@ -83962,6 +86128,94 @@ var LocalHubService = class {
         message: `AntiGravity Remote v${updateStatus.latestVersion} is available (currently v${updateStatus.currentVersion}).`
       });
     }
+    const hasLocalDaemonFiles = existsSync16(join15(this.store.configDir, "host-endpoint.json")) || existsSync16(join15(this.store.configDir, "host-identity.json")) || existsSync16(join15(this.store.configDir, "daemon-config.json"));
+    if (hasLocalDaemonFiles && !this.#localAttachClient?.isConnected()) {
+      alerts.push({
+        kind: "local_host_daemon_stopped",
+        severity: "warn",
+        hostId: this.identity.hostId,
+        message: this.#localDaemonError ? `Co-located HostDaemon is not attached: ${this.#localDaemonError}` : "Co-located HostDaemon is not running or not attached."
+      });
+    }
+    const mismatchedServices = [];
+    if (this.#lastBrokerVersion && this.#lastBrokerVersion !== this.hubVersion) {
+      mismatchedServices.push(`AuthBroker v${this.#lastBrokerVersion}`);
+    }
+    if (this.#lastRelayVersion && this.#lastRelayVersion !== this.hubVersion) {
+      mismatchedServices.push(`RelayGateway v${this.#lastRelayVersion}`);
+    }
+    if (mismatchedServices.length > 0) {
+      alerts.push({
+        kind: "broker_version_mismatch",
+        severity: "warn",
+        message: `Remote Hub version mismatch: ${mismatchedServices.join(", ")} vs Local Hub v${this.hubVersion}.`
+      });
+    }
+    const legacyAlertedHosts = /* @__PURE__ */ new Set();
+    if (authSession) {
+      for (const entry of knownHosts) {
+        if (!entry.ownerSub && entry.enrolledVia !== "google_oidc_auto" && entry.enrolledVia !== "overlay_whois_auto" && entry.sameOwner === void 0) {
+          legacyAlertedHosts.add(entry.hostId);
+          alerts.push({
+            kind: "legacy_peer_missing_owner_identity",
+            severity: "warn",
+            hostId: entry.hostId,
+            message: `Known host ${entry.displayName} (${entry.hostId}) lacks verified owner identity (ownerSub/sameOwner).`
+          });
+        }
+      }
+    }
+    const localPolicyPath = join15(this.store.configDir, "host-policy.json");
+    if (existsSync16(localPolicyPath)) {
+      try {
+        const policy = readLocalHostPolicyFile(this.store.configDir, this.identity.hostId);
+        for (const peer of policy.trustedPeers ?? []) {
+          if (peer.sameOwner === void 0 && !peer.identitySub && !legacyAlertedHosts.has(peer.peerHostId)) {
+            legacyAlertedHosts.add(peer.peerHostId);
+            alerts.push({
+              kind: "legacy_peer_missing_owner_identity",
+              severity: "warn",
+              hostId: peer.peerHostId,
+              message: `Trusted peer ${peer.label || peer.peerHostId} (${peer.peerHostId}) lacks sameOwner and identitySub; re-trust with --same-owner if owned by you.`
+            });
+          }
+        }
+      } catch {
+      }
+    }
+    const LOW_DISK_BYTES = 25 * 1024 * 1024 * 1024;
+    for (const [diagHostId, diag] of this.#cachedHostDiagnostics.entries()) {
+      if (typeof diag.diskTotalBytes === "number" && diag.diskTotalBytes > 0 && typeof diag.diskFreeBytes === "number" && diag.diskFreeBytes >= 0) {
+        const ratio = diag.diskFreeBytes / diag.diskTotalBytes;
+        if (ratio < 0.1 || diag.diskFreeBytes < LOW_DISK_BYTES) {
+          const freeGb = (diag.diskFreeBytes / 1024 ** 3).toFixed(1);
+          const pct = Math.round(ratio * 100);
+          alerts.push({
+            kind: "low_disk_space",
+            severity: "warn",
+            hostId: diagHostId,
+            message: `Host ${diag.displayName || diagHostId} is low on disk space (${freeGb} GiB free, ${pct}%).`
+          });
+        }
+      }
+    }
+    const competingHubs = this.#computeCompetingAutoRolloutHubs(hubConfig);
+    if (competingHubs.length > 0) {
+      alerts.push({
+        kind: "competing_auto_rollout_hubs",
+        severity: "warn",
+        message: `Multiple Hubs have autoRolloutFleet enabled without an assigned autoRolloutHubId: ${competingHubs.join(", ")}.`
+      });
+    }
+    const syncStatus = this.syncManager.getStatus();
+    if (syncStatus.conflict === true) {
+      alerts.push({
+        kind: "hub_sync_conflict",
+        severity: "error",
+        hostId: this.identity.hostId,
+        message: syncStatus.lastError ?? `Hub state sync conflict at revision ${syncStatus.revision}. Run Sync Now to reconcile.`
+      });
+    }
     if (opts.hostId) {
       return alerts.filter((a) => a.hostId === void 0 || a.hostId === opts.hostId);
     }
@@ -84002,10 +86256,17 @@ var LocalHubService = class {
     }
     return { hostDisplayNames, activeTransports };
   }
+  #attachVerifiedActorToPost(swarmId, post) {
+    const actor = this.#verifiedHumanBoardPosts.get(
+      `${swarmId}\0${post.senderHostId}\0${post.clientPostId}`
+    );
+    if (!actor) return post;
+    return { ...post, verifiedActor: actor };
+  }
   #collectDistributedBoardSummaries() {
     const out = /* @__PURE__ */ new Map();
     for (const [swarmId, client] of this.#swarmBoardClients.entries()) {
-      const posts = client.getCachedPosts(0).slice(-100);
+      const posts = client.getCachedPosts(0).slice(-100).map((p) => this.#attachVerifiedActorToPost(swarmId, p));
       out.set(swarmId, {
         backend: client.backend,
         endpointUrl: client.endpointUrl,
@@ -84091,9 +86352,9 @@ var LocalHubService = class {
     const knownHosts = this.store.loadKnownHosts();
     const allowedHosts = knownHosts.map((h) => h.hostId);
     const readOptionalPem = (p) => {
-      if (!p || !existsSync15(p)) return void 0;
+      if (!p || !existsSync16(p)) return void 0;
       try {
-        return readFileSync9(p);
+        return readFileSync10(p);
       } catch {
         return void 0;
       }
@@ -84438,7 +86699,7 @@ var LocalHubService = class {
     this.#emitLocalEvent("swarm.board_post", {
       swarmId,
       backend,
-      post
+      post: this.#attachVerifiedActorToPost(swarmId, post)
     });
   }
   /**
@@ -84481,10 +86742,19 @@ var LocalHubService = class {
       swarmId: params.swarmId,
       includeDisposed: params.includeDisposed
     });
-    const swarms = fitSwarmWorkstreamsToIpcBudget(rawSwarms);
+    const totalCount = rawSwarms.length;
+    const offset = typeof params.offset === "number" && Number.isFinite(params.offset) && params.offset > 0 ? Math.floor(params.offset) : 0;
+    const limit = typeof params.limit === "number" && Number.isFinite(params.limit) && params.limit > 0 ? Math.min(500, Math.floor(params.limit)) : void 0;
+    const sliced = limit !== void 0 ? rawSwarms.slice(offset, offset + limit) : rawSwarms.slice(offset);
+    const includePosts = params.includePosts !== false;
+    const prepared = includePosts ? sliced : sliced.map((sw) => compactSwarmSnapshot(sw, 0, 0, 0));
+    const swarms = fitSwarmWorkstreamsToIpcBudget(prepared);
+    const hasMore = offset + sliced.length < totalCount;
     return {
       swarms,
-      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      totalCount,
+      hasMore
     };
   }
   watchSwarmBoard(params) {
@@ -84598,9 +86868,32 @@ var LocalHubService = class {
   }
   async getOverview(params = {}) {
     const localHostCard = await this.#ensureLocalHostAttached().catch(() => null);
-    const { hosts, transportStatus, transportSummaryByHostId, healthAlerts } = await this.listHosts({
-      includeOffline: params.includeOffline ?? true
+    const {
+      hosts,
+      transportStatus,
+      transportSummaryByHostId,
+      healthAlerts,
+      a2aBindingByHostId,
+      agentCardsByHostId
+    } = await this.listHosts({
+      includeOffline: params.includeOffline ?? true,
+      includeAgentCard: true
     });
+    const hostStatusById = {};
+    for (const host of hosts) {
+      const isLocalAttached = this.#isLocalHostId(host.hostId) && Boolean(this.#localAttachClient?.isConnected());
+      const connected = transportStatus?.[host.hostId]?.connected === true || isLocalAttached;
+      hostStatusById[host.hostId] = connected ? "online" : "offline";
+    }
+    if (params.includeOffline ?? true) {
+      for (const known of this.store.loadKnownHosts()) {
+        if (!Object.prototype.hasOwnProperty.call(hostStatusById, known.hostId)) {
+          const isLocalAttached = this.#isLocalHostId(known.hostId) && Boolean(this.#localAttachClient?.isConnected());
+          const connected = transportStatus?.[known.hostId]?.connected === true || isLocalAttached;
+          hostStatusById[known.hostId] = connected ? "online" : "offline";
+        }
+      }
+    }
     const authStatus = await this.getAuthStatus({ refreshOverlay: false });
     return {
       localHostId: localHostCard?.hostId ?? this.identity.hostId,
@@ -84611,6 +86904,9 @@ var LocalHubService = class {
       cursors: this.getCursorsRecord(),
       ...transportStatus ? { transportStatus } : {},
       ...transportSummaryByHostId ? { transportSummaryByHostId } : {},
+      hostStatusById,
+      ...a2aBindingByHostId !== void 0 && Object.keys(a2aBindingByHostId).length > 0 ? { a2aBindingByHostId } : {},
+      ...agentCardsByHostId !== void 0 && Object.keys(agentCardsByHostId).length > 0 ? { agentCardsByHostId } : {},
       authStatus,
       ...healthAlerts !== void 0 ? { healthAlerts } : {}
     };
@@ -84672,24 +86968,24 @@ var LocalHubService = class {
       }
     }
     const candidateIdentityPaths = [
-      join14(this.store.configDir, "host-identity.json"),
-      join14(this.store.configDir, "keys", "identity.json")
+      join15(this.store.configDir, "host-identity.json"),
+      join15(this.store.configDir, "keys", "identity.json")
     ];
     for (const envDir of [
       process.env["ANTIGRAVITY_REMOTE_DATA_DIR"]?.trim(),
       process.env["AG_REMOTE_HOST_DATA_DIR"]?.trim()
     ]) {
       if (envDir) {
-        candidateIdentityPaths.push(join14(envDir, "host-identity.json"));
-        candidateIdentityPaths.push(join14(envDir, "keys", "identity.json"));
+        candidateIdentityPaths.push(join15(envDir, "host-identity.json"));
+        candidateIdentityPaths.push(join15(envDir, "keys", "identity.json"));
       }
     }
     for (const candidatePath of new Set(candidateIdentityPaths)) {
-      if (!existsSync15(candidatePath)) continue;
+      if (!existsSync16(candidatePath)) continue;
       try {
         const st = statSync3(candidatePath);
         if (st.isFile() && st.size > 0 && st.size <= 16384) {
-          const parsed = JSON.parse(readFileSync9(candidatePath, "utf8"));
+          const parsed = JSON.parse(readFileSync10(candidatePath, "utf8"));
           if (typeof parsed.publicKeyPem === "string" && parsed.publicKeyPem.trim().length > 0) {
             keys.add(parsed.publicKeyPem);
           }
@@ -84941,6 +87237,16 @@ var LocalHubService = class {
         clientPostId: params.requestId,
         senderWorker: workerName ?? "coordinator"
       });
+      if (verifiedActor === "human_cli" || verifiedActor === "human_mcp_app" || verifiedActor === "human_sidecar") {
+        this.#verifiedHumanBoardPosts.set(
+          `${swarmId}\0${posted.post.senderHostId}\0${posted.post.clientPostId}`,
+          verifiedActor
+        );
+        if (this.#verifiedHumanBoardPosts.size > 2048) {
+          const oldestKey = this.#verifiedHumanBoardPosts.keys().next().value;
+          if (oldestKey !== void 0) this.#verifiedHumanBoardPosts.delete(oldestKey);
+        }
+      }
       this.#emitSwarmBoardPostEvent(swarmId, client.backend, posted.post);
       this.store.appendAudit({
         hostId: this.identity.hostId,
@@ -85359,6 +87665,7 @@ var LocalHubService = class {
         permanentLeaseId: mintedLease?.leaseId ?? null
       }
     });
+    this.syncManager.markLocalChange();
     return {
       paired: true,
       hostId: token.hostId,
@@ -85385,6 +87692,7 @@ var LocalHubService = class {
     const removed = this.store.removeKnownHost(hostId);
     if (removed) {
       this.store.appendAudit({ hostId, event: "host.removed", details: {} });
+      this.syncManager.markLocalChange({ tombstoneKey: `host:${hostId}` });
     }
     return { removed, hostId };
   }
@@ -85574,7 +87882,8 @@ var LocalHubService = class {
           enrolledVia: existing?.enrolledVia ?? "google_oidc_auto",
           autoEnrolledMode: item.autoEnrollMaxMode,
           pairedAt: existing?.pairedAt ?? nowIso,
-          lastSeenAt: item.lastSeenAt
+          lastSeenAt: item.lastSeenAt,
+          ...item.supportedInterfaces !== void 0 ? { supportedInterfaces: [...item.supportedInterfaces] } : existing?.supportedInterfaces !== void 0 ? { supportedInterfaces: existing.supportedInterfaces } : {}
         };
         const prevAdapter = this.#adapters.get(item.hostId);
         const prevTransportKey = existing ? (existing.transports ?? [existing.transport]).map((t) => `${t.kind}\0${t.endpoint}`).join("|") : "";
@@ -85590,6 +87899,7 @@ var LocalHubService = class {
           }
         }
         this.store.upsertKnownHost(nextEntry);
+        this.syncManager.markLocalChange();
         mergedHostIds.push(item.hostId);
       }
       this.store.appendAudit({
@@ -85980,6 +88290,9 @@ var LocalHubService = class {
               overlayNodeStableId: overlayT?.overlayNodeStableId,
               overlayDnsName: overlayT?.overlayDnsName,
               autoEnrollMaxMode: item.autoEnrollMaxMode,
+              ...item.supportedInterfaces !== void 0 ? { supportedInterfaces: [...item.supportedInterfaces] } : {},
+              ...item.a2aVersion !== void 0 ? { a2aVersion: item.a2aVersion } : {},
+              ...item.version !== void 0 ? { version: item.version } : {},
               lastSeenAt: item.lastSeenAt
             });
           }
@@ -86078,6 +88391,9 @@ var LocalHubService = class {
         alreadyPaired,
         enrollmentStatus,
         stepUpRequiredForTurbo: stepUpRequired,
+        ...item.supportedInterfaces !== void 0 ? { supportedInterfaces: [...item.supportedInterfaces] } : {},
+        ...item.a2aVersion !== void 0 ? { a2aVersion: item.a2aVersion } : {},
+        ...item.version !== void 0 ? { version: item.version } : {},
         ...item.lastSeenAt !== void 0 ? { lastSeenAt: item.lastSeenAt } : {}
       };
       this.#discoveredCache.set(item.hostId, summary);
@@ -86206,7 +88522,12 @@ var LocalHubService = class {
       autoEnrolledMode: effectiveAutoEnrollMode,
       defaultLeasePermanent: isPermanent,
       pairedAt: existing?.pairedAt ?? nowIso,
-      lastSeenAt: discovered?.lastSeenAt ?? nowIso
+      lastSeenAt: discovered?.lastSeenAt ?? nowIso,
+      ...discovered?.supportedInterfaces !== void 0 ? {
+        supportedInterfaces: [
+          ...discovered.supportedInterfaces
+        ]
+      } : existing?.supportedInterfaces !== void 0 ? { supportedInterfaces: existing.supportedInterfaces } : {}
     };
     const prevAdapter = this.#adapters.get(params.hostId);
     if (prevAdapter) {
@@ -86220,6 +88541,7 @@ var LocalHubService = class {
       this.#eventUnsubs.delete(params.hostId);
     }
     this.store.upsertKnownHost(nextEntry);
+    this.syncManager.markLocalChange();
     this.#leases = this.#leases.filter((l) => !isLeaseExpired(l, nowMs));
     const lease = createAutoEnrolledLease({
       issuerPublicKeyPem: this.identity.publicKeyPem,
@@ -86464,11 +88786,11 @@ var LocalHubService = class {
         ]
       });
     }
-    const localPolicyPath = join14(this.store.configDir, "host-policy.json");
-    if (existsSync15(localPolicyPath)) {
+    const localPolicyPath = join15(this.store.configDir, "host-policy.json");
+    if (existsSync16(localPolicyPath)) {
       try {
         const parsedPolicy = HostPolicySchema.parse(
-          JSON.parse(readFileSync9(localPolicyPath, "utf8"))
+          JSON.parse(readFileSync10(localPolicyPath, "utf8"))
         );
         const idx = parsedPolicy.trustedPeers.findIndex((p) => p.peerHostId === targetId);
         if (idx >= 0) {
@@ -86587,6 +88909,7 @@ var LocalHubService = class {
       ...storedOverride !== void 0 ? { transportOrder: storedOverride } : {}
     };
     this.store.upsertKnownHost(nextEntry);
+    this.syncManager.markLocalChange();
     const unsub = this.#eventUnsubs.get(params.hostId);
     if (unsub) {
       unsub();
@@ -86617,12 +88940,12 @@ var LocalHubService = class {
   updateAllowedIdentities(params = {}) {
     const warnings = [];
     const targetKey = params.hostId?.trim() || "__default__";
-    const localPolicyPath = join14(this.store.configDir, "host-policy.json");
+    const localPolicyPath = join15(this.store.configDir, "host-policy.json");
     let localPolicy = null;
-    if (existsSync15(localPolicyPath)) {
+    if (existsSync16(localPolicyPath)) {
       try {
         const candidate = HostPolicySchema.parse(
-          JSON.parse(readFileSync9(localPolicyPath, "utf8"))
+          JSON.parse(readFileSync10(localPolicyPath, "utf8"))
         );
         if (!params.hostId || candidate.hostId === params.hostId) {
           localPolicy = candidate;
@@ -86751,6 +89074,7 @@ var LocalHubService = class {
   setUpdateConfig(params) {
     const snap = this.updateEngine.setConfig(params);
     this.#scheduleAutoUpdateInterval();
+    this.syncManager.markLocalChange();
     return snap;
   }
   async getHostUpdateStatus(params) {
@@ -86862,11 +89186,35 @@ var LocalHubService = class {
         "failbackProbeIntervalMs",
         "tlsCertPath",
         "tlsKeyPath",
-        "tlsCaPath"
+        "tlsCaPath",
+        "preferredA2aBindings"
       ].includes(f)
     );
     if (transportSettingsTouched) {
       await this.#invalidateAdapters();
+    }
+    const syncedHubFieldsTouched = res.updatedFields.some(
+      (f) => ["defaultBrokerUrl", "defaultTransportOrder", "autoRolloutHubId", "agentControlPolicy"].includes(
+        f
+      )
+    );
+    if (syncedHubFieldsTouched) {
+      const tombstoneKeys = [];
+      const clearTombstoneKeys = [];
+      for (const clearable of ["defaultBrokerUrl", "autoRolloutHubId"]) {
+        if (!res.updatedFields.includes(clearable)) continue;
+        if (res.config[clearable] === void 0) {
+          tombstoneKeys.push(`config:${clearable}`);
+        } else {
+          clearTombstoneKeys.push(`config:${clearable}`);
+        }
+      }
+      this.syncManager.markLocalChange({
+        ...tombstoneKeys.length > 0 ? { tombstoneKeys } : {},
+        ...clearTombstoneKeys.length > 0 ? { clearTombstoneKeys } : {},
+        agentControlPolicyChanged: res.updatedFields.includes("agentControlPolicy"),
+        byHuman: actor !== "mcp_agent"
+      });
     }
     this.store.appendAudit({
       hostId: this.identity.hostId,
@@ -86919,6 +89267,9 @@ var LocalHubService = class {
       updatedFields: res.updatedFields,
       actor
     });
+    if (res.updatedFields.length > 0) {
+      this.syncManager.markLocalChange();
+    }
     return {
       ok: true,
       host: res.host,
@@ -87008,7 +89359,7 @@ var LocalHubService = class {
           diffSummary.push(key);
         }
       }
-      const policyPath = join14(this.store.configDir, "host-policy.json");
+      const policyPath = join15(this.store.configDir, "host-policy.json");
       mkdirSync7(dirname8(policyPath), { recursive: true });
       writeFileAtomic(policyPath, JSON.stringify(nextPolicy, null, 2) + "\n", { ownerOnly: true });
       const configHash = computeLocalConfigHash(nextPolicy, currentDaemon);
@@ -87079,7 +89430,7 @@ var LocalHubService = class {
         validatedPatch,
         diffSummary
       );
-      const cfgPath = join14(this.store.configDir, "daemon-config.json");
+      const cfgPath = join15(this.store.configDir, "daemon-config.json");
       mkdirSync7(dirname8(cfgPath), { recursive: true });
       writeFileAtomic(cfgPath, JSON.stringify(nextRaw, null, 2) + "\n", { ownerOnly: true });
       const redacted = redactLocalDaemonConfig(nextRaw);
@@ -87180,10 +89531,12 @@ var LocalHubService = class {
     };
     const rpc = await this.#invokeHostAdminRpc(params.hostId, "host/diagnostics", {});
     if (rpc.handled) {
-      return {
+      const mergedDiag = {
         ...rpc.result,
         transportDiagnostics: mergeTransportDiagnostics(rpc.result.transportDiagnostics)
       };
+      this.#cachedHostDiagnostics.set(params.hostId, mergedDiag);
+      return mergedDiag;
     }
     const localPolicy = readLocalHostPolicyFile(this.store.configDir, this.identity.hostId);
     const plat = osPlatform() === "win32" ? "win32" : osPlatform() === "darwin" ? "darwin" : "linux";
@@ -87218,11 +89571,11 @@ var LocalHubService = class {
       return rpc.result;
     }
     const limit = Math.max(1, Math.min(500, params.limit ?? 100));
-    const logPath = join14(this.store.configDir, "daemon.log");
-    if (!existsSync15(logPath)) {
+    const logPath = join15(this.store.configDir, "daemon.log");
+    if (!existsSync16(logPath)) {
       return { entries: [] };
     }
-    const lines = readFileSync9(logPath, "utf8").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const lines = readFileSync10(logPath, "utf8").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     const slice = lines.slice(-limit);
     const entries = slice.map((line, idx) => {
       try {
@@ -87602,6 +89955,391 @@ var LocalHubService = class {
       recentJobs
     };
   }
+  // -------------------------------------------------------------------------
+  // v8.0.0 Local Hub Diagnostics, Logs, Sync, Metrics, Remote Hub & Headscale
+  // -------------------------------------------------------------------------
+  setIpcStatsProvider(provider) {
+    this.#ipcStatsProvider = provider;
+  }
+  #resolveSignedBrokerAuth() {
+    const authSession = this.#loadActiveAuthSession();
+    if (!authSession) return void 0;
+    const rawBroker = authSession.brokerUrl || resolveDefaultBrokerUrl(this.store.loadHubConfig());
+    if (!rawBroker) return void 0;
+    try {
+      const brokerUrl = normalizeBrokerOrigin(rawBroker);
+      if (normalizeBrokerOrigin(authSession.attestation.brokerUrl) !== brokerUrl) {
+        return void 0;
+      }
+      return {
+        brokerUrl,
+        identity: this.identity,
+        attestation: authSession.attestation
+      };
+    } catch {
+      return void 0;
+    }
+  }
+  #requireSignedBrokerAuth() {
+    const auth = this.#resolveSignedBrokerAuth();
+    if (!auth) {
+      throw new Error(
+        "Not signed in to a configured AuthBroker (or attestation expired). Sign in first."
+      );
+    }
+    return auth;
+  }
+  #collectPeerHubs() {
+    const knownById = new Map(this.store.loadKnownHosts().map((h) => [h.hostId, h]));
+    const peers = [];
+    for (const [hostId, diag] of this.#cachedHostDiagnostics.entries()) {
+      if (this.#isLocalHostId(hostId)) continue;
+      if (!diag.localHubStatus) continue;
+      const label = diag.displayName || knownById.get(hostId)?.displayName;
+      peers.push({
+        hostId,
+        ...label ? { label } : {},
+        localHubStatus: diag.localHubStatus
+      });
+    }
+    return peers.sort((a, b) => a.hostId.localeCompare(b.hostId));
+  }
+  #computeCompetingAutoRolloutHubs(hubConfig = this.store.loadHubConfig()) {
+    if (hubConfig.autoRolloutHubId) return [];
+    const active = [];
+    if (this.updateEngine.getPublicConfig().autoRolloutFleet) {
+      active.push(this.identity.hostId);
+    }
+    for (const peer of this.#collectPeerHubs()) {
+      if (peer.localHubStatus.running && peer.localHubStatus.autoRolloutFleet === true) {
+        active.push(peer.hostId);
+      }
+    }
+    return active.length > 1 ? active : [];
+  }
+  async getHubDiagnostics() {
+    await this.#ensureLocalHostAttached().catch(() => null);
+    const connectedPeerIds = [...this.#adapters.entries()].filter(([hostId, adapter]) => !this.#isLocalHostId(hostId) && adapter.isConnected()).map(([hostId]) => hostId);
+    if (connectedPeerIds.length > 0) {
+      await Promise.allSettled(
+        connectedPeerIds.map(
+          (hostId) => Promise.race([
+            this.getHostDiagnostics({ hostId }),
+            new Promise((_, reject) => {
+              const t = setTimeout(() => reject(new Error("timeout")), 3e3);
+              t.unref();
+            })
+          ])
+        )
+      );
+    }
+    const mem = process.memoryUsage();
+    const ipcStats = this.#ipcStatsProvider?.();
+    const endpointDesc = this.store.readEndpointDescriptor();
+    const pipePath = ipcStats?.pipePath ?? endpointDesc?.pipeOrSocket ?? deriveIpcEndpointPath("hub", { configDir: this.store.configDir });
+    const hubConfig = this.store.loadHubConfig();
+    const updateCfg = this.updateEngine.getPublicConfig();
+    const localDaemonAttached = Boolean(this.#localAttachClient?.isConnected());
+    const knownHosts = this.store.loadKnownHosts();
+    const swarmsCount = this.#swarmCorrelator.correlateWorkstreams({
+      sessions: [...this.#sessions.values()],
+      hostDisplayNames: /* @__PURE__ */ new Map(),
+      activeTransports: /* @__PURE__ */ new Map(),
+      distributedBoardsBySwarmId: /* @__PURE__ */ new Map(),
+      registryEntriesBySwarmId: this.#swarmRegistryEntries,
+      includeDisposed: false
+    }).length;
+    const peerHubs = this.#collectPeerHubs();
+    const competingAutoRolloutHubs = this.#computeCompetingAutoRolloutHubs(hubConfig);
+    return {
+      pid: process.pid,
+      uptimeSec: Math.max(0, Math.floor((Date.now() - this.#startedAtMs) / 1e3)),
+      startedAtMs: this.#startedAtMs,
+      version: this.hubVersion,
+      nodeVersion: process.version,
+      memoryRssBytes: mem.rss,
+      heapUsedBytes: mem.heapUsed,
+      pipePath,
+      connectedIpcClients: ipcStats?.connectedIpcClients ?? 0,
+      ipcClientsByKind: ipcStats?.ipcClientsByKind ?? {},
+      sseSubscribers: ipcStats?.sseSubscribers ?? this.#eventSubscribers.size,
+      activeAdapters: [...this.#adapters.values()].filter((a) => a.isConnected()).length,
+      inMemoryCounts: {
+        hosts: Math.max(knownHosts.length, this.#cards.size),
+        sessions: this.#sessions.size,
+        pendingApprovals: [...this.#pendingApprovals.values()].filter((a) => a.status === "pending").length,
+        swarms: swarmsCount,
+        events: this.#eventRing.length
+      },
+      localDaemonAttached,
+      ...!localDaemonAttached && this.#localDaemonError !== void 0 ? { localDaemonError: this.#localDaemonError.slice(0, 1024) } : {},
+      syncStatus: this.syncManager.getStatus(),
+      autoRolloutFleet: updateCfg.autoRolloutFleet,
+      agentControlPolicy: normalizeAgentControlPolicy(hubConfig.agentControlPolicy),
+      peerHubs,
+      competingAutoRolloutHubs
+    };
+  }
+  getHubLogs(params = {}) {
+    return this.store.readHubLogTail(params.lines ?? 200);
+  }
+  syncHubNow(params = {}) {
+    return this.syncManager.syncNow(params);
+  }
+  setHubSyncEnabled(params) {
+    const res = this.syncManager.setEnabled(Boolean(params.enabled));
+    this.store.appendAudit({
+      hostId: this.identity.hostId,
+      event: "hub.sync_enabled_changed",
+      details: { syncEnabled: res.syncEnabled }
+    });
+    return res;
+  }
+  async getRemoteHubStatus() {
+    const hubConfig = this.store.loadHubConfig();
+    const authSession = this.#loadActiveAuthSession();
+    const rawBroker = authSession?.brokerUrl || resolveDefaultBrokerUrl(hubConfig);
+    if (!rawBroker) {
+      return { ok: true, configured: false };
+    }
+    let brokerUrl;
+    try {
+      brokerUrl = normalizeBrokerOrigin(rawBroker);
+    } catch (err) {
+      return {
+        ok: true,
+        configured: false,
+        error: err instanceof Error ? err.message : String(err)
+      };
+    }
+    const auth = this.#resolveSignedBrokerAuth();
+    if (!auth) {
+      const probe = await probeServiceHealth(brokerUrl, {
+        fetchImpl: this.#fetchImpl,
+        timeoutMs: 5e3
+      });
+      if (probe.version) this.#lastBrokerVersion = probe.version;
+      let relayRttMs;
+      if (probe.relayOrigin) {
+        const relayProbe = await probeServiceHealth(probe.relayOrigin, {
+          fetchImpl: this.#fetchImpl,
+          timeoutMs: 5e3
+        });
+        relayRttMs = relayProbe.rttMs;
+        if (relayProbe.version) this.#lastRelayVersion = relayProbe.version;
+      }
+      return {
+        ok: true,
+        configured: true,
+        brokerUrl,
+        brokerRttMs: probe.rttMs,
+        ...relayRttMs !== void 0 ? { relayRttMs } : {},
+        error: "Not signed in to AuthBroker (or attestation expired)."
+      };
+    }
+    try {
+      const { status, rttMs: brokerRttMs } = await fetchRemoteHubStatus({
+        ...auth,
+        fetchImpl: this.#fetchImpl,
+        timeoutMs: 1e4
+      });
+      this.#lastBrokerVersion = status.broker.version;
+      if (status.relay.ok) {
+        this.#lastRelayVersion = status.relay.version;
+      }
+      let relayRttMs;
+      const relayOrigin = status.broker.relayOrigin;
+      if (relayOrigin) {
+        const relayProbe = await probeServiceHealth(relayOrigin, {
+          fetchImpl: this.#fetchImpl,
+          timeoutMs: 5e3
+        });
+        relayRttMs = relayProbe.rttMs;
+        if (relayProbe.version) this.#lastRelayVersion = relayProbe.version;
+      }
+      return {
+        ok: true,
+        configured: true,
+        brokerUrl,
+        brokerRttMs,
+        ...relayRttMs !== void 0 ? { relayRttMs } : {},
+        status
+      };
+    } catch (err) {
+      return {
+        ok: true,
+        configured: true,
+        brokerUrl,
+        error: err instanceof Error ? err.message : String(err)
+      };
+    }
+  }
+  async getHubMetrics(params = {}) {
+    const parsedRange = HubMetricsRangeSchema.safeParse(params.range ?? "24h");
+    const range = parsedRange.success ? parsedRange.data : "24h";
+    const sourceId = params.sourceId?.trim() || void 0;
+    let remoteBuckets = [];
+    let remoteError;
+    const auth = this.#resolveSignedBrokerAuth();
+    if (auth) {
+      try {
+        const remote = await getBrokerMetrics({
+          ...auth,
+          range,
+          ...sourceId !== void 0 ? { sourceId } : {},
+          fetchImpl: this.#fetchImpl,
+          timeoutMs: 1e4
+        });
+        remoteBuckets = remote.buckets;
+      } catch (err) {
+        remoteError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    const merged = this.metrics.mergeBuckets({ range, sourceId, remoteBuckets });
+    return {
+      ok: true,
+      range,
+      bucketMs: HUB_METRICS_BUCKET_MS,
+      buckets: merged.buckets,
+      ...merged.liveBucket !== void 0 ? { liveBucket: merged.liveBucket } : {},
+      ...remoteError !== void 0 ? { remoteError } : {}
+    };
+  }
+  async remoteRelayDisconnect(params) {
+    const auth = this.#requireSignedBrokerAuth();
+    const res = await postRemoteRelayDisconnect({
+      ...auth,
+      hostId: params.hostId,
+      ...params.connIdHex !== void 0 ? { connIdHex: params.connIdHex } : {},
+      ...params.reason !== void 0 ? { reason: params.reason } : {},
+      fetchImpl: this.#fetchImpl
+    });
+    this.store.appendAudit({
+      hostId: params.hostId,
+      event: "hub.remote_relay_disconnect",
+      details: { connIdHex: params.connIdHex ?? null, reason: params.reason ?? null }
+    });
+    return res;
+  }
+  async remoteDeregisterHost(params) {
+    const auth = this.#requireSignedBrokerAuth();
+    const res = await deleteRemoteHost({
+      ...auth,
+      hostId: params.hostId,
+      fetchImpl: this.#fetchImpl
+    });
+    this.store.appendAudit({
+      hostId: params.hostId,
+      event: "hub.remote_deregister_host",
+      details: {}
+    });
+    return res;
+  }
+  async remoteRemoveRevocation(params) {
+    const auth = this.#requireSignedBrokerAuth();
+    const res = await postRemoteRemoveRevocation({
+      ...auth,
+      targetId: params.targetId,
+      fetchImpl: this.#fetchImpl
+    });
+    this.store.appendAudit({
+      hostId: params.targetId,
+      event: "hub.remote_remove_revocation",
+      details: {}
+    });
+    return res;
+  }
+  async remotePruneSwarm(params) {
+    const auth = this.#requireSignedBrokerAuth();
+    const res = await postRemotePruneSwarm({
+      ...auth,
+      swarmId: params.swarmId,
+      fetchImpl: this.#fetchImpl
+    });
+    this.store.appendAudit({
+      hostId: this.identity.hostId,
+      event: "hub.remote_prune_swarm",
+      details: { swarmId: params.swarmId }
+    });
+    return res;
+  }
+  async getHeadscaleOverview() {
+    const auth = this.#resolveSignedBrokerAuth();
+    if (!auth) {
+      return {
+        ok: false,
+        configured: false,
+        error: "Not signed in to a configured AuthBroker (or attestation expired)."
+      };
+    }
+    return getHeadscaleOverview({
+      ...auth,
+      fetchImpl: this.#fetchImpl,
+      timeoutMs: 1e4
+    });
+  }
+  async headscaleNodeAction(params) {
+    const auth = this.#requireSignedBrokerAuth();
+    const res = await postHeadscaleNodeAction({
+      ...auth,
+      nodeId: params.nodeId,
+      action: params.action,
+      fetchImpl: this.#fetchImpl
+    });
+    this.store.appendAudit({
+      hostId: this.identity.hostId,
+      event: "hub.headscale_node_action",
+      details: { nodeId: params.nodeId, action: params.action }
+    });
+    return res;
+  }
+  async headscaleRouteAction(params) {
+    const auth = this.#requireSignedBrokerAuth();
+    const res = await postHeadscaleRouteAction({
+      ...auth,
+      routeId: params.routeId,
+      action: params.action,
+      fetchImpl: this.#fetchImpl
+    });
+    this.store.appendAudit({
+      hostId: this.identity.hostId,
+      event: "hub.headscale_route_action",
+      details: { routeId: params.routeId, action: params.action }
+    });
+    return res;
+  }
+  async headscaleCreatePreauthKey(params) {
+    const auth = this.#requireSignedBrokerAuth();
+    const res = await postHeadscaleCreatePreauthKey({
+      ...auth,
+      ...params,
+      fetchImpl: this.#fetchImpl
+    });
+    this.store.appendAudit({
+      hostId: this.identity.hostId,
+      event: "hub.headscale_create_preauth_key",
+      details: {
+        user: params.user,
+        reusable: params.reusable === true,
+        ephemeral: params.ephemeral === true
+      }
+    });
+    return res;
+  }
+  async headscaleExpirePreauthKey(params) {
+    const auth = this.#requireSignedBrokerAuth();
+    const res = await postHeadscaleExpirePreauthKey({
+      ...auth,
+      ...params,
+      fetchImpl: this.#fetchImpl
+    });
+    this.store.appendAudit({
+      hostId: this.identity.hostId,
+      event: "hub.headscale_expire_preauth_key",
+      details: { user: params.user }
+    });
+    return res;
+  }
 };
 var DEFAULT_SWARM_WORKSTREAMS_IPC_BUDGET_BYTES = 25e5;
 function trimPostText(text, maxChars) {
@@ -87673,7 +90411,7 @@ function fitSwarmWorkstreamsToIpcBudget(swarms, maxBytes = DEFAULT_SWARM_WORKSTR
 }
 
 // packages/local-hub/src/ipc-server.ts
-import { randomBytes as randomBytes6 } from "node:crypto";
+import { randomBytes as randomBytes7 } from "node:crypto";
 var AGENT_ALLOWED_IPC_METHODS = /* @__PURE__ */ new Set([
   "hub/listHosts",
   "hub/getHosts",
@@ -87730,6 +90468,19 @@ var AGENT_ADMIN_IPC_METHODS = /* @__PURE__ */ new Set([
   "hub/pollEvents",
   "hub/getTurboStepUpStatus"
 ]);
+var HUMAN_ONLY_IPC_METHODS = /* @__PURE__ */ new Set([
+  "hub/restart",
+  "hub/stop",
+  "hub/setSyncEnabled",
+  "hub/remoteRelayDisconnect",
+  "hub/remoteDeregisterHost",
+  "hub/remoteRemoveRevocation",
+  "hub/remotePruneSwarm",
+  "hub/headscaleNodeAction",
+  "hub/headscaleRouteAction",
+  "hub/headscaleCreatePreauthKey",
+  "hub/headscaleExpirePreauthKey"
+]);
 function getRequiredAgentPolicyForIpcMethod(method) {
   if (AGENT_ALLOWED_IPC_METHODS.has(method)) return "standard";
   if (AGENT_UPDATES_IPC_METHODS.has(method)) return "updates";
@@ -87759,9 +90510,22 @@ async function startHubIpcServer(opts) {
     }
   }
   const endpointPath = opts.endpointPath ?? deriveIpcEndpointPath("hub", { configDir: service.store.configDir });
-  const bootToken = opts.bootToken ?? randomBytes6(32).toString("hex");
-  const agentBootToken = opts.agentBootToken ?? randomBytes6(32).toString("hex");
+  const bootToken = opts.bootToken ?? randomBytes7(32).toString("hex");
+  const agentBootToken = opts.agentBootToken ?? randomBytes7(32).toString("hex");
+  const connectedClients = /* @__PURE__ */ new Map();
   const eventSubscriptions = /* @__PURE__ */ new Map();
+  service.setIpcStatsProvider(() => {
+    const ipcClientsByKind = {};
+    for (const kind of connectedClients.values()) {
+      ipcClientsByKind[kind] = (ipcClientsByKind[kind] ?? 0) + 1;
+    }
+    return {
+      pipePath: endpointPath,
+      connectedIpcClients: connectedClients.size,
+      ipcClientsByKind,
+      sseSubscribers: eventSubscriptions.size
+    };
+  });
   const unsubscribeHubEvents = service.subscribeEvents((seq, event) => {
     for (const [socketId, sub] of eventSubscriptions.entries()) {
       if (seq <= sub.minSeq) continue;
@@ -87781,6 +90545,7 @@ async function startHubIpcServer(opts) {
       hubHostId: service.identity.hostId,
       hubVersion: service.hubVersion,
       onSocketClosed(socketId) {
+        connectedClients.delete(socketId);
         eventSubscriptions.delete(socketId);
       },
       onError(err) {
@@ -87791,308 +90556,440 @@ async function startHubIpcServer(opts) {
         }
       },
       async onRequest(method, params, ctx) {
-        if (ctx.clientKind === "mcp_agent") {
-          const requiredPolicy = getRequiredAgentPolicyForIpcMethod(method);
-          const activePolicy = normalizeAgentControlPolicy(
-            service.store.loadHubConfig().agentControlPolicy
-          );
-          if (!agentControlPolicyAllows(activePolicy, requiredPolicy)) {
-            throw new Error(
-              `Forbidden: IPC method "${method}" cannot be invoked by an LLM agent client under agentControlPolicy="${activePolicy}" (requires "${requiredPolicy}").`
-            );
-          }
-        }
-        switch (method) {
-          case "hub/getOverview":
-            return service.getOverview(params);
-          case "hub/listHosts":
-            return service.listHosts(params);
-          case "hub/getHosts":
-            return service.getHosts(params);
-          case "hub/createSession": {
-            if (ctx.clientKind === "mcp_agent") {
-              if (params["delegationChain"] !== void 0 || params["parentEffectiveMode"] !== void 0) {
-                throw new Error(
-                  "Forbidden: mcp_agent clients cannot pass raw unsigned delegationChain or parentEffectiveMode; supply a signed delegationToken."
-                );
-              }
-              if (params["callerMode"] !== void 0) {
-                throw new Error(
-                  "Forbidden: mcp_agent clients cannot override callerMode."
-                );
-              }
-              if (params["actor"] !== void 0 && params["actor"] !== "mcp_agent") {
-                throw new Error(
-                  "Forbidden: mcp_agent clients cannot spoof human actor provenance."
-                );
-              }
+        connectedClients.set(ctx.socketId, ctx.clientKind);
+        const reqStartedAt = performance.now();
+        let reqFailed = false;
+        try {
+          if (ctx.clientKind === "mcp_agent") {
+            if (HUMAN_ONLY_IPC_METHODS.has(method)) {
+              throw new Error(
+                `Forbidden: IPC method "${method}" is strictly restricted to human callers (cannot be invoked by mcp_agent).`
+              );
             }
-            return service.createSession({
-              ...params,
-              actor: verifiedSessionActor(ctx.clientKind)
-            });
+            const requiredPolicy = getRequiredAgentPolicyForIpcMethod(method);
+            const activePolicy = normalizeAgentControlPolicy(
+              service.store.loadHubConfig().agentControlPolicy
+            );
+            if (!agentControlPolicyAllows(activePolicy, requiredPolicy)) {
+              throw new Error(
+                `Forbidden: IPC method "${method}" cannot be invoked by an LLM agent client under agentControlPolicy="${activePolicy}" (requires "${requiredPolicy}").`
+              );
+            }
           }
-          case "hub/sendMessage": {
-            if (ctx.clientKind === "mcp_agent" && params["actor"] !== void 0 && params["actor"] !== "mcp_agent") {
+          return await dispatchRequest(method, params, ctx);
+        } catch (err) {
+          reqFailed = true;
+          throw err;
+        } finally {
+          service.metrics.recordIpcRequest(performance.now() - reqStartedAt, reqFailed);
+        }
+      }
+    });
+    async function dispatchRequest(method, params, ctx) {
+      switch (method) {
+        case "hub/getOverview":
+          return service.getOverview(params);
+        case "hub/listHosts":
+          return service.listHosts(params);
+        case "hub/getHosts":
+          return service.getHosts(params);
+        case "hub/createSession": {
+          if (ctx.clientKind === "mcp_agent") {
+            if (params["delegationChain"] !== void 0 || params["parentEffectiveMode"] !== void 0) {
+              throw new Error(
+                "Forbidden: mcp_agent clients cannot pass raw unsigned delegationChain or parentEffectiveMode; supply a signed delegationToken."
+              );
+            }
+            if (params["callerMode"] !== void 0) {
+              throw new Error(
+                "Forbidden: mcp_agent clients cannot override callerMode."
+              );
+            }
+            if (params["actor"] !== void 0 && params["actor"] !== "mcp_agent") {
               throw new Error(
                 "Forbidden: mcp_agent clients cannot spoof human actor provenance."
               );
             }
-            return service.sendMessage({
-              ...params,
-              actor: verifiedSessionActor(ctx.clientKind)
-            });
           }
-          case "hub/getSession":
-            return service.getSession(params);
-          case "hub/waitEvent":
-            return service.waitEvent(
-              params,
-              ctx.signal
-            );
-          case "hub/pollEvents":
-            return service.pollEvents(params);
-          case "hub/cancelTurn":
-            return service.cancelTurn(params);
-          case "hub/disposeSession":
-            return service.disposeSession(
-              params
-            );
-          case "hub/exportPatch":
-            return service.exportPatch(params);
-          case "hub/fetchArtifact":
-            return service.fetchArtifact(
-              params
-            );
-          case "hub/stageContext":
-            return service.stageContext(params);
-          case "hub/resolveApproval":
-            return service.resolveApproval({
-              ...params,
-              actor: verifiedSessionActor(ctx.clientKind)
-            });
-          case "hub/pairHost":
-            return service.pairHost(params);
-          case "hub/removeHost":
-            return service.removeHost(String(params["hostId"] ?? ""));
-          case "hub/manageLease":
-            return service.manageLease(params);
-          case "hub/readAudit":
-            return service.readAudit(params);
-          case "hub/getAuthStatus":
-            return service.getAuthStatus(
-              params
-            );
-          case "hub/discoverHosts":
-            return service.discoverHosts(
-              params
-            );
-          case "hub/getTurboStepUpStatus":
-            return service.getTurboStepUpStatus(
-              params
-            );
-          case "hub/login":
-            return service.login(params);
-          case "hub/logout":
-            return service.logout(params);
-          case "hub/enrollHost":
-            return service.enrollHost(params);
-          case "hub/pairDiscoveredHost":
-            return service.pairDiscoveredHost(
-              params
-            );
-          case "hub/promotePeer":
-            return service.promotePeer({
-              ...params,
-              actor: verifiedSessionActor(ctx.clientKind)
-            });
-          case "hub/revokePeer":
-            return service.revokePeer(params);
-          case "hub/updateAllowedIdentities":
-            return service.updateAllowedIdentities(
-              params
-            );
-          case "hub/setTransportOrder":
-            return service.setTransportOrder(
-              params
-            );
-          case "hub/getSwarmWorkstreams":
-            return service.getSwarmWorkstreams(
-              params
-            );
-          case "hub/getSessionStream":
-            return service.getSessionStream(
-              params
-            );
-          case "hub/watchSwarmBoard":
-            return service.watchSwarmBoard(
-              params
-            );
-          case "hub/getHealthAlerts":
-            return service.getHealthAlerts(
-              params
-            );
-          case "hub/pushEphemeralBranch":
-            return service.pushEphemeralBranch(
-              params
-            );
-          case "hub/listHostDrivers":
-            return service.listHostDrivers(
-              params
-            );
-          case "hub/getAgentCard":
-            return service.getAgentCard(
-              params
-            );
-          case "hub/getSetupStatus":
-            return service.getSetupStatus(
-              params
-            );
-          case "hub/planSetup":
-            return service.planSetup(params);
-          case "hub/applySetup":
-            return service.applySetup(params);
-          case "hub/getSetupJob":
-            return service.getSetupJob(params);
-          case "hub/getUpdateStatus":
-            return service.getUpdateStatus(
-              params
-            );
-          case "hub/checkUpdates":
-            return service.checkUpdates(
-              params
-            );
-          case "hub/applyUpdate":
-            return service.applyUpdate(
-              params
-            );
-          case "hub/rollbackUpdate":
-            return service.rollbackUpdate(
-              params
-            );
-          case "hub/setUpdateConfig":
-            return service.setUpdateConfig(
-              params
-            );
-          case "hub/getHostUpdateStatus":
-            return service.getHostUpdateStatus(
-              params
-            );
-          case "hub/setHostUpdateConfig":
-            return service.setHostUpdateConfig({
-              ...params,
-              actor: verifiedSessionActor(ctx.clientKind)
-            });
-          case "hub/applyHostUpdate":
-            return service.applyHostUpdate({
-              ...params,
-              actor: verifiedSessionActor(ctx.clientKind)
-            });
-          case "hub/subscribeEvents": {
-            if (!eventSubscriptions.has(ctx.socketId) && eventSubscriptions.size >= MAX_IPC_EVENT_SUBSCRIPTIONS) {
-              throw new Error("Too many active IPC event subscriptions.");
-            }
-            const latestEventId = service.getLatestEventSeq();
-            const rawSince = params["sinceEventId"];
-            const hasSince = typeof rawSince === "number" && Number.isFinite(rawSince) && rawSince >= 0;
-            const sinceEventId = hasSince ? Math.floor(rawSince) : latestEventId;
-            const replay = hasSince ? service.getHubEventsSince(sinceEventId) : [];
-            let lastSentSeq = sinceEventId;
-            for (const entry of replay) {
-              if (entry.seq <= lastSentSeq) continue;
-              ctx.pushNotification("ipc/event", { event: entry.event });
-              lastSentSeq = entry.seq;
-            }
-            eventSubscriptions.set(ctx.socketId, {
-              pushNotification: ctx.pushNotification,
-              minSeq: Math.max(sinceEventId, lastSentSeq, latestEventId)
-            });
-            return { subscribed: true, latestEventId };
-          }
-          case "hub/unsubscribeEvents": {
-            const existed = eventSubscriptions.delete(ctx.socketId);
-            return { unsubscribed: existed };
-          }
-          case "hub/getHubConfig":
-            return service.getHubConfig(
-              params
-            );
-          case "hub/updateHubConfig":
-            return service.updateHubConfig({
-              ...params,
-              actor: verifiedSessionActor(ctx.clientKind)
-            });
-          case "hub/updateKnownHost":
-            return service.updateKnownHost({
-              ...params,
-              actor: verifiedSessionActor(ctx.clientKind)
-            });
-          case "hub/getHostConfig":
-            return service.getHostConfig(
-              params
-            );
-          case "hub/updateHostPolicy":
-            return service.updateHostPolicy({
-              ...params,
-              actor: verifiedSessionActor(ctx.clientKind)
-            });
-          case "hub/updateHostDaemonConfig":
-            return service.updateHostDaemonConfig({
-              ...params,
-              actor: verifiedSessionActor(ctx.clientKind)
-            });
-          case "hub/reloadOrRestartHost":
-            return service.reloadOrRestartHost({
-              ...params,
-              actor: verifiedSessionActor(ctx.clientKind)
-            });
-          case "hub/getHostDiagnostics":
-            return service.getHostDiagnostics(
-              params
-            );
-          case "hub/getHostDaemonLogs":
-            return service.getHostDaemonLogs(
-              params
-            );
-          case "hub/updateSessionControl":
-            return service.updateSessionControl({
-              ...params,
-              actor: verifiedSessionActor(ctx.clientKind)
-            });
-          case "hub/getSessionQueue":
-            return service.getSessionQueue(
-              params
-            );
-          case "hub/cancelQueuedTurn":
-            return service.cancelQueuedTurn({
-              ...params,
-              actor: verifiedSessionActor(ctx.clientKind)
-            });
-          case "hub/getSessionHistory":
-            return service.getSessionHistory(
-              params
-            );
-          case "hub/runFleetUpgrade":
-            return service.runFleetUpgrade({
-              ...params,
-              actor: verifiedSessionActor(ctx.clientKind)
-            });
-          case "hub/getFleetUpgradeStatus":
-            return service.getFleetUpgradeStatus(
-              params
-            );
-          case "hub/discoverSwarms":
-            return service.discoverSwarms(
-              params
-            );
-          default:
-            throw new Error(`Unknown Local Hub IPC method: ${method}`);
+          return service.createSession({
+            ...params,
+            actor: verifiedSessionActor(ctx.clientKind)
+          });
         }
+        case "hub/sendMessage": {
+          if (ctx.clientKind === "mcp_agent" && params["actor"] !== void 0 && params["actor"] !== "mcp_agent") {
+            throw new Error(
+              "Forbidden: mcp_agent clients cannot spoof human actor provenance."
+            );
+          }
+          return service.sendMessage({
+            ...params,
+            actor: verifiedSessionActor(ctx.clientKind)
+          });
+        }
+        case "hub/getSession":
+          return service.getSession(params);
+        case "hub/waitEvent":
+          return service.waitEvent(
+            params,
+            ctx.signal
+          );
+        case "hub/pollEvents":
+          return service.pollEvents(params);
+        case "hub/cancelTurn":
+          return service.cancelTurn(params);
+        case "hub/disposeSession":
+          return service.disposeSession(
+            params
+          );
+        case "hub/exportPatch":
+          return service.exportPatch(params);
+        case "hub/fetchArtifact":
+          return service.fetchArtifact(
+            params
+          );
+        case "hub/stageContext":
+          return service.stageContext(params);
+        case "hub/resolveApproval":
+          return service.resolveApproval({
+            ...params,
+            actor: verifiedSessionActor(ctx.clientKind)
+          });
+        case "hub/pairHost":
+          return service.pairHost(params);
+        case "hub/removeHost":
+          return service.removeHost(String(params["hostId"] ?? ""));
+        case "hub/manageLease":
+          return service.manageLease(params);
+        case "hub/readAudit":
+          return service.readAudit(params);
+        case "hub/getAuthStatus":
+          return service.getAuthStatus(
+            params
+          );
+        case "hub/discoverHosts":
+          return service.discoverHosts(
+            params
+          );
+        case "hub/getTurboStepUpStatus":
+          return service.getTurboStepUpStatus(
+            params
+          );
+        case "hub/login":
+          return service.login(params);
+        case "hub/logout":
+          return service.logout(params);
+        case "hub/enrollHost":
+          return service.enrollHost(params);
+        case "hub/pairDiscoveredHost":
+          return service.pairDiscoveredHost(
+            params
+          );
+        case "hub/promotePeer":
+          return service.promotePeer({
+            ...params,
+            actor: verifiedSessionActor(ctx.clientKind)
+          });
+        case "hub/revokePeer":
+          return service.revokePeer(params);
+        case "hub/updateAllowedIdentities":
+          return service.updateAllowedIdentities(
+            params
+          );
+        case "hub/setTransportOrder":
+          return service.setTransportOrder(
+            params
+          );
+        case "hub/getSwarmWorkstreams":
+          return service.getSwarmWorkstreams(
+            params
+          );
+        case "hub/getSessionStream":
+          return service.getSessionStream(
+            params
+          );
+        case "hub/watchSwarmBoard":
+          return service.watchSwarmBoard(
+            params
+          );
+        case "hub/getHealthAlerts":
+          return service.getHealthAlerts(
+            params
+          );
+        case "hub/pushEphemeralBranch":
+          return service.pushEphemeralBranch(
+            params
+          );
+        case "hub/listHostDrivers":
+          return service.listHostDrivers(
+            params
+          );
+        case "hub/getAgentCard":
+          return service.getAgentCard(
+            params
+          );
+        case "hub/getSetupStatus":
+          return service.getSetupStatus(
+            params
+          );
+        case "hub/planSetup":
+          return service.planSetup(params);
+        case "hub/applySetup":
+          return service.applySetup(params);
+        case "hub/getSetupJob":
+          return service.getSetupJob(params);
+        case "hub/getUpdateStatus":
+          return service.getUpdateStatus(
+            params
+          );
+        case "hub/checkUpdates":
+          return service.checkUpdates(
+            params
+          );
+        case "hub/applyUpdate":
+          return service.applyUpdate(
+            params
+          );
+        case "hub/rollbackUpdate":
+          return service.rollbackUpdate(
+            params
+          );
+        case "hub/setUpdateConfig":
+          return service.setUpdateConfig(
+            params
+          );
+        case "hub/getHostUpdateStatus":
+          return service.getHostUpdateStatus(
+            params
+          );
+        case "hub/setHostUpdateConfig":
+          return service.setHostUpdateConfig({
+            ...params,
+            actor: verifiedSessionActor(ctx.clientKind)
+          });
+        case "hub/applyHostUpdate":
+          return service.applyHostUpdate({
+            ...params,
+            actor: verifiedSessionActor(ctx.clientKind)
+          });
+        case "hub/subscribeEvents": {
+          if (!eventSubscriptions.has(ctx.socketId) && eventSubscriptions.size >= MAX_IPC_EVENT_SUBSCRIPTIONS) {
+            throw new Error("Too many active IPC event subscriptions.");
+          }
+          const latestEventId = service.getLatestEventSeq();
+          const rawSince = params["sinceEventId"];
+          const hasSince = typeof rawSince === "number" && Number.isFinite(rawSince) && rawSince >= 0;
+          const sinceEventId = hasSince ? Math.floor(rawSince) : latestEventId;
+          const replay = hasSince ? service.getHubEventsSince(sinceEventId) : [];
+          let lastSentSeq = sinceEventId;
+          for (const entry of replay) {
+            if (entry.seq <= lastSentSeq) continue;
+            ctx.pushNotification("ipc/event", { event: entry.event });
+            lastSentSeq = entry.seq;
+          }
+          eventSubscriptions.set(ctx.socketId, {
+            pushNotification: ctx.pushNotification,
+            minSeq: Math.max(sinceEventId, lastSentSeq, latestEventId)
+          });
+          return { subscribed: true, latestEventId };
+        }
+        case "hub/unsubscribeEvents": {
+          const existed = eventSubscriptions.delete(ctx.socketId);
+          return { unsubscribed: existed };
+        }
+        case "hub/getHubConfig":
+          return service.getHubConfig(
+            params
+          );
+        case "hub/updateHubConfig":
+          return service.updateHubConfig({
+            ...params,
+            actor: verifiedSessionActor(ctx.clientKind)
+          });
+        case "hub/updateKnownHost":
+          return service.updateKnownHost({
+            ...params,
+            actor: verifiedSessionActor(ctx.clientKind)
+          });
+        case "hub/getHostConfig":
+          return service.getHostConfig(
+            params
+          );
+        case "hub/updateHostPolicy":
+          return service.updateHostPolicy({
+            ...params,
+            actor: verifiedSessionActor(ctx.clientKind)
+          });
+        case "hub/updateHostDaemonConfig":
+          return service.updateHostDaemonConfig({
+            ...params,
+            actor: verifiedSessionActor(ctx.clientKind)
+          });
+        case "hub/reloadOrRestartHost":
+          return service.reloadOrRestartHost({
+            ...params,
+            actor: verifiedSessionActor(ctx.clientKind)
+          });
+        case "hub/getHostDiagnostics":
+          return service.getHostDiagnostics(
+            params
+          );
+        case "hub/getHostDaemonLogs":
+          return service.getHostDaemonLogs(
+            params
+          );
+        case "hub/updateSessionControl":
+          return service.updateSessionControl({
+            ...params,
+            actor: verifiedSessionActor(ctx.clientKind)
+          });
+        case "hub/getSessionQueue":
+          return service.getSessionQueue(
+            params
+          );
+        case "hub/cancelQueuedTurn":
+          return service.cancelQueuedTurn({
+            ...params,
+            actor: verifiedSessionActor(ctx.clientKind)
+          });
+        case "hub/getSessionHistory":
+          return service.getSessionHistory(
+            params
+          );
+        case "hub/runFleetUpgrade":
+          return service.runFleetUpgrade({
+            ...params,
+            actor: verifiedSessionActor(ctx.clientKind)
+          });
+        case "hub/getFleetUpgradeStatus":
+          return service.getFleetUpgradeStatus(
+            params
+          );
+        case "hub/discoverSwarms":
+          return service.discoverSwarms(
+            params
+          );
+        case "hub/listSwarms":
+          return service.getSwarmWorkstreams({
+            ...params,
+            includePosts: params["includePosts"] === true
+          });
+        case "hub/getDiagnostics":
+          return service.getHubDiagnostics();
+        case "hub/getLogs":
+          return service.getHubLogs({
+            ...typeof params["lines"] === "number" ? { lines: params["lines"] } : {}
+          });
+        case "hub/restart":
+        case "hub/stop": {
+          const actor = verifiedHumanActor(ctx.clientKind);
+          if (params["confirm"] !== true) {
+            throw new Error(`Confirmation required: pass { confirm: true } for ${method}.`);
+          }
+          const action = method === "hub/restart" ? "restart" : "stop";
+          service.store.appendAudit({
+            hostId: service.identity.hostId,
+            event: "hub.lifecycle_requested",
+            actor,
+            details: { action }
+          });
+          if (opts.onLifecycleAction) {
+            setTimeout(() => {
+              void Promise.resolve(opts.onLifecycleAction?.(action)).catch(() => {
+              });
+            }, 100);
+          }
+          return { ok: true, action, scheduled: true };
+        }
+        case "hub/syncNow":
+          return service.syncHubNow({
+            ...typeof params["force"] === "boolean" ? { force: params["force"] } : {},
+            ...params["direction"] === "auto" || params["direction"] === "pull" || params["direction"] === "push" ? { direction: params["direction"] } : {}
+          });
+        case "hub/setSyncEnabled": {
+          verifiedHumanActor(ctx.clientKind);
+          if (typeof params["enabled"] !== "boolean") {
+            throw new Error("Invalid params: enabled (boolean) is required.");
+          }
+          return service.setHubSyncEnabled({ enabled: params["enabled"] });
+        }
+        case "hub/getRemoteHubStatus":
+          return service.getRemoteHubStatus();
+        case "hub/getMetrics":
+          return service.getHubMetrics({
+            ...typeof params["range"] === "string" ? { range: params["range"] } : {},
+            ...typeof params["sourceId"] === "string" ? { sourceId: params["sourceId"] } : {}
+          });
+        case "hub/remoteRelayDisconnect": {
+          verifiedHumanActor(ctx.clientKind);
+          return service.remoteRelayDisconnect({
+            hostId: String(params["hostId"] ?? ""),
+            ...typeof params["connIdHex"] === "string" ? { connIdHex: params["connIdHex"] } : {},
+            ...typeof params["reason"] === "string" ? { reason: params["reason"] } : {}
+          });
+        }
+        case "hub/remoteDeregisterHost": {
+          verifiedHumanActor(ctx.clientKind);
+          return service.remoteDeregisterHost({ hostId: String(params["hostId"] ?? "") });
+        }
+        case "hub/remoteRemoveRevocation": {
+          verifiedHumanActor(ctx.clientKind);
+          return service.remoteRemoveRevocation({ targetId: String(params["targetId"] ?? "") });
+        }
+        case "hub/remotePruneSwarm": {
+          verifiedHumanActor(ctx.clientKind);
+          return service.remotePruneSwarm({ swarmId: String(params["swarmId"] ?? "") });
+        }
+        case "hub/getHeadscaleOverview":
+          return service.getHeadscaleOverview();
+        case "hub/headscaleNodeAction": {
+          verifiedHumanActor(ctx.clientKind);
+          const action = params["action"];
+          if (action !== "expire" && action !== "delete") {
+            throw new Error('Invalid params: action must be "expire" or "delete".');
+          }
+          return service.headscaleNodeAction({
+            nodeId: String(params["nodeId"] ?? ""),
+            action
+          });
+        }
+        case "hub/headscaleRouteAction": {
+          verifiedHumanActor(ctx.clientKind);
+          const action = params["action"];
+          if (action !== "enable" && action !== "disable") {
+            throw new Error('Invalid params: action must be "enable" or "disable".');
+          }
+          return service.headscaleRouteAction({
+            routeId: String(params["routeId"] ?? ""),
+            action
+          });
+        }
+        case "hub/headscaleCreatePreauthKey": {
+          verifiedHumanActor(ctx.clientKind);
+          return service.headscaleCreatePreauthKey({
+            user: String(params["user"] ?? ""),
+            ...typeof params["reusable"] === "boolean" ? { reusable: params["reusable"] } : {},
+            ...typeof params["ephemeral"] === "boolean" ? { ephemeral: params["ephemeral"] } : {},
+            ...typeof params["expiration"] === "string" ? { expiration: params["expiration"] } : {},
+            ...Array.isArray(params["aclTags"]) ? { aclTags: params["aclTags"].map((t) => String(t)) } : {}
+          });
+        }
+        case "hub/headscaleExpirePreauthKey": {
+          verifiedHumanActor(ctx.clientKind);
+          return service.headscaleExpirePreauthKey({
+            user: String(params["user"] ?? ""),
+            key: String(params["key"] ?? "")
+          });
+        }
+        default:
+          throw new Error(`Unknown Local Hub IPC method: ${method}`);
       }
-    });
+    }
   } catch (err) {
     unsubscribeHubEvents();
     eventSubscriptions.clear();
+    connectedClients.clear();
+    service.setIpcStatsProvider(void 0);
     throw err;
   }
   const descriptor = {
@@ -88112,6 +91009,8 @@ async function startHubIpcServer(opts) {
     async close() {
       unsubscribeHubEvents();
       eventSubscriptions.clear();
+      connectedClients.clear();
+      service.setIpcStatsProvider(void 0);
       await handle.close();
       const current = service.store.readEndpointDescriptor();
       if (current && current.pid === process.pid) {
@@ -88128,25 +91027,181 @@ import {
   accessSync,
   closeSync as closeSync3,
   constants as constants2,
-  existsSync as existsSync16,
+  existsSync as existsSync17,
   openSync as openSync3,
   renameSync as renameSync2,
   statSync as statSync4,
   unlinkSync as unlinkSync7
 } from "node:fs";
 import { homedir as homedir5 } from "node:os";
-import { dirname as dirname9, join as join15, posix, resolve as resolve10, win32 } from "node:path";
+import { dirname as dirname9, join as join16, posix, resolve as resolve10, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
+var LOCAL_HUB_LOG_FILENAME = "local-hub.log";
+var LOCAL_HUB_PREV_LOG_FILENAME = "local-hub.prev.log";
 var MAX_LOCAL_HUB_LOG_BYTES = 256 * 1024;
+function defaultIsExecutableFile(candidate, platform) {
+  try {
+    if (!existsSync17(candidate) || !statSync4(candidate).isFile()) return false;
+    if (platform !== "win32") {
+      accessSync(candidate, constants2.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+function isPlainNodeBinaryName(execPath, platform) {
+  const pathMod = platform === "win32" ? win32 : posix;
+  const leaf = pathMod.basename(execPath).toLowerCase();
+  if (platform === "win32") {
+    return leaf === "node.exe" || leaf === "node";
+  }
+  return leaf === "node" || /^node\d+(?:\.\d+)*$/.test(leaf);
+}
+function resolveNodeExecutable(opts = {}) {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const execPath = opts.execPath ?? process.execPath;
+  const versions = opts.versions ?? process.versions;
+  const home = opts.homeDir ?? homedir5();
+  const checkFile = opts.isExecutableFile ?? (opts.pathExists ? opts.pathExists : (candidate) => defaultIsExecutableFile(candidate, platform));
+  const explicit = opts.nodeExecPath?.trim() || env["ANTIGRAVITY_REMOTE_NODE"]?.trim();
+  if (explicit) {
+    return { command: explicit };
+  }
+  const isElectronHost = Boolean(versions["electron"]) || !isPlainNodeBinaryName(execPath, platform);
+  if (!isElectronHost) {
+    return { command: execPath };
+  }
+  const pathMod = platform === "win32" ? win32 : posix;
+  const pathRaw = env["PATH"] ?? env["Path"] ?? "";
+  const pathDirs = pathRaw.split(pathMod.delimiter).map((s) => s.trim()).filter(Boolean);
+  const names = platform === "win32" ? ["node.exe"] : ["node"];
+  for (const dir of pathDirs) {
+    for (const name of names) {
+      const candidate = pathMod.join(dir, name);
+      if (checkFile(candidate)) {
+        return { command: candidate };
+      }
+    }
+  }
+  const fallbacks = platform === "win32" ? [
+    win32.join(env["ProgramFiles"] || "C:\\Program Files", "nodejs", "node.exe"),
+    win32.join(env["LOCALAPPDATA"] || win32.join(home, "AppData", "Local"), "mise", "shims", "node.exe")
+  ] : ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"];
+  for (const candidate of fallbacks) {
+    if (checkFile(candidate)) {
+      return { command: candidate };
+    }
+  }
+  if (versions["electron"] || execPath) {
+    return {
+      command: execPath,
+      env: { ...env, ELECTRON_RUN_AS_NODE: "1" }
+    };
+  }
+  return { command: "node" };
+}
+function resolveDefaultHubScript(hereOverride) {
+  const envOverride = process.env["ANTIGRAVITY_REMOTE_HUB_SCRIPT"]?.trim();
+  if (envOverride && existsSync17(envOverride)) return resolve10(envOverride);
+  const here = hereOverride ? resolve10(hereOverride) : dirname9(fileURLToPath(import.meta.url));
+  const candidates = [
+    join16(here, "local-hub.mjs"),
+    resolve10(here, "..", "..", "mcp", "remote_hub", "local-hub.mjs"),
+    resolve10(here, "..", "plugins", "antigravity-remote", "mcp", "remote_hub", "local-hub.mjs"),
+    join16(homedir5(), ".gemini", "config", "plugins", "antigravity-remote", "mcp", "remote_hub", "local-hub.mjs"),
+    join16(here, "index.js")
+  ];
+  for (const c of candidates) {
+    if (existsSync17(c)) return c;
+  }
+  return candidates[0];
+}
+function prepareLocalHubLogFd(configDir, maxBytes = MAX_LOCAL_HUB_LOG_BYTES) {
+  try {
+    ensureOwnerOnlyDir(configDir);
+    const logPath = join16(configDir, LOCAL_HUB_LOG_FILENAME);
+    const prevPath = join16(configDir, LOCAL_HUB_PREV_LOG_FILENAME);
+    if (existsSync17(logPath)) {
+      const size = statSync4(logPath).size;
+      if (size > maxBytes) {
+        try {
+          if (existsSync17(prevPath)) unlinkSync7(prevPath);
+        } catch {
+        }
+        try {
+          renameSync2(logPath, prevPath);
+        } catch {
+          try {
+            unlinkSync7(logPath);
+          } catch {
+          }
+        }
+      }
+    }
+    return openSync3(logPath, "a", 384);
+  } catch {
+    return null;
+  }
+}
 
 // packages/local-hub/src/index.ts
 async function startLocalHubDaemon(argv = process.argv.slice(2)) {
   const { configDir } = resolveCanonicalConfigDir({ argv });
   const store = new LocalHubStore(configDir);
   const service = new LocalHubService({ store });
-  const running = await startHubIpcServer({ service });
+  let running = null;
+  let lifecycleHandled = false;
+  const onLifecycleAction = async (action) => {
+    if (lifecycleHandled) return;
+    lifecycleHandled = true;
+    try {
+      await running?.close();
+    } catch {
+    }
+    if (action === "restart") {
+      try {
+        const scriptPath = resolveDefaultHubScript();
+        if (existsSync18(scriptPath)) {
+          const nodeExec = resolveNodeExecutable();
+          const logFd = prepareLocalHubLogFd(configDir);
+          const spawnEnv = { ...nodeExec.env ?? process.env };
+          delete spawnEnv["ANTIGRAVITY_SIDECAR_UI_TOKEN"];
+          delete spawnEnv["ANTIGRAVITY_SIDECAR_WEB_PORT"];
+          try {
+            const child = spawn3(nodeExec.command, [scriptPath, `--config_dir=${configDir}`], {
+              detached: true,
+              stdio: logFd !== null ? ["ignore", "ignore", logFd] : "ignore",
+              windowsHide: true,
+              shell: false,
+              env: spawnEnv
+            });
+            child.unref();
+          } finally {
+            if (logFd !== null) {
+              try {
+                closeSync4(logFd);
+              } catch {
+              }
+            }
+          }
+        }
+      } catch (err) {
+        try {
+          process.stderr.write(
+            `[local-hub] restart spawn failed: ${err instanceof Error ? err.message : String(err)}
+`
+          );
+        } catch {
+        }
+      }
+    }
+    process.exit(0);
+  };
+  running = await startHubIpcServer({ service, onLifecycleAction });
   const shutdown = () => {
-    void running.close().catch(() => {
+    void running?.close().catch(() => {
     }).finally(() => process.exit(0));
   };
   process.once("SIGINT", shutdown);
