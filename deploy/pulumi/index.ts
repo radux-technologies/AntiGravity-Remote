@@ -140,7 +140,7 @@ if (headscale && authBroker.headscaleApiKeySecret && authBroker.headscaleApiKeyS
         role,
         member: headscale.serviceAccount.member,
       },
-      { ...providerOpts, dependsOn: secretIamDeps },
+      { provider: gcpProvider, dependsOn: secretIamDeps },
     );
   }
 }

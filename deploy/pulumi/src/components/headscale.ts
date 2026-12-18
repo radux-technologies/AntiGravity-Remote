@@ -272,7 +272,7 @@ export class AgRemoteHeadscale extends pulumi.ComponentResource {
       );
 
     const startupScript = renderHeadscaleBootstrapScript(args.headscaleVersion);
-    const needsCloudPlatformScope = args.enableOidc || args.enableLitestreamBackup;
+    const needsCloudPlatformScope = args.enableOidc || args.enableLitestreamBackup || Boolean(args.headscaleApiKeySecretName);
 
     // 8. Live Headscale Always Free VM (preserved in-place on stable via rootStackResource alias!)
     this.instance = new gcp.compute.Instance(

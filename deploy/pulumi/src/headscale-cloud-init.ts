@@ -656,13 +656,13 @@ if [ "$SHOULD_MINT" -eq 0 ]; then
 fi
 
 # Never echo, log, or write plaintext key to disk; stream directly into jq + curl stdin
-NEW_KEY="$(headscale apikeys create --expiration 365d | tail -n 1 | tr -d '\r\n')"
+NEW_KEY="$(headscale apikeys create --expiration 365d | tail -n 1 | tr -d '\\r\\n')"
 if [ -z "$NEW_KEY" ]; then
   log "ERROR: headscale apikeys create returned an empty key."
   exit 1
 fi
 
-ADD_CODE="$(printf '%s' "$NEW_KEY" | base64 | tr -d '\r\n' | jq -Rs '{payload:{data:.}}' | curl -sS -o "$TMP_JSON" -w '%{http_code}' -X POST -H "Authorization: Bearer \${ACCESS_TOKEN}" -H "Content-Type: application/json" --data-binary @- "https://secretmanager.googleapis.com/v1/\${SECRET_NAME}:addVersion" || true)"
+ADD_CODE="$(printf '%s' "$NEW_KEY" | base64 | tr -d '\\r\\n' | jq -Rs '{payload:{data:.}}' | curl -sS -o "$TMP_JSON" -w '%{http_code}' -X POST -H "Authorization: Bearer \${ACCESS_TOKEN}" -H "Content-Type: application/json" --data-binary @- "https://secretmanager.googleapis.com/v1/\${SECRET_NAME}:addVersion" || true)"
 unset NEW_KEY
 ADD_CODE="\${ADD_CODE:-000}"
 
