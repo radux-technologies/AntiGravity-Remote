@@ -4,11 +4,41 @@ import type {
   HostConfigSnapshot,
   HostDiagnosticsSnapshot,
   HubConfig,
+  HubMetricsRange,
   QueuedTurnSummary,
   RemoteEvent,
 } from '@ag-remote/protocol';
 import type { UpdateStatusSnapshot } from '../types.js';
-import type { Ag2HealthResponse } from './cockpit-api.js';
+import type {
+  Ag2HealthResponse,
+  HeadscaleOverviewResponse,
+  HubDiagnosticsResponse,
+  HubLogsResponse,
+  HubMetricsResponse,
+  RemoteHubStatusResponse,
+} from './cockpit-api.js';
+
+export interface HostPolicyFormDraft {
+  configHash: string;
+  maxAllowedMode: string;
+  defaultDriver: string;
+  maxConcurrentSessions: string;
+  sessionSharingPolicy: string;
+  agentControlPolicy: string;
+  allowEphemeralBranchPush: boolean;
+}
+
+export interface HostA2aFormDraft {
+  configHash: string;
+  enabled: boolean;
+  jsonRpc: boolean;
+  rest: boolean;
+  grpc: boolean;
+  grpcPort: string;
+  confirmHostId: string;
+}
+
+export type HubDashboardSection = 'all' | 'local' | 'remote' | 'headscale' | 'analytics';
 
 export interface SessionUiControlsState {
   modelDraft: string;
@@ -47,6 +77,22 @@ export interface CockpitRuntimeStore {
   swarmComposerSwarmId: string;
   swarmComposerChannel: string;
   swarmComposerText: string;
+  swarmSelectedConvId: string;
+  policyDraftsByHostId: Record<string, HostPolicyFormDraft>;
+  a2aDraftsByHostId: Record<string, HostA2aFormDraft>;
+  hubSection: HubDashboardSection;
+  hubLoaded: boolean;
+  hubDiagnostics: HubDiagnosticsResponse | null;
+  hubLogs: HubLogsResponse | null;
+  hubLogLines: number;
+  remoteHubStatus: RemoteHubStatusResponse | null;
+  hubMetrics: HubMetricsResponse | null;
+  hubMetricsRange: HubMetricsRange;
+  hubMetricsSourceId: string;
+  headscaleOverview: HeadscaleOverviewResponse | null;
+  hubErrors: Record<string, string>;
+  hubUnrevokeDraft: string;
+  hubPruneSwarmDraft: string;
   busy: Record<string, boolean>;
 }
 
@@ -70,6 +116,22 @@ export function createCockpitRuntimeStore(): CockpitRuntimeStore {
     swarmComposerSwarmId: '',
     swarmComposerChannel: 'main',
     swarmComposerText: '',
+    swarmSelectedConvId: '',
+    policyDraftsByHostId: {},
+    a2aDraftsByHostId: {},
+    hubSection: 'all',
+    hubLoaded: false,
+    hubDiagnostics: null,
+    hubLogs: null,
+    hubLogLines: 200,
+    remoteHubStatus: null,
+    hubMetrics: null,
+    hubMetricsRange: '24h',
+    hubMetricsSourceId: 'all',
+    headscaleOverview: null,
+    hubErrors: {},
+    hubUnrevokeDraft: '',
+    hubPruneSwarmDraft: '',
     busy: {},
   };
 }

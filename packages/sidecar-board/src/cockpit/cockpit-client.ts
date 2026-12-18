@@ -70,6 +70,7 @@ export function createCockpitApi(token: string): SidecarCockpitApi {
   const get = <T>(url: string) => sidecarRequestJson<T>(url, token, { method: 'GET' });
   const post = <T>(url: string, body: unknown) =>
     sidecarRequestJson<T>(url, token, { method: 'POST', body: JSON.stringify(body ?? {}) });
+  const del = <T>(url: string) => sidecarRequestJson<T>(url, token, { method: 'DELETE' });
 
   return {
     async fetchSnapshotDelta(etag?: string, since?: string): Promise<SnapshotDeltaResponse> {
@@ -117,6 +118,10 @@ export function createCockpitApi(token: string): SidecarCockpitApi {
     getHostDiagnostics: (hostId) => get(`/api/hosts/${encodeURIComponent(hostId)}/diagnostics`),
     getHostDaemonLogs: (hostId, limit = 100) =>
       get(`/api/hosts/${encodeURIComponent(hostId)}/logs?limit=${limit}`),
+    getAgentCard: (input) => {
+      const qs = input.refresh ? '?refresh=true' : '';
+      return get(`/api/hosts/${encodeURIComponent(input.hostId)}/agent-card${qs}`);
+    },
     getUpdateConfig: () => get('/api/updates/config'),
     setUpdateConfig: (patch) => post('/api/updates/config', patch),
     runFleetUpgrade: (opts) => post('/api/updates/fleet-upgrade', opts),
@@ -170,5 +175,33 @@ export function createCockpitApi(token: string): SidecarCockpitApi {
     nudgeCoordinator: (input) => post('/api/ag2/nudge-coordinator', input),
     discoverSwarms: (refresh = true) => post('/api/actions/discover-swarms', { refresh }),
     handoffToChat: (input) => post('/api/actions/handoff-chat', input),
+    getHubDiagnostics: () => get('/api/hub/diagnostics'),
+    getHubLogs: (opts = {}) => {
+      const qs = opts.lines !== undefined ? `?lines=${encodeURIComponent(String(opts.lines))}` : '';
+      return get(`/api/hub/logs${qs}`);
+    },
+    hubLifecycle: (input) => post('/api/hub/lifecycle', input),
+    hubSyncNow: (input = {}) => post('/api/hub/sync', input),
+    hubSetSyncEnabled: (input) => post('/api/hub/sync-enabled', input),
+    getRemoteHubStatus: () => get('/api/hub/remote-status'),
+    getHubMetrics: (opts = {}) => {
+      const p = new URLSearchParams();
+      if (opts.range) p.set('range', opts.range);
+      if (opts.sourceId) p.set('sourceId', opts.sourceId);
+      const qs = p.toString();
+      return get(`/api/hub/metrics${qs ? `?${qs}` : ''}`);
+    },
+    remoteRelayDisconnect: (input) => post('/api/hub/remote/disconnect', input),
+    remoteDeregisterHost: ({ hostId }) =>
+      del(`/api/hub/remote/hosts/${encodeURIComponent(hostId)}`),
+    remoteRemoveRevocation: (input) => post('/api/hub/remote/revocations/remove', input),
+    remotePruneSwarm: (input) => post('/api/hub/remote/swarms/prune', input),
+    getHeadscaleOverview: () => get('/api/hub/headscale/overview'),
+    headscaleNodeAction: ({ nodeId, action }) =>
+      post(`/api/hub/headscale/nodes/${encodeURIComponent(nodeId)}/${encodeURIComponent(action)}`, {}),
+    headscaleRouteAction: ({ routeId, action }) =>
+      post(`/api/hub/headscale/routes/${encodeURIComponent(routeId)}/${encodeURIComponent(action)}`, {}),
+    headscaleCreatePreauthKey: (input) => post('/api/hub/headscale/preauthkeys', input),
+    headscaleExpirePreauthKey: (input) => post('/api/hub/headscale/preauthkeys/expire', input),
   };
 }

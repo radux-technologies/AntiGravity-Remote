@@ -11,6 +11,7 @@ import {
   createCockpitRuntimeStore,
   createFleetBoardApp,
   renderFleetCockpitExtension,
+  renderHubDashboard,
   renderSessionCockpitExtension,
   renderSetupCockpitExtension,
   renderSwarmCockpitExtension,
@@ -62,9 +63,9 @@ interface QueuedTask<T> {
 }
 
 /**
- * Strict concurrency-3 FIFO semaphore reserving slot 4 exclusively for urgent
+ * Concurrency FIFO semaphore reserving extra slots exclusively for urgent
  * human `app_resolve_approval` and emergency `app_revoke_peer` actions
- * (obeying Antigravity's max-4 in-flight cap).
+ * (default 6 normal / 12 total, safely within Antigravity's 24 in-flight cap).
  */
 export class ToolCallScheduler {
   readonly #maxNormal: number;
@@ -74,7 +75,7 @@ export class ToolCallScheduler {
   readonly #normalQueue: Array<QueuedTask<unknown>> = [];
   readonly #urgentQueue: Array<QueuedTask<unknown>> = [];
 
-  constructor(maxNormal = 3, maxTotal = 4) {
+  constructor(maxNormal = 6, maxTotal = 12) {
     if (maxNormal < 1 || maxTotal < maxNormal) {
       throw new Error('Invalid ToolCallScheduler limits: require 1 <= maxNormal <= maxTotal.');
     }
@@ -115,13 +116,13 @@ export class ToolCallScheduler {
   }
 
   #drain(): void {
-    // Urgent tasks can occupy up to maxTotal (including reserved slot 4)
+    // Urgent tasks can occupy up to maxTotal (including reserved urgent slots)
     while (this.#urgentQueue.length > 0 && this.inFlightTotal < this.#maxTotal) {
       const next = this.#urgentQueue.shift()!;
       this.#runTask(next, 'urgent');
     }
 
-    // Normal tasks are strictly FIFO and capped at maxNormal (3)
+    // Normal tasks are strictly FIFO and capped at maxNormal
     while (
       this.#normalQueue.length > 0 &&
       this.#inFlightNormal < this.#maxNormal &&
@@ -197,9 +198,10 @@ function parseToolResult<T>(res: CallToolResultLike, toolName: string): T {
   throw new Error(`MCP tool "${toolName}" returned no structuredContent.`);
 }
 
-function isValidTab(value: unknown): value is FleetTab {
+export function isValidTab(value: unknown): value is FleetTab {
   return (
     value === 'fleet' ||
+    value === 'hub' ||
     value === 'swarm' ||
     value === 'sessions' ||
     value === 'approvals' ||
@@ -263,9 +265,9 @@ export function detectMcpDisplaySurface(
     dims && 'maxHeight' in dims && typeof dims.maxHeight === 'number'
       ? dims.maxHeight
       : undefined;
-  const fixedHeight =
-    dims && 'height' in dims && typeof dims.height === 'number' ? dims.height : undefined;
 
+  // Antigravity reports displayMode: "inline" on all surfaces, so rely on
+  // containerDimensions.maxHeight being explicitly bounded to classify inline cards.
   if (maxHeight !== undefined && maxHeight > 0 && maxHeight <= 800) {
     return 'inline';
   }
@@ -274,9 +276,6 @@ export function detectMcpDisplaySurface(
   }
   if (!caps.canSendMessage && !caps.canUpdateModelContext) {
     return 'global';
-  }
-  if (ctx?.displayMode === 'inline' && fixedHeight === undefined) {
-    return 'inline';
   }
   return 'aux_pane';
 }
@@ -341,8 +340,12 @@ function createRawToolCaller(app: App, scheduler: ToolCallScheduler): RawToolCal
   ): Promise<TResult> => {
     return scheduler.schedule(async () => {
       const nonce = readUiSessionNonce();
-      const forwardArgs = nonce ? { ...args, _uiSessionNonce: nonce } : args;
-      const res = await app.callServerTool({ name, arguments: forwardArgs });
+      const reqParams = nonce
+        ? { name, arguments: args, _meta: { uiSessionNonce: nonce } }
+        : { name, arguments: args };
+      const res = await app.callServerTool(
+        reqParams as Parameters<App['callServerTool']>[0],
+      );
       return parseToolResult<TResult>(res as unknown as CallToolResultLike, name);
     }, priority);
   };
@@ -466,12 +469,39 @@ function createMcpCockpitApiFromCaller(
       }
       return res;
     },
+    getHubDiagnostics: () => callRawTool('app_get_hub_diagnostics', {}),
+    getHubLogs: (opts = {}) =>
+      callRawTool('app_get_hub_logs', opts.lines !== undefined ? { lines: opts.lines } : {}),
+    hubLifecycle: (input) => callRawTool('app_hub_lifecycle', { ...input }, 'urgent'),
+    hubSyncNow: (input = {}) => callRawTool('app_hub_sync_now', { ...input }),
+    hubSetSyncEnabled: (input) => callRawTool('app_hub_set_sync_enabled', { ...input }),
+    getRemoteHubStatus: () => callRawTool('app_get_remote_hub_status', {}),
+    getHubMetrics: (opts = {}) =>
+      callRawTool('app_get_hub_metrics', {
+        ...(opts.range !== undefined ? { range: opts.range } : {}),
+        ...(opts.sourceId !== undefined ? { sourceId: opts.sourceId } : {}),
+      }),
+    remoteRelayDisconnect: (input) =>
+      callRawTool('app_remote_relay_disconnect', { ...input }, 'urgent'),
+    remoteDeregisterHost: (input) =>
+      callRawTool('app_remote_deregister_host', { ...input }, 'urgent'),
+    remoteRemoveRevocation: (input) =>
+      callRawTool('app_remote_remove_revocation', { ...input }),
+    remotePruneSwarm: (input) => callRawTool('app_remote_prune_swarm', { ...input }),
+    getHeadscaleOverview: () => callRawTool('app_get_headscale_overview', {}),
+    headscaleNodeAction: (input) =>
+      callRawTool('app_headscale_node_action', { ...input }, 'urgent'),
+    headscaleRouteAction: (input) => callRawTool('app_headscale_route_action', { ...input }),
+    headscaleCreatePreauthKey: (input) =>
+      callRawTool('app_headscale_create_preauth_key', { ...input }),
+    headscaleExpirePreauthKey: (input) =>
+      callRawTool('app_headscale_expire_preauth_key', { ...input }),
   };
 }
 
 export function createMcpCockpitApi(
   app: App,
-  scheduler: ToolCallScheduler = new ToolCallScheduler(3, 4),
+  scheduler: ToolCallScheduler = new ToolCallScheduler(6, 12),
   transport: UiTransportClient = createMcpAppTransport(app, scheduler),
 ): CockpitApi {
   return createMcpCockpitApiFromCaller(createRawToolCaller(app, scheduler), transport);
@@ -479,7 +509,7 @@ export function createMcpCockpitApi(
 
 export function createMcpAppTransport(
   app: App,
-  scheduler: ToolCallScheduler = new ToolCallScheduler(3, 4),
+  scheduler: ToolCallScheduler = new ToolCallScheduler(6, 12),
   callRawTool: RawToolCaller = createRawToolCaller(app, scheduler),
 ): McpAppTransport {
   const callTool = <K extends keyof McpToolSchemas>(
@@ -761,7 +791,7 @@ export async function mountMcpFleetApp(
   opts: { readonly pollIntervalMs?: number } = {},
 ): Promise<MountedMcpFleetApp> {
   const app = new App({ name: 'Remote Fleet', version: '7.0.0' }, {});
-  const scheduler = new ToolCallScheduler(3, 4);
+  const scheduler = new ToolCallScheduler(6, 12);
   const rawCaller = createRawToolCaller(app, scheduler);
   const transport = createMcpAppTransport(app, scheduler, rawCaller);
   const cockpitStore = createCockpitRuntimeStore();
@@ -784,6 +814,8 @@ export async function mountMcpFleetApp(
             ctx,
           }),
         );
+      } else if (tab === 'hub') {
+        panel.appendChild(renderHubDashboard(document, uiState, cockpitApi, cockpitStore, ctx));
       } else if (tab === 'swarm') {
         panel.appendChild(
           renderSwarmCockpitExtension({
@@ -961,10 +993,12 @@ export async function mountMcpFleetApp(
   const caps = app.getHostCapabilities();
   const canSendMessage = Boolean(caps?.message);
   const canUpdateModelContext = Boolean(caps?.updateModelContext);
+  const canToggleAuxPane = false;
   currentCaps = { canSendMessage, canUpdateModelContext };
   controller.setCapabilities({
     canSendMessage,
     canUpdateModelContext,
+    canToggleAuxPane,
     isGlobalView: !canSendMessage && !canUpdateModelContext,
   });
   syncHostContext(app.getHostContext());
@@ -1033,10 +1067,17 @@ export async function mountMcpFleetApp(
             }
           }
           if (Array.isArray(res.pendingApprovals)) {
-            controller.state.pendingApprovals = res.pendingApprovals.filter(
-              (a) => a.status === 'pending',
-            );
-            controller.render();
+            const nextPending = res.pendingApprovals.filter((a) => a.status === 'pending');
+            const prevSig = controller.state.pendingApprovals
+              .map((a) => `${a.approvalId}:${a.status}:${a.expiresAt}`)
+              .join('|');
+            const nextSig = nextPending
+              .map((a) => `${a.approvalId}:${a.status}:${a.expiresAt}`)
+              .join('|');
+            if (prevSig !== nextSig) {
+              controller.state.pendingApprovals = nextPending;
+              controller.render();
+            }
           }
           if (controller.state.activeTab === 'swarm' && pollTickCount % 3 === 0) {
             void controller.refreshSwarmWorkstreams();

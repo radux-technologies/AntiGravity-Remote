@@ -3,19 +3,20 @@
  * Deterministic README media generator for Remote Fleet (`antigravity-remote`).
  *
  * Launches an ephemeral loopback fixture server that serves the real compiled
- * v5.0.0 Sidecar Cockpit (`plugins/antigravity-remote/sidecars/fleet_board`) and
+ * Sidecar Cockpit (`plugins/antigravity-remote/sidecars/fleet_board`) and
  * MCP App (`plugins/antigravity-remote/mcp/remote_hub/dist/fleet.html`) with
  * curated, zero-PII, 100% model-agnostic fleet fixtures, drives headless
  * Chromium over CDP, and exports adaptive Dark/Light PNGs plus palette-tuned
  * GIFs into `docs/media/`.
  *
  * Flags:
+ *   --help, -h            Show usage information and exit
  *   --serve-only          Start the fixture + gallery server on 127.0.0.1 and wait
  *   --port <port>         Optional port for --serve-only (defaults to 0 / random)
  *   --out-dir <path>      Output directory (defaults to docs/media)
  */
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -1184,7 +1185,7 @@ function createFixtureStore() {
       hasCustomToken: false,
     },
     rollbackAvailable: true,
-    rollbackVersion: '4.0.0',
+    rollbackVersion: '6.0.0',
     reloadRequired: false,
     fleetUpgradeCommand: 'antigravity-remote hosts upgrade',
   };
@@ -1212,12 +1213,136 @@ function createFixtureStore() {
     return envelope;
   };
 
+  let hubSyncEnabled = true;
+  let hubSyncRevision = 14;
+  let hubConfigState = {
+    defaultMode: 'bridged',
+    defaultBrokerUrl: authStatus.brokerUrl,
+    failbackProbeIntervalMs: 30_000,
+    defaultTransportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
+    mirrorToDesktopConversations: 'off',
+    agentControlPolicy: 'standard',
+    autoRolloutHubId: 'local-workstation',
+  };
+  const headscaleNodes = [
+    {
+      id: '1',
+      name: 'local-workstation',
+      givenName: 'local-workstation',
+      ipAddresses: ['100.64.0.10'],
+      user: { id: '1', name: 'alex' },
+      online: true,
+      lastSeen: isoMinutesAgo(0),
+      expiry: null,
+    },
+    {
+      id: '2',
+      name: 'dev-win-workstation',
+      givenName: 'dev-win-workstation',
+      ipAddresses: ['100.64.0.11'],
+      user: { id: '1', name: 'alex' },
+      online: true,
+      lastSeen: isoMinutesAgo(1),
+      expiry: isoDaysFromNow(180),
+    },
+  ];
+  const headscaleRoutes = [
+    {
+      id: '10',
+      prefix: '10.20.4.0/24',
+      advertised: true,
+      enabled: true,
+      isPrimary: true,
+      node: headscaleNodes[0],
+    },
+  ];
+  const headscalePreauthKeys = [
+    {
+      id: '101',
+      prefix: 'hskey-a1b2',
+      user: 'alex',
+      reusable: true,
+      ephemeral: false,
+      used: false,
+      expiration: isoDaysFromNow(7),
+      createdAt: isoMinutesAgo(300),
+      aclTags: ['tag:fleet-host'],
+    },
+  ];
+  const buildMetricsBuckets = (range, sourceFilter) => {
+    const count = range === '1h' ? 12 : range === '24h' ? 24 : 28;
+    const stepMs = range === '1h' ? 300_000 : range === '24h' ? 3_600_000 : 21_600_000;
+    const nowMs = Date.now();
+    const out = [];
+    for (let i = count - 1; i >= 0; i -= 1) {
+      const bucketStartMs = Math.floor((nowMs - i * stepMs) / 300_000) * 300_000;
+      if (!sourceFilter || sourceFilter === 'local-workstation') {
+        out.push({
+          sourceKind: 'local_hub',
+          sourceId: 'local-workstation',
+          bucketStartMs,
+          metrics: {
+            ipcRequests: 40 + ((i * 7) % 35),
+            ipcErrors: i % 9 === 0 ? 1 : 0,
+            rpcLatencyAvgMs: 14 + ((i * 3) % 12),
+            rpcLatencyP95Ms: 38 + ((i * 5) % 24),
+            relayRttAvgMs: 24 + (i % 8),
+            directRttAvgMs: 4 + (i % 3),
+            transportFailovers: i === 5 ? 1 : 0,
+            sessionsCreated: i % 4 === 0 ? 2 : 1,
+            sessionsCompleted: i % 3 === 0 ? 1 : 0,
+            sessionsFailed: 0,
+          },
+        });
+      }
+      if (!sourceFilter || sourceFilter === 'relay-us-east') {
+        out.push({
+          sourceKind: 'relay',
+          sourceId: 'relay-us-east',
+          bucketStartMs,
+          metrics: {
+            framesRelayed: 220 + ((i * 29) % 180),
+            bytesRelayed: 140_000 + ((i * 19_000) % 120_000),
+            ticketRejects: i === 11 ? 1 : 0,
+            activeHosts: 3,
+            activeCallers: 2,
+          },
+        });
+      }
+    }
+    return out;
+  };
+  const remoteRevocations = [];
+  const hostStatusById = {
+    'host-win-01': 'online',
+    'host-lin-02': 'online',
+    'host-mac-03': 'online',
+  };
+  const a2aBindingByHostId = {
+    'host-win-01': 'HTTP+JSON',
+    'host-lin-02': 'GRPC',
+  };
+  const agentCardsByHostId = {
+    'host-win-01': {
+      name: 'dev-win-workstation',
+      protocolVersion: '1.0',
+      skills: [
+        { id: 'build-verify', name: 'Build & Verify', description: 'Run workspace build and unit test suite.' },
+      ],
+      signatures: [{ protected: 'eyJhbGciOiJFZERTQSJ9', signature: 'fixture-sig' }],
+    },
+  };
+
   const getFleetSnapshot = () => ({
+    localHostId: 'local-workstation',
     hosts,
+    hostStatusById,
     sessions,
     pendingApprovals: pendingApprovals.filter((a) => a.status === 'pending'),
     transportStatus,
     transportSummaryByHostId,
+    a2aBindingByHostId,
+    agentCardsByHostId,
     authStatus,
     healthAlerts: [],
     swarmWorkstreams,
@@ -1505,7 +1630,7 @@ function createFixtureStore() {
       }
       case 'app_run_fleet_upgrade': {
         return {
-          jobId: 'upg-500-rolling',
+          jobId: 'upg-800-rolling',
           status: 'completed',
           dryRun: Boolean(args.dryRun),
           aborted: false,
@@ -1521,7 +1646,7 @@ function createFixtureStore() {
               platform: 'win32',
               isLocal: false,
               status: 'upgraded',
-              previousVersion: '4.0.0',
+              previousVersion: '6.0.0',
               daemonVersion: PLUGIN_VERSION,
               sha256Verified: true,
               probeHealthy: true,
@@ -1535,7 +1660,7 @@ function createFixtureStore() {
               platform: 'linux',
               isLocal: false,
               status: 'upgraded',
-              previousVersion: '4.0.0',
+              previousVersion: '6.0.0',
               daemonVersion: PLUGIN_VERSION,
               sha256Verified: true,
               probeHealthy: true,
@@ -1549,7 +1674,7 @@ function createFixtureStore() {
               platform: 'darwin',
               isLocal: false,
               status: 'upgraded',
-              previousVersion: '4.0.0',
+              previousVersion: '6.0.0',
               daemonVersion: PLUGIN_VERSION,
               sha256Verified: true,
               probeHealthy: true,
@@ -1565,13 +1690,415 @@ function createFixtureStore() {
       case 'app_get_hub_config':
         return {
           configPath: '~/.gemini/config/antigravity-remote/hub-config.json',
-          config: {
-            defaultMode: 'bridged',
-            defaultBrokerUrl: authStatus.brokerUrl,
-            failbackProbeIntervalMs: 30_000,
-            defaultTransportOrder: ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
+          config: { ...hubConfigState },
+        };
+      case 'app_update_hub_config': {
+        const patch = args.patch && typeof args.patch === 'object' ? args.patch : {};
+        hubConfigState = { ...hubConfigState, ...patch };
+        if (patch.defaultBrokerUrl === '') delete hubConfigState.defaultBrokerUrl;
+        return { ok: true, config: { ...hubConfigState }, updatedFields: Object.keys(patch) };
+      }
+      case 'app_update_host_policy_ui':
+        return {
+          ok: true,
+          hostId: args.hostId,
+          transportOrder: Array.isArray(args.transportOrder)
+            ? args.transportOrder
+            : ['overlay-https', 'relay-wss-e2ee', 'https-mtls'],
+          allowedIdentities: Array.isArray(args.allowedIdentities)
+            ? args.allowedIdentities
+            : ['alex.dev@example.com'],
+        };
+      case 'app_update_host_policy': {
+        const hid = args.hostId || 'host-win-01';
+        return {
+          policy: handleAction('app_get_host_config', { hostId: hid }).hostPolicy,
+          hotReloaded: true,
+          restartRequired: false,
+          diffSummary: Object.keys(args.patch ?? {}),
+          configHash: makeFakeHash(`cfg-${hid}-next`).slice(0, 24),
+        };
+      }
+      case 'app_update_host_daemon_config': {
+        const hid = args.hostId || 'host-win-01';
+        return {
+          config: handleAction('app_get_host_config', { hostId: hid }).daemonConfig,
+          restartRequired: false,
+          diffSummary: Object.keys(args.patch ?? {}),
+          configHash: makeFakeHash(`cfg-${hid}-next`).slice(0, 24),
+        };
+      }
+      case 'app_update_known_host': {
+        const h = hosts.find((x) => x.hostId === args.hostId) ?? hosts[0];
+        return { ok: true, host: { hostId: h.hostId, displayName: h.displayName }, updatedFields: Object.keys(args.patch ?? {}) };
+      }
+      case 'app_get_agent_card': {
+        const hid = args.hostId || 'host-win-01';
+        const card = agentCardsByHostId[hid] ?? {
+          name: hid,
+          protocolVersion: '1.0',
+          skills: [],
+          signatures: [{ protected: 'eyJhbGciOiJFZERTQSJ9', signature: 'fixture-sig' }],
+        };
+        return {
+          hostId: hid,
+          agentCard: card,
+          verified: true,
+          verifiedKid: `ed25519-${hid}`,
+          binding: a2aBindingByHostId[hid] ?? 'HTTP+JSON',
+          fetchedAt: new Date().toISOString(),
+        };
+      }
+      case 'app_discover_swarms':
+        return {
+          swarms: swarmWorkstreams,
+          discoveredCount: swarmWorkstreams.length,
+        };
+      case 'app_send_session_message':
+      case 'app_post_swarm_message': {
+        if (args.swarmBoard || name === 'app_post_swarm_message') {
+          const swarmId = args.swarmBoard?.swarmId ?? args.swarmId ?? swarmWorkstreams[0]?.swarmId;
+          const sw = swarmWorkstreams.find((s) => s.swarmId === swarmId);
+          const nextSeq = (sw?.distributedBoard?.headSeq ?? 0) + 1;
+          if (sw?.distributedBoard) {
+            sw.distributedBoard.headSeq = nextSeq;
+            sw.distributedBoard.posts.push({
+              seq: nextSeq,
+              senderWorker: 'operator',
+              senderHostId: 'local-workstation',
+              verifiedActor: 'human_sidecar',
+              channel: args.swarmBoard?.channel ?? args.channel ?? 'main',
+              wakeTargets: [],
+              text: String(args.message ?? ''),
+              time: new Date().toISOString(),
+              createdAt: new Date().toISOString(),
+            });
+          }
+          return {
+            ok: true,
+            status: 'delivered',
+            queuedCount: 0,
+            seq: nextSeq,
+            sessionId: args.sessionId ?? '',
+          };
+        }
+        return {
+          ok: true,
+          status: 'accepted',
+          queuedCount: 1,
+          sessionId: args.sessionId ?? 'sess-win-failover',
+        };
+      }
+      case 'app_get_session_history': {
+        const sid = args.sessionId || 'sess-win-failover';
+        const beforeSeq = typeof args.beforeSeq === 'number' ? args.beforeSeq : 100;
+        const events = [
+          {
+            eventSeq: Math.max(1, beforeSeq - 2),
+            eventId: `hist-${sid}-1`,
+            type: 'turn.started',
+            timestamp: isoMinutesAgo(18),
+            hostId: 'host-win-01',
+            sessionId: sid,
+            payload: {},
+          },
+          {
+            eventSeq: Math.max(2, beforeSeq - 1),
+            eventId: `hist-${sid}-2`,
+            type: 'turn.completed',
+            timestamp: isoMinutesAgo(15),
+            hostId: 'host-win-01',
+            sessionId: sid,
+            payload: {},
+          },
+        ];
+        return { events, hasMore: false, oldestSeq: events[0].eventSeq, newestSeq: events[1].eventSeq };
+      }
+      case 'app_export_patch':
+      case 'app_export_remote_patch':
+        return {
+          patch: 'diff --git a/src/index.ts b/src/index.ts\n--- a/src/index.ts\n+++ b/src/index.ts\n@@ -1 +1 @@\n-export const ok = false;\n+export const ok = true;\n',
+          changedFiles: ['src/index.ts'],
+          bytes: 126,
+          truncated: false,
+        };
+      case 'app_fetch_artifact':
+        return {
+          relativePath: String(args.relativePath ?? 'README.md'),
+          content: '// Fixture artifact preview\nexport const ok = true;\n',
+          bytes: 51,
+          truncated: false,
+        };
+      case 'app_push_ephemeral_branch':
+        return {
+          branchName: 'refs/heads/swarm/fixture/worker-1',
+          commitSha: '9d4c2a1b8e7f6051',
+          remoteName: 'origin',
+        };
+      case 'app_handoff_to_chat':
+        return {
+          ok: true,
+          conversationId: 'conv-handoff-01',
+          prompt: `Handoff: ${args.title ?? 'session'}`,
+          fallbackToHostSendMessage: false,
+        };
+      case 'app_check_updates':
+        updateStatus.lastCheckedAt = new Date().toISOString();
+        return { ...updateStatus };
+      case 'app_update_config':
+        updateStatus.config = { ...updateStatus.config, ...args };
+        return { ...updateStatus, hasGithubToken: Boolean(updateStatus.config.hasCustomToken) };
+      case 'app_rollback_update':
+        return {
+          ok: true,
+          restoredVersion: updateStatus.rollbackVersion,
+          previousVersion: PLUGIN_VERSION,
+          reloadRequired: true,
+          mcpRefreshed: true,
+          message: `Restored backup v${updateStatus.rollbackVersion} (fixture).`,
+        };
+      case 'app_apply_setup':
+        return {
+          jobId: 'setup-job-fixture-1',
+          planId: 'plan-fixture',
+          planHash: String(args.planHash ?? 'hash'),
+          modes: ['core'],
+          status: 'completed',
+          startedAt: new Date().toISOString(),
+          completedAt: new Date().toISOString(),
+          includeAdminElevation: Boolean(args.includeAdminElevation),
+          steps: [],
+          logs: [{ seq: 1, timestamp: new Date().toISOString(), level: 'info', message: 'Fixture setup applied cleanly.' }],
+          requiresRestart: false,
+        };
+      case 'app_get_setup_job':
+        return handleAction('app_apply_setup', { planHash: 'hash' });
+      case 'app_create_session':
+        return {
+          sessionId: `sess-new-${Date.now().toString(36)}`,
+          hostId: args.hostId || 'host-win-01',
+          lifecycle: 'running',
+        };
+      case 'app_update_session_control':
+        return { applied: true, message: 'Applied live control (fixture).' };
+      case 'app_get_hub_diagnostics':
+        return {
+          pid: 18420,
+          uptimeSec: 14_820,
+          startedAtMs: Date.now() - 14_820_000,
+          version: PLUGIN_VERSION,
+          nodeVersion: process.version,
+          memoryRssBytes: 98 * 1024 * 1024,
+          heapUsedBytes: 42 * 1024 * 1024,
+          pipePath: '\\\\.\\pipe\\antigravity-remote-hub',
+          connectedIpcClients: 3,
+          ipcClientsByKind: { mcp: 1, sidecar: 1, daemon: 1 },
+          sseSubscribers: 1,
+          activeAdapters: 3,
+          inMemoryCounts: {
+            hosts: hosts.length,
+            sessions: sessions.length,
+            pendingApprovals: pendingApprovals.filter((a) => a.status === 'pending').length,
+            swarms: swarmWorkstreams.length,
+            events: 142,
+          },
+          localDaemonAttached: true,
+          syncStatus: {
+            enabled: hubSyncEnabled,
+            revision: hubSyncRevision,
+            lastSyncedAtMs: Date.now() - 90_000,
+            conflict: false,
+            brokerUrl: authStatus.brokerUrl,
+          },
+          autoRolloutFleet: true,
+          agentControlPolicy: hubConfigState.agentControlPolicy,
+          peerHubs: [
+            {
+              hostId: 'host-mac-03',
+              label: 'mac-arm64-runner',
+              localHubStatus: {
+                running: true,
+                pid: 4120,
+                version: PLUGIN_VERSION,
+                uptimeSec: 9_400,
+                autoRolloutFleet: false,
+                syncEnabled: true,
+                syncRevision: hubSyncRevision,
+              },
+            },
+          ],
+          competingAutoRolloutHubs: [],
+        };
+      case 'app_get_hub_logs': {
+        const count = Math.min(1000, Math.max(1, Number(args.lines) || 200));
+        return {
+          ok: true,
+          path: '~/.gemini/config/antigravity-remote/local-hub.log',
+          truncated: false,
+          lines: [
+            `${isoMinutesAgo(10)} [INFO] Local Hub v${PLUGIN_VERSION} started (PID 18420)`,
+            `${isoMinutesAgo(6)} [INFO] Attached local HostDaemon and 3 remote peers`,
+            `${isoMinutesAgo(2)} [INFO] E2EE hub-state sync complete (revision ${hubSyncRevision})`,
+          ].slice(-count),
+        };
+      }
+      case 'app_hub_lifecycle':
+        return {
+          ok: true,
+          action: args.action === 'stop' ? 'stop' : 'restart',
+          scheduled: true,
+          message: `Fixture Local Hub ${args.action ?? 'restart'} scheduled.`,
+        };
+      case 'app_hub_sync_now':
+        hubSyncRevision += 1;
+        return {
+          ok: true,
+          revision: hubSyncRevision,
+          updatedAtMs: Date.now(),
+          status: 'synced',
+          conflict: false,
+        };
+      case 'app_hub_set_sync_enabled':
+        hubSyncEnabled = Boolean(args.enabled);
+        return { ok: true, syncEnabled: hubSyncEnabled };
+      case 'app_get_remote_hub_status':
+        return {
+          ok: true,
+          configured: true,
+          brokerUrl: authStatus.brokerUrl,
+          brokerRttMs: 28,
+          relayRttMs: 24,
+          status: {
+            ok: true,
+            broker: {
+              service: 'ag-remote-broker',
+              channel: 'stable',
+              version: PLUGIN_VERSION,
+              activeKeyId: 'kms-ed25519-2026-01',
+              relayOrigin: 'wss://ag-remote-relay-demo-ue.a.run.app',
+              uptimeSec: 432_100,
+              startedAtMs: Date.now() - 432_100_000,
+              memoryRssBytes: 112 * 1024 * 1024,
+              allowedEmails: ['alex.dev@example.com'],
+              allowedDomains: ['example.com'],
+              timestamp: new Date().toISOString(),
+            },
+            jwksKeys: [
+              { kid: 'kms-ed25519-2026-01', kty: 'OKP', crv: 'Ed25519', active: true, status: 'active' },
+              { kid: 'kms-ed25519-2025-12', kty: 'OKP', crv: 'Ed25519', active: false, status: 'retiring' },
+            ],
+            counts: {
+              registeredHosts: hosts.length,
+              onlineHosts: 2,
+              staleHosts: 1,
+              attestedDevices: 4,
+              swarmRegistry: swarmWorkstreams.length,
+              swarmBoards: swarmWorkstreams.length,
+              revocations: remoteRevocations.length,
+              pendingOauthSessions: 0,
+            },
+            hosts: hosts.map((h, idx) => ({
+              hostId: h.hostId,
+              label: h.displayName,
+              ownerEmail: 'alex.dev@example.com',
+              lastSeenAtMs: Date.now() - idx * 120_000,
+              online: idx < 2,
+              connectedAtMs: idx < 2 ? Date.now() - (idx + 1) * 3_600_000 : undefined,
+              callerCount: idx === 0 ? 2 : idx === 1 ? 1 : 0,
+              a2aVersion: '1.0',
+              version: PLUGIN_VERSION,
+            })),
+            relay: {
+              ok: true,
+              service: 'ag-remote-relay',
+              channel: 'stable',
+              version: PLUGIN_VERSION,
+              relayOrigin: 'wss://ag-remote-relay-demo-ue.a.run.app',
+              uptimeSec: 432_100,
+              startedAtMs: Date.now() - 432_100_000,
+              memoryRssBytes: 76 * 1024 * 1024,
+              heapUsedBytes: 31 * 1024 * 1024,
+              maxCallersPerHost: 16,
+              counters: {
+                framesRelayed: 48_920,
+                bytesRelayed: 62_400_000,
+                hostConnects: 42,
+                callerConnects: 118,
+                ticketRejects: 1,
+                ticketReplays: 0,
+                authErrors: 0,
+              },
+              hosts: [
+                { hostId: 'host-win-01', connectedAtMs: Date.now() - 3_600_000, lastActivityAtMs: Date.now() - 2_000, callerCount: 2, framesRelayed: 28_100, bytesRelayed: 41_200_000 },
+                { hostId: 'host-lin-02', connectedAtMs: Date.now() - 7_200_000, lastActivityAtMs: Date.now() - 12_000, callerCount: 1, framesRelayed: 20_820, bytesRelayed: 21_200_000 },
+              ],
+              swarmSocketsByScope: { 'swarm-release-qa': 3 },
+              activeHosts: 2,
+              activeCallers: 3,
+              activeSwarmSockets: 3,
+              timestamp: new Date().toISOString(),
+            },
+            headscaleConfigured: true,
+            headscaleUrl: 'https://hs.mesh.example',
+            revocations: remoteRevocations,
           },
         };
+      case 'app_get_hub_metrics': {
+        const range = ['1h', '24h', '7d', '14d'].includes(args.range) ? args.range : '24h';
+        const sourceId = typeof args.sourceId === 'string' && args.sourceId ? args.sourceId : undefined;
+        return {
+          ok: true,
+          range,
+          bucketMs: 300_000,
+          buckets: buildMetricsBuckets(range, sourceId),
+          liveBucket: null,
+        };
+      }
+      case 'app_remote_relay_disconnect':
+        return { ok: true, hostId: args.hostId, disconnected: true };
+      case 'app_remote_deregister_host':
+        return { ok: true, hostId: args.hostId, deregistered: true };
+      case 'app_remote_remove_revocation':
+        return { ok: true, targetId: args.targetId, removed: true };
+      case 'app_remote_prune_swarm':
+        return { ok: true, swarmId: args.swarmId, pruned: true };
+      case 'app_get_headscale_overview':
+        return {
+          ok: true,
+          configured: true,
+          headscaleUrl: 'https://hs.mesh.example',
+          healthy: true,
+          nodes: headscaleNodes,
+          users: [{ id: '1', name: 'alex', displayName: 'Alex Dev' }],
+          routes: headscaleRoutes,
+          preauthKeys: headscalePreauthKeys,
+          apiKeys: [{ id: '1', prefix: 'hsapi-9f8e', expiration: isoDaysFromNow(90), lastSeen: isoMinutesAgo(2) }],
+          policy: { acls: [{ action: 'accept', src: ['alex'], dst: ['*:*'] }] },
+        };
+      case 'app_headscale_node_action':
+        return { ok: true, nodeId: args.nodeId, action: args.action };
+      case 'app_headscale_route_action': {
+        const r = headscaleRoutes.find((x) => String(x.id) === String(args.routeId));
+        if (r) r.enabled = args.action === 'enable';
+        return { ok: true, routeId: args.routeId, enabled: args.action === 'enable' };
+      }
+      case 'app_headscale_create_preauth_key': {
+        const created = {
+          id: String(100 + headscalePreauthKeys.length + 1),
+          prefix: 'hskey-new1',
+          key: `hskey-fixture-${randomBytes(12).toString('hex')}`,
+          user: String(args.user ?? 'alex'),
+          reusable: Boolean(args.reusable),
+          ephemeral: Boolean(args.ephemeral),
+          used: false,
+          expiration: args.expiration ?? isoDaysFromNow(1),
+          aclTags: Array.isArray(args.aclTags) ? args.aclTags : [],
+        };
+        headscalePreauthKeys.push({ ...created, key: undefined });
+        return { ok: true, preAuthKey: created };
+      }
+      case 'app_headscale_expire_preauth_key':
+        return { ok: true, expired: true };
       default:
         return { ok: true };
     }
@@ -1624,7 +2151,35 @@ function buildPreloadJs() {
 `;
 }
 
-function buildMcpHostHtml(theme, tab) {
+function buildMcpHostHtml(theme, tab, mode = 'aux_pane') {
+  const isGlobal = mode === 'global';
+  const isInline = mode === 'inline';
+  const styleVars =
+    theme === 'dark'
+      ? {
+          '--color-background-primary': '#070708',
+          '--color-background-secondary': '#131317',
+          '--color-background-tertiary': 'rgba(255, 255, 255, 0.075)',
+          '--color-text-primary': '#ffffff',
+          '--color-text-secondary': '#bcbdc6',
+          '--color-text-tertiary': '#87888f',
+          '--color-border-primary': 'rgba(255, 255, 255, 0.10)',
+          '--color-border-secondary': 'rgba(255, 255, 255, 0.11)',
+          '--color-ring-primary': '#2f71e3',
+          '--font-sans': 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+        }
+      : {
+          '--color-background-primary': '#ffffff',
+          '--color-background-secondary': '#f8f9fa',
+          '--color-background-tertiary': 'rgba(10, 10, 12, 0.06)',
+          '--color-text-primary': '#0a0a0c',
+          '--color-text-secondary': '#3f3f46',
+          '--color-text-tertiary': '#71717a',
+          '--color-border-primary': 'rgba(10, 10, 12, 0.10)',
+          '--color-border-secondary': 'rgba(10, 10, 12, 0.11)',
+          '--color-ring-primary': '#2f75c3',
+          '--font-sans': 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+        };
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1653,6 +2208,9 @@ function buildMcpHostHtml(theme, tab) {
     (function() {
       var targetTheme = ${JSON.stringify(theme)};
       var targetTab = ${JSON.stringify(tab)};
+      var isGlobal = ${JSON.stringify(isGlobal)};
+      var isInline = ${JSON.stringify(isInline)};
+      var hostStyleVars = ${JSON.stringify(styleVars)};
       var frame = null;
 
       window.addEventListener('message', function(event) {
@@ -1662,26 +2220,32 @@ function buildMcpHostHtml(theme, tab) {
         if (!win) return;
 
         if (msg.method === 'ui/initialize') {
+          var hostCapabilities = {
+            serverTools: { listChanged: false },
+            openLinks: {}
+          };
+          if (!isGlobal) {
+            hostCapabilities.message = {};
+            hostCapabilities.updateModelContext = {};
+          }
+          var containerDimensions = isGlobal
+            ? { width: window.innerWidth || 1280, height: window.innerHeight || 880 }
+            : isInline
+              ? { width: window.innerWidth || 680, maxHeight: 600 }
+              : { width: window.innerWidth || 680, height: window.innerHeight || 880 };
           win.postMessage({
             jsonrpc: '2.0',
             id: msg.id,
             result: {
               protocolVersion: '2026-01-26',
               hostInfo: { name: 'Antigravity', version: '2.0.0' },
-              hostCapabilities: {
-                serverTools: { listChanged: false },
-                openLinks: {},
-                message: {},
-                updateModelContext: {}
-              },
+              hostCapabilities: hostCapabilities,
               hostContext: {
                 theme: targetTheme,
                 displayMode: 'inline',
                 platform: 'web',
-                containerDimensions: {
-                  width: window.innerWidth || 680,
-                  height: window.innerHeight || 880
-                }
+                containerDimensions: containerDimensions,
+                styles: { variables: hostStyleVars }
               }
             }
           }, '*');
@@ -1708,10 +2272,11 @@ function buildMcpHostHtml(theme, tab) {
         if (msg.method === 'tools/call') {
           var toolName = msg.params && msg.params.name;
           var toolArgs = (msg.params && msg.params.arguments) || {};
+          var toolMeta = (msg.params && msg.params._meta) || undefined;
           fetch('/api/mcp-tool', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name: toolName, arguments: toolArgs })
+            body: JSON.stringify({ name: toolName, arguments: toolArgs, _meta: toolMeta })
           })
             .then(function(r) { return r.json(); })
             .then(function(data) {
@@ -1843,8 +2408,10 @@ async function startFixtureServer(opts = {}) {
       if (pathname === '/mcp-host.html') {
         const theme = url.searchParams.get('theme') === 'light' ? 'light' : 'dark';
         const tab = url.searchParams.get('tab') || 'fleet';
+        const rawMode = url.searchParams.get('mode') || 'aux_pane';
+        const mode = rawMode === 'global' || rawMode === 'inline' ? rawMode : 'aux_pane';
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(buildMcpHostHtml(theme, tab));
+        res.end(buildMcpHostHtml(theme, tab, mode));
         return;
       }
       if (pathname === '/gallery') {
@@ -1954,9 +2521,38 @@ async function startFixtureServer(opts = {}) {
         return;
       }
 
-      if (pathname === '/api/updates/status' || pathname === '/api/updates/config') {
+      if (pathname === '/api/updates/status') {
         const status = store.handleAction('app_get_update_status');
         sendJson(res, 200, { ...status, hasGithubToken: false });
+        return;
+      }
+      if (pathname === '/api/updates/config') {
+        if (method === 'POST') {
+          const body = await readJsonBody(req);
+          sendJson(res, 200, store.handleAction('app_update_config', body));
+          return;
+        }
+        const status = store.handleAction('app_get_update_status');
+        sendJson(res, 200, { ...status, hasGithubToken: false });
+        return;
+      }
+      if (pathname === '/api/updates/check' && method === 'POST') {
+        sendJson(res, 200, store.handleAction('app_check_updates'));
+        return;
+      }
+      if (pathname === '/api/updates/rollback' && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, store.handleAction('app_rollback_update', body));
+        return;
+      }
+      if (pathname === '/api/setup/apply' && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, store.handleAction('app_apply_setup', body));
+        return;
+      }
+      const setupJobMatch = /^\/api\/setup\/jobs\/([^/]+)$/.exec(pathname);
+      if (setupJobMatch) {
+        sendJson(res, 200, store.handleAction('app_get_setup_job', { jobId: decodeURIComponent(setupJobMatch[1]) }));
         return;
       }
 
@@ -2026,6 +2622,11 @@ async function startFixtureServer(opts = {}) {
       }
 
       if (pathname === '/api/config/hub') {
+        if (method === 'POST') {
+          const body = await readJsonBody(req);
+          sendJson(res, 200, store.handleAction('app_update_hub_config', body));
+          return;
+        }
         sendJson(res, 200, store.handleAction('app_get_hub_config'));
         return;
       }
@@ -2057,6 +2658,252 @@ async function startFixtureServer(opts = {}) {
       if (pathname === '/api/actions/refresh-host-drivers' && method === 'POST') {
         const body = await readJsonBody(req);
         sendJson(res, 200, store.handleAction('app_list_host_drivers', body));
+        return;
+      }
+
+      if (pathname === '/api/actions/set-transport-order' && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, store.handleAction('app_update_host_policy_ui', body));
+        return;
+      }
+      if (pathname === '/api/actions/update-allowed-identities' && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, store.handleAction('app_update_host_policy_ui', body));
+        return;
+      }
+      if (pathname === '/api/actions/discover-swarms' && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, store.handleAction('app_discover_swarms', body));
+        return;
+      }
+      if (pathname === '/api/actions/handoff-chat' && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, store.handleAction('app_handoff_to_chat', body));
+        return;
+      }
+      if (pathname === '/api/actions/enroll-host' && method === 'POST') {
+        sendJson(res, 200, { registered: true, hostId: 'local-workstation' });
+        return;
+      }
+      if (pathname === '/api/actions/remove-host' && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, { removed: true, hostId: body.hostId ?? '' });
+        return;
+      }
+      if (pathname === '/api/config/known-host' && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, store.handleAction('app_update_known_host', body));
+        return;
+      }
+      if (pathname === '/api/ag2/refresh-mcp' && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, {
+          ok: true,
+          serverName: body.serverName || 'antigravity-remote_hub',
+          refreshedAt: new Date().toISOString(),
+        });
+        return;
+      }
+      if (pathname === '/api/ag2/nudge-coordinator' && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, {
+          ok: true,
+          conversationId: body.conversationId || 'conv-local-coord',
+          deliveredMessage: body.message || '',
+          sentAt: new Date().toISOString(),
+        });
+        return;
+      }
+      if (pathname === '/api/sessions/create' && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, store.handleAction('app_create_session', body));
+        return;
+      }
+      const swarmPostMatch = /^\/api\/swarm\/([^/]+)\/post$/.exec(pathname);
+      if (swarmPostMatch && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(
+          res,
+          200,
+          store.handleAction('app_send_session_message', {
+            message: body.message,
+            swarmBoard: { swarmId: decodeURIComponent(swarmPostMatch[1]), channel: body.channel },
+          }),
+        );
+        return;
+      }
+      const sessHistMatch = /^\/api\/sessions\/([^/]+)\/history$/.exec(pathname);
+      if (sessHistMatch) {
+        const beforeSeq = url.searchParams.get('beforeSeq');
+        sendJson(
+          res,
+          200,
+          store.handleAction('app_get_session_history', {
+            sessionId: decodeURIComponent(sessHistMatch[1]),
+            ...(beforeSeq ? { beforeSeq: Number.parseInt(beforeSeq, 10) } : {}),
+          }),
+        );
+        return;
+      }
+      const sessExportMatch = /^\/api\/sessions\/([^/]+)\/export-patch$/.exec(pathname);
+      if (sessExportMatch && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(
+          res,
+          200,
+          store.handleAction('app_export_patch', { sessionId: decodeURIComponent(sessExportMatch[1]), ...body }),
+        );
+        return;
+      }
+      const sessArtMatch = /^\/api\/sessions\/([^/]+)\/artifacts$/.exec(pathname);
+      if (sessArtMatch) {
+        sendJson(
+          res,
+          200,
+          store.handleAction('app_fetch_artifact', {
+            sessionId: decodeURIComponent(sessArtMatch[1]),
+            relativePath: url.searchParams.get('relativePath') || 'README.md',
+          }),
+        );
+        return;
+      }
+      const sessMsgMatch = /^\/api\/sessions\/([^/]+)\/message$/.exec(pathname);
+      if (sessMsgMatch && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(
+          res,
+          200,
+          store.handleAction('app_send_session_message', { sessionId: decodeURIComponent(sessMsgMatch[1]), ...body }),
+        );
+        return;
+      }
+      const sessCtrlMatch = /^\/api\/sessions\/([^/]+)\/control$/.exec(pathname);
+      if (sessCtrlMatch && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(
+          res,
+          200,
+          store.handleAction('app_update_session_control', { sessionId: decodeURIComponent(sessCtrlMatch[1]), ...body }),
+        );
+        return;
+      }
+      const sessPushMatch = /^\/api\/sessions\/([^/]+)\/push-ephemeral-branch$/.exec(pathname);
+      if (sessPushMatch && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(
+          res,
+          200,
+          store.handleAction('app_push_ephemeral_branch', { sessionId: decodeURIComponent(sessPushMatch[1]), ...body }),
+        );
+        return;
+      }
+      const hostPolicyMatch = /^\/api\/hosts\/([^/]+)\/policy$/.exec(pathname);
+      if (hostPolicyMatch && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(
+          res,
+          200,
+          store.handleAction('app_update_host_policy', { hostId: decodeURIComponent(hostPolicyMatch[1]), ...body }),
+        );
+        return;
+      }
+      const hostDaemonMatch = /^\/api\/hosts\/([^/]+)\/daemon-config$/.exec(pathname);
+      if (hostDaemonMatch && method === 'POST') {
+        const body = await readJsonBody(req);
+        sendJson(
+          res,
+          200,
+          store.handleAction('app_update_host_daemon_config', { hostId: decodeURIComponent(hostDaemonMatch[1]), ...body }),
+        );
+        return;
+      }
+      const hostCardMatch = /^\/api\/hosts\/([^/]+)\/agent-card$/.exec(pathname);
+      if (hostCardMatch && method === 'GET') {
+        sendJson(
+          res,
+          200,
+          store.handleAction('app_get_agent_card', {
+            hostId: decodeURIComponent(hostCardMatch[1]),
+            refresh: url.searchParams.get('refresh') === 'true',
+          }),
+        );
+        return;
+      }
+
+      // v8.0 Hub Management Dashboard routes
+      if (pathname === '/api/hub/diagnostics' && method === 'GET') {
+        sendJson(res, 200, store.handleAction('app_get_hub_diagnostics'));
+        return;
+      }
+      if (pathname === '/api/hub/logs' && method === 'GET') {
+        const lines = url.searchParams.get('lines');
+        sendJson(res, 200, store.handleAction('app_get_hub_logs', lines ? { lines: Number.parseInt(lines, 10) } : {}));
+        return;
+      }
+      if (pathname === '/api/hub/lifecycle' && method === 'POST') {
+        sendJson(res, 200, store.handleAction('app_hub_lifecycle', await readJsonBody(req)));
+        return;
+      }
+      if (pathname === '/api/hub/sync' && method === 'POST') {
+        sendJson(res, 200, store.handleAction('app_hub_sync_now', await readJsonBody(req)));
+        return;
+      }
+      if (pathname === '/api/hub/sync-enabled' && method === 'POST') {
+        sendJson(res, 200, store.handleAction('app_hub_set_sync_enabled', await readJsonBody(req)));
+        return;
+      }
+      if (pathname === '/api/hub/remote-status' && method === 'GET') {
+        sendJson(res, 200, store.handleAction('app_get_remote_hub_status'));
+        return;
+      }
+      if (pathname === '/api/hub/metrics' && method === 'GET') {
+        sendJson(
+          res,
+          200,
+          store.handleAction('app_get_hub_metrics', {
+            range: url.searchParams.get('range') || '24h',
+            sourceId: url.searchParams.get('sourceId') || undefined,
+          }),
+        );
+        return;
+      }
+      if (pathname === '/api/hub/remote/disconnect' && method === 'POST') {
+        sendJson(res, 200, store.handleAction('app_remote_relay_disconnect', await readJsonBody(req)));
+        return;
+      }
+      const remoteHostDelMatch = /^\/api\/hub\/remote\/hosts\/([^/]+)$/.exec(pathname);
+      if (remoteHostDelMatch && method === 'DELETE') {
+        sendJson(res, 200, store.handleAction('app_remote_deregister_host', { hostId: decodeURIComponent(remoteHostDelMatch[1]) }));
+        return;
+      }
+      if (pathname === '/api/hub/remote/revocations/remove' && method === 'POST') {
+        sendJson(res, 200, store.handleAction('app_remote_remove_revocation', await readJsonBody(req)));
+        return;
+      }
+      if (pathname === '/api/hub/remote/swarms/prune' && method === 'POST') {
+        sendJson(res, 200, store.handleAction('app_remote_prune_swarm', await readJsonBody(req)));
+        return;
+      }
+      if (pathname === '/api/hub/headscale/overview' && method === 'GET') {
+        sendJson(res, 200, store.handleAction('app_get_headscale_overview'));
+        return;
+      }
+      const hsNodeMatch = /^\/api\/hub\/headscale\/nodes\/([^/]+)\/(expire|delete)$/.exec(pathname);
+      if (hsNodeMatch && method === 'POST') {
+        sendJson(res, 200, store.handleAction('app_headscale_node_action', { nodeId: decodeURIComponent(hsNodeMatch[1]), action: hsNodeMatch[2] }));
+        return;
+      }
+      const hsRouteMatch = /^\/api\/hub\/headscale\/routes\/([^/]+)\/(enable|disable)$/.exec(pathname);
+      if (hsRouteMatch && method === 'POST') {
+        sendJson(res, 200, store.handleAction('app_headscale_route_action', { routeId: decodeURIComponent(hsRouteMatch[1]), action: hsRouteMatch[2] }));
+        return;
+      }
+      if (pathname === '/api/hub/headscale/preauthkeys' && method === 'POST') {
+        sendJson(res, 200, store.handleAction('app_headscale_create_preauth_key', await readJsonBody(req)));
+        return;
+      }
+      if (pathname === '/api/hub/headscale/preauthkeys/expire' && method === 'POST') {
+        sendJson(res, 200, store.handleAction('app_headscale_expire_preauth_key', await readJsonBody(req)));
         return;
       }
 
@@ -2872,6 +3719,22 @@ async function captureAllMedia(outDir) {
 
 async function main() {
   const args = process.argv.slice(2);
+  if (args.includes('--help') || args.includes('-h')) {
+    process.stdout.write(
+      [
+        'Usage: node scripts/capture-readme-media.mjs [options]',
+        '',
+        'Options:',
+        '  --help, -h         Show this help message and exit',
+        '  --serve-only       Start the fixture + gallery server on 127.0.0.1 and wait',
+        '  --port <port>      Port for --serve-only (default: 0 / random)',
+        '  --out-dir <path>   Output directory for generated media (default: docs/media)',
+        '',
+        'Query params on /mcp-host.html: ?tab=fleet|hub|swarm|...&theme=dark|light&mode=aux_pane|global|inline',
+      ].join('\n') + '\n',
+    );
+    return;
+  }
   const serveOnly = args.includes('--serve-only');
   const outIdx = args.indexOf('--out-dir');
   const outDir = resolve(outIdx >= 0 && args[outIdx + 1] ? args[outIdx + 1] : DEFAULT_OUT_DIR);

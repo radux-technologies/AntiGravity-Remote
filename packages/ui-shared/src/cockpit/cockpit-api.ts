@@ -5,6 +5,10 @@ import type {
   EphemeralBranchResult,
   EventEnvelope,
   FleetUpgradeJobState,
+  HeadscaleCreatePreauthKeyRequest,
+  HeadscaleCreatePreauthKeyResponse,
+  HeadscaleExpirePreauthKeyRequest,
+  HeadscaleOverview,
   HostConfigSnapshot,
   HostDiagnosticsSnapshot,
   HostDriverDescriptor,
@@ -12,15 +16,19 @@ import type {
   HostTransportDescriptor,
   HubConfig,
   HubConfigPatch,
+  HubMetricsBucket,
+  HubMetricsRange,
   IdentityMatchRule,
   IsolationMode,
   KnownHostEntry,
   KnownHostPatch,
   LandingMode,
+  LocalHubDiagnostics,
   McpToolSchemas,
   PermissionMode,
   QueuedTurnSummary,
   RemoteEvent,
+  RemoteHubStatus,
   SessionControlResult,
   SwarmSessionContext,
 } from '@ag-remote/protocol';
@@ -80,6 +88,93 @@ export interface Ag2HealthResponse {
   readonly reason?: string | undefined;
 }
 
+export interface PeerLocalHubStatusSummary {
+  readonly running: boolean;
+  readonly pid?: number | undefined;
+  readonly version?: string | undefined;
+  readonly startedAtMs?: number | undefined;
+  readonly uptimeSec?: number | undefined;
+  readonly autoRolloutFleet?: boolean | undefined;
+  readonly syncEnabled?: boolean | undefined;
+  readonly syncRevision?: number | undefined;
+}
+
+export interface PeerHubEntry {
+  readonly hostId: string;
+  readonly label?: string | undefined;
+  readonly localHubStatus: PeerLocalHubStatusSummary;
+}
+
+export type HubDiagnosticsResponse = LocalHubDiagnostics & {
+  readonly peerHubs?: readonly PeerHubEntry[] | undefined;
+  readonly competingAutoRolloutHubs?: readonly string[] | undefined;
+};
+
+export interface HubLogsResponse {
+  readonly ok: boolean;
+  readonly lines: readonly string[];
+  readonly path?: string | undefined;
+  readonly truncated?: boolean | undefined;
+  readonly error?: string | undefined;
+}
+
+export interface HubLifecycleResponse {
+  readonly ok: boolean;
+  readonly action: 'restart' | 'stop';
+  readonly scheduled?: boolean | undefined;
+  readonly message?: string | undefined;
+  readonly error?: string | undefined;
+}
+
+export interface HubSyncNowResponse {
+  readonly ok: boolean;
+  readonly revision?: number | undefined;
+  readonly updatedAtMs?: number | undefined;
+  readonly status?: string | undefined;
+  readonly conflict?: boolean | undefined;
+  readonly error?: string | undefined;
+}
+
+export interface HubSetSyncEnabledResponse {
+  readonly ok: boolean;
+  readonly syncEnabled: boolean;
+  readonly error?: string | undefined;
+}
+
+export interface RemoteHubStatusResponse {
+  readonly ok: boolean;
+  readonly configured: boolean;
+  readonly brokerUrl?: string | undefined;
+  readonly brokerRttMs?: number | undefined;
+  readonly relayRttMs?: number | undefined;
+  readonly status?: (RemoteHubStatus & {
+    readonly revocations?: readonly { readonly targetId: string; readonly reason?: string | undefined; readonly revokedAt?: string | number | undefined }[] | undefined;
+    readonly swarms?: readonly { readonly swarmId: string; readonly title?: string | undefined; readonly updatedAtMs?: number | undefined }[] | undefined;
+  }) | undefined;
+  readonly error?: string | undefined;
+}
+
+export interface HubMetricsResponse {
+  readonly ok: boolean;
+  readonly range: HubMetricsRange;
+  readonly bucketMs: number;
+  readonly buckets: readonly HubMetricsBucket[];
+  readonly liveBucket?: HubMetricsBucket | null | undefined;
+  readonly remoteError?: string | undefined;
+  readonly error?: string | undefined;
+}
+
+export interface HubActionResult {
+  readonly ok: boolean;
+  readonly message?: string | undefined;
+  readonly error?: string | undefined;
+  readonly [key: string]: unknown;
+}
+
+export type HeadscaleOverviewResponse =
+  | HeadscaleOverview
+  | { readonly ok: false; readonly configured: boolean; readonly error: string };
+
 export interface CockpitApi {
   fetchSnapshotDelta(etag?: string, since?: string): Promise<SnapshotDeltaResponse>;
   enrollHost(input?: {
@@ -127,6 +222,7 @@ export interface CockpitApi {
     readonly hostId?: string | undefined;
     readonly prompt: string;
     readonly workspaceId?: string | undefined;
+    readonly cwd?: string | undefined;
     readonly isolationMode?: IsolationMode | undefined;
     readonly requestedMode?: PermissionMode | undefined;
     readonly driverKind?: DriverKind | undefined;
@@ -184,6 +280,22 @@ export interface CockpitApi {
   handoffToChat(
     input: McpToolSchemas['app_handoff_to_chat']['input'],
   ): Promise<McpToolSchemas['app_handoff_to_chat']['output']>;
+  getHubDiagnostics?(): Promise<HubDiagnosticsResponse>;
+  getHubLogs?(opts?: { readonly lines?: number | undefined }): Promise<HubLogsResponse>;
+  hubLifecycle?(input: { readonly action: 'restart' | 'stop'; readonly confirm: true }): Promise<HubLifecycleResponse>;
+  hubSyncNow?(input?: { readonly force?: boolean | undefined; readonly direction?: 'auto' | 'pull' | 'push' | undefined }): Promise<HubSyncNowResponse>;
+  hubSetSyncEnabled?(input: { readonly enabled: boolean }): Promise<HubSetSyncEnabledResponse>;
+  getRemoteHubStatus?(): Promise<RemoteHubStatusResponse>;
+  getHubMetrics?(opts?: { readonly range?: HubMetricsRange | undefined; readonly sourceId?: string | undefined }): Promise<HubMetricsResponse>;
+  remoteRelayDisconnect?(input: { readonly hostId: string; readonly connIdHex?: string | undefined; readonly reason?: string | undefined }): Promise<HubActionResult>;
+  remoteDeregisterHost?(input: { readonly hostId: string }): Promise<HubActionResult>;
+  remoteRemoveRevocation?(input: { readonly targetId: string }): Promise<HubActionResult>;
+  remotePruneSwarm?(input: { readonly swarmId: string }): Promise<HubActionResult>;
+  getHeadscaleOverview?(): Promise<HeadscaleOverviewResponse>;
+  headscaleNodeAction?(input: { readonly nodeId: string; readonly action: 'expire' | 'delete' }): Promise<HubActionResult>;
+  headscaleRouteAction?(input: { readonly routeId: string; readonly action: 'enable' | 'disable' }): Promise<HubActionResult>;
+  headscaleCreatePreauthKey?(input: HeadscaleCreatePreauthKeyRequest): Promise<HeadscaleCreatePreauthKeyResponse | HubActionResult>;
+  headscaleExpirePreauthKey?(input: HeadscaleExpirePreauthKeyRequest): Promise<HubActionResult>;
 }
 
 export type SidecarCockpitApi = CockpitApi;

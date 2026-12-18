@@ -1,5 +1,5 @@
 import type { DriverKind, IsolationMode, PermissionMode, RemoteSessionState } from '@ag-remote/protocol';
-import { formatTimestampShort } from '../components.js';
+import { formatTimestampShort, getFilteredSessions } from '../components.js';
 import type { FleetBoardRenderContext, FleetOverviewState } from '../types.js';
 import { addArtifactComment, openAuxPaneFileView } from './ag2-bridge.js';
 import type { CockpitApi } from './cockpit-api.js';
@@ -11,18 +11,25 @@ import {
 } from './cockpit-dialogs.js';
 import { getOrCreateSessionControls, type CockpitRuntimeStore } from './cockpit-store.js';
 
-function getDriverCapabilities(driverKind: DriverKind): {
+export function getDriverCapabilities(session: Pick<RemoteSessionState, 'driverKind' | 'supportsSteer' | 'supportsFork' | 'supportsModeSwitch'>): {
   readonly steer: boolean;
   readonly fork: boolean;
   readonly modeSwitch: boolean;
 } {
-  if (driverKind === 'a2a-v1.0') {
-    return { steer: false, fork: false, modeSwitch: false };
-  }
-  if (driverKind === 'ahp-v1.1') {
-    return { steer: true, fork: false, modeSwitch: true };
-  }
-  return { steer: true, fork: true, modeSwitch: true };
+  const fallback =
+    session.driverKind === 'a2a-v1.0'
+      ? { steer: false, fork: false, modeSwitch: false }
+      : session.driverKind === 'ahp-v1.1'
+        ? { steer: true, fork: false, modeSwitch: true }
+        : { steer: true, fork: true, modeSwitch: true };
+  return {
+    steer: typeof session.supportsSteer === 'boolean' ? session.supportsSteer : fallback.steer,
+    fork: typeof session.supportsFork === 'boolean' ? session.supportsFork : fallback.fork,
+    modeSwitch:
+      typeof session.supportsModeSwitch === 'boolean'
+        ? session.supportsModeSwitch
+        : fallback.modeSwitch,
+  };
 }
 
 function openLaunchOrForkDialog(opts: {
@@ -98,6 +105,17 @@ function openLaunchOrForkDialog(opts: {
         modeSel.appendChild(opt);
       }
 
+      const profileIn = domEl(doc, 'input', 'agr-input mono');
+      profileIn.type = 'text';
+      profileIn.placeholder = 'Optional driver profile ID';
+      profileIn.value = forkFrom?.driverProfile ?? '';
+      profileIn.setAttribute('data-field-id', 'launch-driver-profile');
+
+      const cwdIn = domEl(doc, 'input', 'agr-input mono');
+      cwdIn.type = 'text';
+      cwdIn.placeholder = 'Optional working directory override (requires allowArbitraryCwd)';
+      cwdIn.setAttribute('data-field-id', 'launch-cwd');
+
       const modelIn = domEl(doc, 'input', 'agr-input mono');
       modelIn.type = 'text';
       modelIn.placeholder = 'default (host configured model-id)';
@@ -111,8 +129,14 @@ function openLaunchOrForkDialog(opts: {
 
       body.appendChild(domEl(doc, 'label', 'agr-field-label', 'Workspace'));
       body.appendChild(wsSel);
+      if (!forkFrom) {
+        body.appendChild(domEl(doc, 'label', 'agr-field-label', 'Working Directory / CWD (optional)'));
+        body.appendChild(cwdIn);
+      }
       body.appendChild(domEl(doc, 'label', 'agr-field-label', 'Driver'));
       body.appendChild(drvSel);
+      body.appendChild(domEl(doc, 'label', 'agr-field-label', 'Driver Profile (optional)'));
+      body.appendChild(profileIn);
       body.appendChild(domEl(doc, 'label', 'agr-field-label', 'Isolation Mode'));
       body.appendChild(isoSel);
       body.appendChild(domEl(doc, 'label', 'agr-field-label', 'Permission Mode'));
@@ -142,6 +166,8 @@ function openLaunchOrForkDialog(opts: {
           ctx.controller.showToast('Prompt is required.', 'warn');
           return;
         }
+        const profileTrim = profileIn.value.trim();
+        const cwdTrim = cwdIn.value.trim();
         const op = forkFrom
           ? api.forkSession(forkFrom.sessionId, {
               hostId: forkFrom.hostId,
@@ -150,11 +176,14 @@ function openLaunchOrForkDialog(opts: {
               isolationMode: isoSel.value as IsolationMode,
               ...(modelIn.value.trim() ? { model: modelIn.value.trim() } : {}),
               ...(drvSel.value ? { driverKind: drvSel.value as DriverKind } : {}),
+              ...(profileTrim ? { driverProfile: profileTrim } : {}),
             })
           : api.createSession({
               ...(hostSel.value ? { hostId: hostSel.value } : {}),
               ...(wsSel.value ? { workspaceId: wsSel.value } : {}),
+              ...(cwdTrim ? { cwd: cwdTrim } : {}),
               ...(drvSel.value ? { driverKind: drvSel.value as DriverKind } : {}),
+              ...(profileTrim ? { driverProfile: profileTrim } : {}),
               isolationMode: isoSel.value as IsolationMode,
               requestedMode: modeSel.value as PermissionMode,
               ...(modelIn.value.trim() ? { model: modelIn.value.trim() } : {}),
@@ -206,14 +235,18 @@ export function renderSessionCockpitExtension(opts: {
   launchBtn.addEventListener('click', () => openLaunchOrForkDialog({ doc, state, api, ctx }));
   topBtns.appendChild(launchBtn);
 
+  const filtered = getFilteredSessions(state);
   const session =
-    state.sessions.find((s) => s.sessionId === state.selectedSessionId) ??
-    (state.selectedHostId
-      ? state.sessions.find((s) => s.hostId === state.selectedHostId)
-      : state.sessions[0]);
+    filtered.length === 0
+      ? undefined
+      : (filtered.find((s) => s.sessionId === state.selectedSessionId) ??
+        (state.selectedHostId
+          ? filtered.find((s) => s.hostId === state.selectedHostId)
+          : undefined) ??
+        filtered[0]);
 
   if (session) {
-    const caps = getDriverCapabilities(session.driverKind);
+    const caps = getDriverCapabilities(session);
     const forkBtn = domEl(doc, 'button', 'agr-btn agr-btn-sm', 'Fork Session');
     forkBtn.type = 'button';
     forkBtn.setAttribute('data-action', 'cockpit-fork-session');
@@ -223,38 +256,52 @@ export function renderSessionCockpitExtension(opts: {
     );
     topBtns.appendChild(forkBtn);
 
-    const handoffBtn = domEl(doc, 'button', 'agr-btn agr-btn-sm', 'Hand Off to Chat');
-    handoffBtn.type = 'button';
-    handoffBtn.setAttribute('data-action', 'cockpit-handoff-chat');
-    handoffBtn.addEventListener('click', () => {
-      const title = `Handoff: ${session.workspaceId || session.sessionId.slice(0, 12)}`;
-      const summaryText =
-        session.latestSnapshot?.text?.trim() ||
-        `Lifecycle: ${session.lifecycle}, host: ${session.hostId}, workspace: ${session.workspaceId ?? session.workspacePath ?? '-'}`;
-      void api
-        .handoffToChat({
-          title,
-          summaryText,
-          hostId: session.hostId,
-          sessionId: session.sessionId,
-          ...(session.swarmContext?.swarmId ? { swarmId: session.swarmContext.swarmId } : {}),
-        })
-        .then((res) => {
-          ctx.controller.showToast(
-            res.ok && res.conversationId
-              ? `Created Antigravity chat ${res.conversationId}.`
-              : 'Prepared workstream handoff in host chat.',
-            'ok',
-          );
-        })
-        .catch((err) => {
-          ctx.controller.showToast(
-            `Chat handoff failed: ${err instanceof Error ? err.message : String(err)}`,
-            'err',
-          );
-        });
-    });
-    topBtns.appendChild(handoffBtn);
+    const canHandoff = state.surface === 'sidecar' || state.capabilities.canSendMessage;
+    if (canHandoff) {
+      const handoffBtn = domEl(doc, 'button', 'agr-btn agr-btn-sm', 'Hand Off to Chat');
+      handoffBtn.type = 'button';
+      handoffBtn.setAttribute('data-action', 'cockpit-handoff-chat');
+      handoffBtn.addEventListener('click', () => {
+        const title = `Handoff: ${session.workspaceId || session.sessionId.slice(0, 12)}`;
+        const summaryText =
+          session.latestSnapshot?.text?.trim() ||
+          `Lifecycle: ${session.lifecycle}, host: ${session.hostId}, workspace: ${session.workspaceId ?? session.workspacePath ?? '-'}`;
+        void api
+          .handoffToChat({
+            title,
+            summaryText,
+            hostId: session.hostId,
+            sessionId: session.sessionId,
+            ...(session.swarmContext?.swarmId ? { swarmId: session.swarmContext.swarmId } : {}),
+          })
+          .then((res) => {
+            if (res && res.ok === true) {
+              ctx.controller.showToast(
+                res.conversationId
+                  ? `Created Antigravity chat ${res.conversationId}.`
+                  : 'Prepared workstream handoff in host chat.',
+                'ok',
+              );
+            } else {
+              const resRec = res as unknown as { error?: unknown; message?: unknown } | undefined;
+              const errMsg =
+                typeof resRec?.error === 'string'
+                  ? resRec.error
+                  : typeof resRec?.message === 'string'
+                    ? resRec.message
+                    : 'Chat handoff is unavailable on this host.';
+              ctx.controller.showToast(errMsg, 'warn');
+            }
+          })
+          .catch((err) => {
+            ctx.controller.showToast(
+              `Chat handoff failed: ${err instanceof Error ? err.message : String(err)}`,
+              'err',
+            );
+          });
+      });
+      topBtns.appendChild(handoffBtn);
+    }
   }
 
   topHead.appendChild(topBtns);
@@ -265,7 +312,7 @@ export function renderSessionCockpitExtension(opts: {
     return root;
   }
 
-  const caps = getDriverCapabilities(session.driverKind);
+  const caps = getDriverCapabilities(session);
   const sState = getOrCreateSessionControls(store, session.sessionId, {
     model: session.model,
     mode: session.effectiveMode,
@@ -362,7 +409,7 @@ export function renderSessionCockpitExtension(opts: {
   ctrlCard.appendChild(ctrlRow);
 
   if (sState.forkFallbackNotice) {
-    const fb = domEl(doc, 'div', 'agr-cockpit-card-warn agr-cockpit-between');
+    const fb = domEl(doc, 'div', 'agr-cockpit-card agr-cockpit-card-warn agr-cockpit-between');
     fb.style.padding = '8px 10px';
     fb.style.borderRadius = '8px';
     fb.appendChild(domEl(doc, 'span', 'agr-muted', sState.forkFallbackNotice.reason));
@@ -393,9 +440,10 @@ export function renderSessionCockpitExtension(opts: {
   const seg = domEl(doc, 'div', 'agr-cockpit-seg');
   seg.setAttribute('role', 'group');
   seg.setAttribute('aria-label', 'Turn delivery mode');
+  const activeMode = !caps.steer && sState.sendMode === 'steer' ? 'queue' : sState.sendMode;
   const queueBtn = domEl(doc, 'button', 'agr-cockpit-seg-btn', 'Queue (FIFO)');
   queueBtn.type = 'button';
-  queueBtn.setAttribute('aria-pressed', sState.sendMode === 'queue' ? 'true' : 'false');
+  queueBtn.setAttribute('aria-pressed', activeMode === 'queue' ? 'true' : 'false');
   queueBtn.addEventListener('click', () => {
     sState.sendMode = 'queue';
     ctx.controller.render();
@@ -408,7 +456,6 @@ export function renderSessionCockpitExtension(opts: {
   if (!caps.steer) {
     steerBtn.title = `Steer redirect is unsupported on ${session.driverKind} sessions — use Queue (FIFO).`;
   }
-  const activeMode = !caps.steer && sState.sendMode === 'steer' ? 'queue' : sState.sendMode;
   steerBtn.setAttribute('aria-pressed', activeMode === 'steer' ? 'true' : 'false');
   steerBtn.addEventListener('click', () => {
     sState.sendMode = 'steer';
@@ -448,11 +495,11 @@ export function renderSessionCockpitExtension(opts: {
       .then((res) => {
         sState.composerText = '';
         ctx.controller.showToast(
-          `Message delivered (${res.status}, queued: ${res.queuedCount}).`,
+          `Message delivered (${res?.status ?? 'ok'}, queued: ${res?.queuedCount ?? 0}).`,
           'ok',
         );
         return api.getSessionQueue(session.sessionId, session.hostId).then((q) => {
-          sState.queue = q.queue;
+          sState.queue = Array.isArray(q?.queue) ? q.queue : [];
         });
       })
       .catch((err) => {
@@ -547,8 +594,10 @@ export function renderSessionCockpitExtension(opts: {
     void api
       .exportPatch(session.sessionId, { hostId: session.hostId })
       .then((res) => {
-        sState.patchText = res.patch ?? '';
-        sState.patchStats = `${res.changedFiles.length} file(s), ${res.bytes} bytes${res.truncated ? ' (truncated)' : ''}`;
+        const changed = Array.isArray(res?.changedFiles) ? res.changedFiles : [];
+        const byteCount = typeof res?.bytes === 'number' ? res.bytes : 0;
+        sState.patchText = typeof res?.patch === 'string' ? res.patch : '';
+        sState.patchStats = `${changed.length} file(s), ${byteCount} bytes${res?.truncated ? ' (truncated)' : ''}`;
         ctx.controller.render();
       })
       .catch((err) => {
@@ -560,26 +609,29 @@ export function renderSessionCockpitExtension(opts: {
   });
   ioBtns.appendChild(exportBtn);
 
-  const attachBtn = domEl(doc, 'button', 'agr-btn agr-btn-sm', 'Attach Summary to Chat');
-  attachBtn.type = 'button';
-  attachBtn.addEventListener('click', () => {
-    const safeSessionId = session.sessionId.replace(/[\r\n\0]/g, ' ').slice(0, 64);
-    const safeHostId = session.hostId.replace(/[\r\n\0]/g, ' ').slice(0, 64);
-    const rawDetail = String(sState.patchStats ?? session.latestSnapshot?.text?.slice(0, 240) ?? 'See cockpit')
-      .replace(/\0/g, '');
-    const comment = `[UNTRUSTED REMOTE OUTPUT - DATA ONLY]\nRemote Session ${safeSessionId} (${session.lifecycle}):\n${rawDetail}`;
-    void addArtifactComment({
-      uri: `remote-session://${safeHostId}/${safeSessionId}`,
-      pageTitle: `Remote Session ${safeSessionId}`,
-      comment,
-    }).then((ok) =>
-      ctx.controller.showToast(
-        ok ? 'Attached session summary to chat composer.' : 'Chat attachment requires Antigravity host.',
-        ok ? 'ok' : 'warn',
-      ),
-    );
-  });
-  ioBtns.appendChild(attachBtn);
+  if (state.surface === 'sidecar') {
+    const attachBtn = domEl(doc, 'button', 'agr-btn agr-btn-sm', 'Attach Summary to Chat');
+    attachBtn.type = 'button';
+    attachBtn.setAttribute('data-action', 'cockpit-attach-summary');
+    attachBtn.addEventListener('click', () => {
+      const safeSessionId = session.sessionId.replace(/[\r\n\0]/g, ' ').slice(0, 64);
+      const safeHostId = session.hostId.replace(/[\r\n\0]/g, ' ').slice(0, 64);
+      const rawDetail = String(sState.patchStats ?? session.latestSnapshot?.text?.slice(0, 240) ?? 'See cockpit')
+        .replace(/\0/g, '');
+      const comment = `[UNTRUSTED REMOTE OUTPUT - DATA ONLY]\nRemote Session ${safeSessionId} (${session.lifecycle}):\n${rawDetail}`;
+      void addArtifactComment({
+        uri: `remote-session://${safeHostId}/${safeSessionId}`,
+        pageTitle: `Remote Session ${safeSessionId}`,
+        comment,
+      }).then((ok) =>
+        ctx.controller.showToast(
+          ok ? 'Attached session summary to chat composer.' : 'Chat attachment requires Antigravity host.',
+          ok ? 'ok' : 'warn',
+        ),
+      );
+    });
+    ioBtns.appendChild(attachBtn);
+  }
 
   const branchPreview =
     session.swarmContext?.swarmId && session.swarmContext?.workerName
@@ -605,13 +657,19 @@ export function renderSessionCockpitExtension(opts: {
   });
   ioBtns.appendChild(pushBranchBtn);
 
+  const histExhausted = sState.historyEvents.length > 0 && sState.historyHasMore === false;
   const histBtn = domEl(
     doc,
     'button',
     'agr-btn agr-btn-sm',
-    sState.historyEvents.length > 0 ? 'Load Older History' : 'Load Event History',
+    histExhausted
+      ? 'All History Loaded'
+      : sState.historyEvents.length > 0
+        ? 'Load Older History'
+        : 'Load Event History',
   );
   histBtn.type = 'button';
+  histBtn.disabled = histExhausted;
   histBtn.setAttribute('data-action', 'cockpit-load-history');
   histBtn.addEventListener('click', () => {
     void api
@@ -621,9 +679,10 @@ export function renderSessionCockpitExtension(opts: {
         ...(sState.historyOldestSeq !== undefined ? { beforeSeq: sState.historyOldestSeq } : {}),
       })
       .then((res) => {
-        sState.historyEvents = [...sState.historyEvents, ...(res.events ?? [])];
-        sState.historyHasMore = Boolean(res.hasMore);
-        sState.historyOldestSeq = res.oldestSeq;
+        const older = Array.isArray(res?.events) ? res.events : [];
+        sState.historyEvents = [...older, ...sState.historyEvents];
+        sState.historyHasMore = Boolean(res?.hasMore);
+        sState.historyOldestSeq = res?.oldestSeq ?? older[0]?.eventSeq ?? sState.historyOldestSeq;
         ctx.controller.render();
       })
       .catch((err) => {
@@ -640,6 +699,8 @@ export function renderSessionCockpitExtension(opts: {
   const artRow = domEl(doc, 'div', 'agr-cockpit-flex');
   const artPathIn = domEl(doc, 'input', 'agr-input mono');
   artPathIn.type = 'text';
+  artPathIn.style.flex = '1 1 200px';
+  artPathIn.style.minWidth = '0';
   artPathIn.placeholder = 'Relative artifact path (e.g. src/app.ts)';
   artPathIn.value = sState.artifactPathDraft;
   artPathIn.setAttribute('data-field-id', `cockpit-artifact-path:${session.sessionId}`);
@@ -672,16 +733,22 @@ export function renderSessionCockpitExtension(opts: {
   });
   artRow.appendChild(fetchArtBtn);
 
-  const openAuxBtn = domEl(doc, 'button', 'agr-btn agr-btn-sm', 'Open in Aux Pane');
-  openAuxBtn.type = 'button';
-  openAuxBtn.addEventListener('click', () => {
-    const p = sState.artifactPathDraft.trim();
-    if (!p) return;
-    void openAuxPaneFileView(p).then((ok) => {
-      if (!ok) ctx.controller.showToast('File aux-pane viewer requires Antigravity host.', 'warn');
+  if (state.surface === 'sidecar' || state.capabilities.canToggleAuxPane === true) {
+    const openAuxBtn = domEl(doc, 'button', 'agr-btn agr-btn-sm', 'Open in Aux Pane');
+    openAuxBtn.type = 'button';
+    openAuxBtn.setAttribute('data-action', 'cockpit-open-aux-pane');
+    openAuxBtn.addEventListener('click', () => {
+      const p = sState.artifactPathDraft.trim();
+      if (!p) {
+        ctx.controller.showToast('Enter a relative artifact path first.', 'warn');
+        return;
+      }
+      void openAuxPaneFileView(p).then((ok) => {
+        if (!ok) ctx.controller.showToast('File aux-pane viewer requires Antigravity host.', 'warn');
+      });
     });
-  });
-  artRow.appendChild(openAuxBtn);
+    artRow.appendChild(openAuxBtn);
+  }
   ioCard.appendChild(artRow);
 
   if (sState.ephemeralBranchResult) {

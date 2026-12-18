@@ -1,4 +1,4 @@
-/* Antigravity 2.0 Onyx Cockpit (Sidecar-only stylesheet; excluded from mcp-app fleet.html) */
+/* Antigravity 2.0 Onyx Cockpit (shared across Sidecar & MCP App fleet.html) */
 
 .agr-cockpit-root {
   container-type: inline-size;
@@ -30,7 +30,7 @@
 
 .agr-cockpit-card {
   border: 1px solid var(--agr-line);
-  border-radius: var(--r-xl, 14px);
+  border-radius: var(--agr-radius, 10px);
   background: var(--agr-card);
   padding: 14px;
   display: flex;
@@ -45,13 +45,15 @@
 }
 
 .agr-cockpit-card-warn {
-  border-color: color-mix(in oklab, var(--agr-warn-fg) 42%, var(--agr-line));
-  background: color-mix(in oklab, var(--agr-warn-bg) 55%, var(--agr-card));
+  border: 1px solid color-mix(in oklab, var(--agr-warn-fg) 42%, var(--agr-line));
+  border-radius: var(--agr-radius, 10px);
+  background: color-mix(in oklab, var(--agr-warn-fg) 10%, var(--agr-card));
 }
 
 .agr-cockpit-card-danger {
-  border-color: color-mix(in oklab, var(--agr-danger) 45%, var(--agr-line));
-  background: color-mix(in oklab, var(--agr-danger-bg) 12%, var(--agr-card));
+  border: 1px solid color-mix(in oklab, var(--agr-danger) 45%, var(--agr-line));
+  border-radius: var(--agr-radius, 10px);
+  background: color-mix(in oklab, var(--agr-danger) 12%, var(--agr-card));
 }
 
 .agr-cockpit-flex {
@@ -78,6 +80,8 @@
 
 .agr-cockpit-seg {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   border: 1px solid var(--agr-line);
   border-radius: var(--r-md, 8px);
   overflow: hidden;
@@ -127,14 +131,16 @@
 
 .agr-cockpit-table-wrap {
   width: 100%;
+  max-width: 100%;
   overflow-x: auto;
   border: 1px solid var(--agr-line);
-  border-radius: var(--r-lg, 10px);
+  border-radius: var(--agr-radius, 10px);
   min-inline-size: 0;
 }
 
 .agr-cockpit-table {
   width: 100%;
+  min-width: 420px;
   border-collapse: collapse;
   font-size: var(--text-xs, 12px);
   font-variant-numeric: tabular-nums;
@@ -168,8 +174,9 @@
   align-items: center;
   gap: 5px;
   padding: 2px 8px;
+  max-width: 100%;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: var(--text-xs, 12px);
   font-weight: 600;
   border: 1px solid var(--agr-line);
   background: var(--agr-fill);
@@ -178,7 +185,7 @@
 
 .agr-cockpit-status-pill.ok {
   border-color: color-mix(in oklab, var(--agr-ok) 45%, var(--agr-line));
-  background: color-mix(in oklab, var(--agr-ok-bg, #22c55e) 18%, var(--agr-card));
+  background: color-mix(in oklab, var(--agr-ok) 14%, var(--agr-card));
 }
 
 .agr-cockpit-status-pill.warn {
@@ -189,7 +196,7 @@
 
 .agr-cockpit-status-pill.danger {
   border-color: color-mix(in oklab, var(--agr-danger) 55%, var(--agr-line));
-  background: color-mix(in oklab, var(--agr-danger-bg) 20%, var(--agr-card));
+  background: color-mix(in oklab, var(--agr-danger) 14%, var(--agr-card));
   color: var(--agr-danger);
 }
 
@@ -201,7 +208,7 @@ dialog.agr-dialog {
   max-height: calc(100vh - 32px);
   overflow-y: auto;
   border: 1px solid var(--agr-line);
-  border-radius: var(--r-xl, 14px);
+  border-radius: var(--agr-radius, 10px);
   background: var(--agr-card);
   color: var(--agr-fg);
   padding: 16px;
@@ -215,29 +222,34 @@ dialog.agr-dialog::backdrop {
 
 dialog.agr-popover-inspector[popover] {
   position: fixed;
-  inset: auto 16px 16px auto;
+  inset: 64px 16px auto auto;
   margin: 0;
-  max-width: min(560px, calc(100vw - 32px));
+  max-width: min(460px, calc(100vw - 32px));
   width: 100%;
-  max-height: 75vh;
+  max-height: calc(100vh - 88px);
   overflow-y: auto;
   border: 1px solid color-mix(in oklab, var(--agr-primary) 45%, var(--agr-line));
-  border-radius: var(--r-xl, 14px);
+  border-radius: var(--agr-radius, 10px);
   background: var(--agr-card);
   color: var(--agr-fg);
   padding: 14px;
   box-shadow: 0 16px 40px color-mix(in oklab, #000000 42%, transparent);
 }
 
+.agr-popover-drag-handle {
+  cursor: move;
+  user-select: none;
+}
+
 @media (prefers-reduced-motion: no-preference) {
   dialog.agr-dialog[open],
-  dialog.agr-popover-inspector[open] {
+  dialog.agr-popover-inspector:popover-open {
     transition: opacity 150ms ease, transform 150ms ease;
   }
 
   @starting-style {
     dialog.agr-dialog[open],
-    dialog.agr-popover-inspector[open] {
+    dialog.agr-popover-inspector:popover-open {
       opacity: 0;
       transform: translateY(6px) scale(0.985);
     }
@@ -294,7 +306,7 @@ dialog.agr-popover-inspector[popover] {
   border: 1px solid var(--agr-line);
   background: var(--agr-bg);
   font-family: var(--agr-mono);
-  font-size: 11px;
+  font-size: var(--text-xs, 12px);
 }
 
 /* Pure-DOM SVG Fleet & Swarm Topology Graph */
@@ -310,9 +322,51 @@ dialog.agr-popover-inspector[popover] {
 
 .agr-topology-svg {
   width: 100%;
-  min-width: 0;
+  min-width: 680px;
   height: auto;
   display: block;
+}
+
+/* Hub Management Dashboard Sparklines & Subnav */
+.agr-hub-subnav {
+  padding: 2px 0;
+}
+
+.agr-hub-log-pre {
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.agr-sparkline-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+  min-inline-size: 0;
+}
+
+.agr-sparkline-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--agr-line);
+  border-radius: var(--agr-radius, 10px);
+  background: var(--agr-bg);
+  min-inline-size: 0;
+}
+
+.agr-sparkline-svg {
+  width: 100%;
+  height: 56px;
+  display: block;
+}
+
+.agr-sparkline-swatch {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
 }
 
 .agr-topo-node {

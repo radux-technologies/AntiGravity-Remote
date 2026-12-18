@@ -2,6 +2,7 @@ import type { EventEnvelope, EventType, McpToolSchemas } from '@ag-remote/protoc
 import {
   createFleetBoardApp,
   installSidecarThemeBridge,
+  renderHubDashboard,
   type AppApplySetupInput,
   type AppAuthActionInput,
   type AppAuthActionOutput,
@@ -85,6 +86,7 @@ const SSE_EVENT_TYPES: readonly EventType[] = [
 function isValidTab(value: string | null): value is FleetTab {
   return (
     value === 'fleet' ||
+    value === 'hub' ||
     value === 'swarm' ||
     value === 'sessions' ||
     value === 'approvals' ||
@@ -521,6 +523,15 @@ export function createSidecarTransport(token: string): UiTransportClient {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     },
+
+    getAgentCard(input) {
+      const qs = input.refresh ? '?refresh=true' : '';
+      return sidecarFetchJson<McpToolSchemas['app_get_agent_card']['output']>(
+        `/api/hosts/${encodeURIComponent(input.hostId)}/agent-card${qs}`,
+        token,
+        { method: 'GET' },
+      );
+    },
   };
 }
 
@@ -568,6 +579,7 @@ export function mountSidecarFrontend(rootElement: HTMLElement): MountedSidecarBo
     capabilities: {
       canSendMessage: false,
       canUpdateModelContext: false,
+      canToggleAuxPane: true,
       isGlobalView: false,
     },
     onRenderTabExtension(tab, panel, state, ctx) {
@@ -578,6 +590,8 @@ export function mountSidecarFrontend(rootElement: HTMLElement): MountedSidecarBo
       }
       if (tab === 'fleet') {
         panel.appendChild(renderFleetCockpitExtension({ doc, state, api, store, ctx }));
+      } else if (tab === 'hub') {
+        panel.appendChild(renderHubDashboard(doc, state, api, store, ctx));
       } else if (tab === 'swarm') {
         panel.appendChild(renderSwarmCockpitExtension({ doc, state, api, store, ctx }));
       } else if (tab === 'sessions') {
@@ -604,6 +618,9 @@ export function mountSidecarFrontend(rootElement: HTMLElement): MountedSidecarBo
   let latestEtag: string | undefined;
   let latestSinceSeq = 0;
   let hubDisconnected = false;
+  let refreshInFlight = false;
+  let lastRefreshStartedAt = 0;
+  let sseHasOpenedOnce = false;
 
   const isHubUnavailableMessage = (msg: string | null | undefined): boolean =>
     Boolean(
@@ -613,33 +630,44 @@ export function mountSidecarFrontend(rootElement: HTMLElement): MountedSidecarBo
         ),
     );
 
-  const refreshAll = () => {
-    void controller.refresh().then(() => {
-      if (destroyed) return;
-      if (isHubUnavailableMessage(controller.state.lastRefreshError)) {
-        hubDisconnected = true;
-        controller.setConnectionStatus('reconnecting', 'Hub reconnecting...');
-        return;
-      }
-      if (!controller.state.lastRefreshError && hubDisconnected) {
-        hubDisconnected = false;
-        controller.setConnectionStatus('live', isRemoteHost() ? 'Gateway Sync' : 'Live');
-      }
-      void controller.refreshLeases();
-      void controller.refreshUpdateStatus();
-      if (controller.state.activeTab === 'audit' && controller.state.auditEntries.length === 0) {
-        void controller.refreshAudit();
-      } else if (controller.state.activeTab === 'setup') {
-        void controller.refreshSetupStatus();
-      } else if (controller.state.activeTab === 'swarm') {
-        void controller.refreshSwarmWorkstreams();
-      } else if (
-        controller.state.activeTab === 'sessions' &&
-        controller.state.selectedSessionId
-      ) {
-        void controller.refreshSessionStream(controller.state.selectedSessionId);
-      }
-    });
+  const refreshAll = (force = false) => {
+    const now = Date.now();
+    if (!force && (refreshInFlight || now - lastRefreshStartedAt < 400)) {
+      return;
+    }
+    refreshInFlight = true;
+    lastRefreshStartedAt = now;
+    void controller
+      .refresh()
+      .then(() => {
+        if (destroyed) return;
+        if (isHubUnavailableMessage(controller.state.lastRefreshError)) {
+          hubDisconnected = true;
+          controller.setConnectionStatus('reconnecting', 'Hub reconnecting...');
+          return;
+        }
+        if (!controller.state.lastRefreshError && hubDisconnected) {
+          hubDisconnected = false;
+          controller.setConnectionStatus('live', isRemoteHost() ? 'Gateway Sync' : 'Live');
+        }
+        void controller.refreshLeases();
+        void controller.refreshUpdateStatus();
+        if (controller.state.activeTab === 'audit' && controller.state.auditEntries.length === 0) {
+          void controller.refreshAudit();
+        } else if (controller.state.activeTab === 'setup') {
+          void controller.refreshSetupStatus();
+        } else if (controller.state.activeTab === 'swarm') {
+          void controller.refreshSwarmWorkstreams();
+        } else if (
+          controller.state.activeTab === 'sessions' &&
+          controller.state.selectedSessionId
+        ) {
+          void controller.refreshSessionStream(controller.state.selectedSessionId);
+        }
+      })
+      .finally(() => {
+        refreshInFlight = false;
+      });
   };
 
   const applyEventEnvelope = (ev: EventEnvelope) => {
@@ -767,7 +795,12 @@ export function mountSidecarFrontend(rootElement: HTMLElement): MountedSidecarBo
         } else {
           controller.setConnectionStatus('live', 'Live');
         }
-        refreshAll();
+        // Skip duplicating the initial startup refresh when SSE opens immediately after mount.
+        const isInitialOpen = !sseHasOpenedOnce;
+        sseHasOpenedOnce = true;
+        if (!isInitialOpen || Date.now() - lastRefreshStartedAt > 1500) {
+          refreshAll(true);
+        }
       };
 
       es.onmessage = (msg) => {
@@ -862,7 +895,7 @@ export function mountSidecarFrontend(rootElement: HTMLElement): MountedSidecarBo
   const unsubWorkspace = onWorkspaceChange((uris) => {
     if (destroyed) return;
     store.workspaceUris = uris;
-    if (controller.state.activeTab === 'setup') {
+    if (controller.state.activeTab === 'setup' || controller.state.activeTab === 'hub') {
       void api
         .getAg2Health(uris)
         .then((res) => {

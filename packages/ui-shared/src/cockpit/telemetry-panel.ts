@@ -1,4 +1,4 @@
-import type { RemoteAdminStatus } from '@ag-remote/protocol';
+import type { HostCard, RemoteAdminStatus } from '@ag-remote/protocol';
 import { formatBytes, formatTimestampShort } from '../components.js';
 import type { FleetBoardRenderContext, FleetOverviewState } from '../types.js';
 import type { CockpitApi } from './cockpit-api.js';
@@ -46,6 +46,27 @@ function buildResourceMeter(
   return wrap;
 }
 
+export function getSelectableHosts(state: FleetOverviewState): HostCard[] {
+  const list: HostCard[] = [...state.hosts];
+  if (state.localHostCard && !list.some((h) => h.hostId === state.localHostCard!.hostId)) {
+    list.push(state.localHostCard);
+  }
+  return list;
+}
+
+export function resolveTargetHostCard(
+  state: FleetOverviewState,
+  store: CockpitRuntimeStore,
+): HostCard | undefined {
+  const all = getSelectableHosts(state);
+  const targetId = store.selectedAdminHostId ?? state.selectedHostId;
+  if (targetId) {
+    const found = all.find((h) => h.hostId === targetId);
+    if (found) return found;
+  }
+  return all[0];
+}
+
 export function renderTelemetryInspectorCard(opts: {
   readonly doc: Document;
   readonly state: FleetOverviewState;
@@ -54,9 +75,8 @@ export function renderTelemetryInspectorCard(opts: {
   readonly ctx: FleetBoardRenderContext;
 }): HTMLElement {
   const { doc, state, api, store, ctx } = opts;
-  const targetHostId =
-    store.selectedAdminHostId ?? state.selectedHostId ?? state.hosts[0]?.hostId ?? '';
-  const hostCard = state.hosts.find((h) => h.hostId === targetHostId) ?? state.hosts[0];
+  const selectableHosts = getSelectableHosts(state);
+  const hostCard = resolveTargetHostCard(state, store);
   const diag = hostCard ? store.diagnosticsByHostId[hostCard.hostId] : undefined;
   const logs = hostCard ? store.logsByHostId[hostCard.hostId] : undefined;
 
@@ -71,12 +91,19 @@ export function renderTelemetryInspectorCard(opts: {
   }
   head.appendChild(titleRow);
 
-  if (state.hosts.length > 0 && hostCard) {
+  if (selectableHosts.length > 0 && hostCard) {
     const controls = domEl(doc, 'div', 'agr-cockpit-flex');
-    const hostSel = domEl(doc, 'select', 'agr-select');
+    const hostSel = domEl(doc, 'select', 'agr-select agr-select-inline');
     hostSel.setAttribute('aria-label', 'Select host for telemetry inspection');
-    for (const h of state.hosts) {
-      const opt = domEl(doc, 'option', undefined, `${h.displayName} (${h.hostId.slice(0, 8)})`);
+    hostSel.setAttribute('data-field-id', 'cockpit-telemetry-host');
+    for (const h of selectableHosts) {
+      const isLocal = state.localHostCard?.hostId === h.hostId;
+      const opt = domEl(
+        doc,
+        'option',
+        undefined,
+        `${h.displayName}${isLocal ? ' [local]' : ''} (${h.hostId.slice(0, 8)})`,
+      );
       opt.value = h.hostId;
       opt.selected = h.hostId === hostCard.hostId;
       hostSel.appendChild(opt);
@@ -99,22 +126,32 @@ export function renderTelemetryInspectorCard(opts: {
     loadDiagBtn.addEventListener('click', () => {
       store.busy[`diag:${hostCard.hostId}`] = true;
       ctx.controller.render();
-      void Promise.all([
-        api.getHostDiagnostics(hostCard.hostId).then((d) => {
-          store.diagnosticsByHostId[hostCard.hostId] = d;
-        }),
-        api.getHostDaemonLogs(hostCard.hostId, 100).then((l) => {
-          store.logsByHostId[hostCard.hostId] = l.entries ?? [];
-        }),
+      void Promise.allSettled([
+        api.getHostDiagnostics(hostCard.hostId),
+        api.getHostDaemonLogs(hostCard.hostId, 100),
       ])
-        .then(() => {
-          ctx.controller.showToast(`Loaded telemetry & logs for ${hostCard.displayName}.`, 'ok');
-        })
-        .catch((err) => {
-          ctx.controller.showToast(
-            `Telemetry probe failed: ${err instanceof Error ? err.message : String(err)}`,
-            'err',
-          );
+        .then(([diagRes, logsRes]) => {
+          const errs: string[] = [];
+          if (diagRes.status === 'fulfilled') {
+            store.diagnosticsByHostId[hostCard.hostId] = diagRes.value;
+          } else {
+            errs.push(`telemetry: ${diagRes.reason instanceof Error ? diagRes.reason.message : String(diagRes.reason)}`);
+          }
+          if (logsRes.status === 'fulfilled') {
+            store.logsByHostId[hostCard.hostId] = logsRes.value.entries ?? [];
+          } else {
+            errs.push(`logs: ${logsRes.reason instanceof Error ? logsRes.reason.message : String(logsRes.reason)}`);
+          }
+          if (errs.length === 0) {
+            ctx.controller.showToast(`Loaded telemetry & logs for ${hostCard.displayName}.`, 'ok');
+          } else if (errs.length === 1) {
+            ctx.controller.showToast(
+              `Partial probe for ${hostCard.displayName} (${errs[0]}).`,
+              'warn',
+            );
+          } else {
+            ctx.controller.showToast(`Telemetry probe failed: ${errs.join('; ')}`, 'err');
+          }
         })
         .finally(() => {
           store.busy[`diag:${hostCard.hostId}`] = false;
@@ -171,7 +208,12 @@ export function renderTelemetryInspectorCard(opts: {
   const pid = diag?.pid ?? hostCard.daemonPid;
   const svcStatus = diag?.serviceStatus ?? hostCard.serviceStatus ?? 'unknown';
 
-  const metricsGrid = domEl(doc, 'div', 'agr-cockpit-grid agr-cockpit-grid-2');
+  const hasDisk = typeof diskTotal === 'number' && diskTotal > 0 && typeof diskFree === 'number';
+  const metricsGrid = domEl(
+    doc,
+    'div',
+    `agr-cockpit-grid ${hasDisk ? 'agr-cockpit-grid-3' : 'agr-cockpit-grid-2'}`,
+  );
   metricsGrid.appendChild(
     buildResourceMeter(
       doc,
@@ -180,7 +222,7 @@ export function renderTelemetryInspectorCard(opts: {
       `${formatBytes(memUsed)} / ${formatBytes(memTotal)} (${Math.round(memPct)}%)`,
     ),
   );
-  if (typeof diskTotal === 'number' && diskTotal > 0 && typeof diskFree === 'number') {
+  if (hasDisk) {
     const diskUsed = Math.max(0, diskTotal - diskFree);
     const diskPct = (diskUsed / diskTotal) * 100;
     metricsGrid.appendChild(
@@ -191,18 +233,17 @@ export function renderTelemetryInspectorCard(opts: {
         `${formatBytes(diskFree)} free / ${formatBytes(diskTotal)}`,
       ),
     );
-  } else {
-    metricsGrid.appendChild(
-      buildResourceMeter(
-        doc,
-        'CPU Load',
-        typeof cpuPercent === 'number' ? cpuPercent : 0,
-        typeof cpuPercent === 'number'
-          ? `${cpuPercent.toFixed(1)}% · ${hostCard.resources.cpuCount} cores`
-          : `${hostCard.resources.cpuCount} cores`,
-      ),
-    );
   }
+  metricsGrid.appendChild(
+    buildResourceMeter(
+      doc,
+      'CPU Load',
+      typeof cpuPercent === 'number' ? cpuPercent : 0,
+      typeof cpuPercent === 'number'
+        ? `${cpuPercent.toFixed(1)}% · ${hostCard.resources.cpuCount} cores`
+        : `${hostCard.resources.cpuCount} cores`,
+    ),
+  );
   card.appendChild(metricsGrid);
 
   const metaParts: string[] = [

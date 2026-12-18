@@ -133,10 +133,10 @@ export function openCockpitModal(opts: CockpitModalOptions): CockpitDialogHandle
       if (typeof dialog.close === 'function' && dialog.open) {
         dialog.close();
       } else {
-        dialog.removeAttribute('open');
+        dialog.removeAttribute?.('open');
       }
     } catch {
-      dialog.removeAttribute('open');
+      dialog.removeAttribute?.('open');
     }
     dialog.remove?.();
   };
@@ -186,6 +186,66 @@ export function openCockpitModal(opts: CockpitModalOptions): CockpitDialogHandle
   return { dialog, close };
 }
 
+export interface ConfirmModalOptions {
+  readonly doc: Document;
+  readonly hostParent?: HTMLElement | undefined;
+  readonly title: string;
+  readonly message: string;
+  readonly detail?: string | undefined;
+  readonly confirmLabel?: string | undefined;
+  readonly cancelLabel?: string | undefined;
+  readonly confirmTone?: 'primary' | 'danger' | undefined;
+  readonly onConfirm: () => Promise<void> | void;
+}
+
+export function openConfirmModal(opts: ConfirmModalOptions): CockpitDialogHandle {
+  return openCockpitModal({
+    doc: opts.doc,
+    hostParent: opts.hostParent,
+    title: opts.title,
+    closedBy: 'closerequest',
+    bodyBuilder(body, close) {
+      body.appendChild(domEl(opts.doc, 'p', 'agr-text-sm', opts.message));
+      if (opts.detail) {
+        body.appendChild(domEl(opts.doc, 'p', 'agr-muted agr-text-xs', opts.detail));
+      }
+      const actions = domEl(opts.doc, 'div', 'agr-dialog-footer');
+      const cancelBtn = domEl(
+        opts.doc,
+        'button',
+        'agr-btn agr-btn-ghost agr-btn-sm',
+        opts.cancelLabel ?? 'Cancel',
+      );
+      cancelBtn.type = 'button';
+      cancelBtn.setAttribute('data-action', 'confirm-modal-cancel');
+      cancelBtn.addEventListener('click', close);
+
+      const toneCls = opts.confirmTone === 'danger' ? 'agr-btn-danger' : 'agr-btn-primary';
+      const confirmBtn = domEl(
+        opts.doc,
+        'button',
+        `agr-btn ${toneCls} agr-btn-sm`,
+        opts.confirmLabel ?? 'Confirm',
+      );
+      confirmBtn.type = 'button';
+      confirmBtn.setAttribute('data-action', 'confirm-modal-ok');
+      confirmBtn.addEventListener('click', async () => {
+        confirmBtn.disabled = true;
+        cancelBtn.disabled = true;
+        try {
+          await opts.onConfirm();
+        } finally {
+          close();
+        }
+      });
+
+      actions.appendChild(cancelBtn);
+      actions.appendChild(confirmBtn);
+      body.appendChild(actions);
+    },
+  });
+}
+
 /**
  * Opens a non-modal `<dialog popover="manual">` inspector drawer so operators can keep
  * interacting with underlying tables and controls while inspecting details.
@@ -210,23 +270,74 @@ export function openCockpitPopoverInspector(opts: {
   dialog.setAttribute('popover', 'manual');
   dialog.setAttribute('data-cockpit-popover', 'true');
 
-  const header = domEl(doc, 'div', 'agr-dialog-header');
+  const header = domEl(doc, 'div', 'agr-dialog-header agr-popover-drag-handle');
   header.appendChild(domEl(doc, 'strong', 'agr-section-title', title));
   const closeBtn = domEl(doc, 'button', 'agr-btn agr-btn-ghost agr-btn-sm', 'Close');
   closeBtn.type = 'button';
+  closeBtn.setAttribute('aria-label', 'Close inspector');
+  closeBtn.setAttribute('data-action', 'popover-close');
   header.appendChild(closeBtn);
   dialog.appendChild(header);
 
   const body = domEl(doc, 'div', 'agr-stack-sm');
   dialog.appendChild(body);
 
+  let dragActive = false;
+  let dragStartX = 0;
+  let dragStartY = 0;
+  let origLeft = 0;
+  let origTop = 0;
+
+  const onPointerMove = (ev: Event) => {
+    if (!dragActive) return;
+    const pe = ev as PointerEvent;
+    if (typeof pe.clientX !== 'number' || typeof pe.clientY !== 'number') return;
+    const nextLeft = Math.max(8, origLeft + (pe.clientX - dragStartX));
+    const nextTop = Math.max(8, origTop + (pe.clientY - dragStartY));
+    dialog.style.left = `${nextLeft}px`;
+    dialog.style.top = `${nextTop}px`;
+    dialog.style.right = 'auto';
+    dialog.style.bottom = 'auto';
+  };
+  const onPointerUp = () => {
+    dragActive = false;
+  };
+  const onKeyDown = (ev: Event) => {
+    if ((ev as KeyboardEvent).key === 'Escape') {
+      close();
+    }
+  };
+
+  header.addEventListener('pointerdown', (ev) => {
+    const pe = ev as PointerEvent;
+    const target = ev.target as HTMLElement | null;
+    if (target && target.closest?.('button')) return;
+    if (typeof dialog.getBoundingClientRect !== 'function') return;
+    if (typeof pe.clientX !== 'number' || typeof pe.clientY !== 'number') return;
+    const rect = dialog.getBoundingClientRect();
+    dragActive = true;
+    dragStartX = pe.clientX;
+    dragStartY = pe.clientY;
+    origLeft = rect.left;
+    origTop = rect.top;
+  });
+
+  const winObj = typeof window !== 'undefined' ? window : null;
+  winObj?.addEventListener?.('pointermove', onPointerMove);
+  winObj?.addEventListener?.('pointerup', onPointerUp);
+  doc.addEventListener?.('keydown', onKeyDown);
+
   const close = () => {
+    dragActive = false;
+    winObj?.removeEventListener?.('pointermove', onPointerMove);
+    winObj?.removeEventListener?.('pointerup', onPointerUp);
+    doc.removeEventListener?.('keydown', onKeyDown);
     try {
       if (typeof dialog.hidePopover === 'function') dialog.hidePopover();
     } catch {
       // ignore
     }
-    dialog.removeAttribute('open');
+    dialog.removeAttribute?.('open');
     dialog.remove?.();
   };
 

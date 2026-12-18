@@ -20,11 +20,11 @@ import type {
   TransportKind,
 } from '@ag-remote/protocol';
 
-export type FleetTab = 'fleet' | 'swarm' | 'sessions' | 'approvals' | 'setup' | 'audit';
+export type FleetTab = 'fleet' | 'hub' | 'swarm' | 'sessions' | 'approvals' | 'setup' | 'audit';
 export type SurfaceMode = 'mcp_app' | 'sidecar';
 export type DisplaySurface = 'inline' | 'aux_pane' | 'global';
 export type ConnectionStatus = 'connecting' | 'live' | 'reconnecting' | 'disconnected' | 'error';
-export type HostOnlineStatus = 'online' | 'offline' | 'degraded';
+export type HostOnlineStatus = 'online' | 'offline' | 'degraded' | 'unknown';
 export type SessionFilter = 'all' | 'active' | 'needs_input' | 'ended';
 export type SessionScopeFilter =
   | 'all'
@@ -46,6 +46,7 @@ export type WizardKind =
 export interface HostCapabilitiesSummary {
   readonly canSendMessage: boolean;
   readonly canUpdateModelContext: boolean;
+  readonly canToggleAuxPane?: boolean | undefined;
   readonly isGlobalView: boolean;
 }
 
@@ -120,6 +121,7 @@ export type FleetStateSnapshot = Omit<
   readonly transportSummaryByHostId?: Record<string, HostIdentityAndTransportSummary> | undefined;
   readonly healthAlerts?: readonly AuthHealthWarning[] | undefined;
   readonly swarmWorkstreams?: readonly SwarmWorkstreamSnapshot[] | undefined;
+  readonly hostStatusById?: Readonly<Record<string, HostOnlineStatus>> | undefined;
   readonly a2aBindingByHostId?: Readonly<Record<string, A2aProtocolBinding>> | undefined;
   readonly agentCardsByHostId?: Readonly<Record<string, Record<string, unknown>>> | undefined;
 };
@@ -406,11 +408,12 @@ export interface AppPlanSetupInput {
 export interface AppApplySetupInput {
   readonly planHash: string;
   readonly includeAdminElevation?: boolean | undefined;
+  readonly confirmTurbo?: boolean | undefined;
   readonly options?: SetupPlanOptions | undefined;
 }
 
 export type UpdateChannel = 'stable';
-export type UpdateChannelInput = UpdateChannel | 'canary' | 'prerelease';
+export type UpdateChannelInput = UpdateChannel;
 export type UpdateAuthSource = 'gh_cli' | 'env_token' | 'config_pat' | 'public' | 'none';
 export type UpdateStateKind =
   | 'up_to_date'
@@ -578,6 +581,7 @@ export interface FleetOverviewState {
   activeTab: FleetTab;
   sessionFilter: SessionFilter;
   sessionScopeFilter: SessionScopeFilter;
+  sessionHostFilter: string | null;
   narrowSessionDetailOpen: boolean;
   localHostId: string | null;
   localHostCard: HostCard | null;
@@ -598,6 +602,7 @@ export interface FleetOverviewState {
   pendingApprovals: ApprovalRequest[];
   leases: CapabilityLease[];
   auditEntries: AuditLogEntry[];
+  auditTotalCount: number;
   auditHostFilter: string;
   healthAlerts: AuthHealthWarning[];
   swarmWorkstreams: SwarmWorkstreamSnapshot[];
@@ -608,6 +613,7 @@ export interface FleetOverviewState {
   streamFollowScroll: boolean;
   streamFilter: SessionStreamFilter;
   expandedToolCalls: Record<string, boolean>;
+  expandedDistributedBoards: Record<string, boolean>;
   cursors: Record<string, number>;
   selectedHostId: string | null;
   selectedSessionId: string | null;

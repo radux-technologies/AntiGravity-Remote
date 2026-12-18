@@ -1206,10 +1206,14 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
     assert.equal(authActionCalls.length, 1);
     assert.equal(authActionCalls[0].action, 'start_login');
 
-    // Keyboard ArrowRight from Fleet tab navigates directly to Swarm tab
+    // Keyboard ArrowRight from Fleet tab navigates to Hub tab, then to Swarm tab
     const fleetTabBtn = mcpTopNodes.find((n) => n.id === 'agr-tab-fleet');
     assert.ok(fleetTabBtn);
     fleetTabBtn.listeners.get('keydown')({ key: 'ArrowRight', preventDefault() {} });
+    assert.equal(mcpApp.state.activeTab, 'hub');
+    const hubTabBtn = collectNodes(mcpDom.root).find((n) => n.id === 'agr-tab-hub');
+    assert.ok(hubTabBtn);
+    hubTabBtn.listeners.get('keydown')({ key: 'ArrowRight', preventDefault() {} });
     assert.equal(mcpApp.state.activeTab, 'swarm');
     await new Promise((r) => setTimeout(r, 10));
 
@@ -2509,6 +2513,7 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
       set outerHTML(_v) { htmlInjectionAttempts += 1; throw new Error('Forbidden HTML write'); }
       insertAdjacentHTML() { htmlInjectionAttempts += 1; throw new Error('Forbidden HTML insertion'); }
       setAttribute(k, v) { this.attrs.set(k, String(v)); }
+      removeAttribute(k) { this.attrs.delete(k); }
       getAttribute(k) { return this.attrs.get(k) ?? null; }
       appendChild(c) { this.children.push(c); return c; }
       replaceChildren(...ns) { this.children = [...ns]; }
@@ -2737,12 +2742,25 @@ describe('AntiGravity 2.0 Onyx Theme, Surface Detection & UI Helpers', () => {
     const updateNowBtn = walk(root).find((n) => n.getAttribute('data-action') === 'updates-apply');
     assert.ok(updateNowBtn);
     updateNowBtn.listeners.get('click')();
+    assert.equal(updateApplyCalls.length, 0, 'Update Now must require confirmation modal');
+    const confirmUpdateBtn = walk(doc.documentElement).find(
+      (n) => n.tagName === 'BUTTON' && n.getAttribute('data-action') === 'confirm-modal-ok',
+    );
+    assert.ok(confirmUpdateBtn, 'Confirmation modal ok button must render for Update Now');
+    await confirmUpdateBtn.listeners.get('click')();
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(updateApplyCalls.length, 1);
 
+    doc.documentElement.children = [];
     const rollbackBtn = walk(root).find((n) => n.getAttribute('data-action') === 'updates-rollback');
     assert.ok(rollbackBtn);
     rollbackBtn.listeners.get('click')();
+    assert.equal(rollbackCount, 0, 'Rollback must require confirmation modal');
+    const confirmRollbackBtn = walk(doc.documentElement).find(
+      (n) => n.tagName === 'BUTTON' && n.getAttribute('data-action') === 'confirm-modal-ok',
+    );
+    assert.ok(confirmRollbackBtn, 'Confirmation modal ok button must render for Rollback');
+    await confirmRollbackBtn.listeners.get('click')();
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(rollbackCount, 1);
 

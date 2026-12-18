@@ -142,6 +142,15 @@ export function setTabTitle(title: string | null): void {
   }
 }
 
+function isBridgeCallOk(result: unknown): boolean {
+  if (result === false) return false;
+  if (result && typeof result === 'object') {
+    const rec = result as { isError?: unknown; ok?: unknown };
+    if (rec.isError === true || rec.ok === false) return false;
+  }
+  return true;
+}
+
 export async function toggleConversation(
   conversationId: string,
   options?: Record<string, unknown>,
@@ -149,8 +158,8 @@ export async function toggleConversation(
   try {
     const fn = getWin()?.sidecar?.ui?.toggleConversation;
     if (typeof fn !== 'function') return false;
-    await fn(conversationId, options);
-    return true;
+    const res = await fn(conversationId, options);
+    return isBridgeCallOk(res);
   } catch {
     return false;
   }
@@ -160,8 +169,8 @@ export async function addArtifactComment(input: Ag2ArtifactCommentInput): Promis
   try {
     const fn = getWin()?.sidecar?.ui?.addArtifactComment;
     if (typeof fn !== 'function') return false;
-    await fn({ ...input });
-    return true;
+    const res = await fn({ ...input });
+    return isBridgeCallOk(res);
   } catch {
     return false;
   }
@@ -171,8 +180,8 @@ export async function openAuxPaneFileView(uri: string): Promise<boolean> {
   try {
     const fn = getWin()?.sidecar?.ui?.toggleAuxPane;
     if (typeof fn !== 'function') return false;
-    await fn({ tabType: 'fileView', uri });
-    return true;
+    const res = await fn({ tabType: 'fileView', uri });
+    return isBridgeCallOk(res);
   } catch {
     return false;
   }

@@ -1,5 +1,9 @@
 import type { ApprovalActor, SwarmWorkstreamSnapshot } from '@ag-remote/protocol';
-import { formatTimestampShort } from '../components.js';
+import {
+  deriveSwarmWorkstreamsFromSessions,
+  formatTimestampShort,
+  isHostOnline,
+} from '../components.js';
 import type { FleetBoardRenderContext, FleetOverviewState } from '../types.js';
 import { addArtifactComment, getConversationId, toggleConversation } from './ag2-bridge.js';
 import type { CockpitApi } from './cockpit-api.js';
@@ -20,20 +24,24 @@ function mergeSwarmBoardPosts(swarms: readonly SwarmWorkstreamSnapshot[]): Merge
   const merged: MergedSwarmPost[] = [];
   for (const sw of swarms) {
     for (const lp of sw.localBoardPosts ?? []) {
+      const lpActor = (lp as { verifiedActor?: ApprovalActor }).verifiedActor;
       merged.push({
         source: 'local',
         seq: lp.seq,
         sender: lp.agent,
+        ...(lpActor !== undefined ? { verifiedActor: lpActor } : {}),
         channel: lp.channel ?? 'main',
         text: lp.text,
         time: lp.time,
       });
     }
     for (const rp of sw.distributedBoard?.posts ?? []) {
+      const rpActor = (rp as { verifiedActor?: ApprovalActor }).verifiedActor;
       merged.push({
         source: 'remote',
         seq: rp.seq,
         sender: rp.senderWorker,
+        ...(rpActor !== undefined ? { verifiedActor: rpActor } : {}),
         channel: rp.channel ?? 'main',
         text: rp.text,
         time: rp.time || rp.createdAt,
@@ -57,10 +65,18 @@ function renderTopologyGraphSvg(opts: {
   const wrap = domEl(doc, 'div', 'agr-topology-wrap');
 
   const hosts = state.hosts.slice(0, 6);
-  const allWorkers = state.swarmWorkstreams.flatMap((sw) =>
-    (Array.isArray(sw.workers) ? sw.workers : []).slice(0, 8).map((w) => ({ swarmId: sw.swarmId, worker: w })),
+  const extraHosts = Math.max(0, state.hosts.length - hosts.length);
+  const rawSwarms = Array.isArray(state.swarmWorkstreams) ? state.swarmWorkstreams : [];
+  const swarmsForTopo =
+    rawSwarms.length > 0 ? rawSwarms : deriveSwarmWorkstreamsFromSessions(state);
+  const flatWorkers = swarmsForTopo.flatMap((sw) =>
+    (Array.isArray(sw.workers) ? sw.workers : []).map((w) => ({ swarmId: sw.swarmId, worker: w })),
   );
-  const rowCount = Math.max(hosts.length, allWorkers.length, 1);
+  const allWorkers = flatWorkers.slice(0, 8);
+  const extraWorkers = Math.max(0, flatWorkers.length - allWorkers.length);
+  const hostRows = hosts.length + (extraHosts > 0 ? 1 : 0);
+  const workerRows = allWorkers.length + (extraWorkers > 0 ? 1 : 0);
+  const rowCount = Math.max(hostRows, workerRows, 1);
   const width = 840;
   const height = Math.max(190, 56 + rowCount * 46);
 
@@ -143,7 +159,7 @@ function renderTopologyGraphSvg(opts: {
     w: 150,
     h: 40,
     title: 'Local Hub',
-    subtitle: `${hosts.length} host(s) · ${allWorkers.length} worker(s)`,
+    subtitle: `${state.hosts.length} host(s) · ${flatWorkers.length} worker(s)`,
     accent: 'var(--agr-primary)',
     nodeId: 'hub:local',
     onActivate: () => ctx.controller.selectTab('fleet'),
@@ -159,7 +175,8 @@ function renderTopologyGraphSvg(opts: {
       host.transports[0]?.kind ??
       'direct';
     const rtt = host.transportDiagnostics?.find((d) => d.transport === tr)?.rttMs;
-    const online = state.hostStatusById[host.hostId] !== 'offline';
+    const status = isHostOnline(state, host);
+    const online = status === 'online';
 
     const edge = svgEl(doc, 'line', {
       x1: 164,
@@ -204,13 +221,25 @@ function renderTopologyGraphSvg(opts: {
       w: 205,
       h: 38,
       title: host.displayName,
-      subtitle: `${host.maxAllowedMode} · ${online ? 'online' : 'offline'}`,
+      subtitle: `${host.maxAllowedMode} · ${status}`,
       accent: online ? 'var(--agr-ok)' : 'var(--agr-border)',
       nodeId: `host:${host.hostId}`,
       onActivate: () => ctx.controller.selectTab('fleet', { hostId: host.hostId }),
     });
     hostCenters.set(host.hostId, { x: 525, y: hy + 19 });
   });
+  if (extraHosts > 0) {
+    addBox({
+      x: 320,
+      y: 24 + hosts.length * 46,
+      w: 205,
+      h: 34,
+      title: `+${extraHosts} more host(s)`,
+      subtitle: 'Open Fleet tab to inspect all',
+      nodeId: 'hosts:more',
+      onActivate: () => ctx.controller.selectTab('fleet'),
+    });
+  }
 
   // Column 3: Swarm Workers & Multi-hop Delegation Edges
   const workerCoords = new Map<string, { x: number; y: number }>();
@@ -255,15 +284,31 @@ function renderTopologyGraphSvg(opts: {
             hostId: worker.hostId,
             sessionId: worker.sessionId,
           });
-        } else if (worker.conversationId) {
-          void toggleConversation(worker.conversationId);
+        } else if (worker.conversationId && state.surface === 'sidecar') {
+          void toggleConversation(worker.conversationId).then((ok) => {
+            if (!ok) {
+              ctx.controller.showToast('Conversation bridge requires Antigravity host.', 'warn');
+            }
+          });
         }
       },
     });
   });
+  if (extraWorkers > 0) {
+    addBox({
+      x: 590,
+      y: 24 + allWorkers.length * 46,
+      w: 236,
+      h: 34,
+      title: `+${extraWorkers} more worker(s)`,
+      subtitle: 'Open Sessions tab to inspect all',
+      nodeId: 'workers:more',
+      onActivate: () => ctx.controller.selectTab('sessions'),
+    });
+  }
 
   // Multi-hop delegation curved edges between workers
-  for (const sw of state.swarmWorkstreams) {
+  for (const sw of swarmsForTopo) {
     for (const edge of sw.delegationEdges ?? []) {
       const src = edge.parentSessionId ? workerCoords.get(edge.parentSessionId) : undefined;
       const dst = workerCoords.get(edge.childSessionId);
@@ -311,10 +356,15 @@ export function renderSwarmCockpitExtension(opts: {
     void api
       .discoverSwarms(true)
       .then((res) => {
-        state.swarmWorkstreams = res.swarms;
+        const nextSwarms = Array.isArray(res?.swarms) ? [...res.swarms] : [];
+        if (Array.isArray(res?.swarms)) {
+          state.swarmWorkstreams = nextSwarms;
+        }
+        const discoveredCount =
+          typeof res?.discoveredCount === 'number' ? res.discoveredCount : nextSwarms.length;
         ctx.controller.showToast(
-          `Discovered ${res.discoveredCount} federated swarm(s) (${res.swarms.length} workstream(s)).`,
-          'ok',
+          `Discovered ${discoveredCount} federated swarm(s) (${nextSwarms.length} workstream(s)).`,
+          Array.isArray(res?.swarms) ? 'ok' : 'warn',
         );
         ctx.controller.render();
       })
@@ -332,14 +382,40 @@ export function renderSwarmCockpitExtension(opts: {
   root.appendChild(topoCard);
 
   // 2. Unified Local + Remote E2EE Board Feed & Human Composer
-  const swarms = state.swarmWorkstreams;
+  const rawSwarms = Array.isArray(state.swarmWorkstreams) ? state.swarmWorkstreams : [];
+  const swarms =
+    rawSwarms.length > 0 ? rawSwarms : deriveSwarmWorkstreamsFromSessions(state);
   if (!store.swarmComposerSwarmId && swarms.length > 0) {
     store.swarmComposerSwarmId = swarms[0]!.swarmId;
   }
 
+  const allMerged = mergeSwarmBoardPosts(swarms);
+  const channels = new Set<string>(['main']);
+  for (const p of allMerged) channels.add(p.channel);
+
   const boardCard = domEl(doc, 'section', 'agr-cockpit-card');
   const boardHead = domEl(doc, 'div', 'agr-cockpit-between');
   boardHead.appendChild(domEl(doc, 'strong', 'agr-section-title', 'Unified Swarm Feed & Human E2EE Board'));
+
+  const boardFilters = domEl(doc, 'div', 'agr-cockpit-flex');
+  const chanFilterSel = domEl(doc, 'select', 'agr-select agr-select-inline');
+  chanFilterSel.setAttribute('aria-label', 'Filter swarm feed by channel');
+  chanFilterSel.setAttribute('data-field-id', 'cockpit-swarm-channel-filter');
+  const allChanOpt = domEl(doc, 'option', undefined, 'All channels');
+  allChanOpt.value = 'all';
+  allChanOpt.selected = store.swarmChannelFilter === 'all';
+  chanFilterSel.appendChild(allChanOpt);
+  for (const ch of Array.from(channels).sort()) {
+    const opt = domEl(doc, 'option', undefined, `#${ch}`);
+    opt.value = ch;
+    opt.selected = store.swarmChannelFilter === ch;
+    chanFilterSel.appendChild(opt);
+  }
+  chanFilterSel.addEventListener('change', () => {
+    store.swarmChannelFilter = chanFilterSel.value || 'all';
+    ctx.controller.render();
+  });
+  boardFilters.appendChild(chanFilterSel);
 
   const filterSeg = domEl(doc, 'div', 'agr-cockpit-seg');
   filterSeg.setAttribute('role', 'group');
@@ -359,11 +435,12 @@ export function renderSwarmCockpitExtension(opts: {
     });
     filterSeg.appendChild(b);
   }
-  boardHead.appendChild(filterSeg);
+  boardFilters.appendChild(filterSeg);
+  boardHead.appendChild(boardFilters);
   boardCard.appendChild(boardHead);
 
   // Merged posts table / list
-  const merged = mergeSwarmBoardPosts(swarms).filter((post) => {
+  const merged = allMerged.filter((post) => {
     if (store.swarmFeedFilter !== 'unified' && post.source !== store.swarmFeedFilter) return false;
     if (store.swarmChannelFilter !== 'all' && post.channel !== store.swarmChannelFilter) return false;
     return true;
@@ -413,7 +490,7 @@ export function renderSwarmCockpitExtension(opts: {
     swarmSel.appendChild(emptyOpt);
   } else {
     for (const sw of swarms) {
-      const opt = domEl(doc, 'option', undefined, `${sw.title} (${sw.swarmId.slice(0, 12)})`);
+      const opt = domEl(doc, 'option', undefined, `${sw.title} (${sw.swarmId})`);
       opt.value = sw.swarmId;
       opt.selected = store.swarmComposerSwarmId === sw.swarmId;
       swarmSel.appendChild(opt);
@@ -490,7 +567,19 @@ export function renderSwarmCockpitExtension(opts: {
   boardCard.appendChild(composerWrap);
   root.appendChild(boardCard);
 
-  // 3. Local Worker & Coordinator Bridge Actions (Open Conversation, Draft Pill, Confirmed Direct Nudge)
+  // 3. Local Worker & Coordinator Bridge Actions (Sidecar-only)
+  if (state.surface !== 'sidecar') {
+    const hint = domEl(
+      doc,
+      'div',
+      'agr-muted agr-text-xs',
+      'Open the Remote Fleet Aux Pane sidecar for AG2 runtime controls.',
+    );
+    hint.setAttribute('data-mcp-sidecar-hint', 'true');
+    root.appendChild(hint);
+    return root;
+  }
+
   const localConvs = new Set<string>();
   const currentConvId = getConversationId();
   if (currentConvId) localConvs.add(currentConvId);
@@ -509,17 +598,25 @@ export function renderSwarmCockpitExtension(opts: {
   const convList = [...localConvs];
   const convSel = domEl(doc, 'select', 'agr-select');
   convSel.setAttribute('aria-label', 'Target local conversation');
+  convSel.setAttribute('data-field-id', 'cockpit-swarm-conv');
   if (convList.length === 0) {
     const opt = domEl(doc, 'option', undefined, 'No local conversation detected');
     opt.value = '';
     convSel.appendChild(opt);
   } else {
+    if (!store.swarmSelectedConvId || !convList.includes(store.swarmSelectedConvId)) {
+      store.swarmSelectedConvId = convList[0]!;
+    }
     for (const cid of convList) {
       const opt = domEl(doc, 'option', undefined, cid);
       opt.value = cid;
+      opt.selected = store.swarmSelectedConvId === cid;
       convSel.appendChild(opt);
     }
   }
+  convSel.addEventListener('change', () => {
+    store.swarmSelectedConvId = convSel.value;
+  });
   localActions.appendChild(convSel);
 
   const openConvBtn = domEl(doc, 'button', 'agr-btn agr-btn-sm', 'Open Conversation');
