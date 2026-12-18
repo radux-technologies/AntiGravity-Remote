@@ -41,6 +41,24 @@ function formatHostDriversSummary(drivers: readonly HostDriverDescriptor[]): str
     .join(', ');
 }
 
+function formatAgentCardSummary(card: Record<string, unknown>): string {
+  const skills = Array.isArray(card['skills']) ? card['skills'].length : 0;
+  const signed = Array.isArray(card['signatures']) && card['signatures'].length > 0 ? 'yes' : 'no';
+  const bindings: string[] = [];
+  if (Array.isArray(card['supportedInterfaces'])) {
+    for (const iface of card['supportedInterfaces']) {
+      if (!iface || typeof iface !== 'object' || Array.isArray(iface)) continue;
+      const raw = (iface as Record<string, unknown>)['protocolBinding'];
+      if (typeof raw !== 'string') continue;
+      const cleaned = sanitizeHostListText(raw, 32);
+      if (cleaned && !bindings.includes(cleaned)) {
+        bindings.push(cleaned);
+      }
+    }
+  }
+  return `agentCard: skills=${skills}, signed=${signed}, bindings=[${bindings.join(',')}]`;
+}
+
 export interface HubRpcClient {
   request<TResult = unknown>(
     method: string,
@@ -128,7 +146,7 @@ export async function handleAgentToolCall(
         const lines =
           res.hosts.length === 0
             ? ['No paired remote hosts currently available.']
-            : res.hosts.map((h) => {
+            : res.hosts.flatMap((h) => {
                 const trStatus = res.transportStatus?.[h.hostId];
                 const summary = res.transportSummaryByHostId?.[h.hostId];
                 const trLabel = summary
@@ -136,6 +154,8 @@ export async function handleAgentToolCall(
                   : trStatus
                     ? `${trStatus.activeKind}${trStatus.fallbackKinds.length > 0 ? `+fallback:${trStatus.fallbackKinds.join(',')}` : ''}`
                     : h.transports.map((t) => t.kind).join(',') || 'unknown';
+                const a2aBinding = res.a2aBindingByHostId?.[h.hostId];
+                const a2aLabel = a2aBinding ? `, a2a=${sanitizeHostListText(a2aBinding, 32)}` : '';
                 const identLabel = summary
                   ? `identity=${sanitizeHostListText(summary.identityProvider, 32)}${summary.ownerEmail ? `(${sanitizeHostListText(summary.ownerEmail, 80)})` : ''}`
                   : '';
@@ -149,7 +169,16 @@ export async function handleAgentToolCall(
                 ].join(', ');
                 const driversLabel = formatHostDriversSummary(h.drivers);
                 const workspaceIds = h.workspaces.map((w) => sanitizeHostListText(w.id, 64)).join(', ');
-                return `- ${sanitizeHostListText(h.displayName, 96)} (${sanitizeHostListText(h.hostId, 64)}): ${h.resources.platform}/${h.resources.arch}, ${h.resources.cpuCount} CPU, ${(h.resources.memoryBytes / 1024 ** 3).toFixed(1)} GiB RAM, load=${h.activeSessions}+${h.pendingCreations}, transport=${trLabel}${identLabel ? `, ${identLabel}` : ''}, ${modeFlags}, drivers=[${driversLabel}], workspaces=[${workspaceIds}]`;
+                const entryLines = [
+                  `- ${sanitizeHostListText(h.displayName, 96)} (${sanitizeHostListText(h.hostId, 64)}): ${h.resources.platform}/${h.resources.arch}, ${h.resources.cpuCount} CPU, ${(h.resources.memoryBytes / 1024 ** 3).toFixed(1)} GiB RAM, load=${h.activeSessions}+${h.pendingCreations}, transport=${trLabel}${a2aLabel}${identLabel ? `, ${identLabel}` : ''}, ${modeFlags}, drivers=[${driversLabel}], workspaces=[${workspaceIds}]`,
+                ];
+                if (args.includeAgentCard) {
+                  const agentCard = res.agentCardsByHostId?.[h.hostId];
+                  if (agentCard && typeof agentCard === 'object' && !Array.isArray(agentCard)) {
+                    entryLines.push(`  ${formatAgentCardSummary(agentCard)}`);
+                  }
+                }
+                return entryLines;
               });
         if (res.sessions !== undefined) {
           if (res.sessions.length === 0) {

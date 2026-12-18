@@ -76,6 +76,7 @@ export const AGENT_ADMIN_IPC_METHODS = new Set<string>([
   'hub/getHealthAlerts',
   'hub/readAudit',
   'hub/listHostDrivers',
+  'hub/getAgentCard',
   'hub/pollEvents',
   'hub/getTurboStepUpStatus',
 ]);
@@ -334,6 +335,10 @@ export async function startHubIpcServer(
           case 'hub/listHostDrivers':
             return service.listHostDrivers(
               params as LocalHubIpcMessages['hub/listHostDrivers']['params'],
+            );
+          case 'hub/getAgentCard':
+            return service.getAgentCard(
+              params as LocalHubIpcMessages['hub/getAgentCard']['params'],
             );
           case 'hub/getSetupStatus':
             return service.getSetupStatus(

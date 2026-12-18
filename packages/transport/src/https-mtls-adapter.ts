@@ -13,6 +13,7 @@ import {
   signHttpPopHeaders,
   timingSafeEqualStrings,
   verifyHostCard,
+  type A2aProtocolBinding,
   type EventEnvelope,
   type HostCard,
   type HttpsTlsMode,
@@ -26,6 +27,13 @@ import {
   type TransportEventSub,
   type TransportRequest,
 } from './adapter.js';
+import {
+  A2aFleetClient,
+  A2aHttpError,
+  isA2aUnsupportedError,
+  isAgentCardVerificationError,
+  toRemoteRpcError,
+} from './a2a-client-transport.js';
 
 class HttpsRpcHttpError extends Error {
   readonly statusCode: number;
@@ -89,6 +97,10 @@ export class HttpsMtlsTransportAdapter implements TransportAdapter {
   #clientCert: Buffer | undefined;
   #clientKey: Buffer | undefined;
   #caCert: Buffer | undefined;
+  #useA2a = false;
+  #a2aClient: A2aFleetClient | null = null;
+  #agentCardJson: Record<string, unknown> | undefined = undefined;
+  #activeA2aBinding: A2aProtocolBinding | undefined = undefined;
 
   constructor(config: HostConnectionConfig) {
     this.#config = config;
@@ -164,12 +176,155 @@ export class HttpsMtlsTransportAdapter implements TransportAdapter {
     return this.#lastEventSeq;
   }
 
+  getVerifiedAgentCard(): Record<string, unknown> | undefined {
+    return this.#agentCardJson;
+  }
+
+  getActiveA2aBinding(): A2aProtocolBinding | undefined {
+    return this.#activeA2aBinding;
+  }
+
+  isUsingA2a(): boolean {
+    return this.#useA2a;
+  }
+
+  #resetA2aState(): void {
+    this.#useA2a = false;
+    this.#a2aClient = null;
+    this.#agentCardJson = undefined;
+    this.#activeA2aBinding = undefined;
+  }
+
+  #getOrCreateA2aClient(): A2aFleetClient {
+    if (this.#a2aClient) return this.#a2aClient;
+    const localId = this.#config.localIdentity;
+    const client = new A2aFleetClient({
+      baseUrl: this.#baseUrl.origin,
+      targetHostId: this.hostId,
+      ...(this.#config.publicKeyPem ? { expectedPublicKeyPem: this.#config.publicKeyPem } : {}),
+      ...(localId ? { popIdentity: { hostId: localId.hostId, privateKeyPem: localId.privateKeyPem } } : {}),
+      ...(this.#expectedFingerprint ? { certFingerprintSha256: this.#expectedFingerprint } : {}),
+      ...(this.#caCert !== undefined ? { caPem: this.#caCert } : {}),
+      ...(this.#tlsMode === 'mtls' && this.#clientCert !== undefined
+        ? { clientCertPem: this.#clientCert }
+        : {}),
+      ...(this.#tlsMode === 'mtls' && this.#clientKey !== undefined
+        ? { clientKeyPem: this.#clientKey }
+        : {}),
+      tlsMode: this.#tlsMode,
+      allowInsecureLoopbackHttp: this.#baseUrl.protocol === 'http:',
+    });
+    this.#a2aClient = client;
+    return client;
+  }
+
   async connect(): Promise<HostCard> {
     this.#closed = false;
     const timeoutMs = this.#config.connectTimeoutMs ?? 15_000;
+
+    // Phase 1 dual-stack: probe A2A v1.0 GetExtendedAgentCard first when identity/mTLS is available.
+    const canTryA2a =
+      (Boolean(this.#config.publicKeyPem) || Boolean(this.#config.localIdentity) || this.#tlsMode === 'mtls') &&
+      (Boolean(this.#config.localIdentity) || this.#tlsMode === 'mtls');
+    if (canTryA2a) {
+      const a2aClient = this.#getOrCreateA2aClient();
+      const attemptA2aConnect = async () =>
+        a2aClient.connectAndVerifyCard({
+          ...(this.#config.publicKeyPem ? { expectedPublicKeyPem: this.#config.publicKeyPem } : {}),
+          expectedHostId: this.hostId,
+          timeoutMs,
+        });
+
+      let a2aRes: Awaited<ReturnType<A2aFleetClient['connectAndVerifyCard']>> | null = null;
+      try {
+        a2aRes = await attemptA2aConnect();
+      } catch (err) {
+        if (isAgentCardVerificationError(err)) {
+          this.#resetA2aState();
+          throw err;
+        }
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const errEnvelopeCode =
+          (err as { envelopeCode?: unknown; code?: unknown } | null)?.envelopeCode ??
+          (err as { code?: unknown } | null)?.code;
+        const errDataCode = (
+          (err as { data?: { code?: unknown } } | null)?.data ?? undefined
+        )?.code;
+        const isUntrustedPeer =
+          (err instanceof A2aHttpError &&
+            err.statusCode === 403 &&
+            /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(err.responseBody)) ||
+          errDataCode === 'UNTRUSTED_PEER' ||
+          ((errEnvelopeCode === 403 || errEnvelopeCode === -32000 || errEnvelopeCode === -32004) &&
+            /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(errMsg)) ||
+          /\bUNTRUSTED_PEER\b/.test(errMsg);
+        if (isUntrustedPeer) {
+          if (this.#config.identityAttestation && this.#config.localIdentity) {
+            try {
+              await a2aClient.invokeExtension(
+                'ag.peer/enroll',
+                {
+                  attestation: this.#config.identityAttestation,
+                  ...(this.#config.displayName ? { peerLabel: this.#config.displayName } : {}),
+                },
+                { timeoutMs },
+              );
+              a2aRes = await attemptA2aConnect();
+            } catch (enrollErr) {
+              if (isAgentCardVerificationError(enrollErr)) {
+                this.#resetA2aState();
+                throw enrollErr;
+              }
+              // Fall back to legacy POST /rpc peer/enroll + host/card for v5.1.0 peers.
+              this.#resetA2aState();
+            }
+          } else {
+            this.#resetA2aState();
+            throw new HttpsRpcHttpError(
+              err instanceof A2aHttpError ? err.statusCode : 403,
+              err instanceof A2aHttpError ? err.responseBody : errMsg,
+            );
+          }
+        } else {
+          const isFallbackProbeError =
+            isA2aUnsupportedError(err) ||
+            (err instanceof A2aHttpError &&
+              (err.statusCode === 400 ||
+                err.statusCode === 404 ||
+                err.statusCode === 405 ||
+                err.statusCode === 501 ||
+                err.statusText === 'Invalid JSON-RPC response' ||
+                ((err.statusCode === 401 || err.statusCode === 403) &&
+                  /bearer|inbound.?a2a|a2a.*auth/i.test(err.responseBody))));
+          if (isFallbackProbeError) {
+            this.#resetA2aState();
+          } else {
+            this.#resetA2aState();
+            throw err;
+          }
+        }
+      }
+
+      if (a2aRes) {
+        this.#agentCardJson = a2aRes.agentCardJson;
+        this.#activeA2aBinding = a2aRes.binding;
+        if (a2aRes.hostCard) {
+          this.#useA2a = true;
+          this.#connected = true;
+          this.#lastCard = a2aRes.hostCard;
+          if (this.#subs.size > 0 && !this.#sseReq) {
+            this.#openSseStream();
+          }
+          return a2aRes.hostCard;
+        }
+        // Minimal card without host-telemetry HostCard projection: fall back to legacy host/card.
+        this.#useA2a = false;
+      }
+    }
+
     let card: HostCard;
     try {
-      card = await this.invoke<HostCard>({
+      card = await this.#invokeLegacy<HostCard>({
         method: 'host/card',
         params: {},
         requestId: randomUUID(),
@@ -181,7 +336,7 @@ export class HttpsMtlsTransportAdapter implements TransportAdapter {
         err.statusCode === 403 &&
         /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(err.responseBody);
       if (isUntrustedPeer && this.#config.identityAttestation && this.#config.localIdentity) {
-        await this.invoke({
+        await this.#invokeLegacy({
           method: 'peer/enroll',
           params: {
             attestation: this.#config.identityAttestation,
@@ -190,7 +345,7 @@ export class HttpsMtlsTransportAdapter implements TransportAdapter {
           requestId: randomUUID(),
           timeoutMs,
         });
-        card = await this.invoke<HostCard>({
+        card = await this.#invokeLegacy<HostCard>({
           method: 'host/card',
           params: {},
           requestId: randomUUID(),
@@ -216,6 +371,7 @@ export class HttpsMtlsTransportAdapter implements TransportAdapter {
   async disconnect(): Promise<void> {
     this.#closed = true;
     this.#connected = false;
+    this.#resetA2aState();
     if (this.#sseReconnectTimer) {
       clearTimeout(this.#sseReconnectTimer);
       this.#sseReconnectTimer = null;
@@ -227,6 +383,43 @@ export class HttpsMtlsTransportAdapter implements TransportAdapter {
   }
 
   async invoke<TResult = unknown>(req: TransportRequest): Promise<TResult> {
+    if (this.#closed) {
+      throw new Error(`Transport for ${this.hostId} is closed.`);
+    }
+
+    if (this.#useA2a && this.#a2aClient) {
+      try {
+        const result = (await this.#a2aClient.invokeLegacyMapped(req.method, req.params, {
+          ...(req.lease !== undefined ? { lease: req.lease } : {}),
+          ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+          ...(req.requestId ? { requestId: req.requestId } : {}),
+        })) as TResult;
+        if (req.method === 'host/card' && this.#a2aClient.verifiedAgentCardJson) {
+          this.#agentCardJson = this.#a2aClient.verifiedAgentCardJson;
+          this.#activeA2aBinding = this.#a2aClient.activeBinding;
+          this.#lastCard = result as unknown as HostCard;
+        }
+        return result;
+      } catch (err) {
+        if (isA2aUnsupportedError(err)) {
+          return this.#invokeLegacy<TResult>(req);
+        }
+        if (isAgentCardVerificationError(err)) {
+          throw err;
+        }
+        const rpcErr = toRemoteRpcError(err);
+        if (rpcErr) throw rpcErr;
+        if (err instanceof A2aHttpError) {
+          throw new HttpsRpcHttpError(err.statusCode, err.responseBody);
+        }
+        throw err;
+      }
+    }
+
+    return this.#invokeLegacy<TResult>(req);
+  }
+
+  async #invokeLegacy<TResult = unknown>(req: TransportRequest): Promise<TResult> {
     if (this.#closed) {
       throw new Error(`Transport for ${this.hostId} is closed.`);
     }

@@ -122,6 +122,18 @@ export interface E2eeClientFinish {
   readonly transcriptSigB64u: string;
 }
 
+export const MAX_TUNNEL_RPC_HEADERS = 32 as const;
+export const MAX_TUNNEL_RPC_HEADER_NAME_BYTES = 128 as const;
+export const MAX_TUNNEL_RPC_HEADER_VALUE_BYTES = 4096 as const;
+export const MAX_TUNNEL_RPC_ID_CHARS = 128 as const;
+export const MAX_TUNNEL_RPC_METHOD_CHARS = 128 as const;
+const TUNNEL_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+export interface TunnelRpcError {
+  readonly code: number;
+  readonly message: string;
+}
+
 export type TunnelInnerMessage =
   | { readonly t: 'host_card'; readonly card: HostCard }
   | { readonly t: 'client_finish'; readonly finish: E2eeClientFinish }
@@ -131,16 +143,197 @@ export type TunnelInnerMessage =
       readonly method: string;
       readonly params: Record<string, unknown>;
       readonly lease?: CapabilityLease | undefined;
+      readonly headers?: Readonly<Record<string, string>> | undefined;
     }
   | {
       readonly t: 'rpc_res';
       readonly id: string;
       readonly result?: unknown;
-      readonly error?: { readonly code: number; readonly message: string } | undefined;
+      readonly error?: TunnelRpcError | undefined;
+    }
+  | {
+      readonly t: 'rpc_stream_chunk';
+      readonly id: string;
+      readonly seq: number;
+      readonly payload: unknown;
+    }
+  | {
+      readonly t: 'rpc_stream_end';
+      readonly id: string;
+      readonly error?: TunnelRpcError | undefined;
     }
   | { readonly t: 'ev_sub'; readonly afterEventSeq: number }
   | { readonly t: 'ev'; readonly envelope: EventEnvelope }
   | { readonly t: 'ev_gap'; readonly oldestAvailableSeq: number };
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function validateTunnelRpcError(raw: unknown): TunnelRpcError {
+  if (!isPlainRecord(raw)) {
+    throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'Tunnel RPC error must be an object.');
+  }
+  if (typeof raw['code'] !== 'number' || !Number.isInteger(raw['code'])) {
+    throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'Tunnel RPC error.code must be an integer.');
+  }
+  if (typeof raw['message'] !== 'string') {
+    throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'Tunnel RPC error.message must be a string.');
+  }
+  return { code: raw['code'], message: raw['message'] };
+}
+
+function validateTunnelRpcHeaders(raw: unknown): Readonly<Record<string, string>> {
+  if (!isPlainRecord(raw)) {
+    throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'rpc_req.headers must be a plain object.');
+  }
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_TUNNEL_RPC_HEADERS) {
+    throw new E2eeProtocolError(
+      'INVALID_INNER_MESSAGE',
+      `rpc_req.headers exceeds maximum of ${MAX_TUNNEL_RPC_HEADERS} entries.`,
+    );
+  }
+  const out: Record<string, string> = {};
+  for (const [name, value] of entries) {
+    if (
+      name.length === 0 ||
+      name === '__proto__' ||
+      name === 'constructor' ||
+      name === 'prototype' ||
+      Buffer.byteLength(name, 'utf8') > MAX_TUNNEL_RPC_HEADER_NAME_BYTES ||
+      !TUNNEL_HEADER_NAME_RE.test(name)
+    ) {
+      throw new E2eeProtocolError(
+        'INVALID_INNER_MESSAGE',
+        `Invalid or oversized rpc_req header name "${name.slice(0, 64)}".`,
+      );
+    }
+    if (
+      typeof value !== 'string' ||
+      /[\r\n\0]/.test(value) ||
+      Buffer.byteLength(value, 'utf8') > MAX_TUNNEL_RPC_HEADER_VALUE_BYTES
+    ) {
+      throw new E2eeProtocolError(
+        'INVALID_INNER_MESSAGE',
+        `Invalid or oversized rpc_req header value for "${name}".`,
+      );
+    }
+    out[name] = value;
+  }
+  return out;
+}
+
+/**
+ * Validates the structural envelope of a decrypted `TunnelInnerMessage` (including
+ * bounded `rpc_req.headers`, `rpc_stream_chunk`, and `rpc_stream_end`).
+ * Throws `E2eeProtocolError('INVALID_INNER_MESSAGE', ...)` on malformed frames.
+ */
+export function validateTunnelInnerMessage(raw: unknown): TunnelInnerMessage {
+  if (!isPlainRecord(raw) || typeof raw['t'] !== 'string') {
+    throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'Tunnel inner message must be an object with string "t".');
+  }
+  const t = raw['t'];
+  switch (t) {
+    case 'host_card': {
+      if (!isPlainRecord(raw['card'])) {
+        throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'host_card requires an object "card".');
+      }
+      return { t: 'host_card', card: raw['card'] as unknown as HostCard };
+    }
+    case 'client_finish': {
+      const finish = raw['finish'];
+      if (!isPlainRecord(finish) || finish['v'] !== 1 || finish['type'] !== 'client_finish') {
+        throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'client_finish requires a valid E2eeClientFinish.');
+      }
+      return { t: 'client_finish', finish: finish as unknown as E2eeClientFinish };
+    }
+    case 'rpc_req': {
+      const id = raw['id'];
+      const method = raw['method'];
+      const params = raw['params'];
+      if (typeof id !== 'string' || id.length === 0 || id.length > MAX_TUNNEL_RPC_ID_CHARS) {
+        throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'rpc_req.id must be a non-empty bounded string.');
+      }
+      if (typeof method !== 'string' || method.length === 0 || method.length > MAX_TUNNEL_RPC_METHOD_CHARS) {
+        throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'rpc_req.method must be a non-empty bounded string.');
+      }
+      if (!isPlainRecord(params)) {
+        throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'rpc_req.params must be a plain object.');
+      }
+      if (raw['lease'] !== undefined && !isPlainRecord(raw['lease'])) {
+        throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'rpc_req.lease must be an object when provided.');
+      }
+      const headers = raw['headers'] !== undefined ? validateTunnelRpcHeaders(raw['headers']) : undefined;
+      return {
+        t: 'rpc_req',
+        id,
+        method,
+        params,
+        ...(raw['lease'] !== undefined ? { lease: raw['lease'] as unknown as CapabilityLease } : {}),
+        ...(headers !== undefined ? { headers } : {}),
+      };
+    }
+    case 'rpc_res': {
+      const id = raw['id'];
+      if (typeof id !== 'string' || id.length === 0 || id.length > MAX_TUNNEL_RPC_ID_CHARS) {
+        throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'rpc_res.id must be a non-empty bounded string.');
+      }
+      const error = raw['error'] !== undefined ? validateTunnelRpcError(raw['error']) : undefined;
+      return {
+        t: 'rpc_res',
+        id,
+        ...(raw['result'] !== undefined ? { result: raw['result'] } : {}),
+        ...(error !== undefined ? { error } : {}),
+      };
+    }
+    case 'rpc_stream_chunk': {
+      const id = raw['id'];
+      const seq = raw['seq'];
+      if (typeof id !== 'string' || id.length === 0 || id.length > MAX_TUNNEL_RPC_ID_CHARS) {
+        throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'rpc_stream_chunk.id must be a non-empty bounded string.');
+      }
+      if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
+        throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'rpc_stream_chunk.seq must be a non-negative safe integer.');
+      }
+      return { t: 'rpc_stream_chunk', id, seq, payload: raw['payload'] };
+    }
+    case 'rpc_stream_end': {
+      const id = raw['id'];
+      if (typeof id !== 'string' || id.length === 0 || id.length > MAX_TUNNEL_RPC_ID_CHARS) {
+        throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'rpc_stream_end.id must be a non-empty bounded string.');
+      }
+      const error = raw['error'] !== undefined ? validateTunnelRpcError(raw['error']) : undefined;
+      return {
+        t: 'rpc_stream_end',
+        id,
+        ...(error !== undefined ? { error } : {}),
+      };
+    }
+    case 'ev_sub': {
+      const afterEventSeq = raw['afterEventSeq'];
+      if (typeof afterEventSeq !== 'number' || !Number.isSafeInteger(afterEventSeq) || afterEventSeq < 0) {
+        throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'ev_sub.afterEventSeq must be a non-negative safe integer.');
+      }
+      return { t: 'ev_sub', afterEventSeq };
+    }
+    case 'ev': {
+      if (!isPlainRecord(raw['envelope'])) {
+        throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'ev requires an object "envelope".');
+      }
+      return { t: 'ev', envelope: raw['envelope'] as unknown as EventEnvelope };
+    }
+    case 'ev_gap': {
+      const oldestAvailableSeq = raw['oldestAvailableSeq'];
+      if (typeof oldestAvailableSeq !== 'number' || !Number.isSafeInteger(oldestAvailableSeq) || oldestAvailableSeq < 0) {
+        throw new E2eeProtocolError('INVALID_INNER_MESSAGE', 'ev_gap.oldestAvailableSeq must be a non-negative safe integer.');
+      }
+      return { t: 'ev_gap', oldestAvailableSeq };
+    }
+    default:
+      throw new E2eeProtocolError('INVALID_INNER_MESSAGE', `Unsupported tunnel inner message type "${t.slice(0, 64)}".`);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Relay Binary Outer Framing (18-Byte Fixed Header + Payload)

@@ -9,7 +9,7 @@ export * from './pop.js';
 export * from './paths.js';
 export * from './e2ee.js';
 export * from './broker-client.js';
-export * from './a2a.js';
+export * from './a2a-extensions.js';
 export * from './ahp.js';
 export * from './x509.js';
 export * from './swarm-board.js';

@@ -16,6 +16,7 @@ import { OverlayHttpsTransportAdapter } from './overlay-https-adapter.js';
 import { RelayWssTransportAdapter } from './relay-wss-adapter.js';
 
 export * from './adapter.js';
+export * from './a2a-client-transport.js';
 export * from './https-mtls-adapter.js';
 export * from './overlay-discovery.js';
 export * from './overlay-https-adapter.js';

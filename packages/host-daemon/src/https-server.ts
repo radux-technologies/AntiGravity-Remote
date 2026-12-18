@@ -5,8 +5,11 @@ import {
 } from 'node:https';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { join } from 'node:path';
 import type { TLSSocket } from 'node:tls';
+import { AGENT_CARD_PATH } from '@a2a-js/sdk';
 import {
+  AG_A2A_EXT,
   CapabilityLeaseSchema,
   computePopBodySha256Hex,
   DEFAULT_POP_CLOCK_SKEW_MS,
@@ -14,6 +17,7 @@ import {
   deriveHostId,
   EMPTY_BODY_SHA256_HEX,
   extractPopHeaders,
+  InboundA2aConfigSchema,
   PopNonceReplayCache,
   SwarmBoardMemberRecordSchema,
   SwarmBoardPostSubmitSchema,
@@ -27,18 +31,20 @@ import {
   type InboundA2aConfig,
   type OverlayWhoisAttestation,
   type ParsedPopHeaders,
+  type PopHttpMethod,
   type SwarmBoardEncryptedEntry,
   type SwarmRegistryEntry,
   type TrustedPeerPolicy,
 } from '@ag-remote/protocol';
+import {
+  A2aServer,
+  MAX_FLEET_A2A_BODY_BYTES,
+  MAX_INBOUND_A2A_BODY_BYTES,
+  type A2aAuthenticatedCaller,
+  type A2aFleetPeerAuth,
+} from './a2a-server.js';
 import type { HostDaemon } from './daemon.js';
 import { isHttpForbiddenAdminError, isSameOwnerPeer } from './policy-engine.js';
-import {
-  InboundA2aHandler,
-  MAX_INBOUND_A2A_BODY_BYTES,
-  type InboundA2aAuthenticatedCaller,
-  type InboundA2aFleetPeerAuth,
-} from './inbound-a2a.js';
 import {
   isTailnetIp,
   normalizeOverlayRemoteIp,
@@ -89,9 +95,16 @@ export interface HostHttpsServerOptions {
   readonly requireOverlayWhoisOnTailnet?: boolean | undefined;
   readonly keepaliveIntervalMs?: number | undefined;
   readonly maxBodyBytes?: number | undefined;
-  /** Stage 3: Opt-in Inbound A2A v1.0 server configuration (disabled / 404 by default). */
-  readonly inboundA2a?: InboundA2aConfig | InboundA2aHandler | undefined;
+  /** Opt-in external Inbound A2A v1.0 configuration (internal fleet_pop_mtls A2A v1.0 is always mounted). */
+  readonly inboundA2a?: InboundA2aConfig | undefined;
   readonly inboundA2aEnv?: NodeJS.ProcessEnv | undefined;
+  /** Optional externally owned `A2aServer` instance (caller manages lifecycle). */
+  readonly a2aServer?: A2aServer | undefined;
+  readonly grpcEnabled?: boolean | undefined;
+  readonly grpcPort?: number | undefined;
+  readonly restEnabled?: boolean | undefined;
+  readonly taskDbPath?: string | undefined;
+  readonly httpsAdvertiseHost?: string | undefined;
 }
 
 export function normalizeCertFingerprint(raw: string): string {
@@ -155,6 +168,7 @@ interface Phase1AuthOk {
   readonly knownPeer: TrustedPeerPolicy | undefined;
   readonly authedPeerHostId: string | null;
   readonly pendingEnrollCandidate: boolean;
+  readonly lease?: CapabilityLease | undefined;
 }
 
 type Phase1AuthResult =
@@ -212,7 +226,14 @@ export class HostHttpsServer {
   readonly #auditedVerifiedSockets = new WeakSet<object>();
   readonly #keepaliveIntervalMs: number;
   readonly #maxBodyBytes: number;
-  readonly #inboundA2a: InboundA2aHandler | null;
+  readonly #cert: string | Buffer;
+  readonly #key: string | Buffer;
+  readonly #ca: string | Buffer | readonly (string | Buffer)[] | undefined;
+  readonly #grpcEnabled: boolean;
+  readonly #grpcPortConfig: number | undefined;
+  readonly #httpsAdvertiseHost: string | undefined;
+  readonly #a2aServer: A2aServer;
+  readonly #ownsA2aServer: boolean;
   readonly #server: HttpsServer;
   readonly #activeSseStreams = new Set<ActiveSseStream>();
 
@@ -257,19 +278,37 @@ export class HostHttpsServer {
       (this.#overlayWhoisVerifierFn !== undefined && this.#tlsMode !== 'mtls');
     this.#keepaliveIntervalMs = opts.keepaliveIntervalMs ?? DEFAULT_SSE_KEEPALIVE_MS;
     this.#maxBodyBytes = opts.maxBodyBytes ?? DEFAULT_MAX_RPC_BODY_BYTES;
-    if (opts.inboundA2a instanceof InboundA2aHandler) {
-      this.#inboundA2a = opts.inboundA2a.enabled ? opts.inboundA2a : null;
-    } else if (opts.inboundA2a?.enabled === true) {
-      this.#inboundA2a = new InboundA2aHandler({
-        daemon: opts.daemon,
-        config: opts.inboundA2a,
-        env: opts.inboundA2aEnv,
-      });
+    this.#cert = opts.cert;
+    this.#key = opts.key;
+    this.#ca = opts.ca;
+    this.#grpcEnabled = opts.grpcEnabled ?? opts.inboundA2a?.grpcEnabled ?? false;
+    this.#grpcPortConfig = opts.grpcPort ?? opts.inboundA2a?.grpcPort;
+    this.#httpsAdvertiseHost = opts.httpsAdvertiseHost;
+
+    if (opts.a2aServer) {
+      this.#a2aServer = opts.a2aServer;
+      this.#ownsA2aServer = false;
     } else {
-      this.#inboundA2a = null;
+      const inboundCfg = opts.inboundA2a
+        ? InboundA2aConfigSchema.parse(opts.inboundA2a)
+        : InboundA2aConfigSchema.parse({});
+      this.#a2aServer = new A2aServer({
+        daemon: opts.daemon,
+        config: inboundCfg,
+        taskDbPath: opts.taskDbPath ?? inboundCfg.taskDbPath ?? join(opts.daemon.dataDir, 'a2a-tasks.sqlite'),
+        ...(opts.restEnabled !== undefined ? { restEnabled: opts.restEnabled } : {}),
+        grpcEnabled: this.#grpcEnabled,
+        ...(this.#grpcPortConfig !== undefined ? { grpcPort: this.#grpcPortConfig } : {}),
+        ...(opts.httpsAdvertiseHost !== undefined
+          ? { grpcAdvertiseHost: opts.httpsAdvertiseHost }
+          : {}),
+        env: opts.inboundA2aEnv,
+        keepaliveIntervalMs: this.#keepaliveIntervalMs,
+      });
+      this.#ownsA2aServer = true;
     }
-    if (this.#inboundA2a) {
-      this.#daemon.setInboundA2aSummary(this.#inboundA2a.getSanitizedHostCardSummary());
+    if (this.#a2aServer.enabled || this.#a2aServer.grpcEnabled) {
+      this.#daemon.setInboundA2aSummary(this.#a2aServer.getSanitizedHostCardSummary());
     }
 
     try {
@@ -285,6 +324,11 @@ export class HostHttpsServer {
           ? [...(opts.ca as readonly (string | Buffer)[])]
           : (opts.ca as string | Buffer);
 
+    // Per-route mTLS enforcement: relax handshake `rejectUnauthorized` ONLY when external
+    // `bearer_token` A2A is enabled; every fleet route, `/v1/extensions/ag/*`, and
+    // `fleet_pop_mtls` A2A call still strictly enforces `socket.authorized === true`!
+    const allowUncertifiedBearer = this.#hasCa && this.#a2aServer.isBearerEnabled;
+
     this.#server = createServer(
       {
         cert: opts.cert,
@@ -292,7 +336,7 @@ export class HostHttpsServer {
         ...(this.#hasCa && caOpt !== undefined ? { ca: caOpt } : {}),
         minVersion: 'TLSv1.3',
         requestCert: this.#hasCa,
-        rejectUnauthorized: this.#hasCa,
+        rejectUnauthorized: this.#hasCa && !allowUncertifiedBearer,
       },
       (req, res) => {
         void this.#handleRequest(req, res).catch(() => {
@@ -328,6 +372,14 @@ export class HostHttpsServer {
     return `https://${host}:${this.#boundAddress.port}`;
   }
 
+  get a2aServer(): A2aServer {
+    return this.#a2aServer;
+  }
+
+  get grpcPort(): number | null {
+    return this.#a2aServer.grpcPort;
+  }
+
   /**
    * Immediately terminates all live SSE event streams belonging to `peerHostId`
    * (invoked automatically upon `daemon.revokePeer()`).
@@ -340,9 +392,7 @@ export class HostHttpsServer {
         closed += 1;
       }
     }
-    if (this.#inboundA2a) {
-      closed += this.#inboundA2a.disconnectActorStreams(`peer:${peerHostId}`, 'Peer revoked');
-    }
+    closed += this.#a2aServer.disconnectActorStreams(`peer:${peerHostId}`, 'Peer revoked');
     return closed;
   }
 
@@ -360,6 +410,37 @@ export class HostHttpsServer {
       throw new Error('Unexpected non-TCP address from HTTPS server.');
     }
     this.#boundAddress = addr;
+    if (this.url && this.#ownsA2aServer) {
+      this.#a2aServer.setDefaultOrigin(this.url);
+    }
+    if (this.#ownsA2aServer && (this.#grpcEnabled || this.#a2aServer.grpcEnabled)) {
+      try {
+        await this.#a2aServer.startGrpc({
+          host: this.#host,
+          ...(this.#grpcPortConfig !== undefined ? { port: this.#grpcPortConfig } : {}),
+          cert: this.#cert,
+          key: this.#key,
+          ...(this.#ca !== undefined ? { ca: this.#ca } : {}),
+          tlsMode: this.#tlsMode,
+          ...(this.#requirePopOnMtlsOverride !== undefined
+            ? { requirePopOnMtls: this.#requirePopOnMtlsOverride }
+            : {}),
+          requireLeaseHeader: this.#requireLeaseHeader,
+          popClockSkewMs: this.#popClockSkewMs,
+          popReplayCache: this.#popReplayCache,
+          allowedClientCertFingerprints: this.#allowedFingerprints,
+          ...(this.#httpsAdvertiseHost !== undefined
+            ? { advertiseHost: this.#httpsAdvertiseHost }
+            : {}),
+        });
+        if (this.#a2aServer.enabled || this.#a2aServer.grpcEnabled) {
+          this.#daemon.setInboundA2aSummary(this.#a2aServer.getSanitizedHostCardSummary());
+        }
+      } catch (err) {
+        await this.stop();
+        throw err;
+      }
+    }
     this.#unsubPeerRevoked?.();
     this.#unsubPeerRevoked = this.#daemon.onPeerRevoked((peerHostId) => {
       this.disconnectPeerStreams(peerHostId);
@@ -375,11 +456,15 @@ export class HostHttpsServer {
       entry.close();
     }
     this.#activeSseStreams.clear();
-    this.#inboundA2a?.dispose();
+    if (this.#ownsA2aServer) {
+      await this.#a2aServer.close();
+    }
 
-    await new Promise<void>((resolvePromise) => {
-      this.#server.close(() => resolvePromise());
-    });
+    if (this.#server.listening) {
+      await new Promise<void>((resolvePromise) => {
+        this.#server.close(() => resolvePromise());
+      });
+    }
     this.#boundAddress = null;
   }
 
@@ -770,7 +855,11 @@ export class HostHttpsServer {
       if (!knownPeer) {
         const enrollmentEnabled = this.#daemon.policyEngine.getPolicy().enrollment?.enabled === true;
         const canAttemptEnroll =
-          enrollmentEnabled && req.method === 'POST' && parsedUrl.pathname === '/rpc';
+          enrollmentEnabled &&
+          req.method === 'POST' &&
+          (parsedUrl.pathname === '/rpc' ||
+            parsedUrl.pathname === '/a2a' ||
+            parsedUrl.pathname === '/v1/extensions/ag/peer/enroll');
         if (!canAttemptEnroll) {
           this.#auditPopRejection(pop.peerHostId, 'untrusted_peer', parsedUrl.pathname);
           return {
@@ -796,6 +885,7 @@ export class HostHttpsServer {
 
     const leaseHeader = req.headers['x-ag-lease'];
     const leaseRaw = Array.isArray(leaseHeader) ? leaseHeader[0] : leaseHeader;
+    let verifiedLease: CapabilityLease | undefined;
     if (leaseRaw !== undefined) {
       try {
         const decoded = Buffer.from(leaseRaw.trim(), 'base64url').toString('utf8');
@@ -808,7 +898,12 @@ export class HostHttpsServer {
             error: `X-AG-Lease issuerHostId "${lease.issuerHostId}" does not match PoP peer "${authedPeerHostId}".`,
           };
         }
-        this.#daemon.policyEngine.verifyPeerAndLease(lease);
+        const leasePeer = this.#daemon.policyEngine.verifyPeerAndLease(lease);
+        verifiedLease = lease;
+        if (!knownPeer && !authedPeerHostId) {
+          knownPeer = leasePeer;
+          authedPeerHostId = leasePeer.peerHostId;
+        }
       } catch (err) {
         return {
           ok: false,
@@ -830,6 +925,7 @@ export class HostHttpsServer {
       knownPeer,
       authedPeerHostId,
       pendingEnrollCandidate,
+      ...(verifiedLease !== undefined ? { lease: verifiedLease } : {}),
     };
   }
 
@@ -837,10 +933,12 @@ export class HostHttpsServer {
     const parsedUrl = new URL(req.url ?? '/', 'https://localhost');
 
     if (
-      this.#inboundA2a?.enabled &&
-      (parsedUrl.pathname === '/.well-known/agent-card.json' || parsedUrl.pathname === '/a2a')
+      parsedUrl.pathname === `/${AGENT_CARD_PATH}` ||
+      parsedUrl.pathname === '/a2a' ||
+      parsedUrl.pathname === '/v1' ||
+      parsedUrl.pathname.startsWith('/v1/')
     ) {
-      await this.#handleInboundA2aRoute(req, res, parsedUrl);
+      await this.#handleA2aRoute(req, res, parsedUrl);
       return;
     }
 
@@ -1611,243 +1709,362 @@ export class HostHttpsServer {
     keepaliveTimer.unref();
   }
 
-  #authenticateFleetPeerPhase1ForA2a(
-    req: IncomingMessage,
-    parsedUrl: URL,
-  ):
-    | { readonly attempted: false }
-    | { readonly attempted: true; readonly ok: true; readonly pop: ParsedPopHeaders; readonly knownPeer: TrustedPeerPolicy }
-    | { readonly attempted: true; readonly ok: false; readonly status: number; readonly error: string } {
-    const hasPeerHeader =
-      typeof req.headers['x-ag-peer-id'] === 'string' && req.headers['x-ag-peer-id'].trim().length > 0;
-    if (!hasPeerHeader) {
-      return { attempted: false };
-    }
-    if (!this.#inboundA2a?.config.authModes.includes('fleet_pop_mtls')) {
-      return {
-        attempted: true,
-        ok: false,
-        status: 401,
-        error: 'Fleet PoP authentication is not enabled for inbound A2A on this host.',
-      };
-    }
+  #checkA2aBodyLeaseBinding(
+    parsedBody: unknown,
+    isJsonRpc: boolean,
+    peerHostId: string,
+  ): string | null {
+    if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) return null;
+    const root = parsedBody as Record<string, unknown>;
+    const params = isJsonRpc
+      ? root['params'] && typeof root['params'] === 'object' && !Array.isArray(root['params'])
+        ? (root['params'] as Record<string, unknown>)
+        : null
+      : root;
+    if (!params) return null;
 
-    const pop = extractPopHeaders(req.headers);
-    if (!pop || !pop.peerHostId || !pop.nonce || !pop.signature || !Number.isFinite(pop.timestampMs)) {
-      this.#auditPopRejection(pop?.peerHostId || undefined, 'malformed_pop_headers_a2a', parsedUrl.pathname);
-      return { attempted: true, ok: false, status: 401, error: 'Malformed or incomplete Ed25519 PoP headers.' };
+    const candidates: unknown[] = [params['lease']];
+    const meta =
+      params['metadata'] && typeof params['metadata'] === 'object' && !Array.isArray(params['metadata'])
+        ? (params['metadata'] as Record<string, unknown>)
+        : null;
+    if (meta) {
+      const ws = meta[AG_A2A_EXT.WORKSPACE_ISOLATION];
+      if (ws && typeof ws === 'object' && !Array.isArray(ws)) {
+        candidates.push((ws as Record<string, unknown>)['lease']);
+      }
+      const sc = meta[AG_A2A_EXT.SESSION_CONTROL];
+      if (sc && typeof sc === 'object' && !Array.isArray(sc)) {
+        candidates.push((sc as Record<string, unknown>)['lease']);
+      }
     }
-    const nowMs = Date.now();
-    if (Math.abs(nowMs - pop.timestampMs) > this.#popClockSkewMs) {
-      this.#auditPopRejection(pop.peerHostId, 'clock_skew_exceeded_a2a', parsedUrl.pathname);
-      return {
-        attempted: true,
-        ok: false,
-        status: 401,
-        error: `PoP timestamp skew exceeds ${this.#popClockSkewMs}ms limit.`,
-      };
+    for (const candidate of candidates) {
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        const issuer = (candidate as Record<string, unknown>)['issuerHostId'];
+        if (typeof issuer === 'string' && issuer !== peerHostId) {
+          return issuer;
+        }
+      }
     }
-    if (this.#daemon.policyEngine.isPeerRevoked(pop.peerHostId)) {
-      this.#auditPopRejection(pop.peerHostId, 'peer_revoked_a2a', parsedUrl.pathname);
-      return {
-        attempted: true,
-        ok: false,
-        status: 403,
-        error: 'Forbidden: peer has been revoked.',
-      };
-    }
-    const knownPeer = this.#daemon.policyEngine.findTrustedPeer(pop.peerHostId);
-    if (!knownPeer) {
-      this.#auditPopRejection(pop.peerHostId, 'untrusted_peer_a2a', parsedUrl.pathname);
-      return {
-        attempted: true,
-        ok: false,
-        status: 403,
-        error: 'Forbidden: peer is not trusted.',
-      };
-    }
-    if (this.#popReplayCache.has(pop.peerHostId, pop.nonce, nowMs)) {
-      this.#auditPopRejection(pop.peerHostId, 'pop_nonce_replayed_a2a', parsedUrl.pathname);
-      return {
-        attempted: true,
-        ok: false,
-        status: 401,
-        error: 'Replayed Ed25519 PoP request nonce.',
-      };
-    }
-    return { attempted: true, ok: true, pop, knownPeer };
+    return null;
   }
 
-  async #authenticateFleetPeerPhase2ForA2a(
-    req: IncomingMessage,
-    parsedUrl: URL,
-    pop: ParsedPopHeaders,
-    knownPeer: TrustedPeerPolicy,
-    rawBody: string,
-  ): Promise<
-    | { readonly ok: true; readonly fleetPeer: InboundA2aFleetPeerAuth }
-    | { readonly ok: false; readonly status: number; readonly error: string }
-  > {
-    const method = (req.method ?? 'GET').toUpperCase();
-    const pathAndQuery = `${parsedUrl.pathname}${parsedUrl.search}`;
-    const bodySha256Hex = method === 'POST' ? computePopBodySha256Hex(rawBody) : EMPTY_BODY_SHA256_HEX;
-    const sigOk = verifyPopSignature(
-      {
-        method: method as 'GET' | 'POST',
-        pathAndQuery,
-        targetHostId: this.#daemon.identity.hostId,
-        peerHostId: pop.peerHostId,
-        timestampMs: pop.timestampMs,
-        nonce: pop.nonce,
-        bodySha256Hex,
-      },
-      pop.signature,
-      knownPeer.publicKeyPem,
-    );
-    if (!sigOk) {
-      this.#auditPopRejection(pop.peerHostId, 'invalid_pop_signature_a2a', parsedUrl.pathname);
-      return {
-        ok: false,
-        status: 401,
-        error: 'Invalid Ed25519 request proof-of-possession signature.',
-      };
-    }
-
-    if (!this.#popReplayCache.checkAndRemember(pop.peerHostId, pop.nonce, Date.now())) {
-      this.#auditPopRejection(pop.peerHostId, 'pop_nonce_replayed_a2a', parsedUrl.pathname);
-      return {
-        ok: false,
-        status: 401,
-        error: 'Replayed Ed25519 PoP request nonce.',
-      };
-    }
-
-    const whoisCheck = await this.#verifyPinnedOverlayPeer(req, knownPeer, parsedUrl.pathname);
-    if (!whoisCheck.ok) {
-      return { ok: false, status: whoisCheck.status, error: whoisCheck.error };
-    }
-
-    return {
-      ok: true,
-      fleetPeer: { peerHostId: pop.peerHostId, knownPeer },
-    };
-  }
-
-  async #handleInboundA2aRoute(
+  async #handleA2aRoute(
     req: IncomingMessage,
     res: ServerResponse,
     parsedUrl: URL,
   ): Promise<void> {
-    const handler = this.#inboundA2a;
-    if (!handler || !handler.enabled) {
+    const pathname = parsedUrl.pathname;
+    const isAgentCard = pathname === `/${AGENT_CARD_PATH}`;
+    const isJsonRpc = pathname === '/a2a';
+    const isRestExtension =
+      pathname === '/v1/extensions/ag' || pathname.startsWith('/v1/extensions/ag/');
+    const method = (req.method ?? 'GET').toUpperCase();
+    const fallbackOrigin = this.url ?? 'https://localhost';
+
+    const sendRouteError = (status: number, message: string, rpcCode = -32000) => {
+      if (isJsonRpc) {
+        sendJson(res, status, {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: rpcCode, message },
+        });
+      } else {
+        sendJson(res, status, { error: message });
+      }
+    };
+
+    const hasPeerHeader =
+      typeof req.headers['x-ag-peer-id'] === 'string' &&
+      req.headers['x-ag-peer-id'].trim().length > 0;
+    const rawAuth = req.headers['authorization'];
+    const authHeader =
+      typeof rawAuth === 'string' ? rawAuth : Array.isArray(rawAuth) ? (rawAuth[0] ?? '') : '';
+    const hasBearerHeader = /^Bearer\s+/i.test(authHeader.trim());
+    const tlsSocket = req.socket as TLSSocket;
+    const hasValidMtlsCertWithoutPop =
+      this.#hasCa && tlsSocket.authorized === true && !this.#isPopRequired() && !hasBearerHeader;
+    const isFleetAttempt = isRestExtension || hasPeerHeader || hasValidMtlsCertWithoutPop;
+
+    if (isFleetAttempt) {
+      // Strictly enforce mTLS + PoP + optional X-AG-Lease (even when bearer_token relaxed handshake)
+      const auth = this.#authenticatePhase1(req, parsedUrl);
+      if (!auth.ok) {
+        sendRouteError(auth.status, auth.error);
+        return;
+      }
+
+      if (auth.pop && method !== 'GET' && method !== 'POST' && method !== 'DELETE') {
+        sendRouteError(405, `Method Not Allowed: "${method}" is not supported with Ed25519 PoP.`);
+        return;
+      }
+
+      let rawBody: string | undefined;
+      if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
+        try {
+          rawBody = await readJsonBody(
+            req,
+            Math.min(this.#maxBodyBytes, MAX_FLEET_A2A_BODY_BYTES),
+          );
+        } catch (err) {
+          sendRouteError(
+            413,
+            err instanceof Error ? err.message : 'Payload too large.',
+            -32600,
+          );
+          return;
+        }
+      }
+
+      let parsedBody: unknown;
+      let hasParsedBody = false;
+      let serverVerifiedOverlayWhois = false;
+
+      if (auth.pop) {
+        let verifyPubKeyPem: string | undefined = auth.knownPeer?.publicKeyPem;
+        let isEnrollCall = false;
+        let enrollParamsObj: Record<string, unknown> | null = null;
+
+        if (rawBody !== undefined && rawBody.trim().length > 0) {
+          try {
+            parsedBody = JSON.parse(rawBody);
+            hasParsedBody = true;
+          } catch {
+            // Defer JSON syntax error formatting to A2aServer unless enroll requires inspection
+          }
+        }
+
+        if (hasParsedBody && parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody)) {
+          const root = parsedBody as Record<string, unknown>;
+          if (isJsonRpc && root['method'] === 'ag.peer/enroll') {
+            isEnrollCall = true;
+            if (root['params'] && typeof root['params'] === 'object' && !Array.isArray(root['params'])) {
+              enrollParamsObj = { ...(root['params'] as Record<string, unknown>) };
+            }
+          } else if (pathname === '/v1/extensions/ag/peer/enroll' && method === 'POST') {
+            isEnrollCall = true;
+            enrollParamsObj = { ...root };
+          }
+        }
+
+        if (auth.pendingEnrollCandidate) {
+          if (!isEnrollCall || !enrollParamsObj) {
+            this.#auditPopRejection(auth.pop.peerHostId, 'untrusted_peer_non_enroll_a2a', pathname);
+            sendRouteError(
+              403,
+              `UNTRUSTED_PEER: unseen peer "${auth.pop.peerHostId}" may only invoke ag.peer/enroll.`,
+            );
+            return;
+          }
+          const att = enrollParamsObj['attestation'];
+          const attObj =
+            att && typeof att === 'object' && !Array.isArray(att)
+              ? (att as Record<string, unknown>)
+              : null;
+          const candidatePem =
+            typeof attObj?.['devicePublicKeyPem'] === 'string'
+              ? attObj['devicePublicKeyPem']
+              : undefined;
+          if (!candidatePem) {
+            this.#auditPopRejection(auth.pop.peerHostId, 'missing_enroll_pubkey_a2a', pathname);
+            sendRouteError(
+              403,
+              'UNTRUSTED_PEER: ag.peer/enroll requires attestation.devicePublicKeyPem.',
+            );
+            return;
+          }
+          let derivedId: string;
+          try {
+            derivedId = deriveHostId(candidatePem);
+          } catch {
+            this.#auditPopRejection(auth.pop.peerHostId, 'invalid_enroll_pubkey_a2a', pathname);
+            sendRouteError(403, 'Invalid devicePublicKeyPem in ag.peer/enroll.');
+            return;
+          }
+          if (derivedId !== auth.pop.peerHostId) {
+            this.#auditPopRejection(auth.pop.peerHostId, 'enroll_peer_id_mismatch_a2a', pathname);
+            sendRouteError(
+              403,
+              'PoP X-AG-Peer-Id does not match attestation devicePublicKeyPem.',
+            );
+            return;
+          }
+          verifyPubKeyPem = candidatePem;
+        }
+
+        if (!verifyPubKeyPem) {
+          this.#auditPopRejection(auth.pop.peerHostId, 'missing_peer_key_a2a', pathname);
+          sendRouteError(403, 'UNTRUSTED_PEER: unable to resolve peer public key.');
+          return;
+        }
+
+        const pathAndQuery = `${parsedUrl.pathname}${parsedUrl.search}`;
+        const bodySha256Hex =
+          rawBody !== undefined ? computePopBodySha256Hex(rawBody) : EMPTY_BODY_SHA256_HEX;
+        const sigOk = verifyPopSignature(
+          {
+            method: method as PopHttpMethod,
+            pathAndQuery,
+            targetHostId: this.#daemon.identity.hostId,
+            peerHostId: auth.pop.peerHostId,
+            timestampMs: auth.pop.timestampMs,
+            nonce: auth.pop.nonce,
+            bodySha256Hex,
+          },
+          auth.pop.signature,
+          verifyPubKeyPem,
+        );
+        if (!sigOk) {
+          this.#auditPopRejection(auth.pop.peerHostId, 'invalid_pop_signature_a2a', pathname);
+          sendRouteError(401, 'Invalid Ed25519 request proof-of-possession signature.');
+          return;
+        }
+
+        if (!this.#popReplayCache.checkAndRemember(auth.pop.peerHostId, auth.pop.nonce, Date.now())) {
+          this.#auditPopRejection(auth.pop.peerHostId, 'pop_nonce_replayed_a2a', pathname);
+          sendRouteError(401, 'Replayed Ed25519 PoP request nonce.');
+          return;
+        }
+
+        if (hasParsedBody) {
+          const mismatchedIssuer = this.#checkA2aBodyLeaseBinding(
+            parsedBody,
+            isJsonRpc,
+            auth.pop.peerHostId,
+          );
+          if (mismatchedIssuer !== null) {
+            this.#auditPopRejection(auth.pop.peerHostId, 'body_lease_peer_mismatch_a2a', pathname);
+            sendRouteError(
+              403,
+              `Lease issuerHostId "${mismatchedIssuer}" does not match PoP peer "${auth.pop.peerHostId}".`,
+            );
+            return;
+          }
+        }
+
+        if (auth.knownPeer) {
+          const whoisCheck = await this.#verifyPinnedOverlayPeer(req, auth.knownPeer, pathname);
+          if (!whoisCheck.ok) {
+            sendRouteError(whoisCheck.status, whoisCheck.error);
+            return;
+          }
+        }
+
+        // Server-side overlay /whois attestation resolution for ag.peer/enroll
+        if (isEnrollCall && enrollParamsObj) {
+          const att = enrollParamsObj['attestation'];
+          const attObj =
+            att && typeof att === 'object' && !Array.isArray(att)
+              ? (att as Record<string, unknown>)
+              : null;
+          const isOverlayEnroll = !attObj || attObj['provider'] === 'overlay-whois';
+          if (isOverlayEnroll) {
+            const resolved = await this.#resolveEnrollOverlayAttestation(
+              req,
+              auth.pop.peerHostId,
+              verifyPubKeyPem,
+              pathname,
+            );
+            if (!resolved.ok) {
+              sendRouteError(resolved.status, resolved.error);
+              return;
+            }
+            enrollParamsObj['attestation'] = resolved.attestation;
+            if (isJsonRpc && parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody)) {
+              parsedBody = {
+                ...(parsedBody as Record<string, unknown>),
+                params: enrollParamsObj,
+              };
+            } else {
+              parsedBody = enrollParamsObj;
+            }
+            hasParsedBody = true;
+            serverVerifiedOverlayWhois = true;
+          }
+        }
+      }
+
+      let fleetPeer: A2aFleetPeerAuth | undefined;
+      if (auth.authedPeerHostId && auth.knownPeer) {
+        fleetPeer = {
+          peerHostId: auth.authedPeerHostId,
+          knownPeer: auth.knownPeer,
+          ...(auth.lease !== undefined ? { lease: auth.lease } : {}),
+        };
+      }
+
+      let actor = auth.authedPeerHostId ? `peer:${auth.authedPeerHostId}` : 'mtls:unknown';
+      if (!auth.authedPeerHostId && this.#hasCa) {
+        const peerCert = tlsSocket.getPeerCertificate(false);
+        const fp =
+          peerCert && typeof peerCert.fingerprint256 === 'string'
+            ? normalizeCertFingerprint(peerCert.fingerprint256)
+            : '';
+        if (fp) actor = `mtls:${fp.slice(0, 16)}`;
+      }
+
+      const caller: A2aAuthenticatedCaller = {
+        authKind: 'fleet_pop_mtls',
+        actor,
+        ...(auth.authedPeerHostId ? { peerHostId: auth.authedPeerHostId } : {}),
+        ...(fleetPeer ? { knownPeer: fleetPeer.knownPeer } : {}),
+        ...(auth.lease !== undefined ? { lease: auth.lease } : {}),
+        ...(serverVerifiedOverlayWhois ? { serverVerifiedOverlayWhois: true } : {}),
+      };
+
+      await this.#a2aServer.handleHttp(req, res, caller, {
+        pendingEnrollCandidate: auth.pendingEnrollCandidate,
+        ...(rawBody !== undefined ? { rawBody } : {}),
+        ...(hasParsedBody ? { parsedBody } : {}),
+        fallbackOrigin,
+      });
+      return;
+    }
+
+    // External (non-fleet) A2A path: return 404 when external inboundA2a is disabled
+    if (!this.#a2aServer.enabled) {
       sendJson(res, 404, { error: 'Not Found' });
       return;
     }
 
-    // Enforce mTLS client certificate & allowedClientCertFingerprints unconditionally when tlsMode === 'mtls'
-    const mtlsCheck = this.#verifyMtlsClientCert(req);
-    if (!mtlsCheck.ok) {
-      sendJson(res, mtlsCheck.status, { error: mtlsCheck.error });
+    if (isAgentCard && this.#a2aServer.config.publicAgentCard === true) {
+      if (method !== 'GET') {
+        sendJson(res, 405, {
+          error: `Method Not Allowed; use GET /${AGENT_CARD_PATH}.`,
+        });
+        return;
+      }
+      await this.#a2aServer.handleHttp(req, res, null, { fallbackOrigin });
       return;
     }
 
-    if (parsedUrl.pathname === '/.well-known/agent-card.json') {
-      const p1 = this.#authenticateFleetPeerPhase1ForA2a(req, parsedUrl);
-      if (p1.attempted && !p1.ok) {
-        sendJson(res, p1.status, { error: p1.error });
-        return;
-      }
-      let fleetPeer: InboundA2aFleetPeerAuth | null = null;
-      if (p1.attempted && p1.ok) {
-        const p2 = await this.#authenticateFleetPeerPhase2ForA2a(
+    const bearerRes = this.#a2aServer.authenticateBearer(req, pathname);
+    if (!bearerRes.ok) {
+      sendRouteError(bearerRes.status, bearerRes.error);
+      return;
+    }
+
+    let rawBody: string | undefined;
+    if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
+      try {
+        rawBody = await readJsonBody(
           req,
-          parsedUrl,
-          p1.pop,
-          p1.knownPeer,
-          '',
+          Math.min(this.#maxBodyBytes, MAX_INBOUND_A2A_BODY_BYTES),
         );
-        if (!p2.ok) {
-          sendJson(res, p2.status, { error: p2.error });
-          return;
-        }
-        fleetPeer = p2.fleetPeer;
-      }
-      const fallbackOrigin = this.#boundAddress
-        ? `https://${this.#boundAddress.family === 'IPv6' ? `[${this.#boundAddress.address}]` : this.#boundAddress.address}:${this.#boundAddress.port}`
-        : 'https://localhost';
-      await handler.handleAgentCardRequest(req, res, fleetPeer, fallbackOrigin);
-      return;
-    }
-
-    // POST /a2a JSON-RPC 2.0 endpoint:
-    // Run full Phase-1 auth BEFORE checking 405/415 or reading body bytes!
-    const p1 = this.#authenticateFleetPeerPhase1ForA2a(req, parsedUrl);
-    if (p1.attempted && !p1.ok) {
-      sendJson(res, p1.status, {
-        jsonrpc: '2.0',
-        id: null,
-        error: { code: -32000, message: p1.error },
-      });
-      return;
-    }
-
-    let preAuthedBearerCaller: InboundA2aAuthenticatedCaller | undefined;
-    if (!p1.attempted) {
-      const preAuth = handler.authenticate(req, null, '/a2a');
-      if (!preAuth.ok) {
-        sendJson(res, preAuth.status, {
-          jsonrpc: '2.0',
-          id: null,
-          error: { code: -32000, message: preAuth.error },
-        });
+      } catch (err) {
+        sendRouteError(
+          413,
+          err instanceof Error ? err.message : 'Payload too large.',
+          -32600,
+        );
         return;
       }
-      preAuthedBearerCaller = preAuth.caller;
     }
 
-    if ((req.method ?? 'GET').toUpperCase() !== 'POST') {
-      sendJson(res, 405, { error: 'Method Not Allowed; use POST /a2a.' });
-      return;
-    }
-    const contentType = req.headers['content-type'] ?? '';
-    if (!contentType.toLowerCase().includes('application/json')) {
-      sendJson(res, 415, { error: 'Unsupported Media Type: expected application/json.' });
-      return;
-    }
-
-    let rawBody: string;
-    try {
-      rawBody = await readJsonBody(req, Math.min(this.#maxBodyBytes, MAX_INBOUND_A2A_BODY_BYTES));
-    } catch (err) {
-      sendJson(res, 413, {
-        jsonrpc: '2.0',
-        id: null,
-        error: { code: -32600, message: err instanceof Error ? err.message : 'Payload too large.' },
-      });
-      return;
-    }
-
-    let fleetPeer: InboundA2aFleetPeerAuth | null = null;
-    if (p1.attempted && p1.ok) {
-      const p2 = await this.#authenticateFleetPeerPhase2ForA2a(
-        req,
-        parsedUrl,
-        p1.pop,
-        p1.knownPeer,
-        rawBody,
-      );
-      if (!p2.ok) {
-        sendJson(res, p2.status, {
-          jsonrpc: '2.0',
-          id: null,
-          error: { code: -32000, message: p2.error },
-        });
-        return;
-      }
-      fleetPeer = p2.fleetPeer;
-    }
-
-    await handler.handleJsonRpcRequest(req, res, rawBody, fleetPeer, preAuthedBearerCaller);
+    await this.#a2aServer.handleHttp(req, res, bearerRes.caller, {
+      ...(rawBody !== undefined ? { rawBody } : {}),
+      fallbackOrigin,
+    });
   }
 }
 

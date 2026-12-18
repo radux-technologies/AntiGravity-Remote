@@ -1134,6 +1134,31 @@ button {
   text-overflow: ellipsis;
 }
 
+/* A2A v1.0 protocol binding, JWS verification badge & AgentCard skills list */
+.agr-a2a-binding {
+  border-color: var(--agr-info-bd);
+  background: var(--agr-info-bg);
+  color: var(--agr-info);
+  font-weight: 600;
+}
+
+.agr-a2a-jws {
+  font-weight: 600;
+}
+
+.agr-a2a-section {
+  margin-top: 2px;
+}
+
+.agr-a2a-skill-row {
+  align-items: flex-start;
+}
+
+.agr-a2a-skill-desc {
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+
 .agr-id-badge {
   display: inline-flex;
   align-items: center;

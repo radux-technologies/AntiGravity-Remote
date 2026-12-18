@@ -559,40 +559,81 @@ async function startGateA2aServer() {
             name: 'Mock A2A E2E',
             description: 'A2A E2E mock',
             version: '1.0.0',
-            protocolVersion: '1.0',
             supportedInterfaces: [
               { url: `${baseUrl}/a2a/rpc`, protocolBinding: 'JSONRPC', protocolVersion: '1.0' },
             ],
             defaultInputModes: ['text/plain'],
             defaultOutputModes: ['text/plain'],
             skills: [{ id: 'run', name: 'Run', description: 'Run' }],
-            capabilities: { streaming: true, pushNotifications: false, stateTransitionHistory: false },
+            capabilities: { streaming: true, pushNotifications: false },
           }),
         );
         return;
       }
 
       const rpc = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (req.headers['a2a-version'] !== '1.0') {
+        res.statusCode = 400;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id ?? null,
+            error: { code: -32009, message: 'Expected A2A-Version: 1.0' },
+          }),
+        );
+        return;
+      }
+      if (rpc.method === 'CancelTask') {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: { id: rpc.params?.id ?? '', contextId: '', status: { state: 'TASK_STATE_CANCELED' } },
+          }),
+        );
+        return;
+      }
+      if (rpc.method !== 'SendStreamingMessage') {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            error: { code: -32601, message: `Method not found: ${rpc.method}` },
+          }),
+        );
+        return;
+      }
       const textPart = rpc.params?.message?.parts?.[0]?.text ?? '';
       startedPrompts.push(textPart);
       res.statusCode = 200;
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
+      res.flushHeaders?.();
 
       const finish = () => {
+        if (res.writableEnded || res.destroyed) return;
         res.write(
           `data: ${JSON.stringify({
             jsonrpc: '2.0',
             id: rpc.id,
             result: {
-              kind: 'status-update',
-              taskId: `task-${rpc.id}`,
-              contextId: rpc.params.message.contextId,
-              status: {
-                state: 'completed',
-                message: { kind: 'message', role: 'agent', parts: [{ kind: 'text', text: `a2a-done:${textPart}` }] },
+              statusUpdate: {
+                taskId: `task-${rpc.id}`,
+                contextId: rpc.params.message.contextId,
+                status: {
+                  state: 'TASK_STATE_COMPLETED',
+                  message: {
+                    messageId: `msg-${rpc.id}`,
+                    role: 'ROLE_AGENT',
+                    parts: [{ text: `a2a-done:${textPart}`, mediaType: 'text/plain' }],
+                  },
+                },
               },
-              final: true,
             },
           })}\n\n`,
         );

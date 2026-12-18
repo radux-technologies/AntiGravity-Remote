@@ -1,4 +1,5 @@
 import type {
+  A2aProtocolBinding,
   CapabilityLease,
   EventEnvelope,
   HostCard,
@@ -164,6 +165,9 @@ export interface TransportAdapter {
   getActiveTransportKinds?(): readonly TransportKind[];
   getTransportOrder?(): readonly TransportKind[];
   isRelayQuotaExhausted?(): boolean;
+  getVerifiedAgentCard?(): Record<string, unknown> | undefined;
+  getActiveA2aBinding?(): A2aProtocolBinding | undefined;
+  isUsingA2a?(): boolean;
   invoke<TResult = unknown>(req: TransportRequest): Promise<TResult>;
   subscribeEvents(
     afterEventSeq: number,

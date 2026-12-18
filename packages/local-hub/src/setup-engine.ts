@@ -12,6 +12,7 @@ import { arch as osArch, hostname, networkInterfaces } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   canonicalJson,
+  DEFAULT_A2A_GRPC_PORT,
   ensureOwnerOnlyDir,
   generateFleetCaCert,
   generateSelfSignedTlsCert,
@@ -109,6 +110,9 @@ interface CachedPlan {
 interface DaemonConfigJson {
   httpsHost?: string;
   httpsPort?: number;
+  grpcEnabled?: boolean;
+  grpcPort?: number;
+  inboundA2a?: { grpcEnabled?: boolean; grpcPort?: number; [key: string]: unknown };
   tlsCert?: string;
   tlsKey?: string;
   tlsCa?: string;
@@ -909,6 +913,36 @@ export class SetupEngine {
     });
     if (!fw.ok) missingPrereqs.push(`Firewall TCP ${httpsPort}`);
 
+    const grpcEnabled =
+      daemonCfg.grpcEnabled === true || daemonCfg.inboundA2a?.grpcEnabled === true;
+    if (grpcEnabled) {
+      const grpcPort = sanitizeSafePort(
+        daemonCfg.grpcPort ?? daemonCfg.inboundA2a?.grpcPort,
+        DEFAULT_A2A_GRPC_PORT,
+      );
+      const [grpcListening, grpcFw] = await Promise.all([
+        this.#probePort('127.0.0.1', grpcPort),
+        this.#probeFirewallPort(grpcPort, `AntiGravity Remote gRPC (${grpcPort})`),
+      ]);
+      checks.push({
+        id: 'lan_mtls.grpc_port',
+        label: `A2A gRPC Listener (TCP ${grpcPort})`,
+        status: grpcListening ? 'pass' : 'warn',
+        detail: grpcListening
+          ? `A2A gRPC service listening on TCP ${grpcPort} (optional; JSON-RPC/REST on TCP ${httpsPort} remains available).`
+          : `Nothing listening on 127.0.0.1:${grpcPort} yet (non-blocking; JSON-RPC/REST on TCP ${httpsPort} remains available).`,
+        fixable: false,
+      });
+      checks.push({
+        id: 'lan_mtls.grpc_firewall',
+        label: `A2A gRPC Firewall Rule (TCP ${grpcPort})`,
+        status: grpcFw.ok ? 'pass' : 'warn',
+        detail: `${grpcFw.detail} (Non-blocking; optional gRPC binding for core A2A v1.0 calls.)`,
+        fixable: true,
+        requiresAdmin: true,
+      });
+    }
+
     const status = cardStatusFromChecks(checks);
     return {
       mode: 'lan_mtls',
@@ -1009,6 +1043,36 @@ export class SetupEngine {
       requiresAdmin: true,
     });
 
+    const grpcEnabled =
+      daemonCfg.grpcEnabled === true || daemonCfg.inboundA2a?.grpcEnabled === true;
+    if (grpcEnabled) {
+      const grpcPort = sanitizeSafePort(
+        daemonCfg.grpcPort ?? daemonCfg.inboundA2a?.grpcPort,
+        DEFAULT_A2A_GRPC_PORT,
+      );
+      const [grpcListening, grpcFw] = await Promise.all([
+        this.#probePort('127.0.0.1', grpcPort),
+        this.#probeFirewallPort(grpcPort, `AntiGravity Remote gRPC (${grpcPort})`),
+      ]);
+      checks.push({
+        id: 'overlay.grpc_port',
+        label: `Overlay A2A gRPC Listener (TCP ${grpcPort})`,
+        status: grpcListening ? 'pass' : 'warn',
+        detail: grpcListening
+          ? `A2A gRPC service listening on TCP ${grpcPort} (optional; JSON-RPC/REST on TCP ${httpsPort} remains available).`
+          : `Nothing listening on 127.0.0.1:${grpcPort} yet (non-blocking; JSON-RPC/REST on TCP ${httpsPort} remains available).`,
+        fixable: false,
+      });
+      checks.push({
+        id: 'overlay.grpc_firewall',
+        label: `Overlay A2A gRPC Firewall (TCP ${grpcPort})`,
+        status: grpcFw.ok ? 'pass' : 'warn',
+        detail: `${grpcFw.detail} (Non-blocking; optional gRPC binding for core A2A v1.0 calls.)`,
+        fixable: true,
+        requiresAdmin: true,
+      });
+    }
+
     const status = cardStatusFromChecks(checks);
     return {
       mode: 'overlay',
@@ -1044,6 +1108,13 @@ export class SetupEngine {
       cardByMode.get(mode)?.checks.find((c) => c.id === id)?.status === 'pass';
 
     const httpsPort = sanitizeSafePort(options.httpsPort, status.detectedEndpoints.httpsPort);
+    const planDaemonCfg = this.#readDaemonConfig();
+    const grpcEnabled =
+      planDaemonCfg.grpcEnabled === true || planDaemonCfg.inboundA2a?.grpcEnabled === true;
+    const grpcPort = sanitizeSafePort(
+      planDaemonCfg.grpcPort ?? planDaemonCfg.inboundA2a?.grpcPort,
+      DEFAULT_A2A_GRPC_PORT,
+    );
     const tlsMode: HttpsTlsMode = options.tlsMode ?? 'mtls';
     const brokerUrl = this.#resolveBrokerUrl(options.brokerUrl);
 
@@ -1051,6 +1122,7 @@ export class SetupEngine {
     const warnings: string[] = [];
     const adminCommands: string[] = [];
     let firewallPortAdded = false;
+    let grpcFirewallPortAdded = false;
 
     const addFirewallRuleCmd = (port: number, ruleName: string): string => {
       if (this.#platform === 'win32') {
@@ -1225,6 +1297,26 @@ export class SetupEngine {
         adminCommands.push(fwCmd);
         firewallPortAdded = true;
       }
+
+      if (grpcEnabled) {
+        const grpcFwOk = checkPassed('lan_mtls', 'lan_mtls.grpc_firewall');
+        const grpcFwCmd = addFirewallRuleCmd(grpcPort, `AntiGravity Remote gRPC (${grpcPort})`);
+        steps.push({
+          stepId: 'lan_mtls.open_grpc_firewall',
+          mode: 'lan_mtls',
+          title: `Open Firewall for A2A gRPC (TCP ${grpcPort})`,
+          description: `Allow inbound TCP ${grpcPort} in the OS firewall for optional pure lf.a2a.v1.A2AService gRPC calls.`,
+          scope: 'admin',
+          alreadySatisfied: grpcFwOk,
+          commandPreview: grpcFwCmd,
+          filesTouched: [],
+          requiresRestart: false,
+        });
+        if (!grpcFwOk) {
+          adminCommands.push(grpcFwCmd);
+          grpcFirewallPortAdded = true;
+        }
+      }
     }
 
     if (modes.includes('overlay')) {
@@ -1276,6 +1368,25 @@ export class SetupEngine {
       });
       if (!overlayFwOk) {
         adminCommands.push(overlayFwCmd);
+      }
+
+      if (grpcEnabled) {
+        const overlayGrpcFwOk = checkPassed('overlay', 'overlay.grpc_firewall') || grpcFirewallPortAdded;
+        const overlayGrpcFwCmd = addFirewallRuleCmd(grpcPort, `AntiGravity Remote gRPC (${grpcPort})`);
+        steps.push({
+          stepId: 'overlay.open_grpc_firewall',
+          mode: 'overlay',
+          title: `Open Firewall for Overlay A2A gRPC (TCP ${grpcPort})`,
+          description: `Allow inbound TCP ${grpcPort} for optional A2A v1.0 gRPC calls over overlay.`,
+          scope: 'admin',
+          alreadySatisfied: overlayGrpcFwOk,
+          commandPreview: overlayGrpcFwCmd,
+          filesTouched: [],
+          requiresRestart: false,
+        });
+        if (!overlayGrpcFwOk) {
+          adminCommands.push(overlayGrpcFwCmd);
+        }
       }
     }
 

@@ -1,9 +1,12 @@
 import type {
+  A2aOAuth2Config,
+  A2aProtocolBinding,
+  A2aTargetAuthMode,
   HostCardInboundA2aSummary,
   InboundA2aAuthMode,
   InboundA2aConfig,
   InboundA2aSkillConfig,
-} from './a2a.js';
+} from './a2a-extensions.js';
 import type { AhpDriverConfig } from './ahp.js';
 import type {
   GoogleOidcBrokerAttestation,
@@ -438,6 +441,14 @@ export interface A2aTargetConfig {
   readonly authHeader?: string | undefined;
   readonly allowHttpLocalhost?: boolean | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly certFingerprintSha256?: string | undefined;
+  readonly caPath?: string | undefined;
+  readonly tlsMode?: HttpsTlsMode | undefined;
+  readonly authMode?: A2aTargetAuthMode | undefined;
+  readonly oauth2?: A2aOAuth2Config | undefined;
+  readonly cardCacheTtlMs?: number | undefined;
+  readonly skillId?: string | undefined;
+  readonly preferredBindings?: readonly A2aProtocolBinding[] | undefined;
 }
 
 /**
@@ -873,6 +884,8 @@ export interface KnownHostEntry {
   readonly pairedAt: string;
   readonly lastSeenAt?: string | undefined;
   readonly cachedCard?: HostCard | undefined;
+  readonly agentCard?: Record<string, unknown> | undefined;
+  readonly a2aBinding?: A2aProtocolBinding | undefined;
 }
 
 export interface KnownHostsFile {
@@ -1286,6 +1299,7 @@ export interface McpToolSchemas {
       includeHistory?: boolean | undefined;
       swarmId?: string | undefined;
       sessionLifecycles?: readonly SessionLifecycle[] | undefined;
+      includeAgentCard?: boolean | undefined;
     };
     output: {
       hosts: HostCard[];
@@ -1293,6 +1307,8 @@ export interface McpToolSchemas {
       transportSummaryByHostId?: Record<string, HostIdentityAndTransportSummary> | undefined;
       healthAlerts?: readonly AuthHealthWarning[] | undefined;
       sessions?: readonly RemoteSessionSummary[] | undefined;
+      agentCardsByHostId?: Readonly<Record<string, Record<string, unknown>>> | undefined;
+      a2aBindingByHostId?: Readonly<Record<string, A2aProtocolBinding>> | undefined;
     };
   };
   create_remote_session: {
@@ -1958,6 +1974,21 @@ export interface McpToolSchemas {
       updatedAt: string;
     };
   };
+  app_get_agent_card: {
+    input: {
+      hostId: string;
+      refresh?: boolean | undefined;
+    };
+    output: {
+      hostId: string;
+      agentCard: Record<string, unknown> | null;
+      verified: boolean;
+      verifiedKid?: string | undefined;
+      verificationError?: string | undefined;
+      binding?: A2aProtocolBinding | undefined;
+      fetchedAt?: string | undefined;
+    };
+  };
   app_handoff_to_chat: {
     input: {
       title: string;
@@ -2071,6 +2102,10 @@ export interface HostDaemonConfig {
   readonly httpsHost?: string | undefined;
   readonly httpsPort?: number | undefined;
   readonly httpsAdvertiseHost?: string | undefined;
+  readonly grpcEnabled?: boolean | undefined;
+  readonly grpcPort?: number | undefined;
+  readonly restEnabled?: boolean | undefined;
+  readonly taskDbPath?: string | undefined;
   readonly tlsCert?: string | undefined;
   readonly tlsKey?: string | undefined;
   readonly tlsCa?: string | undefined;
@@ -2101,6 +2136,10 @@ export interface DaemonConfigPatch {
   readonly httpsHost?: string | undefined;
   readonly httpsPort?: number | undefined;
   readonly httpsAdvertiseHost?: string | undefined;
+  readonly grpcEnabled?: boolean | undefined;
+  readonly grpcPort?: number | undefined;
+  readonly restEnabled?: boolean | undefined;
+  readonly taskDbPath?: string | undefined;
   readonly tlsCert?: string | undefined;
   readonly tlsCa?: string | undefined;
   readonly allowedClientCertFingerprints?: readonly string[] | undefined;
@@ -2146,6 +2185,12 @@ export interface DaemonConfigPatch {
         readonly maxConcurrentTasks?: number | undefined;
         readonly rateLimitPerHour?: number | undefined;
         readonly skills?: readonly InboundA2aSkillConfig[] | undefined;
+        readonly grpcEnabled?: boolean | undefined;
+        readonly grpcPort?: number | undefined;
+        readonly restEnabled?: boolean | undefined;
+        readonly taskDbPath?: string | undefined;
+        readonly maxStoredTasks?: number | undefined;
+        readonly taskRetentionDays?: number | undefined;
       }
     | undefined;
 }
@@ -2520,6 +2565,10 @@ export interface LocalHubIpcMessages {
     result: HostDriversListResult & {
       readonly hostId?: string | undefined;
     };
+  };
+  'hub/getAgentCard': {
+    params: McpToolSchemas['app_get_agent_card']['input'];
+    result: McpToolSchemas['app_get_agent_card']['output'];
   };
   // In-Plugin Auto-Configuration & Dependency Installation (SetupEngine)
   'hub/getSetupStatus': {

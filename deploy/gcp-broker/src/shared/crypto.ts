@@ -8,6 +8,7 @@ import {
 } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import {
+  A2A_MAX_SUPPORTED_INTERFACES,
   DEFAULT_POP_CLOCK_SKEW_MS,
   EMPTY_BODY_SHA256_HEX,
   HOST_ID_REGEX,
@@ -20,6 +21,8 @@ import {
   SWARM_ID_REGEX,
   SWARM_REGISTRY_MAX_WRAPPED_KEYS,
   SWARM_TICKET_PREFIX,
+  type A2aProtocolBinding,
+  type A2aSupportedInterface,
   type GoogleJwksKey,
   type GoogleOidcBrokerAttestation,
   type HostTransportDescriptor,
@@ -1080,6 +1083,108 @@ export function validateTransports(raw: unknown): readonly HostTransportDescript
     });
   }
   if (out.length === 0) return null;
+  return out;
+}
+
+const VALID_A2A_BINDINGS = new Set<A2aProtocolBinding>(['JSONRPC', 'HTTP+JSON', 'GRPC']);
+const VALID_A2A_URL_PROTOCOLS = new Set(['https:', 'grpcs:', 'wss:']);
+const A2A_PROTOCOL_VERSION_RE = /^[0-9]+(?:\.[0-9]+){1,2}(?:-[0-9A-Za-z.-]{1,32})?$/;
+const A2A_HOST_PORT_RE =
+  /^(?:([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)|\[([0-9a-fA-F:]+)\]):(\d{1,5})$/;
+const A2A_INTERFACE_ALLOWED_KEYS = new Set(['url', 'protocolBinding', 'protocolVersion', 'tenant']);
+
+function isValidA2aInterfaceUrl(raw: string): boolean {
+  if (!raw || raw.length > 512 || /[\x00-\x1f\x7f\s]/.test(raw)) return false;
+  if (raw.includes('://')) {
+    try {
+      const parsed = new URL(raw);
+      if (!VALID_A2A_URL_PROTOCOLS.has(parsed.protocol)) return false;
+      if (!parsed.hostname || parsed.username || parsed.password) return false;
+      if (parsed.port) {
+        const port = Number(parsed.port);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (/[/?#@\\]/.test(raw)) return false;
+  const match = A2A_HOST_PORT_RE.exec(raw);
+  if (!match) return false;
+  const hostPart = match[1];
+  const ipv6Part = match[2];
+  const port = Number(match[3]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  if (hostPart !== undefined) {
+    if (hostPart.length > 253) return false;
+    if (/^\d+(?:\.\d+)*$/.test(hostPart)) {
+      const octets = hostPart.split('.');
+      if (octets.length !== 4) return false;
+      for (const o of octets) {
+        const n = Number(o);
+        if (!Number.isInteger(n) || n < 0 || n > 255) return false;
+      }
+    }
+  } else if (ipv6Part !== undefined) {
+    if (!ipv6Part.includes(':') || ipv6Part.length > 45) return false;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+export function validateSupportedInterfaces(
+  raw: unknown,
+): readonly A2aSupportedInterface[] | undefined | null {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length > A2A_MAX_SUPPORTED_INTERFACES) return null;
+  const out: A2aSupportedInterface[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    const rec = item as Record<string, unknown>;
+    for (const key of Object.keys(rec)) {
+      if (FORBIDDEN_RECORD_KEYS.has(key) || !A2A_INTERFACE_ALLOWED_KEYS.has(key)) return null;
+    }
+    if (typeof rec['url'] !== 'string') return null;
+    const url = rec['url'].trim();
+    if (!isValidA2aInterfaceUrl(url)) return null;
+
+    if (
+      typeof rec['protocolBinding'] !== 'string' ||
+      !VALID_A2A_BINDINGS.has(rec['protocolBinding'] as A2aProtocolBinding)
+    ) {
+      return null;
+    }
+    const protocolBinding = rec['protocolBinding'] as A2aProtocolBinding;
+
+    if (typeof rec['protocolVersion'] !== 'string') return null;
+    const protocolVersion = rec['protocolVersion'].trim();
+    if (
+      !protocolVersion ||
+      protocolVersion.length > 32 ||
+      !A2A_PROTOCOL_VERSION_RE.test(protocolVersion)
+    ) {
+      return null;
+    }
+
+    let tenant: string | undefined;
+    if (rec['tenant'] !== undefined) {
+      if (typeof rec['tenant'] !== 'string') return null;
+      const trimmedTenant = rec['tenant'].trim();
+      if (!trimmedTenant || trimmedTenant.length > 128 || /[\x00-\x1f\x7f\s]/.test(trimmedTenant)) {
+        return null;
+      }
+      tenant = trimmedTenant;
+    }
+
+    out.push({
+      url,
+      protocolBinding,
+      protocolVersion,
+      ...(tenant !== undefined ? { tenant } : {}),
+    });
+  }
   return out;
 }
 

@@ -1,4 +1,5 @@
 import type {
+  A2aProtocolBinding,
   ApprovalRequest,
   AuditLogEntry,
   AuthHealthWarning,
@@ -119,7 +120,24 @@ export type FleetStateSnapshot = Omit<
   readonly transportSummaryByHostId?: Record<string, HostIdentityAndTransportSummary> | undefined;
   readonly healthAlerts?: readonly AuthHealthWarning[] | undefined;
   readonly swarmWorkstreams?: readonly SwarmWorkstreamSnapshot[] | undefined;
+  readonly a2aBindingByHostId?: Readonly<Record<string, A2aProtocolBinding>> | undefined;
+  readonly agentCardsByHostId?: Readonly<Record<string, Record<string, unknown>>> | undefined;
 };
+
+export type AppGetAgentCardInput = McpToolSchemas['app_get_agent_card']['input'];
+export type AppGetAgentCardOutput = McpToolSchemas['app_get_agent_card']['output'];
+
+export interface HostAgentCardState {
+  readonly hostId: string;
+  readonly agentCard: Record<string, unknown> | null;
+  readonly verified: boolean;
+  readonly verifiedKid?: string | undefined;
+  readonly verificationError?: string | undefined;
+  readonly binding?: A2aProtocolBinding | undefined;
+  readonly fetchedAt?: string | undefined;
+  readonly loading?: boolean | undefined;
+  readonly error?: string | undefined;
+}
 
 export interface SessionStreamBuffer {
   readonly entries: SessionStreamEntry[];
@@ -626,6 +644,8 @@ export interface FleetOverviewState {
   fleetUpgradeJob?: FleetUpgradeJobState | null | undefined;
   hostConfigUpdatedAt?: Record<string, string> | undefined;
   sessionQueuesById?: Record<string, readonly QueuedTurnSummary[]> | undefined;
+  a2aBindingByHostId?: Record<string, A2aProtocolBinding> | undefined;
+  agentCardsByHostId?: Record<string, HostAgentCardState> | undefined;
 }
 
 export interface UiTransportClient {
@@ -677,6 +697,8 @@ export interface UiTransportClient {
   promotePeerTurbo?(input: AppPromotePeerTurboInput): Promise<AppPromotePeerTurboOutput>;
   revokePeer?(input: AppRevokePeerInput): Promise<AppRevokePeerOutput>;
   updateHostPolicy?(input: AppUpdateHostPolicyUiInput): Promise<AppUpdateHostPolicyUiOutput>;
+  /** Optional A2A v1.0 verified AgentCard inspection (available on MCP App). */
+  getAgentCard?(input: AppGetAgentCardInput): Promise<AppGetAgentCardOutput>;
   /** MCP Host context tools (MCP App surface only). */
   sendChatMessage?(text: string): Promise<{ ok: boolean; error?: string }>;
   updateModelContext?(text: string): Promise<{ ok: boolean; error?: string }>;

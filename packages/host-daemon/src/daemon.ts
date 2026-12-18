@@ -55,6 +55,8 @@ import {
   HostSetUpdateConfigParamsSchema,
   HubEndpointDescriptorSchema,
   InboundA2aConfigSchema,
+  isA2aCoreMethod,
+  isAgA2aExtensionMethod,
   isAllowedSwarmBoardEndpointUrl,
   isPeerAutoEnrolledWithoutTurboStepUp,
   LandingModeSchema,
@@ -133,6 +135,7 @@ import {
   type WorkspaceExport,
 } from '@ag-remote/protocol';
 import { ApprovalQueue } from './approval-queue.js';
+import type { A2aServer } from './a2a-server.js';
 import {
   exportSessionPatch,
   fetchSessionArtifact,
@@ -394,6 +397,30 @@ export function loadDaemonConfig(dataDir: string): HostDaemonConfig | null {
       inboundA2a: InboundA2aConfigSchema.parse(obj['inboundA2a']),
     };
   }
+  const a2aTransportFields = DaemonConfigPatchSchema.pick({
+    grpcEnabled: true,
+    grpcPort: true,
+    restEnabled: true,
+    taskDbPath: true,
+  }).parse({
+    ...(obj['grpcEnabled'] !== undefined ? { grpcEnabled: obj['grpcEnabled'] } : {}),
+    ...(obj['grpcPort'] !== undefined ? { grpcPort: obj['grpcPort'] } : {}),
+    ...(obj['restEnabled'] !== undefined ? { restEnabled: obj['restEnabled'] } : {}),
+    ...(obj['taskDbPath'] !== undefined ? { taskDbPath: obj['taskDbPath'] } : {}),
+  });
+  parsed = {
+    ...parsed,
+    ...(a2aTransportFields.grpcEnabled !== undefined
+      ? { grpcEnabled: a2aTransportFields.grpcEnabled }
+      : {}),
+    ...(a2aTransportFields.grpcPort !== undefined ? { grpcPort: a2aTransportFields.grpcPort } : {}),
+    ...(a2aTransportFields.restEnabled !== undefined
+      ? { restEnabled: a2aTransportFields.restEnabled }
+      : {}),
+    ...(a2aTransportFields.taskDbPath !== undefined
+      ? { taskDbPath: a2aTransportFields.taskDbPath }
+      : {}),
+  };
   return parsed;
 }
 
@@ -492,6 +519,10 @@ function applyDaemonConfigPatch(
     'httpsHost',
     'httpsPort',
     'httpsAdvertiseHost',
+    'grpcEnabled',
+    'grpcPort',
+    'restEnabled',
+    'taskDbPath',
     'tlsCert',
     'tlsCa',
     'allowedClientCertFingerprints',
@@ -583,6 +614,23 @@ function validateRemoteDaemonConfigPatch(
     );
   }
   if (
+    patch.taskDbPath !== undefined &&
+    canonicalJson(patch.taskDbPath) !== canonicalJson(current.taskDbPath ?? null)
+  ) {
+    throw new LocalOnlyEscalationError(
+      'LOCAL_ONLY_ESCALATION: mutating taskDbPath remotely is permanently forbidden. Update locally via CLI: antigravity-remote host config set',
+    );
+  }
+  if (
+    patch.inboundA2a?.taskDbPath !== undefined &&
+    canonicalJson(patch.inboundA2a.taskDbPath) !==
+      canonicalJson(current.inboundA2a?.taskDbPath ?? null)
+  ) {
+    throw new LocalOnlyEscalationError(
+      'LOCAL_ONLY_ESCALATION: mutating inboundA2a.taskDbPath remotely is permanently forbidden. Update locally via CLI: antigravity-remote host config set',
+    );
+  }
+  if (
     patch.overlaySocketPath !== undefined &&
     canonicalJson(patch.overlaySocketPath) !== canonicalJson(current.overlaySocketPath ?? null)
   ) {
@@ -643,6 +691,9 @@ function validateRemoteDaemonConfigPatch(
 
   // Tier-2 escalation-gated fields requiring allowRemoteSecurityEscalation=true
   const escalationGatedFields: ReadonlyArray<[string, unknown, unknown]> = [
+    ['grpcEnabled', patch.grpcEnabled, current.grpcEnabled ?? null],
+    ['grpcPort', patch.grpcPort, current.grpcPort ?? null],
+    ['restEnabled', patch.restEnabled, current.restEnabled ?? null],
     ['allowedClientCertFingerprints', patch.allowedClientCertFingerprints, current.allowedClientCertFingerprints ?? null],
     ['requireLeaseHeader', patch.requireLeaseHeader, current.requireLeaseHeader ?? null],
     ['requirePopOnMtls', patch.requirePopOnMtls, current.requirePopOnMtls ?? null],
@@ -1100,6 +1151,13 @@ export interface InboundA2aSessionCreateOptions {
   readonly knownPeer?: TrustedPeerPolicy | undefined;
   readonly skill: InboundA2aSkillConfig;
   readonly prompt: string;
+  readonly stagedFiles?:
+    | ReadonlyArray<{
+        readonly relativePath: string;
+        readonly content: string;
+        readonly encoding?: 'utf8' | 'base64' | undefined;
+      }>
+    | undefined;
   readonly onSessionBound?: ((sessionId: string, turnId: string) => void) | undefined;
 }
 
@@ -1146,6 +1204,7 @@ export class HostDaemon {
   #daemonConfig: HostDaemonConfig;
   #cachedGpuSummary: string | undefined;
   #inboundA2aSummary: HostCardInboundA2aSummary | undefined;
+  #a2aServer: A2aServer | null = null;
 
   readonly #sessions = new Map<string, SessionRecord>();
   readonly #sessionSwarmBoards = new Map<
@@ -1340,6 +1399,14 @@ export class HostDaemon {
 
   getInboundA2aSummary(): HostCardInboundA2aSummary | undefined {
     return this.#inboundA2aSummary;
+  }
+
+  attachA2aServer(server: A2aServer | null): void {
+    this.#a2aServer = server;
+  }
+
+  getA2aServer(): A2aServer | null {
+    return this.#a2aServer;
   }
 
   onEvent(listener: (env: EventEnvelope) => void): () => void {
@@ -4036,6 +4103,7 @@ export class HostDaemon {
   #handleAttachConnection(socket: Socket, expectedBootToken: string): void {
     this.#attachSockets.add(socket);
     const framer = new NdjsonFramer();
+    const disconnectController = new AbortController();
     let authenticated = false;
     let unsubEvents: (() => void) | null = null;
     let lastPushedSeq = 0;
@@ -4047,6 +4115,7 @@ export class HostDaemon {
 
     const cleanup = () => {
       this.#attachSockets.delete(socket);
+      disconnectController.abort();
       unsubEvents?.();
       unsubEvents = null;
     };
@@ -4151,6 +4220,81 @@ export class HostDaemon {
               sendLine({ jsonrpc: '2.0', method: 'events/push', params: env });
             }
           });
+          continue;
+        }
+
+        if (this.#a2aServer && (isA2aCoreMethod(method) || isAgA2aExtensionMethod(method))) {
+          const a2a = this.#a2aServer;
+          const rawHeaders = asRecord(msg['headers']);
+          let extHeader: string | undefined;
+          let versionHeader = '1.0';
+          for (const [k, v] of Object.entries(rawHeaders)) {
+            if (typeof v !== 'string') continue;
+            const lower = k.toLowerCase();
+            if (lower === 'a2a-extensions') extHeader = v;
+            else if (lower === 'a2a-version' && v.trim()) versionHeader = v.trim();
+          }
+          const ctx = a2a.createCallContext({
+            caller: {
+              authKind: 'fleet_pop_mtls',
+              actor: 'local-attach',
+              isLocalAttach: true,
+            },
+            requestedVersion: versionHeader,
+            ...(extHeader !== undefined ? { requestedExtensions: extHeader } : {}),
+            abortSignal: disconnectController.signal,
+          });
+          void a2a
+            .handleJsonRpc({ jsonrpc: '2.0', id, method, params }, ctx)
+            .then(async (outcome) => {
+              if (
+                typeof outcome === 'object' &&
+                outcome !== null &&
+                typeof (outcome as AsyncGenerator<unknown>)[Symbol.asyncIterator] === 'function'
+              ) {
+                const gen = outcome as AsyncGenerator<unknown>;
+                let seq = 0;
+                try {
+                  for await (const chunk of gen) {
+                    if (socket.destroyed || !socket.writable) break;
+                    seq += 1;
+                    sendLine({ jsonrpc: '2.0', id, stream: { seq, payload: chunk } });
+                  }
+                  if (id !== null && !socket.destroyed && socket.writable) {
+                    sendLine({ jsonrpc: '2.0', id, streamEnd: true });
+                  }
+                } catch (err) {
+                  if (id !== null) {
+                    sendLine({
+                      jsonrpc: '2.0',
+                      id,
+                      error: {
+                        code: -32000,
+                        message: err instanceof Error ? err.message : String(err),
+                      },
+                    });
+                  }
+                } finally {
+                  await gen.return?.(undefined).catch(() => {});
+                }
+                return;
+              }
+              if (id !== null) {
+                sendLine(outcome);
+              }
+            })
+            .catch((err) => {
+              if (id !== null) {
+                sendLine({
+                  jsonrpc: '2.0',
+                  id,
+                  error: {
+                    code: -32000,
+                    message: err instanceof Error ? err.message : String(err),
+                  },
+                });
+              }
+            });
           continue;
         }
 
@@ -5405,6 +5549,29 @@ export class HostDaemon {
       };
 
       const compositeDriverKey = driverSessionKey(selectedDriverKind, created.driverSessionId);
+      if (opts.stagedFiles && opts.stagedFiles.length > 0) {
+        try {
+          stageSessionContext(
+            {
+              sessionId,
+              workingDir: worktreeHandle.workingDir,
+              workspace,
+              leaseMaxArtifactBytes: record.leaseMaxArtifactBytes,
+              unrestricted: false,
+            },
+            { files: opts.stagedFiles },
+            policy,
+            this.auditLog,
+          );
+        } catch (stageErr) {
+          try {
+            await selectedDriver.disposeSession(created.driverSessionId);
+          } catch {
+            // ignore
+          }
+          throw stageErr;
+        }
+      }
       this.#sessions.set(sessionId, record);
       this.#driverToSessionId.set(compositeDriverKey, sessionId);
       this.#recordSessionHistory(record);
@@ -5471,14 +5638,40 @@ export class HostDaemon {
     }
   }
 
-  async sendInboundA2aMessage(
+  stageInboundA2aFiles(
     sessionId: string,
-    prompt: string,
-    onTurnBound?: (turnId: string) => void,
-  ): Promise<{ readonly turnId: string }> {
+    files: ReadonlyArray<{
+      readonly relativePath: string;
+      readonly content: string;
+      readonly encoding?: 'utf8' | 'base64' | undefined;
+    }>,
+  ): void {
     const record = this.#sessions.get(sessionId);
     if (!record || record.lifecycle === 'disposed') {
       throw new Error(`Inbound A2A session "${sessionId}" is not active.`);
+    }
+    stageSessionContext(
+      {
+        sessionId,
+        workingDir: record.worktreeHandle.workingDir,
+        workspace: record.workspace,
+        leaseMaxArtifactBytes: record.leaseMaxArtifactBytes,
+        unrestricted: false,
+      },
+      { files },
+      this.policyEngine.getPolicy(),
+      this.auditLog,
+    );
+  }
+
+  async sendSessionMessageInternal(opts: {
+    readonly sessionId: string;
+    readonly prompt: string;
+    readonly onTurnBound?: ((turnId: string) => void) | undefined;
+  }): Promise<{ readonly turnId: string }> {
+    const record = this.#sessions.get(opts.sessionId);
+    if (!record || record.lifecycle === 'disposed') {
+      throw new Error(`Session "${opts.sessionId}" is not active.`);
     }
     const driver = this.driverRegistry.get(record.driverKind);
     if (!driver) {
@@ -5489,11 +5682,11 @@ export class HostDaemon {
     record.lifecycle = 'running';
     record.turnTexts.set(turnId, '');
     record.updatedAt = new Date().toISOString();
-    onTurnBound?.(turnId);
+    opts.onTurnBound?.(turnId);
     await driver.sendPrompt({
       driverSessionId: record.driverSessionId,
       turnId,
-      prompt,
+      prompt: opts.prompt,
       steer: false,
     });
     return { turnId };

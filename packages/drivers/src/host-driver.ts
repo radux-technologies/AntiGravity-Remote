@@ -30,6 +30,37 @@ export interface DriverUpdateControlResult {
 
 export const MAX_QUEUED_PROMPT_PREVIEW_CHARS = 160;
 
+export type DriverPromptAttachment =
+  | {
+      readonly kind: 'text';
+      readonly text: string;
+      readonly mediaType?: string | undefined;
+      readonly filename?: string | undefined;
+      readonly metadata?: Readonly<Record<string, unknown>> | undefined;
+    }
+  | {
+      readonly kind: 'raw';
+      readonly raw: Uint8Array | string;
+      readonly encoding?: 'base64' | 'utf8' | undefined;
+      readonly mediaType?: string | undefined;
+      readonly filename?: string | undefined;
+      readonly metadata?: Readonly<Record<string, unknown>> | undefined;
+    }
+  | {
+      readonly kind: 'url';
+      readonly url: string;
+      readonly mediaType?: string | undefined;
+      readonly filename?: string | undefined;
+      readonly metadata?: Readonly<Record<string, unknown>> | undefined;
+    }
+  | {
+      readonly kind: 'data';
+      readonly data: unknown;
+      readonly mediaType?: string | undefined;
+      readonly filename?: string | undefined;
+      readonly metadata?: Readonly<Record<string, unknown>> | undefined;
+    };
+
 export interface QueuedTurnRecord {
   readonly turnId: string;
   readonly prompt: string;
@@ -38,6 +69,8 @@ export interface QueuedTurnRecord {
   readonly mode: 'queue' | 'steer';
   readonly requestId?: string | undefined;
   readonly actor?: ApprovalActor | 'mcp_agent' | 'swarm_worker' | undefined;
+  readonly attachments?: readonly DriverPromptAttachment[] | undefined;
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined;
   readonly resolveCancelled?: (() => void) | undefined;
 }
 
@@ -69,6 +102,8 @@ export function createQueuedTurnRecord(
     mode,
     ...(opts.requestId !== undefined ? { requestId: opts.requestId } : {}),
     ...(opts.actor !== undefined ? { actor: opts.actor } : {}),
+    ...(opts.attachments !== undefined ? { attachments: [...opts.attachments] } : {}),
+    ...(opts.metadata !== undefined ? { metadata: { ...opts.metadata } } : {}),
     ...(resolveCancelled !== undefined ? { resolveCancelled } : {}),
   };
 }
@@ -133,6 +168,8 @@ export interface DriverCreateSessionOpts {
   readonly agentName?: string | undefined;
   readonly model?: string | undefined;
   readonly driverProfile?: string | undefined;
+  readonly skillId?: string | undefined;
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined;
   readonly forkFromDriverSessionId?: string | undefined;
   readonly additionalDirs?: readonly string[] | undefined;
   readonly env?: Readonly<Record<string, string>> | undefined;
@@ -162,6 +199,8 @@ export interface DriverSendPromptOpts {
   readonly requestId?: string | undefined;
   readonly mode?: 'queue' | 'steer' | undefined;
   readonly actor?: ApprovalActor | 'mcp_agent' | 'swarm_worker' | undefined;
+  readonly attachments?: readonly DriverPromptAttachment[] | undefined;
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined;
 }
 
 export interface DriverSendPromptResult {

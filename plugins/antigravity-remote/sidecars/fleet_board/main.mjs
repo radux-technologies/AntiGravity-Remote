@@ -1,3 +1,4 @@
+import { createRequire as __agCreateRequire } from 'node:module'; const require = __agCreateRequire(import.meta.url);
 var __defProp = Object.defineProperty;
 var __export = (target, all) => {
   for (var name in all)
@@ -19754,6 +19755,7 @@ var DEFAULT_TRANSPORT_ORDER = [
   "https-mtls"
 ];
 var MAX_FINITE_LEASE_TTL_SEC = 31536e3;
+var DELEGATION_TOKEN_PREFIX = "agdt1.";
 var MAX_DELEGATION_TOKEN_CHARS = 16 * 1024;
 var DEFAULT_SNAPSHOT_MAX_BYTES = 16 * 1024;
 var DEFAULT_MAX_MESSAGE_BYTES = 64 * 1024;
@@ -19763,194 +19765,6 @@ var DEFAULT_MAX_STAGE_BYTES = 1024 * 1024;
 function normalizeUpdateChannel(_raw) {
   return "stable";
 }
-
-// packages/protocol/src/a2a.ts
-var DEFAULT_MAX_SSE_EVENT_BYTES = 1024 * 1024;
-var A2aInterfaceBindingSchema = external_exports.object({
-  url: external_exports.string().min(1).max(2048),
-  protocolBinding: external_exports.string().min(1).max(64).optional(),
-  transport: external_exports.string().min(1).max(64).optional(),
-  protocolVersion: external_exports.string().min(1).max(32).optional(),
-  tenant: external_exports.string().min(1).max(128).optional()
-});
-var A2aSkillSchema = external_exports.object({
-  id: external_exports.string().min(1).max(128),
-  name: external_exports.string().min(1).max(256),
-  description: external_exports.string().max(4096).optional(),
-  tags: external_exports.array(external_exports.string().min(1).max(64)).optional(),
-  examples: external_exports.array(external_exports.string().min(1).max(1024)).optional(),
-  inputModes: external_exports.array(external_exports.string().min(1).max(128)).optional(),
-  outputModes: external_exports.array(external_exports.string().min(1).max(128)).optional()
-});
-var A2aCapabilitiesSchema = external_exports.object({
-  streaming: external_exports.boolean().optional(),
-  pushNotifications: external_exports.boolean().optional(),
-  stateTransitionHistory: external_exports.boolean().optional(),
-  extendedAgentCard: external_exports.boolean().optional()
-});
-var A2aAuthenticationSchema = external_exports.object({
-  schemes: external_exports.array(external_exports.string().min(1).max(64)).min(1),
-  credentials: external_exports.string().max(1024).nullable().optional()
-});
-var A2aAgentCardSchema = external_exports.object({
-  name: external_exports.string().min(1).max(256),
-  description: external_exports.string().max(4096),
-  url: external_exports.string().min(1).max(2048).optional(),
-  version: external_exports.string().min(1).max(64).optional(),
-  protocolVersion: external_exports.string().min(1).max(32).optional(),
-  documentationUrl: external_exports.string().min(1).max(2048).optional(),
-  supportedInterfaces: external_exports.array(A2aInterfaceBindingSchema),
-  defaultInputModes: external_exports.array(external_exports.string().min(1).max(128)),
-  defaultOutputModes: external_exports.array(external_exports.string().min(1).max(128)),
-  skills: external_exports.array(A2aSkillSchema),
-  capabilities: A2aCapabilitiesSchema.optional(),
-  authentication: A2aAuthenticationSchema.optional()
-});
-var A2aTaskStateSchema = external_exports.enum([
-  "submitted",
-  "working",
-  "input-required",
-  "completed",
-  "failed",
-  "canceled",
-  "rejected"
-]);
-var A2aFileContentSchema = external_exports.object({
-  name: external_exports.string().min(1).max(512).optional(),
-  mimeType: external_exports.string().min(1).max(256).optional(),
-  mediaType: external_exports.string().min(1).max(256).optional(),
-  bytes: external_exports.string().optional(),
-  uri: external_exports.string().min(1).max(2048).optional()
-}).refine((f) => f.bytes !== void 0 || f.uri !== void 0, {
-  message: 'A2A file part must include either "bytes" or "uri".'
-});
-var A2aTextPartSchema = external_exports.object({
-  kind: external_exports.literal("text"),
-  text: external_exports.string(),
-  metadata: external_exports.record(external_exports.string(), external_exports.unknown()).optional()
-});
-var A2aDataPartSchema = external_exports.object({
-  kind: external_exports.literal("data"),
-  data: external_exports.record(external_exports.string(), external_exports.unknown()),
-  metadata: external_exports.record(external_exports.string(), external_exports.unknown()).optional()
-});
-var A2aFilePartSchema = external_exports.object({
-  kind: external_exports.literal("file"),
-  file: A2aFileContentSchema,
-  metadata: external_exports.record(external_exports.string(), external_exports.unknown()).optional()
-});
-var A2aPartSchema = external_exports.discriminatedUnion("kind", [
-  A2aTextPartSchema,
-  A2aDataPartSchema,
-  A2aFilePartSchema
-]);
-var A2aMessageRoleSchema = external_exports.enum(["user", "agent"]);
-var A2aMessageSchema = external_exports.object({
-  kind: external_exports.literal("message").optional(),
-  messageId: external_exports.string().min(1).max(128).optional(),
-  role: A2aMessageRoleSchema,
-  parts: external_exports.array(A2aPartSchema),
-  taskId: external_exports.string().min(1).max(128).optional(),
-  contextId: external_exports.string().min(1).max(128).optional(),
-  metadata: external_exports.record(external_exports.string(), external_exports.unknown()).optional()
-});
-var A2aArtifactSchema = external_exports.object({
-  artifactId: external_exports.string().min(1).max(128),
-  name: external_exports.string().min(1).max(512).optional(),
-  description: external_exports.string().max(4096).optional(),
-  parts: external_exports.array(A2aPartSchema),
-  index: external_exports.number().int().nonnegative().optional(),
-  append: external_exports.boolean().optional(),
-  lastChunk: external_exports.boolean().optional(),
-  metadata: external_exports.record(external_exports.string(), external_exports.unknown()).optional()
-});
-var A2aTaskStatusSchema = external_exports.object({
-  state: A2aTaskStateSchema,
-  message: A2aMessageSchema.optional(),
-  timestamp: external_exports.string().min(1).max(64).optional()
-});
-var A2aTaskSchema = external_exports.object({
-  kind: external_exports.literal("task").optional(),
-  id: external_exports.string().min(1).max(128),
-  contextId: external_exports.string().min(1).max(128).optional(),
-  status: A2aTaskStatusSchema,
-  artifacts: external_exports.array(A2aArtifactSchema).optional(),
-  history: external_exports.array(A2aMessageSchema).optional(),
-  metadata: external_exports.record(external_exports.string(), external_exports.unknown()).optional()
-});
-var A2aJsonRpcIdSchema = external_exports.union([external_exports.string().min(1).max(128), external_exports.number().int()]);
-var A2aJsonRpcErrorSchema = external_exports.object({
-  code: external_exports.number().int(),
-  message: external_exports.string(),
-  data: external_exports.unknown().optional()
-});
-var A2aJsonRpcRequestSchema = external_exports.object({
-  jsonrpc: external_exports.literal("2.0"),
-  id: A2aJsonRpcIdSchema.optional(),
-  method: external_exports.string().min(1).max(128),
-  params: external_exports.record(external_exports.string(), external_exports.unknown()).optional()
-});
-var A2aJsonRpcResponseSchema = external_exports.object({
-  jsonrpc: external_exports.literal("2.0"),
-  id: A2aJsonRpcIdSchema.nullable(),
-  result: external_exports.unknown().optional(),
-  error: A2aJsonRpcErrorSchema.optional()
-}).refine((r) => r.result !== void 0 !== (r.error !== void 0), {
-  message: 'JSON-RPC 2.0 response must contain exactly one of "result" or "error".'
-});
-var A2aTaskStatusUpdateEventSchema = external_exports.object({
-  kind: external_exports.literal("status-update").optional(),
-  taskId: external_exports.string().min(1).max(128),
-  contextId: external_exports.string().min(1).max(128).optional(),
-  status: A2aTaskStatusSchema,
-  final: external_exports.boolean().optional(),
-  metadata: external_exports.record(external_exports.string(), external_exports.unknown()).optional()
-});
-var A2aTaskArtifactUpdateEventSchema = external_exports.object({
-  kind: external_exports.literal("artifact-update").optional(),
-  taskId: external_exports.string().min(1).max(128),
-  contextId: external_exports.string().min(1).max(128).optional(),
-  artifact: A2aArtifactSchema,
-  append: external_exports.boolean().optional(),
-  lastChunk: external_exports.boolean().optional(),
-  metadata: external_exports.record(external_exports.string(), external_exports.unknown()).optional()
-});
-var A2aStreamResultSchema = external_exports.union([
-  A2aTaskStatusUpdateEventSchema,
-  A2aTaskArtifactUpdateEventSchema,
-  A2aTaskSchema,
-  A2aMessageSchema
-]);
-var InboundA2aAuthModeSchema = external_exports.enum(["fleet_pop_mtls", "bearer_token"]);
-var InboundA2aSkillConfigSchema = external_exports.object({
-  id: external_exports.string().regex(/^[a-zA-Z0-9._-]{1,64}$/),
-  name: external_exports.string().min(1).max(128),
-  description: external_exports.string().max(1024),
-  tags: external_exports.array(external_exports.string().min(1).max(64)).max(16).optional(),
-  workspaceId: external_exports.string().min(1).max(64),
-  driverKind: external_exports.enum(["agy-acp", "a2a-v1.0", "agy-sdk", "ahp-v1.1"]).optional(),
-  driverProfile: external_exports.string().min(1).max(64).regex(/^[a-zA-Z0-9._-]+$/).optional(),
-  isolationMode: external_exports.enum(["worktree", "folder"]).default("worktree"),
-  maxAllowedMode: external_exports.enum(["bridged", "sandbox_auto", "turbo"]).default("bridged")
-}).strict();
-var InboundA2aConfigSchema = external_exports.object({
-  enabled: external_exports.boolean().default(false),
-  publicAgentCard: external_exports.boolean().default(false),
-  authModes: external_exports.array(InboundA2aAuthModeSchema).min(1).default(["fleet_pop_mtls"]).refine((arr) => new Set(arr).size === arr.length, {
-    message: "inboundA2a.authModes must not contain duplicates."
-  }),
-  bearerTokenEnvVars: external_exports.array(external_exports.string().regex(/^[A-Za-z_][A-Za-z0-9_]{1,63}$/)).max(8).optional(),
-  maxConcurrentTasks: external_exports.number().int().min(1).max(32).default(4),
-  rateLimitPerHour: external_exports.number().int().min(1).max(1e4).default(120),
-  skills: external_exports.array(InboundA2aSkillConfigSchema).max(32).default([]).refine((skills) => new Set(skills.map((s) => s.id)).size === skills.length, {
-    message: "inboundA2a.skills must have unique skill IDs."
-  })
-}).strict();
-var HostCardInboundA2aSummarySchema = external_exports.object({
-  enabled: external_exports.boolean(),
-  skillCount: external_exports.number().int().nonnegative(),
-  authModes: external_exports.array(InboundA2aAuthModeSchema)
-}).strict();
 
 // packages/protocol/src/ahp.ts
 var MAX_AHP_FRAME_BYTES = 2 * 1024 * 1024;
@@ -21010,6 +20824,58 @@ var HostResourcesSchema = external_exports.object({
   gpuSummary: external_exports.string().max(256).optional()
 }).strict();
 var EnvVarNameSchema = external_exports.string().min(1).max(128).regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
+var CertFingerprintSha256Schema = external_exports.string().regex(/^(?:[a-fA-F0-9]{64}|(?:[a-fA-F0-9]{2}:){31}[a-fA-F0-9]{2})$/);
+var A2aProtocolBindingSchema = external_exports.enum(["JSONRPC", "HTTP+JSON", "GRPC"]);
+var A2aTargetAuthModeSchema = external_exports.enum(["header", "bearer", "mtls", "pop", "oauth2"]);
+var A2aOAuth2ConfigSchema = external_exports.object({
+  tokenUrl: external_exports.string().min(1).max(2048),
+  clientIdEnvVar: EnvVarNameSchema,
+  clientSecretEnvVar: EnvVarNameSchema,
+  scopes: external_exports.array(external_exports.string().min(1).max(256)).max(32).optional(),
+  audience: external_exports.string().min(1).max(512).optional(),
+  allowHttpLocalhost: external_exports.boolean().optional()
+}).strict();
+var InboundA2aAuthModeSchema = external_exports.enum(["fleet_pop_mtls", "bearer_token"]);
+var InboundA2aSkillConfigSchema = external_exports.object({
+  id: external_exports.string().regex(/^[a-zA-Z0-9._-]{1,64}$/),
+  name: external_exports.string().min(1).max(128),
+  description: external_exports.string().max(1024),
+  tags: external_exports.array(external_exports.string().min(1).max(64)).max(16).optional(),
+  workspaceId: external_exports.string().min(1).max(64),
+  driverKind: SelectableDriverKindSchema.optional(),
+  driverProfile: DriverProfileIdSchema.optional(),
+  isolationMode: external_exports.enum(["worktree", "folder"]).default("worktree"),
+  maxAllowedMode: PermissionModeSchema.default("bridged"),
+  disposeOnComplete: external_exports.boolean().optional()
+}).strict();
+var InboundA2aConfigSchema = external_exports.object({
+  enabled: external_exports.boolean().default(false),
+  publicAgentCard: external_exports.boolean().default(false),
+  authModes: external_exports.array(InboundA2aAuthModeSchema).min(1).default(["fleet_pop_mtls"]).refine((arr) => new Set(arr).size === arr.length, {
+    message: "inboundA2a.authModes must not contain duplicates."
+  }),
+  bearerTokenEnvVars: external_exports.array(external_exports.string().regex(/^[A-Za-z_][A-Za-z0-9_]{1,63}$/)).max(8).optional(),
+  maxConcurrentTasks: external_exports.number().int().min(1).max(32).default(4),
+  rateLimitPerHour: external_exports.number().int().min(1).max(1e4).default(120),
+  skills: external_exports.array(InboundA2aSkillConfigSchema).max(32).default([]).refine((skills) => new Set(skills.map((s) => s.id)).size === skills.length, {
+    message: "inboundA2a.skills must have unique skill IDs."
+  }),
+  grpcEnabled: external_exports.boolean().optional(),
+  grpcPort: external_exports.number().int().min(1).max(65535).optional(),
+  restEnabled: external_exports.boolean().optional(),
+  taskDbPath: external_exports.string().min(1).max(4096).optional(),
+  maxStoredTasks: external_exports.number().int().min(10).max(1e5).optional(),
+  taskRetentionDays: external_exports.number().int().min(1).max(3650).optional()
+}).strict();
+var HostCardInboundA2aSummarySchema = external_exports.object({
+  enabled: external_exports.boolean(),
+  skillCount: external_exports.number().int().nonnegative(),
+  authModes: external_exports.array(InboundA2aAuthModeSchema),
+  bindings: external_exports.array(A2aProtocolBindingSchema).max(3).refine((arr) => new Set(arr).size === arr.length, {
+    message: "inboundA2a.bindings must not contain duplicates."
+  }).optional(),
+  grpcPort: external_exports.number().int().min(1).max(65535).optional()
+}).strict();
 var HostDriverProfileDescriptorSchema = external_exports.object({
   id: DriverProfileIdSchema,
   label: external_exports.string().min(1).max(128),
@@ -21035,7 +20901,17 @@ var A2aTargetConfigSchema = external_exports.object({
   authEnvVar: EnvVarNameSchema.optional(),
   authHeader: external_exports.string().min(1).max(128).optional(),
   allowHttpLocalhost: external_exports.boolean().optional(),
-  timeoutMs: external_exports.number().int().min(100).max(6e5).optional()
+  timeoutMs: external_exports.number().int().min(100).max(6e5).optional(),
+  certFingerprintSha256: CertFingerprintSha256Schema.optional(),
+  caPath: external_exports.string().min(1).max(1024).optional(),
+  tlsMode: HttpsTlsModeSchema.optional(),
+  authMode: A2aTargetAuthModeSchema.optional(),
+  oauth2: A2aOAuth2ConfigSchema.optional(),
+  cardCacheTtlMs: external_exports.number().int().min(0).max(864e5).optional(),
+  skillId: external_exports.string().regex(/^[a-zA-Z0-9._-]{1,128}$/).optional(),
+  preferredBindings: external_exports.array(A2aProtocolBindingSchema).min(1).max(3).refine((arr) => new Set(arr).size === arr.length, {
+    message: "preferredBindings must not contain duplicates."
+  }).optional()
 }).strict();
 var AgySdkProfileConfigSchema = external_exports.object({
   id: DriverProfileIdSchema,
@@ -21459,7 +21335,9 @@ var KnownHostEntrySchema = external_exports.object({
   defaultLeasePermanent: external_exports.boolean().optional(),
   pairedAt: IsoTimestamp,
   lastSeenAt: IsoTimestamp.optional(),
-  cachedCard: HostCardSchema.optional()
+  cachedCard: HostCardSchema.optional(),
+  agentCard: external_exports.record(external_exports.string(), external_exports.unknown()).optional(),
+  a2aBinding: A2aProtocolBindingSchema.optional()
 }).strict();
 var KnownHostsFileSchema = external_exports.object({
   schemaVersion: external_exports.union([external_exports.literal(1), external_exports.literal(2)]),
@@ -21485,7 +21363,8 @@ var AgentToolInputSchemas = {
     includeSessions: external_exports.boolean().optional(),
     includeHistory: external_exports.boolean().optional(),
     swarmId: SwarmIdSchema.optional(),
-    sessionLifecycles: external_exports.array(SessionLifecycleSchema).min(1).max(8).optional()
+    sessionLifecycles: external_exports.array(SessionLifecycleSchema).min(1).max(8).optional(),
+    includeAgentCard: external_exports.boolean().optional()
   }).strict(),
   create_remote_session: external_exports.object({
     requestId: NonEmptyId,
@@ -21716,6 +21595,10 @@ var DaemonConfigPatchSchema = external_exports.object({
   httpsHost: external_exports.string().min(1).max(255).optional(),
   httpsPort: external_exports.number().int().min(1).max(65535).optional(),
   httpsAdvertiseHost: external_exports.string().min(1).max(255).optional(),
+  grpcEnabled: external_exports.boolean().optional(),
+  grpcPort: external_exports.number().int().min(1).max(65535).optional(),
+  restEnabled: external_exports.boolean().optional(),
+  taskDbPath: external_exports.string().min(1).max(4096).optional(),
   tlsCert: external_exports.string().min(1).max(1024).optional(),
   tlsCa: external_exports.string().min(1).max(1024).optional(),
   allowedClientCertFingerprints: external_exports.array(external_exports.string().regex(/^[a-fA-F0-9]{64}$/)).optional(),
@@ -21760,7 +21643,13 @@ var DaemonConfigPatchSchema = external_exports.object({
     rateLimitPerHour: external_exports.number().int().min(1).max(1e4).optional(),
     skills: external_exports.array(InboundA2aSkillConfigSchema).max(32).refine((skills) => new Set(skills.map((s) => s.id)).size === skills.length, {
       message: "inboundA2a.skills must have unique skill IDs."
-    }).optional()
+    }).optional(),
+    grpcEnabled: external_exports.boolean().optional(),
+    grpcPort: external_exports.number().int().min(1).max(65535).optional(),
+    restEnabled: external_exports.boolean().optional(),
+    taskDbPath: external_exports.string().min(1).max(4096).optional(),
+    maxStoredTasks: external_exports.number().int().min(10).max(1e5).optional(),
+    taskRetentionDays: external_exports.number().int().min(1).max(3650).optional()
   }).strict().optional()
 }).strict();
 var SessionControlUpdateSchema = external_exports.object({
@@ -22089,6 +21978,10 @@ var UiToolInputSchemas = {
     length: external_exports.number().int().min(1).optional()
   }).strict(),
   app_discover_swarms: external_exports.object({
+    refresh: external_exports.boolean().optional()
+  }).strict(),
+  app_get_agent_card: external_exports.object({
+    hostId: NonEmptyId,
     refresh: external_exports.boolean().optional()
   }).strict(),
   app_handoff_to_chat: external_exports.object({
@@ -22503,23 +22396,449 @@ var CLIENT_SIG_SUFFIX = Buffer.from("client", "utf8");
 import { createPublicKey as createPublicKey6, verify as cryptoVerify5 } from "node:crypto";
 var MAX_BROKER_RESPONSE_BYTES = 2 * 1024 * 1024;
 
+// packages/protocol/src/a2a-extensions.ts
+import {
+  createPrivateKey as createPrivateKey5,
+  createPublicKey as createPublicKey7,
+  X509Certificate
+} from "node:crypto";
+import https from "node:https";
+
+// node_modules/@a2a-js/sdk/dist/index.js
+var DEFAULT_MAX_SSE_EVENT_SIZE_BYTES = 4 * 1024 * 1024;
+
+// packages/protocol/src/a2a-extensions.ts
+var DEFAULT_MAX_AGENT_CARD_BYTES = 256 * 1024;
+var DEFAULT_MAX_A2A_JSON_RPC_BYTES = 2 * 1024 * 1024;
+var DEFAULT_MAX_SSE_EVENT_BYTES = 512 * 1024;
+var DEFAULT_A2A_CARD_CACHE_TTL_MS = 5 * 60 * 1e3;
+var AG_A2A_EXT = {
+  HOST_TELEMETRY: "https://radux.uk/a2a/ext/host-telemetry/v1",
+  WORKSPACE_ISOLATION: "https://radux.uk/a2a/ext/workspace-isolation/v1",
+  SESSION_CONTROL: "https://radux.uk/a2a/ext/session-control/v1",
+  APPROVALS: "https://radux.uk/a2a/ext/approvals/v1",
+  ARTIFACTS: "https://radux.uk/a2a/ext/artifacts/v1",
+  FLEET_ADMIN: "https://radux.uk/a2a/ext/fleet-admin/v1",
+  SWARM: "https://radux.uk/a2a/ext/swarm/v1",
+  DELEGATION: "https://radux.uk/a2a/ext/delegation/v1"
+};
+var AG_A2A_ALL_EXTENSIONS = [
+  AG_A2A_EXT.HOST_TELEMETRY,
+  AG_A2A_EXT.WORKSPACE_ISOLATION,
+  AG_A2A_EXT.SESSION_CONTROL,
+  AG_A2A_EXT.APPROVALS,
+  AG_A2A_EXT.ARTIFACTS,
+  AG_A2A_EXT.FLEET_ADMIN,
+  AG_A2A_EXT.SWARM,
+  AG_A2A_EXT.DELEGATION
+];
+var AG_A2A_ALL_EXTENSIONS_SET = new Set(
+  AG_A2A_ALL_EXTENSIONS
+);
+var AG_A2A_CORE_METHODS = [
+  "SendMessage",
+  "SendStreamingMessage",
+  "GetTask",
+  "ListTasks",
+  "CancelTask",
+  "SubscribeToTask",
+  "CreateTaskPushNotificationConfig",
+  "GetTaskPushNotificationConfig",
+  "DeleteTaskPushNotificationConfig",
+  "ListTaskPushNotificationConfigs",
+  "GetExtendedAgentCard"
+];
+var AG_A2A_CORE_METHODS_SET = new Set(AG_A2A_CORE_METHODS);
+var AG_A2A_METHOD_EXTENSION_MAP = {
+  // Session control
+  "ag.session/dispose": {
+    extensionUri: AG_A2A_EXT.SESSION_CONTROL,
+    legacyRpcMethod: "session/dispose",
+    restPath: "/v1/extensions/ag/session/dispose"
+  },
+  "ag.session/pushEphemeralBranch": {
+    extensionUri: AG_A2A_EXT.SESSION_CONTROL,
+    legacyRpcMethod: "session/pushEphemeralBranch",
+    restPath: "/v1/extensions/ag/session/pushEphemeralBranch"
+  },
+  "ag.session/updateControl": {
+    extensionUri: AG_A2A_EXT.SESSION_CONTROL,
+    legacyRpcMethod: "session/updateControl",
+    restPath: "/v1/extensions/ag/session/updateControl"
+  },
+  "ag.session/getTurnQueue": {
+    extensionUri: AG_A2A_EXT.SESSION_CONTROL,
+    legacyRpcMethod: "session/getTurnQueue",
+    restPath: "/v1/extensions/ag/session/getTurnQueue"
+  },
+  "ag.session/cancelQueuedTurn": {
+    extensionUri: AG_A2A_EXT.SESSION_CONTROL,
+    legacyRpcMethod: "session/cancelQueuedTurn",
+    restPath: "/v1/extensions/ag/session/cancelQueuedTurn"
+  },
+  // Approvals
+  "ag.approval/resolve": {
+    extensionUri: AG_A2A_EXT.APPROVALS,
+    legacyRpcMethod: "approval/resolve",
+    restPath: "/v1/extensions/ag/approval/resolve"
+  },
+  // Artifacts
+  "ag.artifact/exportPatch": {
+    extensionUri: AG_A2A_EXT.ARTIFACTS,
+    legacyRpcMethod: "artifact/exportPatch",
+    restPath: "/v1/extensions/ag/artifact/exportPatch"
+  },
+  "ag.artifact/fetch": {
+    extensionUri: AG_A2A_EXT.ARTIFACTS,
+    legacyRpcMethod: "artifact/fetch",
+    restPath: "/v1/extensions/ag/artifact/fetch"
+  },
+  "ag.artifact/stage": {
+    extensionUri: AG_A2A_EXT.ARTIFACTS,
+    legacyRpcMethod: "artifact/stage",
+    restPath: "/v1/extensions/ag/artifact/stage"
+  },
+  // Fleet admin
+  "ag.peer/enroll": {
+    extensionUri: AG_A2A_EXT.FLEET_ADMIN,
+    legacyRpcMethod: "peer/enroll",
+    restPath: "/v1/extensions/ag/peer/enroll"
+  },
+  "ag.host/drivers": {
+    extensionUri: AG_A2A_EXT.FLEET_ADMIN,
+    legacyRpcMethod: "host/drivers",
+    restPath: "/v1/extensions/ag/host/drivers"
+  },
+  "ag.host/beginTurboStepUp": {
+    extensionUri: AG_A2A_EXT.FLEET_ADMIN,
+    legacyRpcMethod: "host/beginTurboStepUp",
+    restPath: "/v1/extensions/ag/host/beginTurboStepUp"
+  },
+  "ag.host/confirmTurboStepUp": {
+    extensionUri: AG_A2A_EXT.FLEET_ADMIN,
+    legacyRpcMethod: "host/confirmTurboStepUp",
+    restPath: "/v1/extensions/ag/host/confirmTurboStepUp"
+  },
+  "ag.host/revokePeer": {
+    extensionUri: AG_A2A_EXT.FLEET_ADMIN,
+    legacyRpcMethod: "host/revokePeer",
+    restPath: "/v1/extensions/ag/host/revokePeer"
+  },
+  "ag.host/getConfig": {
+    extensionUri: AG_A2A_EXT.FLEET_ADMIN,
+    legacyRpcMethod: "host/getConfig",
+    restPath: "/v1/extensions/ag/host/getConfig"
+  },
+  "ag.host/updatePolicy": {
+    extensionUri: AG_A2A_EXT.FLEET_ADMIN,
+    legacyRpcMethod: "host/updatePolicy",
+    restPath: "/v1/extensions/ag/host/updatePolicy"
+  },
+  "ag.host/updateDaemonConfig": {
+    extensionUri: AG_A2A_EXT.FLEET_ADMIN,
+    legacyRpcMethod: "host/updateDaemonConfig",
+    restPath: "/v1/extensions/ag/host/updateDaemonConfig"
+  },
+  "ag.host/reloadOrRestart": {
+    extensionUri: AG_A2A_EXT.FLEET_ADMIN,
+    legacyRpcMethod: "host/reloadOrRestart",
+    restPath: "/v1/extensions/ag/host/reloadOrRestart"
+  },
+  "ag.host/diagnostics": {
+    extensionUri: AG_A2A_EXT.FLEET_ADMIN,
+    legacyRpcMethod: "host/diagnostics",
+    restPath: "/v1/extensions/ag/host/diagnostics"
+  },
+  "ag.host/daemonLogTail": {
+    extensionUri: AG_A2A_EXT.FLEET_ADMIN,
+    legacyRpcMethod: "host/daemonLogTail",
+    restPath: "/v1/extensions/ag/host/daemonLogTail"
+  },
+  "ag.host/getUpdateStatus": {
+    extensionUri: AG_A2A_EXT.FLEET_ADMIN,
+    legacyRpcMethod: "host/getUpdateStatus",
+    restPath: "/v1/extensions/ag/host/getUpdateStatus"
+  },
+  "ag.host/setUpdateConfig": {
+    extensionUri: AG_A2A_EXT.FLEET_ADMIN,
+    legacyRpcMethod: "host/setUpdateConfig",
+    restPath: "/v1/extensions/ag/host/setUpdateConfig"
+  },
+  "ag.host/applyUpdate": {
+    extensionUri: AG_A2A_EXT.FLEET_ADMIN,
+    legacyRpcMethod: "host/applyUpdate",
+    restPath: "/v1/extensions/ag/host/applyUpdate"
+  },
+  // Swarm, events & audit
+  "ag.swarm/list": {
+    extensionUri: AG_A2A_EXT.SWARM,
+    legacyRpcMethod: "swarm/list",
+    restPath: "/v1/extensions/ag/swarm/list"
+  },
+  "ag.swarm/announce": {
+    extensionUri: AG_A2A_EXT.SWARM,
+    legacyRpcMethod: "swarm/announce",
+    restPath: "/v1/extensions/ag/swarm/announce"
+  },
+  "ag.events/history": {
+    extensionUri: AG_A2A_EXT.SWARM,
+    legacyRpcMethod: "events/history",
+    restPath: "/v1/extensions/ag/events/history"
+  },
+  "ag.events/subscribe": {
+    extensionUri: AG_A2A_EXT.SWARM,
+    legacyRpcMethod: "events/subscribe",
+    restPath: "/v1/extensions/ag/events/subscribe",
+    streaming: true
+  },
+  "ag.audit/tail": {
+    extensionUri: AG_A2A_EXT.SWARM,
+    legacyRpcMethod: "audit/tail",
+    restPath: "/v1/extensions/ag/audit/tail"
+  }
+};
+var legacyToAgMap = /* @__PURE__ */ Object.create(null);
+var restPathToAgMap = /* @__PURE__ */ Object.create(null);
+for (const [agMethod, desc] of Object.entries(AG_A2A_METHOD_EXTENSION_MAP)) {
+  legacyToAgMap[desc.legacyRpcMethod] = agMethod;
+  restPathToAgMap[desc.restPath] = agMethod;
+}
+var LEGACY_TO_AG_A2A_METHOD_MAP = Object.freeze(legacyToAgMap);
+var REST_PATH_TO_AG_A2A_METHOD_MAP = Object.freeze(restPathToAgMap);
+var NonEmptyId2 = external_exports.string().min(1).max(128);
+var IsoTimestamp2 = external_exports.string().min(10).max(64);
+var SafePathSegmentOrRel = external_exports.string().min(1).max(4096);
+var HostTelemetryPoliciesMetadataSchema = external_exports.object({
+  maxAllowedMode: PermissionModeSchema,
+  unrestrictedTurbo: external_exports.boolean().optional(),
+  allowArbitraryCwd: external_exports.boolean().optional(),
+  defaultMode: PermissionModeSchema.optional(),
+  enrollmentEnabled: external_exports.boolean().optional(),
+  ownerEmail: external_exports.string().min(3).max(320).optional(),
+  turboRequiresStepUp: external_exports.boolean().optional(),
+  inboundA2a: HostCardInboundA2aSummarySchema.optional(),
+  remoteAdminStatus: RemoteAdminStatusSchema.optional(),
+  agentControlPolicy: AgentControlPolicySchema.optional(),
+  updateChannel: UpdateChannelSchema.optional(),
+  autoUpdateEnabled: external_exports.boolean().optional()
+}).strict();
+var HostTelemetryLoadMetadataSchema = external_exports.object({
+  activeSessions: external_exports.number().int().nonnegative(),
+  pendingCreations: external_exports.number().int().nonnegative(),
+  cpuPercent: external_exports.number().nonnegative().optional(),
+  diskTotalBytes: external_exports.number().int().nonnegative().optional(),
+  diskFreeBytes: external_exports.number().int().nonnegative().optional(),
+  daemonUptimeSec: external_exports.number().nonnegative().optional(),
+  daemonPid: external_exports.number().int().nonnegative().optional(),
+  serviceStatus: DaemonServiceStatusSchema.optional()
+}).strict();
+var HostTelemetryMetadataSchema = external_exports.object({
+  hostId: external_exports.string().regex(/^[a-f0-9]{16,64}$/),
+  displayName: external_exports.string().min(1).max(128).optional(),
+  publicKeyPem: external_exports.string().min(32).max(2048).optional(),
+  encryptionPublicKeyPem: external_exports.string().min(32).max(2048).optional(),
+  daemonVersion: external_exports.string().min(1).max(64).optional(),
+  resources: HostResourcesSchema.optional(),
+  workspaces: external_exports.array(WorkspaceExportSchema).optional(),
+  drivers: external_exports.array(HostDriverDescriptorSchema).optional(),
+  transports: external_exports.array(HostTransportDescriptorSchema).optional(),
+  policies: HostTelemetryPoliciesMetadataSchema.optional(),
+  load: HostTelemetryLoadMetadataSchema.optional(),
+  transportDiagnostics: external_exports.array(HostTransportDiagnosticSchema).optional(),
+  issuedAt: IsoTimestamp2.optional()
+}).strict();
+var WorkspaceIsolationMetadataSchema = external_exports.object({
+  workspaceId: external_exports.string().min(1).max(64).optional(),
+  cwd: SafePathSegmentOrRel.optional(),
+  isolationMode: IsolationModeSchema.optional(),
+  baseBranch: external_exports.string().min(1).max(128).optional(),
+  forkFromSessionId: NonEmptyId2.optional(),
+  driverKind: DriverKindSchema.optional(),
+  driverProfile: DriverProfileIdSchema.optional(),
+  callerMode: PermissionModeSchema.optional(),
+  requestedMode: PermissionModeSchema.optional(),
+  parentEffectiveMode: PermissionModeSchema.optional(),
+  agentName: external_exports.string().min(1).max(128).optional(),
+  model: external_exports.string().min(1).max(128).optional(),
+  landingMode: LandingModeSchema.optional(),
+  origin: external_exports.object({
+    conversationId: NonEmptyId2.optional(),
+    hostId: NonEmptyId2,
+    depth: external_exports.number().int().nonnegative(),
+    onComplete: external_exports.enum(["notify_origin", "silent"])
+  }).strict().optional(),
+  lease: CapabilityLeaseSchema.optional(),
+  swarmContext: SwarmSessionContextSchema.optional(),
+  swarmBoardBinding: SwarmBoardSessionBindingSchema.optional()
+}).strict();
+var SessionControlMetadataSchema = external_exports.object({
+  mode: external_exports.enum(["queue", "steer"]).optional(),
+  requestId: NonEmptyId2.optional(),
+  afterEventSeq: external_exports.number().int().nonnegative().optional(),
+  skillId: external_exports.string().regex(/^[a-zA-Z0-9._-]{1,128}$/).optional(),
+  sessionId: NonEmptyId2.optional(),
+  turnId: NonEmptyId2.optional(),
+  reason: external_exports.string().max(512).optional(),
+  actor: ApprovalActorSchema.or(external_exports.literal("swarm_worker")).optional(),
+  onComplete: external_exports.enum(["notify_origin", "silent"]).optional(),
+  includePendingApprovals: external_exports.boolean().optional(),
+  includeDisposed: external_exports.boolean().optional(),
+  includeHistory: external_exports.boolean().optional(),
+  eventSeq: external_exports.number().int().nonnegative().optional(),
+  channel: external_exports.enum(["thought", "message"]).optional(),
+  effectiveMode: PermissionModeSchema.optional(),
+  notInherited: external_exports.array(external_exports.string().max(256)).max(64).optional(),
+  worktreeBranch: external_exports.string().min(1).max(256).optional()
+}).strict();
+var ApprovalsMetadataSchema = external_exports.object({
+  substate: external_exports.enum(["tool_permission", "elicitation"]).optional(),
+  approvalId: NonEmptyId2.optional(),
+  sessionId: NonEmptyId2.optional(),
+  turnId: NonEmptyId2.optional(),
+  toolName: external_exports.string().min(1).max(128).optional(),
+  toolSummary: external_exports.string().min(1).max(512).optional(),
+  argumentsPreview: external_exports.string().max(4096).optional(),
+  affectedPaths: external_exports.array(external_exports.string().max(4096)).max(256).optional(),
+  reasonForEscalation: external_exports.enum(["bridged_mode", "sandbox_auto_escalation", "host_ask_rule", "elicitation"]).optional(),
+  options: external_exports.array(
+    external_exports.object({
+      optionId: NonEmptyId2,
+      label: external_exports.string().min(1).max(128),
+      kind: external_exports.enum(["allow_once", "reject_once", "custom_answer"])
+    }).strict()
+  ).min(1).max(16).optional(),
+  expiresAt: IsoTimestamp2.optional(),
+  pendingApprovals: external_exports.array(ApprovalRequestSchema).max(64).optional(),
+  decision: ApprovalDecisionSchema.optional()
+}).strict();
+var DelegationMetadataSchema = external_exports.object({
+  delegationChain: DelegationChainSchema.optional(),
+  delegationToken: external_exports.string().min(DELEGATION_TOKEN_PREFIX.length + 1).max(MAX_DELEGATION_TOKEN_CHARS).refine((s) => s.startsWith(DELEGATION_TOKEN_PREFIX), {
+    message: `delegationToken must start with "${DELEGATION_TOKEN_PREFIX}".`
+  }).optional()
+}).strict();
+var SwarmMetadataSchema = external_exports.object({
+  swarmContext: SwarmSessionContextSchema.optional(),
+  swarmBoardBinding: SwarmBoardSessionBindingSchema.optional()
+}).strict();
+var EmptyParamsSchema = external_exports.object({}).strict();
+var AG_A2A_METHOD_PARAM_SCHEMAS = {
+  "ag.session/dispose": external_exports.object({
+    sessionId: NonEmptyId2,
+    removeWorktree: external_exports.boolean().optional()
+  }).strict(),
+  "ag.session/pushEphemeralBranch": external_exports.object({
+    sessionId: NonEmptyId2,
+    remoteName: GitRemoteNameSchema.optional(),
+    commitMessage: external_exports.string().min(1).max(512).optional()
+  }).strict(),
+  "ag.session/updateControl": SessionControlUpdateSchema,
+  "ag.session/getTurnQueue": external_exports.object({
+    sessionId: NonEmptyId2
+  }).strict(),
+  "ag.session/cancelQueuedTurn": external_exports.object({
+    sessionId: NonEmptyId2,
+    turnId: NonEmptyId2,
+    actor: ApprovalActorSchema.optional()
+  }).strict(),
+  "ag.approval/resolve": external_exports.object({
+    decision: ApprovalDecisionSchema
+  }).strict(),
+  "ag.artifact/exportPatch": external_exports.object({
+    sessionId: NonEmptyId2,
+    baseRef: external_exports.string().min(1).max(128).optional(),
+    maxBytes: external_exports.number().int().min(0).optional()
+  }).strict(),
+  "ag.artifact/fetch": external_exports.object({
+    sessionId: NonEmptyId2,
+    relativePath: SafePathSegmentOrRel,
+    offset: external_exports.number().int().nonnegative().optional(),
+    length: external_exports.number().int().min(0).optional()
+  }).strict(),
+  "ag.artifact/stage": external_exports.object({
+    sessionId: NonEmptyId2,
+    files: external_exports.array(
+      external_exports.object({
+        relativePath: SafePathSegmentOrRel,
+        content: external_exports.string(),
+        encoding: external_exports.enum(["utf8", "base64"]).optional()
+      }).strict()
+    ).min(1).max(64)
+  }).strict(),
+  "ag.peer/enroll": external_exports.object({
+    attestation: IdentityAttestationSchema,
+    peerLabel: external_exports.string().min(1).max(128).optional()
+  }).strict(),
+  "ag.host/drivers": external_exports.object({
+    refresh: external_exports.boolean().optional()
+  }).strict(),
+  "ag.host/beginTurboStepUp": external_exports.object({
+    peerHostId: NonEmptyId2,
+    requestedTtlSec: external_exports.number().int().min(0).max(MAX_FINITE_LEASE_TTL_SEC).optional(),
+    permanent: external_exports.boolean().optional()
+  }).strict(),
+  "ag.host/confirmTurboStepUp": external_exports.object({
+    challengeId: NonEmptyId2,
+    peerHostId: NonEmptyId2,
+    sasDigits: external_exports.string().min(4).max(32),
+    confirmTurbo: external_exports.literal(true),
+    actor: ControlApprovalActorSchema,
+    ttlSec: external_exports.number().int().min(0).max(MAX_FINITE_LEASE_TTL_SEC).optional(),
+    permanent: external_exports.boolean().optional()
+  }).strict(),
+  "ag.host/revokePeer": external_exports.object({
+    peerHostId: NonEmptyId2,
+    reason: external_exports.string().max(512).optional()
+  }).strict(),
+  "ag.host/getConfig": EmptyParamsSchema,
+  "ag.host/updatePolicy": HostPolicyUpdateParamsSchema,
+  "ag.host/updateDaemonConfig": DaemonConfigUpdateParamsSchema,
+  "ag.host/reloadOrRestart": HostReloadOrRestartParamsSchema,
+  "ag.host/diagnostics": EmptyParamsSchema,
+  "ag.host/daemonLogTail": external_exports.object({
+    limit: external_exports.number().int().min(1).max(1e4).optional()
+  }).strict(),
+  "ag.host/getUpdateStatus": EmptyParamsSchema,
+  "ag.host/setUpdateConfig": HostSetUpdateConfigParamsSchema,
+  "ag.host/applyUpdate": HostApplyUpdateParamsSchema,
+  "ag.swarm/list": external_exports.object({
+    includeArchived: external_exports.boolean().optional()
+  }).strict(),
+  "ag.swarm/announce": external_exports.object({
+    entry: SwarmRegistryEntrySchema
+  }).strict(),
+  "ag.events/history": external_exports.object({
+    sessionId: NonEmptyId2.optional(),
+    beforeSeq: external_exports.number().int().nonnegative().optional(),
+    limit: external_exports.number().int().min(1).max(1e4).optional(),
+    types: external_exports.array(external_exports.string().min(1).max(64)).max(64).optional()
+  }).strict(),
+  "ag.events/subscribe": external_exports.object({
+    afterEventSeq: external_exports.number().int().nonnegative()
+  }).strict(),
+  "ag.audit/tail": external_exports.object({
+    limit: external_exports.number().int().min(1).max(1e4).optional()
+  }).strict()
+};
+var MAX_OAUTH2_TOKEN_RESPONSE_BYTES = 64 * 1024;
+
 // packages/protocol/src/x509.ts
 import {
   createHash as createHash5,
-  createPrivateKey as createPrivateKey5,
-  createPublicKey as createPublicKey7,
+  createPrivateKey as createPrivateKey6,
+  createPublicKey as createPublicKey8,
   generateKeyPairSync as generateKeyPairSync4,
   randomBytes as randomBytes5,
   sign as cryptoSign4,
-  X509Certificate
+  X509Certificate as X509Certificate2
 } from "node:crypto";
 import { isIPv4, isIPv6 } from "node:net";
 import { hostname as hostname3 } from "node:os";
 
 // packages/protocol/src/swarm-board-client.ts
-import { randomUUID as randomUUID3, X509Certificate as X509Certificate2 } from "node:crypto";
+import { randomUUID as randomUUID3, X509Certificate as X509Certificate3 } from "node:crypto";
 import http from "node:http";
-import https from "node:https";
+import https2 from "node:https";
 var MAX_OVERLAY_RESPONSE_BYTES = 2 * 1024 * 1024;
 var MAX_SSE_BUFFER_BYTES = 256 * 1024;
 
@@ -22876,7 +23195,7 @@ var DesktopBookmarkSyncer = class {
 };
 
 // packages/local-hub/src/store.ts
-import { createPrivateKey as createPrivateKey6, createPublicKey as createPublicKey8 } from "node:crypto";
+import { createPrivateKey as createPrivateKey7, createPublicKey as createPublicKey9 } from "node:crypto";
 import {
   appendFileSync,
   closeSync,
@@ -22908,12 +23227,22 @@ function normalizeKnownHostEntry(entry) {
   }
   const primary = transports[0] ?? entry.transport;
   const fallbacks = transports.slice(1);
-  const { fallbackTransports: _prevFallbacks, ...rest } = entry;
+  const {
+    fallbackTransports: _prevFallbacks,
+    agentCard: rawAgentCard,
+    a2aBinding: rawA2aBinding,
+    ...rest
+  } = entry;
+  const agentCard = rawAgentCard !== void 0 && typeof rawAgentCard === "object" && rawAgentCard !== null && !Array.isArray(rawAgentCard) ? rawAgentCard : void 0;
+  const parsedBinding = rawA2aBinding !== void 0 ? A2aProtocolBindingSchema.safeParse(rawA2aBinding) : void 0;
+  const a2aBinding = parsedBinding?.success ? parsedBinding.data : void 0;
   return {
     ...rest,
     transport: primary,
     transports,
-    ...fallbacks.length > 0 ? { fallbackTransports: fallbacks } : {}
+    ...fallbacks.length > 0 ? { fallbackTransports: fallbacks } : {},
+    ...agentCard !== void 0 ? { agentCard } : {},
+    ...a2aBinding !== void 0 ? { a2aBinding } : {}
   };
 }
 var MAX_AUDIT_TAIL_READ_BYTES = 512 * 1024;
@@ -22998,7 +23327,7 @@ var LocalHubStore = class {
       try {
         const parsed = JSON.parse(readFileSync(this.identityPath, "utf8"));
         if (parsed.hostId && parsed.publicKeyPem && parsed.privateKeyPem) {
-          const derivedPubPem = createPublicKey8(createPrivateKey6(parsed.privateKeyPem)).export({ type: "spki", format: "pem" }).toString();
+          const derivedPubPem = createPublicKey9(createPrivateKey7(parsed.privateKeyPem)).export({ type: "spki", format: "pem" }).toString();
           if (deriveHostId(derivedPubPem) === parsed.hostId && deriveHostId(parsed.publicKeyPem) === parsed.hostId) {
             return parsed;
           }
@@ -23013,7 +23342,7 @@ var LocalHubStore = class {
         const meta3 = JSON.parse(readFileSync(hostIdentityMetaPath, "utf8"));
         const privateKeyPem = readFileSync(hostPrivateKeyPath, "utf8");
         if (typeof meta3.hostId === "string" && typeof meta3.publicKeyPem === "string" && privateKeyPem.includes("PRIVATE KEY")) {
-          const derivedPubPem = createPublicKey8(createPrivateKey6(privateKeyPem)).export({ type: "spki", format: "pem" }).toString();
+          const derivedPubPem = createPublicKey9(createPrivateKey7(privateKeyPem)).export({ type: "spki", format: "pem" }).toString();
           if (deriveHostId(derivedPubPem) === meta3.hostId && deriveHostId(meta3.publicKeyPem) === meta3.hostId) {
             const adopted = {
               hostId: meta3.hostId,
@@ -23309,9 +23638,14 @@ var LocalHubStore = class {
             recovered.push(normalizeKnownHostEntry(itemRes.data));
             continue;
           }
-          if (item && typeof item === "object" && !Array.isArray(item) && "cachedCard" in item) {
-            const { cachedCard: _omit, ...withoutCachedCard } = item;
-            const strippedRes = KnownHostEntrySchema.safeParse(withoutCachedCard);
+          if (item && typeof item === "object" && !Array.isArray(item) && ("cachedCard" in item || "agentCard" in item || "a2aBinding" in item)) {
+            const {
+              cachedCard: _omitCachedCard,
+              agentCard: _omitAgentCard,
+              a2aBinding: _omitA2aBinding,
+              ...withoutCachedCards
+            } = item;
+            const strippedRes = KnownHostEntrySchema.safeParse(withoutCachedCards);
             if (strippedRes.success) {
               recovered.push(normalizeKnownHostEntry(strippedRes.data));
             }

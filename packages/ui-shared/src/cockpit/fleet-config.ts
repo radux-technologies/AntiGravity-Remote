@@ -1,5 +1,6 @@
 import type {
   AgentControlPolicy,
+  DaemonConfigPatch,
   DesktopBookmarkMirrorMode,
   DriverKind,
   FleetUpgradeJobState,
@@ -666,7 +667,7 @@ function renderHostAdminPanel(opts: {
             doc,
             'div',
             'agr-muted',
-            'Edit daemonConfig fields (httpsPort, overlayEnabled, overlayTlsMode, relay, drivers.a2a/agySdk/ahp, inboundA2a):',
+            'Edit daemonConfig fields (httpsPort, grpcEnabled, grpcPort, restEnabled, overlayEnabled, overlayTlsMode, relay, drivers.a2a/agySdk/ahp, inboundA2a):',
           ),
         );
         const ta = domEl(doc, 'textarea', 'agr-code-textarea');
@@ -732,6 +733,95 @@ function renderHostAdminPanel(opts: {
   actionRow.appendChild(applyPolicyBtn);
   actionRow.appendChild(editDaemonBtn);
   card.appendChild(actionRow);
+
+  // A2A v1.0 Transport Listener settings (daemon-config.json)
+  const a2aHead = domEl(doc, 'div', 'agr-cockpit-between');
+  a2aHead.appendChild(domEl(doc, 'strong', 'agr-field-label', 'A2A v1.0 Listeners (daemon-config.json)'));
+  card.appendChild(a2aHead);
+
+  const a2aGrid = domEl(doc, 'div', 'agr-form-grid');
+  const currentGrpcEnabled = snap.daemonConfig.grpcEnabled === true;
+  const currentGrpcPort =
+    typeof snap.daemonConfig.grpcPort === 'number' && Number.isInteger(snap.daemonConfig.grpcPort)
+      ? snap.daemonConfig.grpcPort
+      : 8444;
+  const currentRestEnabled = snap.daemonConfig.restEnabled !== false;
+
+  const restLbl = domEl(doc, 'label', 'agr-checkbox-row');
+  const restCb = domEl(doc, 'input');
+  restCb.type = 'checkbox';
+  restCb.checked = currentRestEnabled;
+  restCb.setAttribute('data-field-id', 'daemon-rest-enabled');
+  restLbl.appendChild(restCb);
+  restLbl.appendChild(doc.createTextNode('REST Enabled (HTTP+JSON /v1/*)'));
+  a2aGrid.appendChild(restLbl);
+
+  const grpcLbl = domEl(doc, 'label', 'agr-checkbox-row');
+  const grpcCb = domEl(doc, 'input');
+  grpcCb.type = 'checkbox';
+  grpcCb.checked = currentGrpcEnabled;
+  grpcCb.setAttribute('data-field-id', 'daemon-grpc-enabled');
+  grpcLbl.appendChild(grpcCb);
+  grpcLbl.appendChild(doc.createTextNode('gRPC Enabled (lf.a2a.v1.A2AService)'));
+  a2aGrid.appendChild(grpcLbl);
+
+  const grpcPortWrap = domEl(doc, 'div');
+  grpcPortWrap.appendChild(domEl(doc, 'label', 'agr-field-label', 'gRPC Port'));
+  const grpcPortIn = domEl(doc, 'input', 'agr-input tabular');
+  grpcPortIn.type = 'number';
+  grpcPortIn.min = '1';
+  grpcPortIn.max = '65535';
+  grpcPortIn.placeholder = '8444';
+  grpcPortIn.value = String(currentGrpcPort);
+  grpcPortIn.setAttribute('data-field-id', 'daemon-grpc-port');
+  grpcPortWrap.appendChild(grpcPortIn);
+  a2aGrid.appendChild(grpcPortWrap);
+  card.appendChild(a2aGrid);
+
+  const saveA2aBtn = domEl(doc, 'button', 'agr-btn agr-btn-sm', 'Save A2A Listeners');
+  saveA2aBtn.type = 'button';
+  saveA2aBtn.setAttribute('data-action', 'cockpit-save-a2a-listeners');
+  saveA2aBtn.addEventListener('click', () => {
+    const nextPort = Number.parseInt(grpcPortIn.value, 10);
+    if (!Number.isInteger(nextPort) || nextPort < 1 || nextPort > 65535) {
+      ctx.controller.showToast('gRPC Port must be an integer between 1 and 65535.', 'warn');
+      return;
+    }
+    const patch: Record<string, unknown> = {};
+    if (grpcCb.checked !== currentGrpcEnabled) patch['grpcEnabled'] = grpcCb.checked;
+    if (nextPort !== currentGrpcPort) patch['grpcPort'] = nextPort;
+    if (restCb.checked !== currentRestEnabled) patch['restEnabled'] = restCb.checked;
+    if (Object.keys(patch).length === 0) {
+      ctx.controller.showToast('No A2A listener fields changed.', 'warn');
+      return;
+    }
+    void api
+      .updateHostDaemonConfig(hostId, patch as DaemonConfigPatch, {
+        expectedConfigHash: snap.configHash,
+      })
+      .then(async (res) => {
+        store.hostConfigsById[hostId] = await api.getHostConfig(hostId);
+        ctx.controller.showToast(
+          `A2A listeners updated (${res.restartRequired ? 'restart recommended' : 'applied'}).`,
+          'ok',
+        );
+        ctx.controller.render();
+      })
+      .catch((err) => {
+        if (isCockpitErrorCode(err, ['LOCAL_ONLY_ESCALATION'])) {
+          store.adminEscalationCliHintByHostId[hostId] =
+            'antigravity-remote host config set --allow-remote-security-escalation';
+          ctx.controller.render();
+        }
+        ctx.controller.showToast(
+          `A2A listener update failed: ${err instanceof Error ? err.message : String(err)}`,
+          'err',
+        );
+      });
+  });
+  const a2aActionRow = domEl(doc, 'div', 'agr-cockpit-flex');
+  a2aActionRow.appendChild(saveA2aBtn);
+  card.appendChild(a2aActionRow);
 
   card.appendChild(wsHead);
   if (snap.hostPolicy.workspaces.length > 0) {

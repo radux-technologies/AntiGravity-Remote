@@ -8,7 +8,11 @@ import type {
   DriverPermissionPrompt,
   HostDriver,
 } from './host-driver.js';
-import { Phase2StubDriver, type Phase2DriverKind } from './phase2-stubs.js';
+import {
+  DisabledDriverPlaceholder,
+  getDisabledDriverDescriptor,
+  type Phase2DriverKind,
+} from './phase2-stubs.js';
 
 export const DEFAULT_DRIVER_HEALTH_CACHE_TTL_MS = 30_000;
 
@@ -19,11 +23,9 @@ const CANONICAL_DRIVER_ORDER: readonly DriverKind[] = [
   'ahp-v1.1',
 ];
 
-const AUTO_STUB_KINDS: readonly Phase2DriverKind[] = [
-  'ahp-v1.1',
-  'a2a-v1.0',
-  'agy-sdk',
-];
+const AUTO_STUB_KINDS: readonly Phase2DriverKind[] = ['ahp-v1.1', 'agy-sdk'];
+
+const UNREGISTERED_DESCRIPTOR_KINDS: readonly Phase2DriverKind[] = ['a2a-v1.0'];
 
 const MAX_DESCRIPTOR_VERSION_CHARS = 64;
 const MAX_DESCRIPTOR_DETAILS_CHARS = 1024;
@@ -50,8 +52,9 @@ export interface DriverRegistryOptions {
   /** Default cache TTL (ms) for `getDescriptors()`. Defaults to 30_000 (30s). */
   readonly healthCacheTtlMs?: number | undefined;
   /**
-   * Automatically register `Phase2StubDriver` placeholders for `'ahp-v1.1'` and
-   * any unregistered `'a2a-v1.0'` / `'agy-sdk'` kinds. Defaults to `true`.
+   * Automatically register `DisabledDriverPlaceholder` entries for unregistered
+   * `'ahp-v1.1'` / `'agy-sdk'` kinds and emit an honest disabled descriptor for
+   * unregistered `'a2a-v1.0'` without registering a stub driver. Defaults to `true`.
    */
   readonly registerPhase2Stubs?: boolean | undefined;
 }
@@ -111,11 +114,13 @@ export class DriverRegistry {
   readonly #defaultDriverKind: DriverKind;
   readonly #failFastOnDefault: boolean;
   readonly #healthCacheTtlMs: number;
+  readonly #includeDisabledDescriptors: boolean;
 
   constructor(opts: DriverRegistryOptions = {}) {
     this.#defaultDriverKind = opts.defaultDriverKind ?? DEFAULT_HOST_DRIVER;
     this.#failFastOnDefault = opts.failFastOnDefault ?? true;
     this.#healthCacheTtlMs = opts.healthCacheTtlMs ?? DEFAULT_DRIVER_HEALTH_CACHE_TTL_MS;
+    this.#includeDisabledDescriptors = opts.registerPhase2Stubs !== false;
 
     if (opts.drivers) {
       for (const driver of opts.drivers) {
@@ -123,10 +128,10 @@ export class DriverRegistry {
       }
     }
 
-    if (opts.registerPhase2Stubs !== false) {
+    if (this.#includeDisabledDescriptors) {
       for (const stubKind of AUTO_STUB_KINDS) {
         if (!this.#drivers.has(stubKind)) {
-          this.#registerInternal(new Phase2StubDriver(stubKind), true);
+          this.#registerInternal(new DisabledDriverPlaceholder(stubKind), true);
         }
       }
     }
@@ -137,7 +142,7 @@ export class DriverRegistry {
   }
 
   register(driver: HostDriver): this {
-    this.#registerInternal(driver, driver instanceof Phase2StubDriver);
+    this.#registerInternal(driver, driver instanceof DisabledDriverPlaceholder);
     return this;
   }
 
@@ -299,11 +304,27 @@ export class DriverRegistry {
     const ttlMs = opts.ttlMs ?? this.#healthCacheTtlMs;
     const refresh = opts.refresh === true;
     const now = Date.now();
-    const kinds = this.listKinds();
+    const kinds = this.#includeDisabledDescriptors
+      ? sortDriverKinds([...this.#drivers.keys(), ...UNREGISTERED_DESCRIPTOR_KINDS])
+      : this.listKinds();
 
     return Promise.all(
       kinds.map(async (kind): Promise<HostDriverDescriptor> => {
-        const driver = this.#drivers.get(kind)!;
+        const driver = this.#drivers.get(kind);
+        if (!driver) {
+          const disabledKind = kind as Phase2DriverKind;
+          if (
+            opts.allowedDrivers !== undefined &&
+            opts.allowedDrivers.length > 0 &&
+            !opts.allowedDrivers.includes(kind)
+          ) {
+            return getDisabledDriverDescriptor(
+              disabledKind,
+              'Disabled by host policy allowedDrivers.',
+            );
+          }
+          return getDisabledDriverDescriptor(disabledKind);
+        }
         const cached = this.#descriptorCache.get(kind);
         if (!refresh && cached && ttlMs > 0 && now - cached.checkedAtMs < ttlMs) {
           return cached.descriptor;
@@ -385,10 +406,16 @@ export class DriverRegistry {
    * `HostCard` signing while `getDescriptors()` refreshes health asynchronously.
    */
   getCachedDescriptors(): HostDriverDescriptor[] {
-    return this.listKinds().map((kind) => {
+    const kinds = this.#includeDisabledDescriptors
+      ? sortDriverKinds([...this.#drivers.keys(), ...UNREGISTERED_DESCRIPTOR_KINDS])
+      : this.listKinds();
+    return kinds.map((kind) => {
+      const driver = this.#drivers.get(kind);
+      if (!driver) {
+        return getDisabledDriverDescriptor(kind as Phase2DriverKind);
+      }
       const cached = this.#descriptorCache.get(kind);
       if (cached) return cached.descriptor;
-      const driver = this.#drivers.get(kind)!;
       const raw = driver.getDescriptor();
       // Project strictly to HostDriverDescriptor keys so HostCardSchema (.strict()) stays valid.
       const base: HostDriverDescriptor = {

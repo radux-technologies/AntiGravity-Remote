@@ -23,6 +23,7 @@ import {
 import {
   agentControlPolicyAllows,
   createPairingToken,
+  DEFAULT_A2A_GRPC_PORT,
   DEFAULT_ALLOWED_DRIVERS,
   DEFAULT_HOST_DRIVER,
   deriveHostId,
@@ -50,6 +51,8 @@ import {
   resolveCanonicalConfigDir,
   RevocationListFileSchema,
   revokeDevice,
+  serializeAgentCardJson,
+  signFleetAgentCardJson,
   startBrokerAuth,
   timingSafeEqualStrings,
   verifyGoogleOidcBrokerAttestation,
@@ -92,7 +95,7 @@ import {
   createHostHttpsServer,
   type HostHttpsServer,
 } from './https-server.js';
-import { buildInboundA2aAgentCard } from './inbound-a2a.js';
+import { A2aServer, buildFleetAgentCard } from './a2a-server.js';
 import {
   isTailnetIp,
   OverlayWhoisVerifier,
@@ -122,7 +125,9 @@ export * from './artifacts.js';
 export * from './daemon.js';
 export * from './https-server.js';
 export * from './session-history.js';
-export * from './inbound-a2a.js';
+export * from './node-sqlite-dialect.js';
+export * from './a2a-executor.js';
+export * from './a2a-server.js';
 export * from './overlay-whois.js';
 export * from './relay-connector.js';
 export * from './self-updater.js';
@@ -1858,29 +1863,47 @@ export async function runHostDaemonCli(
         ? `[${advertiseHost}]`
         : advertiseHost;
     const origin = getFlag(parsed, 'origin')?.trim() || `https://${formattedHost}:${port}`;
-    const card = buildInboundA2aAgentCard({
+    const restEnabled = daemonConfig?.restEnabled ?? inboundCfg.restEnabled ?? true;
+    const grpcEnabled = daemonConfig?.grpcEnabled ?? inboundCfg.grpcEnabled ?? false;
+    const grpcPort = daemonConfig?.grpcPort ?? inboundCfg.grpcPort ?? DEFAULT_A2A_GRPC_PORT;
+    const grpcOrigin = grpcEnabled ? `https://${formattedHost}:${grpcPort}` : undefined;
+    const card = buildFleetAgentCard({
+      hostId: identity?.hostId ?? '0000000000000000',
       displayName: identity?.displayName ?? hostname() ?? 'antigravity-remote-host',
       daemonVersion: DEFAULT_DAEMON_VERSION,
       origin,
       config: inboundCfg,
+      restEnabled,
+      ...(grpcOrigin !== undefined ? { grpcOrigin } : {}),
     });
+    const signedCardJson = identity
+      ? await signFleetAgentCardJson(card, identity.privateKeyPem, identity.hostId)
+      : serializeAgentCardJson(card);
     const outPayload = {
       enabled: inboundCfg.enabled,
+      signed: identity !== null,
       publicAgentCard: inboundCfg.publicAgentCard,
       authModes: inboundCfg.authModes,
+      restEnabled,
+      grpcEnabled,
+      ...(grpcEnabled ? { grpcPort } : {}),
       maxConcurrentTasks: inboundCfg.maxConcurrentTasks,
       rateLimitPerHour: inboundCfg.rateLimitPerHour,
-      agentCard: card,
+      agentCard: signedCardJson,
     };
     if (parsed.booleans.has('json')) {
       out.write(`${JSON.stringify(outPayload, null, 2)}\n`);
     } else {
+      const ifaceLines = card.supportedInterfaces
+        .map((iface) => `    - ${iface.protocolBinding} v${iface.protocolVersion}: ${iface.url}\n`)
+        .join('');
       out.write(
-        `Inbound A2A v1.0 AgentCard (${inboundCfg.enabled ? 'ENABLED' : 'DISABLED'})\n` +
+        `A2A v1.0 AgentCard (external=${inboundCfg.enabled ? 'ENABLED' : 'DISABLED'}, signed=${String(identity !== null)})\n` +
           `  name:         ${card.name}\n` +
-          `  endpoint:     ${card.url ?? `${origin}/a2a`}\n` +
           `  publicCard:   ${String(inboundCfg.publicAgentCard)}\n` +
           `  authModes:    ${inboundCfg.authModes.join(', ')}\n` +
+          `  interfaces (${card.supportedInterfaces.length}):\n` +
+          ifaceLines +
           `  skills (${card.skills.length}):\n` +
           (card.skills.length === 0
             ? '    (none configured)\n'
@@ -1979,6 +2002,7 @@ export async function runHostDaemonCli(
     await daemon.start();
 
     let httpsServer: HostHttpsServer | null = null;
+    let standaloneA2aServer: A2aServer | null = null;
     const overlayEnabled =
       parsed.booleans.has('overlay-enabled') || daemonConfig?.overlayEnabled === true;
     const overlayBindIp = getFlag(parsed, 'overlay-bind-ip') ?? daemonConfig?.overlayBindIp;
@@ -2076,6 +2100,17 @@ export async function runHostDaemonCli(
           })
         : undefined;
 
+      const grpcEnabled =
+        daemonConfig?.grpcEnabled ?? daemonConfig?.inboundA2a?.grpcEnabled ?? false;
+      const grpcPort = daemonConfig?.grpcPort ?? daemonConfig?.inboundA2a?.grpcPort;
+      const restEnabled = daemonConfig?.restEnabled ?? daemonConfig?.inboundA2a?.restEnabled;
+      const taskDbPath =
+        daemonConfig?.taskDbPath ??
+        daemonConfig?.inboundA2a?.taskDbPath ??
+        join(dataDir, 'a2a-tasks.sqlite');
+      const advertiseHostCfg =
+        getFlag(parsed, 'https-advertise-host') ?? daemonConfig?.httpsAdvertiseHost;
+
       httpsServer = createHostHttpsServer({
         daemon,
         host: bindHost,
@@ -2094,10 +2129,16 @@ export async function runHostDaemonCli(
         ...(daemonConfig?.requirePopOnMtls !== undefined
           ? { requirePopOnMtls: daemonConfig.requirePopOnMtls }
           : {}),
-        ...(daemonConfig?.inboundA2a?.enabled === true
+        grpcEnabled,
+        ...(grpcPort !== undefined ? { grpcPort } : {}),
+        ...(restEnabled !== undefined ? { restEnabled } : {}),
+        taskDbPath,
+        ...(advertiseHostCfg !== undefined ? { httpsAdvertiseHost: advertiseHostCfg } : {}),
+        ...(daemonConfig?.inboundA2a !== undefined
           ? { inboundA2a: daemonConfig.inboundA2a, inboundA2aEnv: env }
-          : {}),
+          : { inboundA2aEnv: env }),
       });
+      daemon.attachA2aServer(httpsServer.a2aServer);
       const bound = await httpsServer.start();
 
       let certFingerprintSha256: string | undefined;
@@ -2147,6 +2188,23 @@ export async function runHostDaemonCli(
       }
     }
 
+    if (!httpsServer) {
+      const taskDbPath =
+        daemonConfig?.taskDbPath ??
+        daemonConfig?.inboundA2a?.taskDbPath ??
+        join(dataDir, 'a2a-tasks.sqlite');
+      standaloneA2aServer = new A2aServer({
+        daemon,
+        taskDbPath,
+        restEnabled: false,
+        grpcEnabled: false,
+        ...(daemonConfig?.inboundA2a !== undefined ? { config: daemonConfig.inboundA2a } : {}),
+        env,
+      });
+      daemon.attachA2aServer(standaloneA2aServer);
+    }
+
+    const activeA2aServer = httpsServer ? httpsServer.a2aServer : standaloneA2aServer;
     let relayConnector: HostRelayConnector | null = null;
     if (daemonConfig?.relay?.enabled === true && daemonConfig.relay.brokerUrl?.trim()) {
       const candidate = new HostRelayConnector({
@@ -2154,6 +2212,7 @@ export async function runHostDaemonCli(
         enabled: daemonConfig.relay.enabled,
         brokerUrl: daemonConfig.relay.brokerUrl.trim(),
         allowDeferredConnect: true,
+        ...(activeA2aServer ? { a2aServer: activeA2aServer } : {}),
       });
       try {
         await candidate.start();
@@ -2177,6 +2236,8 @@ export async function runHostDaemonCli(
         shuttingDown = true;
         void (async () => {
           if (relayConnector) await relayConnector.stop();
+          daemon.attachA2aServer(null);
+          if (standaloneA2aServer) await standaloneA2aServer.close();
           if (httpsServer) await httpsServer.stop();
           await daemon.stop();
           resolveShutdown();

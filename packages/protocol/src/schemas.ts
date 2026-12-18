@@ -1,9 +1,4 @@
 import { z } from 'zod';
-import {
-  HostCardInboundA2aSummarySchema,
-  InboundA2aAuthModeSchema,
-  InboundA2aSkillConfigSchema,
-} from './a2a.js';
 import { AhpDriverConfigSchema, AhpTargetConfigSchema } from './ahp.js';
 import {
   SwarmBoardChannelSchema,
@@ -461,6 +456,105 @@ export const HostResourcesSchema = z
   .strict();
 
 const EnvVarNameSchema = z.string().min(1).max(128).regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
+const CertFingerprintSha256Schema = z
+  .string()
+  .regex(/^(?:[a-fA-F0-9]{64}|(?:[a-fA-F0-9]{2}:){31}[a-fA-F0-9]{2})$/);
+
+// ---------------------------------------------------------------------------
+// A2A v1.0 Protocol & Configuration Schemas (re-exported by a2a-extensions.ts)
+// ---------------------------------------------------------------------------
+
+export const A2aProtocolBindingSchema = z.enum(['JSONRPC', 'HTTP+JSON', 'GRPC']);
+export type A2aProtocolBinding = z.infer<typeof A2aProtocolBindingSchema>;
+
+export const A2aTargetAuthModeSchema = z.enum(['header', 'bearer', 'mtls', 'pop', 'oauth2']);
+export type A2aTargetAuthMode = z.infer<typeof A2aTargetAuthModeSchema>;
+
+export const A2aOAuth2ConfigSchema = z
+  .object({
+    tokenUrl: z.string().min(1).max(2048),
+    clientIdEnvVar: EnvVarNameSchema,
+    clientSecretEnvVar: EnvVarNameSchema,
+    scopes: z.array(z.string().min(1).max(256)).max(32).optional(),
+    audience: z.string().min(1).max(512).optional(),
+    allowHttpLocalhost: z.boolean().optional(),
+  })
+  .strict();
+export type A2aOAuth2Config = z.infer<typeof A2aOAuth2ConfigSchema>;
+
+export const InboundA2aAuthModeSchema = z.enum(['fleet_pop_mtls', 'bearer_token']);
+export type InboundA2aAuthMode = z.infer<typeof InboundA2aAuthModeSchema>;
+
+export const InboundA2aSkillConfigSchema = z
+  .object({
+    id: z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/),
+    name: z.string().min(1).max(128),
+    description: z.string().max(1024),
+    tags: z.array(z.string().min(1).max(64)).max(16).optional(),
+    workspaceId: z.string().min(1).max(64),
+    driverKind: SelectableDriverKindSchema.optional(),
+    driverProfile: DriverProfileIdSchema.optional(),
+    isolationMode: z.enum(['worktree', 'folder']).default('worktree'),
+    maxAllowedMode: PermissionModeSchema.default('bridged'),
+    disposeOnComplete: z.boolean().optional(),
+  })
+  .strict();
+export type InboundA2aSkillConfig = z.infer<typeof InboundA2aSkillConfigSchema>;
+
+export const InboundA2aConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    publicAgentCard: z.boolean().default(false),
+    authModes: z
+      .array(InboundA2aAuthModeSchema)
+      .min(1)
+      .default(['fleet_pop_mtls'])
+      .refine((arr) => new Set(arr).size === arr.length, {
+        message: 'inboundA2a.authModes must not contain duplicates.',
+      }),
+    bearerTokenEnvVars: z
+      .array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{1,63}$/))
+      .max(8)
+      .optional(),
+    maxConcurrentTasks: z.number().int().min(1).max(32).default(4),
+    rateLimitPerHour: z.number().int().min(1).max(10_000).default(120),
+    skills: z
+      .array(InboundA2aSkillConfigSchema)
+      .max(32)
+      .default([])
+      .refine((skills) => new Set(skills.map((s) => s.id)).size === skills.length, {
+        message: 'inboundA2a.skills must have unique skill IDs.',
+      }),
+    grpcEnabled: z.boolean().optional(),
+    grpcPort: z.number().int().min(1).max(65535).optional(),
+    restEnabled: z.boolean().optional(),
+    taskDbPath: z.string().min(1).max(4096).optional(),
+    maxStoredTasks: z.number().int().min(10).max(100_000).optional(),
+    taskRetentionDays: z.number().int().min(1).max(3650).optional(),
+  })
+  .strict();
+export type InboundA2aConfig = z.infer<typeof InboundA2aConfigSchema>;
+
+/**
+ * Strictly sanitized summary advertised on signed `HostCard`s — NEVER includes
+ * bearer token env var names, secrets, or filesystem paths.
+ */
+export const HostCardInboundA2aSummarySchema = z
+  .object({
+    enabled: z.boolean(),
+    skillCount: z.number().int().nonnegative(),
+    authModes: z.array(InboundA2aAuthModeSchema),
+    bindings: z
+      .array(A2aProtocolBindingSchema)
+      .max(3)
+      .refine((arr) => new Set(arr).size === arr.length, {
+        message: 'inboundA2a.bindings must not contain duplicates.',
+      })
+      .optional(),
+    grpcPort: z.number().int().min(1).max(65535).optional(),
+  })
+  .strict();
+export type HostCardInboundA2aSummary = z.infer<typeof HostCardInboundA2aSummarySchema>;
 
 export const HostDriverProfileDescriptorSchema = z
   .object({
@@ -498,6 +592,21 @@ export const A2aTargetConfigSchema = z
     authHeader: z.string().min(1).max(128).optional(),
     allowHttpLocalhost: z.boolean().optional(),
     timeoutMs: z.number().int().min(100).max(600_000).optional(),
+    certFingerprintSha256: CertFingerprintSha256Schema.optional(),
+    caPath: z.string().min(1).max(1024).optional(),
+    tlsMode: HttpsTlsModeSchema.optional(),
+    authMode: A2aTargetAuthModeSchema.optional(),
+    oauth2: A2aOAuth2ConfigSchema.optional(),
+    cardCacheTtlMs: z.number().int().min(0).max(86_400_000).optional(),
+    skillId: z.string().regex(/^[a-zA-Z0-9._-]{1,128}$/).optional(),
+    preferredBindings: z
+      .array(A2aProtocolBindingSchema)
+      .min(1)
+      .max(3)
+      .refine((arr) => new Set(arr).size === arr.length, {
+        message: 'preferredBindings must not contain duplicates.',
+      })
+      .optional(),
   })
   .strict();
 
@@ -1027,6 +1136,8 @@ export const KnownHostEntrySchema = z
     pairedAt: IsoTimestamp,
     lastSeenAt: IsoTimestamp.optional(),
     cachedCard: HostCardSchema.optional(),
+    agentCard: z.record(z.string(), z.unknown()).optional(),
+    a2aBinding: A2aProtocolBindingSchema.optional(),
   })
   .strict();
 
@@ -1066,6 +1177,7 @@ export const AgentToolInputSchemas = {
       includeHistory: z.boolean().optional(),
       swarmId: SwarmIdSchema.optional(),
       sessionLifecycles: z.array(SessionLifecycleSchema).min(1).max(8).optional(),
+      includeAgentCard: z.boolean().optional(),
     })
     .strict(),
 
@@ -1370,6 +1482,10 @@ export const DaemonConfigPatchSchema = z
     httpsHost: z.string().min(1).max(255).optional(),
     httpsPort: z.number().int().min(1).max(65535).optional(),
     httpsAdvertiseHost: z.string().min(1).max(255).optional(),
+    grpcEnabled: z.boolean().optional(),
+    grpcPort: z.number().int().min(1).max(65535).optional(),
+    restEnabled: z.boolean().optional(),
+    taskDbPath: z.string().min(1).max(4096).optional(),
     tlsCert: z.string().min(1).max(1024).optional(),
     tlsCa: z.string().min(1).max(1024).optional(),
     allowedClientCertFingerprints: z.array(z.string().regex(/^[a-fA-F0-9]{64}$/)).optional(),
@@ -1446,6 +1562,12 @@ export const DaemonConfigPatchSchema = z
             message: 'inboundA2a.skills must have unique skill IDs.',
           })
           .optional(),
+        grpcEnabled: z.boolean().optional(),
+        grpcPort: z.number().int().min(1).max(65535).optional(),
+        restEnabled: z.boolean().optional(),
+        taskDbPath: z.string().min(1).max(4096).optional(),
+        maxStoredTasks: z.number().int().min(10).max(100_000).optional(),
+        taskRetentionDays: z.number().int().min(1).max(3650).optional(),
       })
       .strict()
       .optional(),
@@ -1958,6 +2080,13 @@ export const UiToolInputSchemas = {
 
   app_discover_swarms: z
     .object({
+      refresh: z.boolean().optional(),
+    })
+    .strict(),
+
+  app_get_agent_card: z
+    .object({
+      hostId: NonEmptyId,
       refresh: z.boolean().optional(),
     })
     .strict(),

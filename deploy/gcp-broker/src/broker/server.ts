@@ -26,6 +26,7 @@ import {
   toWsOrigin,
   validateAllowedIdentities,
   validateEncryptionPublicKeyPem,
+  validateSupportedInterfaces,
   validateSwarmRegistryEntry,
   validateTransports,
   verifyGoogleIdToken,
@@ -1166,6 +1167,11 @@ export class AuthBrokerHandler {
       sendJson(res, 400, { error: 'invalid_transports' });
       return;
     }
+    const supportedInterfaces = validateSupportedInterfaces(body.supportedInterfaces);
+    if (supportedInterfaces === null) {
+      sendJson(res, 400, { error: 'invalid_supported_interfaces' });
+      return;
+    }
     const encryptionPublicKeyPem = validateEncryptionPublicKeyPem(body.encryptionPublicKeyPem);
     if (encryptionPublicKeyPem === null) {
       sendJson(res, 400, { error: 'invalid_encryption_public_key_pem' });
@@ -1183,6 +1189,7 @@ export class AuthBrokerHandler {
       encryptionPublicKeyPem: encryptionPublicKeyPem ?? null,
       allowedIdentities,
       transports,
+      ...(supportedInterfaces !== undefined ? { supportedInterfaces } : {}),
       autoEnrollMaxMode,
       lastSeenAtMs: nowMs,
       revoked: false,
@@ -1243,6 +1250,9 @@ export class AuthBrokerHandler {
         ...(row.ownerEmail ? { ownerEmail: row.ownerEmail } : {}),
         autoEnrollMaxMode: row.autoEnrollMaxMode,
         transports: row.transports,
+        ...(row.supportedInterfaces && row.supportedInterfaces.length > 0
+          ? { supportedInterfaces: row.supportedInterfaces }
+          : {}),
         relayEndpoint: `${this.#relayWsOrigin}/v1/relay/ws?hostId=${row.hostId}`,
         lastSeenAt: new Date(row.lastSeenAtMs).toISOString(),
       });

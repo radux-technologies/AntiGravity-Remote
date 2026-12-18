@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { isBuiltin } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
@@ -51,6 +52,36 @@ function assertSupportedNodeRuntime() {
  * Resolve @ag-remote/* workspace imports directly to TypeScript source files
  * so `scripts/build.mjs` works cleanly with or without a prior `tsc -b` emit.
  */
+/**
+ * Normalize bare Node built-in specifiers emitted by CJS dependencies (e.g. `express`,
+ * `@grpc/grpc-js`) to `node:*` so every bundle retains 100% strict `node:`-only external
+ * imports under `NODE_PATH=""`, and stub optional `supports-color` (probed inside a
+ * `try/catch` by `debug`).
+ */
+function nodeBuiltinNormalizePlugin() {
+  return {
+    name: 'ag-remote-node-builtin-normalize',
+    setup(build) {
+      build.onResolve({ filter: /^[^./]/ }, (args) => {
+        if (args.path === 'supports-color') {
+          return { path: args.path, namespace: 'ag-optional-empty' };
+        }
+        if (!args.path.startsWith('node:') && isBuiltin(args.path)) {
+          return { path: `node:${args.path}`, external: true };
+        }
+        return null;
+      });
+      build.onLoad({ filter: /.*/, namespace: 'ag-optional-empty' }, () => ({
+        contents: 'module.exports = false;',
+        loader: 'js',
+      }));
+    },
+  };
+}
+
+const ESM_CREATE_REQUIRE_BANNER =
+  "import { createRequire as __agCreateRequire } from 'node:module'; const require = __agCreateRequire(import.meta.url);";
+
 function workspaceAliasPlugin() {
   const pkgMap = new Map([
     ['@ag-remote/protocol', join(REPO_ROOT, 'packages', 'protocol', 'src', 'index.ts')],
@@ -267,6 +298,10 @@ async function buildNodeTarget(t) {
     };
   }
 
+  const bannerJs = t.banner
+    ? `${t.banner}\n${ESM_CREATE_REQUIRE_BANNER}`
+    : ESM_CREATE_REQUIRE_BANNER;
+
   const buildRes = await esbuild.build({
     entryPoints: [t.entry],
     outfile: t.outFile,
@@ -277,9 +312,9 @@ async function buildNodeTarget(t) {
     metafile: true,
     // Keep only Node built-ins external; never statically bundle sidecar_sdk
     external: ['node:*', 'sidecar_sdk'],
-    plugins: [workspaceAliasPlugin()],
+    plugins: [workspaceAliasPlugin(), nodeBuiltinNormalizePlugin()],
     ...(define ? { define } : {}),
-    banner: t.banner ? { js: t.banner } : undefined,
+    banner: { js: bannerJs },
     legalComments: 'none',
     sourcemap: false,
     logLevel: 'warning',

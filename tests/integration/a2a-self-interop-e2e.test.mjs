@@ -41,13 +41,22 @@ function createPinnedHttpsFetch(expectedFingerprintSha256) {
     const method = (init.method ?? 'GET').toUpperCase();
     const headers = {};
     if (init.headers) {
-      for (const [k, v] of Object.entries(init.headers)) {
-        if (v !== undefined) headers[k] = String(v);
-      }
+      new Headers(init.headers).forEach((v, k) => {
+        headers[k] = v;
+      });
     }
-    const bodyText = typeof init.body === 'string' ? init.body : undefined;
-    if (bodyText !== undefined && !headers['content-length'] && !headers['Content-Length']) {
-      headers['Content-Length'] = String(Buffer.byteLength(bodyText, 'utf8'));
+    const bodyBuf =
+      init.body === undefined || init.body === null
+        ? undefined
+        : typeof init.body === 'string'
+          ? Buffer.from(init.body, 'utf8')
+          : init.body instanceof Uint8Array
+            ? Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength)
+            : init.body instanceof ArrayBuffer
+              ? Buffer.from(init.body)
+              : Buffer.from(String(init.body), 'utf8');
+    if (bodyBuf !== undefined && !headers['content-length']) {
+      headers['content-length'] = String(bodyBuf.byteLength);
     }
 
     return new Promise((resolve, reject) => {
@@ -101,7 +110,7 @@ function createPinnedHttpsFetch(expectedFingerprintSha256) {
         init.signal.addEventListener('abort', onAbort, { once: true });
       }
       req.on('error', reject);
-      if (bodyText !== undefined) req.write(bodyText);
+      if (bodyBuf !== undefined) req.write(bodyBuf);
       req.end();
     });
   };
@@ -348,6 +357,7 @@ describe('Stage 3 E2E Self-Interop: Outbound A2aV1Driver <-> Inbound A2A v1.0 Ho
         enabled: true,
         skillCount: 1,
         authModes: ['fleet_pop_mtls', 'bearer_token'],
+        bindings: ['JSONRPC', 'HTTP+JSON'],
       });
 
       // 3. Create session & run streaming turn 1 (SSE -> elicitation input-required -> diff artifact -> completed)
@@ -367,7 +377,9 @@ describe('Stage 3 E2E Self-Interop: Outbound A2aV1Driver <-> Inbound A2A v1.0 Ho
       });
 
       // Wait for elicitation prompt bridged via A2A `input-required`
-      await waitFor(() => perms.length === 1);
+      await waitFor(() => perms.length === 1 || events.some((e) => e.type === 'turn.failed'));
+      const earlyFail = events.find((e) => e.type === 'turn.failed');
+      assert.equal(earlyFail, undefined, `Unexpected turn.failed: ${JSON.stringify(earlyFail)} events=${JSON.stringify(events)}`);
       assert.equal(perms[0].kind, 'elicitation');
       assert.ok(
         (perms[0].argumentsPreview || perms[0].toolSummary).includes('Confirm version bump to v2?'),

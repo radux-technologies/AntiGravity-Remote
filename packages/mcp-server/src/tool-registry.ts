@@ -10,11 +10,19 @@ export const UI_EXTENSION_ID = 'io.modelcontextprotocol/ui';
 export const UI_RESOURCE_URI = 'ui://remote-fleet/fleet.html';
 export const UI_RESOURCE_MIME = 'text/html;profile=mcp-app';
 
+export interface McpToolAnnotations {
+  readonly readOnlyHint?: boolean | undefined;
+  readonly destructiveHint?: boolean | undefined;
+  readonly idempotentHint?: boolean | undefined;
+  readonly openWorldHint?: boolean | undefined;
+}
+
 export interface McpToolDefinition {
   readonly name: string;
   readonly title: string;
   readonly description: string;
   readonly inputSchema: Record<string, unknown>;
+  readonly annotations?: McpToolAnnotations | undefined;
   readonly _meta?: Record<string, unknown> | undefined;
 }
 
@@ -23,7 +31,7 @@ export const AGENT_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'list_hosts',
     title: 'List Paired Remote Hosts',
     description:
-      'List paired remote hosts with verified HostCard hardware resources (OS, arch, CPU, RAM), active load, live drivers and advertised profiles, permission ceilings, multi-transport status, identity provider, turbo step-up status, proactive healthAlerts, allowlisted workspaces, and optional cross-session metadata summaries (includeSessions=true).',
+      'List paired remote hosts with verified HostCard hardware resources (OS, arch, CPU, RAM), active load, live drivers and advertised profiles, permission ceilings, multi-transport status, active A2A v1.0 binding, identity provider, turbo step-up status, proactive healthAlerts, allowlisted workspaces, optional cross-session metadata summaries (includeSessions=true), and optional verified A2A v1.0 AgentCard records (includeAgentCard=true).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -59,6 +67,11 @@ export const AGENT_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
             enum: ['creating', 'idle', 'running', 'needs_input', 'cancelling', 'completed', 'failed', 'disposed'],
           },
           description: 'When includeSessions=true, filter sessions by lifecycle state.',
+        },
+        includeAgentCard: {
+          type: 'boolean',
+          description:
+            'Include verified A2A v1.0 AgentCard records (agentCardsByHostId) and active protocol binding (a2aBindingByHostId) when available.',
         },
       },
       additionalProperties: false,
@@ -1305,6 +1318,31 @@ export const UI_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         refresh: { type: 'boolean' },
       },
       additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_get_agent_card',
+    title: 'Get Verified A2A AgentCard (Human UI Only)',
+    description:
+      'App-only read-only UI helper retrieving a host verified A2A v1.0 AgentCard, JWS signature verification status, and active protocol binding.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', minLength: 1 },
+        refresh: {
+          type: 'boolean',
+          description: 'Bypass cached AgentCard and fetch fresh from the host.',
+        },
+      },
+      required: ['hostId'],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
     },
     _meta: { ui: { visibility: ['app'] } },
   },

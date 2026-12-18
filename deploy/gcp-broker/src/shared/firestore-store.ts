@@ -5,6 +5,7 @@ import {
   SWARM_MAX_RETAINED_POSTS,
   SWARM_REGISTRY_MAX_PER_OWNER,
   SWARM_REGISTRY_TTL_MS,
+  type A2aSupportedInterface,
   type HostTransportDescriptor,
   type IdentityMatchRule,
   type SwarmBoardEncryptedEntry,
@@ -50,6 +51,7 @@ export interface HostRecord {
   readonly encryptionPublicKeyPem: string | null;
   readonly allowedIdentities: readonly IdentityMatchRule[];
   readonly transports: readonly HostTransportDescriptor[];
+  readonly supportedInterfaces?: readonly A2aSupportedInterface[] | undefined;
   readonly autoEnrollMaxMode: 'bridged' | 'sandbox_auto';
   readonly lastSeenAtMs: number;
   readonly revoked: boolean;
@@ -389,6 +391,9 @@ export class FirestoreBrokerStore implements BrokerDataStore {
       encryptionPublicKeyPem: typeof d['encryptionPublicKeyPem'] === 'string' ? d['encryptionPublicKeyPem'] : null,
       allowedIdentities: Array.isArray(d['allowedIdentities']) ? (d['allowedIdentities'] as IdentityMatchRule[]) : [],
       transports: Array.isArray(d['transports']) ? (d['transports'] as HostTransportDescriptor[]) : [],
+      ...(Array.isArray(d['supportedInterfaces'])
+        ? { supportedInterfaces: d['supportedInterfaces'] as A2aSupportedInterface[] }
+        : {}),
       autoEnrollMaxMode: d['autoEnrollMaxMode'] === 'bridged' ? 'bridged' : 'sandbox_auto',
       lastSeenAtMs: Number(d['lastSeenAtMs']),
       revoked: d['revoked'] === true,

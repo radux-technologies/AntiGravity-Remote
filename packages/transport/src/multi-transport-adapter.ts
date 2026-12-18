@@ -1,5 +1,6 @@
 import {
   DEFAULT_TRANSPORT_ORDER,
+  type A2aProtocolBinding,
   type EventEnvelope,
   type HostCard,
   type TransportKind,
@@ -201,6 +202,18 @@ export class MultiTransportAdapter implements TransportAdapter {
   isRelayQuotaExhausted(): boolean {
     if (this.#relayQuotaExhausted) return true;
     return this.#adapters.some((a) => a.isRelayQuotaExhausted?.() === true);
+  }
+
+  getVerifiedAgentCard(): Record<string, unknown> | undefined {
+    return this.#adapters[this.#activeIndex]?.getVerifiedAgentCard?.();
+  }
+
+  getActiveA2aBinding(): A2aProtocolBinding | undefined {
+    return this.#adapters[this.#activeIndex]?.getActiveA2aBinding?.();
+  }
+
+  isUsingA2a(): boolean {
+    return this.#adapters[this.#activeIndex]?.isUsingA2a?.() === true;
   }
 
   isConnected(): boolean {

@@ -1063,6 +1063,23 @@ export async function handleAppToolCall(
         };
       }
 
+      case 'app_get_agent_card': {
+        const args = UiToolInputSchemas.app_get_agent_card.parse(obj);
+        const res = await hub.request<LocalHubIpcMessages['hub/getAgentCard']['result']>(
+          'hub/getAgentCard',
+          args as Record<string, unknown>,
+          20_000,
+        );
+        const bindingLabel = res.binding ? `, binding=${res.binding}` : '';
+        const text = res.agentCard
+          ? `Loaded AgentCard for ${res.hostId} (verified=${String(res.verified)}${bindingLabel}).`
+          : `No AgentCard available for ${res.hostId}${res.verificationError ? `: ${res.verificationError}` : ''}.`;
+        return {
+          content: [{ type: 'text', text }],
+          structuredContent: res,
+        };
+      }
+
       case 'app_handoff_to_chat': {
         const args = UiToolInputSchemas.app_handoff_to_chat.parse(obj);
         const prompt = buildHandoffConversationPrompt({

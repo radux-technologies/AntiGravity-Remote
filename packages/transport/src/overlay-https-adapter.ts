@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
-import type { EventEnvelope, HostCard, HttpsTlsMode } from '@ag-remote/protocol';
+import type { A2aProtocolBinding, EventEnvelope, HostCard, HttpsTlsMode } from '@ag-remote/protocol';
 import {
   isRemoteRpcError,
   type FastSkipTransportError,
@@ -120,6 +120,18 @@ export class OverlayHttpsTransportAdapter implements TransportAdapter {
 
   getCachedCard(): HostCard | null {
     return this.#inner.getCachedCard();
+  }
+
+  getVerifiedAgentCard(): Record<string, unknown> | undefined {
+    return this.#inner.getVerifiedAgentCard();
+  }
+
+  getActiveA2aBinding(): A2aProtocolBinding | undefined {
+    return this.#inner.getActiveA2aBinding();
+  }
+
+  isUsingA2a(): boolean {
+    return this.#inner.isUsingA2a();
   }
 
   /**

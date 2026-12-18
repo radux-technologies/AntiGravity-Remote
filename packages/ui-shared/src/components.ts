@@ -1,4 +1,5 @@
 import type {
+  A2aProtocolBinding,
   ApprovalRequest,
   CapabilityLease,
   DriverKind,
@@ -29,6 +30,7 @@ import type {
   FleetOverviewState,
   FleetStateSnapshot,
   FleetTab,
+  HostAgentCardState,
   HostCapabilitiesSummary,
   HostOnlineStatus,
   LeaseWizardDraft,
@@ -287,6 +289,8 @@ export function createInitialFleetState(
     fleetUpgradeJob: null,
     hostConfigUpdatedAt: {},
     sessionQueuesById: {},
+    a2aBindingByHostId: {},
+    agentCardsByHostId: {},
   };
 }
 
@@ -308,6 +312,32 @@ export function applyFleetStateSnapshot(
   }
   if (Array.isArray(snapshot.swarmWorkstreams)) {
     state.swarmWorkstreams = [...snapshot.swarmWorkstreams];
+  }
+  if (snapshot.a2aBindingByHostId && typeof snapshot.a2aBindingByHostId === 'object') {
+    state.a2aBindingByHostId = {
+      ...(state.a2aBindingByHostId ?? {}),
+      ...snapshot.a2aBindingByHostId,
+    };
+  }
+  if (snapshot.agentCardsByHostId && typeof snapshot.agentCardsByHostId === 'object') {
+    const nextCards: Record<string, HostAgentCardState> = { ...(state.agentCardsByHostId ?? {}) };
+    for (const [hostId, card] of Object.entries(snapshot.agentCardsByHostId)) {
+      if (!card || typeof card !== 'object' || Array.isArray(card)) continue;
+      const existing = nextCards[hostId];
+      const binding = snapshot.a2aBindingByHostId?.[hostId] ?? existing?.binding;
+      nextCards[hostId] = {
+        hostId,
+        agentCard: card,
+        verified: existing?.verified ?? hasAgentCardSignatures(card),
+        ...(existing?.verifiedKid !== undefined ? { verifiedKid: existing.verifiedKid } : {}),
+        ...(existing?.verificationError !== undefined
+          ? { verificationError: existing.verificationError }
+          : {}),
+        ...(binding !== undefined ? { binding } : {}),
+        ...(existing?.fetchedAt !== undefined ? { fetchedAt: existing.fetchedAt } : {}),
+      };
+    }
+    state.agentCardsByHostId = nextCards;
   }
   if (snapshot.authStatus !== undefined) {
     if (
@@ -1554,6 +1584,67 @@ function renderTransportPill(
   return pill;
 }
 
+export function formatA2aBindingLabel(binding: A2aProtocolBinding): string {
+  switch (binding) {
+    case 'GRPC':
+      return 'gRPC';
+    case 'HTTP+JSON':
+      return 'REST';
+    case 'JSONRPC':
+      return 'JSON-RPC';
+  }
+}
+
+export function hasAgentCardSignatures(card: Record<string, unknown> | null | undefined): boolean {
+  return Boolean(card && Array.isArray(card['signatures']) && card['signatures'].length > 0);
+}
+
+export interface AgentCardSkillItem {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+}
+
+export function extractAgentCardSkills(
+  card: Record<string, unknown> | null | undefined,
+): AgentCardSkillItem[] {
+  if (!card || !Array.isArray(card['skills'])) return [];
+  const out: AgentCardSkillItem[] = [];
+  for (const item of card['skills']) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec['id'] === 'string' ? rec['id'].trim() : '';
+    const name = typeof rec['name'] === 'string' ? rec['name'].trim() : id;
+    const description = typeof rec['description'] === 'string' ? rec['description'].trim() : '';
+    if (!id && !name) continue;
+    out.push({ id: id || name, name: name || id, description });
+  }
+  return out;
+}
+
+export function renderA2aBindingBadge(
+  doc: Document,
+  binding: A2aProtocolBinding,
+): HTMLSpanElement {
+  const label = formatA2aBindingLabel(binding);
+  const pill = el(doc, 'span', 'agr-pill agr-a2a-binding mono', label);
+  pill.setAttribute('data-a2a-binding', binding);
+  pill.title = `Active A2A v1.0 protocol binding: ${label} (${binding})`;
+  return pill;
+}
+
+export function renderJwsVerifiedBadge(
+  doc: Document,
+  verifiedKid?: string,
+): HTMLSpanElement {
+  const pill = el(doc, 'span', 'agr-pill agr-pill-ok agr-a2a-jws mono', 'JWS Verified');
+  pill.setAttribute('data-a2a-jws-verified', 'true');
+  pill.title = verifiedKid
+    ? `RFC 8785 JCS + JWS EdDSA AgentCard signature present (kid: ${verifiedKid})`
+    : 'RFC 8785 JCS + JWS EdDSA AgentCard signature present';
+  return pill;
+}
+
 export function formatDriverPillMeta(kind: DriverKind): DriverPillMeta {
   switch (kind) {
     case 'agy-acp':
@@ -2786,6 +2877,62 @@ export function createFleetBoardApp(
           'err',
         );
       }
+    } finally {
+      if (!destroyed) setBusy(busyKey, false);
+    }
+  };
+
+  const handleLoadAgentCard = async (hostId: string, refresh = false) => {
+    if (!client.getAgentCard) return;
+    const busyKey = `a2a:card:${hostId}`;
+    state.agentCardsByHostId ??= {};
+    const prev = state.agentCardsByHostId[hostId];
+    state.agentCardsByHostId[hostId] = {
+      hostId,
+      agentCard: prev?.agentCard ?? null,
+      verified: prev?.verified ?? false,
+      ...(prev?.verifiedKid !== undefined ? { verifiedKid: prev.verifiedKid } : {}),
+      ...(prev?.binding !== undefined ? { binding: prev.binding } : {}),
+      ...(prev?.fetchedAt !== undefined ? { fetchedAt: prev.fetchedAt } : {}),
+      loading: true,
+    };
+    setBusy(busyKey, true);
+    try {
+      const res = await client.getAgentCard({ hostId, refresh });
+      if (destroyed) return;
+      state.agentCardsByHostId ??= {};
+      state.agentCardsByHostId[hostId] = {
+        hostId: res.hostId,
+        agentCard: res.agentCard,
+        verified: res.verified,
+        ...(res.verifiedKid !== undefined ? { verifiedKid: res.verifiedKid } : {}),
+        ...(res.verificationError !== undefined
+          ? { verificationError: res.verificationError }
+          : {}),
+        ...(res.binding !== undefined ? { binding: res.binding } : {}),
+        ...(res.fetchedAt !== undefined ? { fetchedAt: res.fetchedAt } : {}),
+        loading: false,
+      };
+      if (res.binding !== undefined) {
+        state.a2aBindingByHostId ??= {};
+        state.a2aBindingByHostId[hostId] = res.binding;
+      }
+      render();
+    } catch (err) {
+      if (destroyed) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      state.agentCardsByHostId ??= {};
+      state.agentCardsByHostId[hostId] = {
+        hostId,
+        agentCard: prev?.agentCard ?? null,
+        verified: prev?.verified ?? false,
+        ...(prev?.verifiedKid !== undefined ? { verifiedKid: prev.verifiedKid } : {}),
+        ...(prev?.binding !== undefined ? { binding: prev.binding } : {}),
+        ...(prev?.fetchedAt !== undefined ? { fetchedAt: prev.fetchedAt } : {}),
+        loading: false,
+        error: msg,
+      };
+      showToast(`Failed to load AgentCard for ${hostDisplayName(state, hostId)}: ${msg}`, 'err');
     } finally {
       if (!destroyed) setBusy(busyKey, false);
     }
@@ -4958,7 +5105,15 @@ export function createFleetBoardApp(
     // Monochrome Onyx live driver pills (ACP, A2A v1.0, AGY SDK; unavailable drivers excluded)
     const liveDrivers = host.drivers.filter((d) => d.available);
     const hasInboundA2a = host.inboundA2a?.enabled === true;
-    if (liveDrivers.length > 0 || hasInboundA2a) {
+    const cardEntry = state.agentCardsByHostId?.[host.hostId];
+    const agentCard = cardEntry?.agentCard ?? null;
+    const activeA2aBinding =
+      cardEntry?.binding ??
+      state.a2aBindingByHostId?.[host.hostId] ??
+      host.inboundA2a?.bindings?.[0];
+    const isJwsVerified =
+      agentCard !== null && hasAgentCardSignatures(agentCard) && cardEntry?.verified !== false;
+    if (liveDrivers.length > 0 || hasInboundA2a || activeA2aBinding || isJwsVerified) {
       const driverRow = el(doc, 'div', 'agr-row agr-driver-row');
       driverRow.setAttribute('data-host-drivers', host.hostId);
       for (const drv of liveDrivers) {
@@ -4974,6 +5129,12 @@ export function createFleetBoardApp(
         a2aInPill.setAttribute('data-inbound-a2a', 'true');
         a2aInPill.title = `Inbound A2A v1.0 server enabled (${host.inboundA2a!.skillCount} skill(s); auth: ${host.inboundA2a!.authModes.join(', ')})`;
         driverRow.appendChild(a2aInPill);
+      }
+      if (activeA2aBinding) {
+        driverRow.appendChild(renderA2aBindingBadge(doc, activeA2aBinding));
+      }
+      if (isJwsVerified) {
+        driverRow.appendChild(renderJwsVerifiedBadge(doc, cardEntry?.verifiedKid));
       }
       card.appendChild(driverRow);
     }
@@ -5100,9 +5261,91 @@ export function createFleetBoardApp(
     }
     card.appendChild(wsList);
 
-    // Per-host management actions (Transport Order, Allowed Identities & Urgent Revoke)
-    if (client.updateHostPolicy || client.revokePeer) {
+    // Verified A2A v1.0 AgentCard & Skills section (strictly textContent DOM APIs)
+    if (agentCard !== null || cardEntry?.loading || cardEntry?.error || cardEntry?.verificationError) {
+      const a2aSection = el(doc, 'div', 'agr-list agr-a2a-section');
+      a2aSection.setAttribute('data-host-a2a-card', host.hostId);
+      const a2aHead = el(doc, 'div', 'agr-row-between agr-list-head');
+      const a2aTitleRow = el(doc, 'div', 'agr-row');
+      const skills = extractAgentCardSkills(agentCard);
+      const headingText =
+        agentCard !== null
+          ? `A2A v1.0 AgentCard Skills (${skills.length})`
+          : 'A2A v1.0 AgentCard';
+      a2aTitleRow.appendChild(el(doc, 'span', undefined, headingText));
+      if (cardEntry?.verified === false && agentCard !== null) {
+        const warnPill = el(doc, 'span', 'agr-pill agr-pill-warn mono', 'Unverified');
+        if (cardEntry.verificationError) warnPill.title = cardEntry.verificationError;
+        a2aTitleRow.appendChild(warnPill);
+      }
+      a2aHead.appendChild(a2aTitleRow);
+      if (client.getAgentCard) {
+        const busyCard = Boolean(state.busyActions[`a2a:card:${host.hostId}`]);
+        const refreshCardBtn = el(
+          doc,
+          'button',
+          'agr-btn agr-btn-ghost agr-btn-sm',
+          busyCard ? 'Loading...' : 'Refresh Card',
+        );
+        refreshCardBtn.type = 'button';
+        refreshCardBtn.setAttribute('data-action', 'refresh-agent-card');
+        refreshCardBtn.disabled = busyCard;
+        refreshCardBtn.addEventListener('click', () => {
+          void handleLoadAgentCard(host.hostId, true);
+        });
+        a2aHead.appendChild(refreshCardBtn);
+      }
+      a2aSection.appendChild(a2aHead);
+
+      if (cardEntry?.loading && agentCard === null) {
+        a2aSection.appendChild(el(doc, 'div', 'agr-muted', 'Loading AgentCard...'));
+      } else if (cardEntry?.error) {
+        a2aSection.appendChild(el(doc, 'div', 'agr-muted agr-text-danger', cardEntry.error));
+      } else if (cardEntry?.verificationError && agentCard === null) {
+        a2aSection.appendChild(el(doc, 'div', 'agr-muted', cardEntry.verificationError));
+      } else if (skills.length === 0) {
+        a2aSection.appendChild(
+          el(doc, 'div', 'agr-muted', 'No skills advertised in AgentCard.'),
+        );
+      } else {
+        for (const skill of skills) {
+          const sRow = el(doc, 'div', 'agr-list-row agr-a2a-skill-row');
+          sRow.setAttribute('data-a2a-skill-id', skill.id);
+          const sCol = el(doc, 'div', 'agr-stack-xs');
+          const sTop = el(doc, 'div', 'agr-row');
+          sTop.appendChild(el(doc, 'strong', undefined, skill.name));
+          sTop.appendChild(el(doc, 'span', 'agr-muted mono', skill.id));
+          sCol.appendChild(sTop);
+          if (skill.description) {
+            sCol.appendChild(el(doc, 'div', 'agr-muted agr-a2a-skill-desc', skill.description));
+          }
+          sRow.appendChild(sCol);
+          a2aSection.appendChild(sRow);
+        }
+      }
+      card.appendChild(a2aSection);
+    }
+
+    // Per-host management actions (AgentCard, Transport Order, Allowed Identities & Urgent Revoke)
+    if (client.updateHostPolicy || client.revokePeer || client.getAgentCard) {
       const footer = el(doc, 'div', 'agr-card-actions');
+
+      if (client.getAgentCard) {
+        const busyCard = Boolean(state.busyActions[`a2a:card:${host.hostId}`]);
+        const cardBtn = el(
+          doc,
+          'button',
+          'agr-btn agr-btn-ghost agr-btn-sm',
+          busyCard ? 'Loading Card...' : agentCard !== null ? 'Refresh AgentCard' : 'Inspect AgentCard',
+        );
+        cardBtn.type = 'button';
+        cardBtn.setAttribute('data-action', 'load-agent-card');
+        cardBtn.disabled = busyCard;
+        cardBtn.addEventListener('click', () => {
+          void handleLoadAgentCard(host.hostId, agentCard !== null);
+        });
+        footer.appendChild(cardBtn);
+      }
 
       if (client.updateHostPolicy) {
         const policyBtn = el(doc, 'button', 'agr-btn agr-btn-sm', 'Transport Order');

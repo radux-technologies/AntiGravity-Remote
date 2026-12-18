@@ -13,7 +13,7 @@ Cross-host Swarm orchestration uses the **exact 10 agent MCP tools** (`list_host
 
 Before fanning out workers, call `list_hosts` to inspect:
 - **Host capacity & isolation:** `resources` (`platform`, `arch`, `cpuCount`, `memoryBytes`, `freeMemoryBytes`), active load (`activeSessions + pendingCreations`), `maxAllowedMode`, `unrestrictedTurbo`, `allowArbitraryCwd`, and `workspaces[]` (`id`, `isGitRepo`, `allowedIsolations`, `allowEphemeralBranchPush`).
-- **Transport & identity posture:** `transportSummaryByHostId` (`activeTransport`, `availableTransports`, `relayQuotaExhausted`, `identityProvider`, `stepUpRequiredForTurbo`).
+- **Transport, A2A v1.0 & identity posture:** `transportSummaryByHostId` (`activeTransport`, `availableTransports`, `relayQuotaExhausted`, `identityProvider`, `stepUpRequiredForTurbo`), `a2aBindingByHostId` (`GRPC` / `HTTP+JSON` / `JSONRPC`), and optional `includeAgentCard: true` (`agentCardsByHostId` verified RFC 8785 JCS + JWS `EdDSA`-signed `AgentCard`s).
 - **Proactive `healthAlerts[]` (read-only):**
   - `attestation_expiring` (`<= 7d` remaining on the 30-day broker attestation) or `attestation_expired`: surface concisely to the human operator and recommend renewing via `antigravity-remote login` or **Renew Sign-In** in the **Remote Fleet** MCP App.
   - `relay_quota_exhausted` or `transport_degraded`: note automatic failover across `overlay-https -> relay-wss-e2ee -> https-mtls` as non-fatal telemetry rather than a fatal outage.
@@ -128,11 +128,11 @@ antigravity-remote sessions list [--host <id>] [--local] [--history] [--json]
 
 ### Rolling Fleet Upgrade CLI & `agentControlPolicy`
 
-Fleet-wide daemon and CLI rolling upgrades execute **Remote -> Local** natively over `host/applyUpdate` RPC across all 3 transports:
+Fleet-wide daemon and CLI rolling upgrades execute **Remote -> Local** natively over `ag.host/applyUpdate` (with Phase 1 legacy `host/applyUpdate` `/rpc` fallback for `v5.1.0` peers) across all 3 transports (`ag.*` Method Extensions stay strictly on `:8443` JSON-RPC `POST /a2a`, `/v1/extensions/ag/...` REST, `relay-wss-e2ee`, and the local attach pipe; `:8444` is pure `lf.a2a.v1.A2AService`):
 
 ```text
 antigravity-remote hosts upgrade [--hosts <h1,h2|all>] [--version <ver>] [--dry-run] [--skip-local] [--json]
 ```
 
-- Verifies `SHA256SUMS.txt` before stopping services, preserves host policy/certificates, probes post-upgrade `host/card` health, and rolls back automatically on failure.
+- Verifies `SHA256SUMS.txt` before stopping services, preserves host policy/certificates, probes post-upgrade `GetExtendedAgentCard` (or Phase 1 legacy `host/card`) health, and rolls back automatically on failure.
 - **Privilege Gate:** In default `agentControlPolicy: "standard"` mode, `hosts upgrade` fails closed in agent shells and non-TTY sessions; when the fleet owner explicitly sets `agentControlPolicy` to `"updates"`, `"admin"`, or `"unrestricted"`, agents may also trigger upgrades via CLI or `manage_fleet({ action: "run_fleet_upgrade", ... })` with truthful `actor: "mcp_agent"` audit attribution.

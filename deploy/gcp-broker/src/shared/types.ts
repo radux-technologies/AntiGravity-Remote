@@ -88,6 +88,16 @@ export type IdentityMatchRule =
 
 export type TransportKind = 'overlay-https' | 'relay-wss-e2ee' | 'https-mtls';
 
+export const A2A_MAX_SUPPORTED_INTERFACES = 8;
+export type A2aProtocolBinding = 'JSONRPC' | 'HTTP+JSON' | 'GRPC';
+
+export interface A2aSupportedInterface {
+  readonly url: string;
+  readonly protocolBinding: A2aProtocolBinding;
+  readonly protocolVersion: string;
+  readonly tenant?: string | undefined;
+}
+
 export interface HostTransportDescriptor {
   readonly kind: TransportKind;
   readonly endpoint: string;
@@ -178,6 +188,7 @@ export interface HostRegisterRequest {
   readonly encryptionPublicKeyPem?: string | undefined;
   readonly allowedIdentities?: readonly IdentityMatchRule[] | undefined;
   readonly transports?: readonly HostTransportDescriptor[] | undefined;
+  readonly supportedInterfaces?: readonly A2aSupportedInterface[] | undefined;
   readonly autoEnrollMaxMode?: 'bridged' | 'sandbox_auto' | undefined;
 }
 
@@ -191,6 +202,7 @@ export interface DiscoveredHostEntry {
   readonly ownerEmail?: string | undefined;
   readonly autoEnrollMaxMode: 'bridged' | 'sandbox_auto';
   readonly transports: readonly HostTransportDescriptor[];
+  readonly supportedInterfaces?: readonly A2aSupportedInterface[] | undefined;
   readonly relayEndpoint: string;
   readonly lastSeenAt: string;
 }

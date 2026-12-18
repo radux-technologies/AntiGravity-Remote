@@ -45,6 +45,16 @@
     0.0.0.0:<HttpsPort> using certificates in $DataDir\certs\{host.crt,host.key,ca.crt}.
     Ignored when -UpgradeOnly is set.
 
+.PARAMETER EnableGrpc
+    Optional switch enabling the dedicated A2A v1.0 gRPC listener (pure lf.a2a.v1.A2AService)
+    on port -GrpcPort (default 8444 when -GrpcPort is 0) and creating the inbound Windows Firewall
+    rule "AntiGravity-Remote-gRPC-In-TCP" when elevated. Ignored when -UpgradeOnly is set.
+
+.PARAMETER GrpcPort
+    Optional A2A v1.0 gRPC listen port (default 8444 when -EnableGrpc is set). Specifying a port
+    > 0 automatically enables gRPC (grpcEnabled=true) in daemon-config.json and attempts to create
+    the inbound Windows Firewall rule "AntiGravity-Remote-gRPC-In-TCP". Ignored when -UpgradeOnly is set.
+
 .PARAMETER RegisterTask
     Optionally register a current-user Windows Scheduled Task ("AntiGravityRemoteHost")
     that runs `node <DataDir>\bin\antigravity-remote-host.mjs serve --data-dir <DataDir>` at logon.
@@ -80,6 +90,13 @@ param(
     [Parameter()]
     [ValidateRange(0, 65535)]
     [int]$HttpsPort = 0,
+
+    [Parameter()]
+    [switch]$EnableGrpc,
+
+    [Parameter()]
+    [ValidateRange(0, 65535)]
+    [int]$GrpcPort = 0,
 
     [Parameter()]
     [switch]$RegisterTask,
@@ -528,26 +545,90 @@ if ($PSCmdlet.ShouldProcess($resolvedDataDir, 'Initialize Ed25519 identity and h
     }
 }
 
-if ($HttpsPort -gt 0) {
-    $daemonConfigPath = Join-Path $resolvedDataDir 'daemon-config.json'
-    $certsDir = Join-Path $resolvedDataDir 'certs'
-    $cfgObj = [ordered]@{
-        httpsHost          = '0.0.0.0'
-        httpsPort          = $HttpsPort
-        httpsAdvertiseHost = $DisplayName
-        tlsCert            = (Join-Path $certsDir 'host.crt')
-        tlsKey             = (Join-Path $certsDir 'host.key')
-        tlsCa              = (Join-Path $certsDir 'ca.crt')
+$grpcEnabledResolved = $false
+$grpcPortResolved = 0
+if ($EnableGrpc -or $GrpcPort -gt 0) {
+    $grpcEnabledResolved = $true
+    if ($GrpcPort -gt 0) {
+        $grpcPortResolved = $GrpcPort
+    } else {
+        $grpcPortResolved = 8444
     }
-    if ($PSCmdlet.ShouldProcess($daemonConfigPath, "Write HTTPS mTLS daemon-config.json on port $HttpsPort")) {
-        $json = ($cfgObj | ConvertTo-Json -Depth 4) + "`n"
+}
+
+if ($HttpsPort -gt 0 -or $grpcEnabledResolved) {
+    $daemonConfigPath = Join-Path $resolvedDataDir 'daemon-config.json'
+    Assert-SafeInstallerPath -Value $daemonConfigPath -Label 'daemon-config.json' -AllowSpace
+    $cfgObj = [ordered]@{}
+    if ($HttpsPort -le 0 -and (Test-Path -LiteralPath $daemonConfigPath -PathType Leaf)) {
+        try {
+            $existingRaw = Get-Content -LiteralPath $daemonConfigPath -Raw -Encoding UTF8
+            $existingCfg = $existingRaw | ConvertFrom-Json
+            if ($null -ne $existingCfg -and $null -ne $existingCfg.PSObject -and $null -ne $existingCfg.PSObject.Properties) {
+                foreach ($prop in $existingCfg.PSObject.Properties) {
+                    $cfgObj[$prop.Name] = $prop.Value
+                }
+            }
+        } catch {
+            Write-Host "[config] Warning: could not parse existing daemon-config.json; creating a fresh file ($($_.Exception.Message))." -ForegroundColor Yellow
+        }
+    }
+    if ($HttpsPort -gt 0) {
+        $certsDir = Join-Path $resolvedDataDir 'certs'
+        $cfgObj['httpsHost'] = '0.0.0.0'
+        $cfgObj['httpsPort'] = $HttpsPort
+        $cfgObj['httpsAdvertiseHost'] = $DisplayName
+        $cfgObj['tlsCert'] = (Join-Path $certsDir 'host.crt')
+        $cfgObj['tlsKey'] = (Join-Path $certsDir 'host.key')
+        $cfgObj['tlsCa'] = (Join-Path $certsDir 'ca.crt')
+    }
+    if ($grpcEnabledResolved) {
+        $cfgObj['grpcEnabled'] = $true
+        $cfgObj['grpcPort'] = $grpcPortResolved
+    }
+    $configDesc = if ($HttpsPort -gt 0 -and $grpcEnabledResolved) {
+        "Write daemon-config.json (HTTPS port $HttpsPort, gRPC port $grpcPortResolved)"
+    } elseif ($HttpsPort -gt 0) {
+        "Write HTTPS mTLS daemon-config.json on port $HttpsPort"
+    } else {
+        "Write gRPC daemon-config.json on port $grpcPortResolved"
+    }
+    if ($PSCmdlet.ShouldProcess($daemonConfigPath, $configDesc)) {
+        $json = ($cfgObj | ConvertTo-Json -Depth 8) + "`n"
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::WriteAllText($daemonConfigPath, $json, $utf8NoBom)
         & icacls $daemonConfigPath /inheritance:r /grant:r "${principal}:(F)" | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to harden ACL on '$daemonConfigPath'."
         }
-        Write-Host "[https] Configured daemon-config.json for HTTPS mTLS on port $HttpsPort." -ForegroundColor Green
+        if ($HttpsPort -gt 0) {
+            Write-Host "[https] Configured daemon-config.json for HTTPS mTLS on port $HttpsPort." -ForegroundColor Green
+        }
+        if ($grpcEnabledResolved) {
+            Write-Host "[grpc] Configured daemon-config.json for A2A v1.0 gRPC on port $grpcPortResolved." -ForegroundColor Green
+        }
+    }
+}
+
+if ($grpcEnabledResolved) {
+    $grpcRuleName = 'AntiGravity-Remote-gRPC-In-TCP'
+    if ($PSCmdlet.ShouldProcess($grpcRuleName, "Ensure inbound Windows Firewall TCP rule for gRPC port $grpcPortResolved")) {
+        if ((Get-Command 'Get-NetFirewallRule' -ErrorAction SilentlyContinue) -and (Get-Command 'New-NetFirewallRule' -ErrorAction SilentlyContinue)) {
+            try {
+                $existingRule = Get-NetFirewallRule -DisplayName $grpcRuleName -ErrorAction SilentlyContinue
+                if (-not $existingRule) {
+                    New-NetFirewallRule -DisplayName $grpcRuleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $grpcPortResolved | Out-Null
+                    Write-Host "[firewall] Created inbound TCP rule '$grpcRuleName' on port $grpcPortResolved." -ForegroundColor Green
+                } else {
+                    Write-Host "[firewall] Inbound rule '$grpcRuleName' already exists." -ForegroundColor DarkCyan
+                }
+            } catch {
+                Write-Host "[firewall] Warning: could not create '$grpcRuleName' (run elevated to allow inbound TCP $grpcPortResolved): $($_.Exception.Message)" -ForegroundColor Yellow
+                Write-Host "           New-NetFirewallRule -DisplayName '$grpcRuleName' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $grpcPortResolved" -ForegroundColor DarkCyan
+            }
+        } else {
+            Write-Host "[firewall] Note: NetSecurity cmdlets unavailable; allow inbound TCP $grpcPortResolved manually if remote hosts connect over gRPC." -ForegroundColor Yellow
+        }
     }
 }
 

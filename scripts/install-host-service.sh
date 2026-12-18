@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Installs, initializes, or upgrades the standalone AntiGravity Remote Host Daemon on Linux/macOS.
 # Usage:
-#   ./scripts/install-host-service.sh [--source FILE] [--cli-source FILE] [--data-dir DIR] [--name HOSTNAME] [--systemd | --launchd] [--upgrade-only] [--skip-path-shim]
+#   ./scripts/install-host-service.sh [--source FILE] [--cli-source FILE] [--data-dir DIR] [--name HOSTNAME] [--enable-grpc] [--grpc-port PORT] [--systemd | --launchd] [--upgrade-only] [--skip-path-shim]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -14,6 +14,8 @@ DISPLAY_NAME="$(hostname)"
 SERVICE_MODE="none"
 UPGRADE_ONLY=0
 SKIP_PATH_SHIM=0
+ENABLE_GRPC=0
+GRPC_PORT=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -21,12 +23,14 @@ while [[ $# -gt 0 ]]; do
     --cli-source) CLI_SOURCE_BUNDLE="$2"; shift 2 ;;
     --data-dir) DATA_DIR="$2"; shift 2 ;;
     --name) DISPLAY_NAME="$2"; shift 2 ;;
+    --enable-grpc) ENABLE_GRPC=1; shift ;;
+    --grpc-port) GRPC_PORT="$2"; shift 2 ;;
     --systemd) SERVICE_MODE="systemd"; shift ;;
     --launchd) SERVICE_MODE="launchd"; shift ;;
     --upgrade-only) UPGRADE_ONLY=1; shift ;;
     --skip-path-shim) SKIP_PATH_SHIM=1; shift ;;
     -h|--help)
-      echo "Usage: $0 [--source FILE] [--cli-source FILE] [--data-dir DIR] [--name DISPLAY_NAME] [--systemd | --launchd] [--upgrade-only] [--skip-path-shim]"
+      echo "Usage: $0 [--source FILE] [--cli-source FILE] [--data-dir DIR] [--name DISPLAY_NAME] [--enable-grpc] [--grpc-port PORT] [--systemd | --launchd] [--upgrade-only] [--skip-path-shim]"
       exit 0
       ;;
     *)
@@ -62,6 +66,16 @@ assert_safe_posix_value "${DATA_DIR}" "--data-dir"
 assert_safe_posix_value "${DISPLAY_NAME}" "--name"
 assert_no_symlink "${SOURCE_BUNDLE}" "--source"
 assert_no_symlink "${DATA_DIR}" "--data-dir"
+
+if [[ -n "${GRPC_PORT}" ]]; then
+  if ! [[ "${GRPC_PORT}" =~ ^[0-9]+$ ]] || (( GRPC_PORT < 1 || GRPC_PORT > 65535 )); then
+    echo "Error: --grpc-port must be an integer between 1 and 65535 (got '${GRPC_PORT}')." >&2
+    exit 1
+  fi
+  ENABLE_GRPC=1
+elif [[ "${ENABLE_GRPC}" -eq 1 ]]; then
+  GRPC_PORT="8444"
+fi
 
 if [[ ! -f "${SOURCE_BUNDLE}" ]]; then
   echo "Error: Host daemon bundle not found at ${SOURCE_BUNDLE}. Run 'npm run build' first." >&2
@@ -249,6 +263,33 @@ fi
 )
 
 "${NODE_BIN}" "${DEST_SCRIPT}" init --data-dir "${DATA_DIR}" --name "${DISPLAY_NAME}"
+
+if [[ "${ENABLE_GRPC}" -eq 1 ]]; then
+  DAEMON_CONFIG_PATH="${DATA_DIR}/daemon-config.json"
+  assert_no_symlink "${DAEMON_CONFIG_PATH}" "daemon-config.json"
+  (
+    umask 077
+    "${NODE_BIN}" -e '
+      const fs = require("node:fs");
+      const cfgPath = process.argv[1];
+      const port = Number(process.argv[2]);
+      let cfg = {};
+      if (fs.existsSync(cfgPath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) cfg = parsed;
+        } catch {
+          cfg = {};
+        }
+      }
+      cfg.grpcEnabled = true;
+      cfg.grpcPort = port;
+      fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+    ' "${DAEMON_CONFIG_PATH}" "${GRPC_PORT}"
+    chmod 0600 "${DAEMON_CONFIG_PATH}"
+  )
+  echo "[grpc] Configured daemon-config.json for A2A v1.0 gRPC on port ${GRPC_PORT}."
+fi
 
 if [[ "${SERVICE_MODE}" == "systemd" ]]; then
   UNIT_DIR="${HOME}/.config/systemd/user"

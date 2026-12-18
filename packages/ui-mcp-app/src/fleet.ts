@@ -374,6 +374,11 @@ function createMcpCockpitApiFromCaller(
     getHostDiagnostics: (hostId) => callRawTool('app_get_host_diagnostics', { hostId }),
     getHostDaemonLogs: (hostId, limit = 100) =>
       callRawTool('app_get_host_daemon_logs', { hostId, limit }),
+    getAgentCard: (input) =>
+      callRawTool('app_get_agent_card', {
+        hostId: input.hostId,
+        ...(input.refresh !== undefined ? { refresh: input.refresh } : {}),
+      }),
     async getUpdateConfig() {
       if (!transport.getUpdateStatus) {
         throw new CockpitClientError('Update status is unavailable.', 501);
@@ -615,6 +620,17 @@ export function createMcpAppTransport(
       return callRawTool<AppUpdateHostPolicyUiOutput>(
         'app_update_host_policy_ui',
         { ...input },
+        'normal',
+      );
+    },
+
+    getAgentCard(input) {
+      return callTool(
+        'app_get_agent_card',
+        {
+          hostId: input.hostId,
+          ...(input.refresh !== undefined ? { refresh: input.refresh } : {}),
+        },
         'normal',
       );
     },

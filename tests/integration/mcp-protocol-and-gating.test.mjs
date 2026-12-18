@@ -15,9 +15,12 @@ import {
   deriveSasVerificationCode,
   encodePairingToken,
   generateEd25519KeyPair,
+  InboundA2aConfigSchema,
+  signFleetAgentCardJson,
   signHostCard,
   UNTRUSTED_REMOTE_NOTICE,
 } from '../../packages/protocol/dist/index.js';
+import { buildFleetAgentCard } from '../../packages/host-daemon/dist/index.js';
 import {
   LocalHubService,
   LocalHubStore,
@@ -347,7 +350,7 @@ async function runStdioRpcSequence(env, messages) {
 }
 
 describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
-  it('live stdio MCP server exposes 61 tools + ui:// resource to App 2.0 and ONLY 10 agent tools to agy CLI', async () => {
+  it('live stdio MCP server exposes 62 tools + ui:// resource to App 2.0 and ONLY 10 agent tools to agy CLI', async () => {
     const { dir, htmlPath } = createMockHubFixture();
 
     // 1. App 2.0 client advertising io.modelcontextprotocol/ui
@@ -370,7 +373,7 @@ describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
     );
 
     const appTools = appResponses.find((r) => r.id === 2).result.tools;
-    assert.equal(appTools.length, 61);
+    assert.equal(appTools.length, 62);
     assert.ok(appTools.some((t) => t.name === 'open_remote_fleet'));
     assert.ok(appTools.some((t) => t.name === 'app_resolve_approval'));
     const newAppToolNames = [
@@ -416,6 +419,7 @@ describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
       'app_push_ephemeral_branch',
       'app_fetch_artifact',
       'app_discover_swarms',
+      'app_get_agent_card',
       'app_handoff_to_chat',
     ];
     for (const toolName of newAppToolNames) {
@@ -432,6 +436,8 @@ describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
       fleetTool.inputSchema.properties.tab.enum.includes('swarm'),
       'open_remote_fleet tab enum must include swarm',
     );
+    const listHostsTool = appTools.find((t) => t.name === 'list_hosts');
+    assert.ok(listHostsTool.inputSchema.properties.includeAgentCard, 'list_hosts schema must include includeAgentCard');
     const createTool = appTools.find((t) => t.name === 'create_remote_session');
     assert.ok(createTool.inputSchema.properties.swarmContext);
     assert.ok(createTool.inputSchema.properties.landingMode);
@@ -545,6 +551,15 @@ describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
             arguments: { hostId: 'h', prompt: 'hi' },
           },
         },
+        {
+          jsonrpc: '2.0',
+          id: 15,
+          method: 'tools/call',
+          params: {
+            name: 'app_get_agent_card',
+            arguments: { hostId: 'h' },
+          },
+        },
       ],
     );
 
@@ -554,8 +569,10 @@ describe('MCP Protocol Capability Gating (App 2.0 UI vs agy CLI)', () => {
       cliTools.some((t) => t.name.startsWith('app_') || t.name === 'open_remote_fleet'),
       false,
     );
+    const cliListHostsTool = cliTools.find((t) => t.name === 'list_hosts');
+    assert.ok(cliListHostsTool.inputSchema.properties.includeAgentCard, 'CLI list_hosts schema must include includeAgentCard');
     assert.equal(cliResponses.find((r) => r.id === 3).result.resources.length, 0);
-    for (const reqId of [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]) {
+    for (const reqId of [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]) {
       assert.equal(cliResponses.find((r) => r.id === reqId).error.code, -32601);
     }
   });
@@ -1062,6 +1079,7 @@ describe('Human CLI Fail-Closed Anti-Self-Approval Guard (#19 Amendment 1)', () 
           ['hub/getSessionHistory', { hostId: remoteKp.hostId }],
           ['hub/runFleetUpgrade', { dryRun: true }],
           ['hub/getFleetUpgradeStatus', {}],
+          ['hub/getAgentCard', { hostId: remoteKp.hostId }],
         ];
         for (const [method, params] of agentBlockedAdminMethods) {
           await assert.rejects(
@@ -1160,6 +1178,71 @@ describe('Human CLI Fail-Closed Anti-Self-Approval Guard (#19 Amendment 1)', () 
         assert.deepEqual(summary.availableTransports, ['https-mtls']);
         assert.equal(summary.identityProvider, 'pinned-key-only');
         assert.equal(summary.stepUpRequiredForTurbo, false);
+        assert.equal(listHostsRes.result.structuredContent.agentCardsByHostId, undefined);
+
+        // 2b. Seed signed A2A v1.0 AgentCard -> verify list_hosts({ includeAgentCard: true }) & app_get_agent_card
+        const signedAgentCard = JSON.parse(
+          JSON.stringify(
+            await signFleetAgentCardJson(
+              buildFleetAgentCard({
+                hostId: remoteKp.hostId,
+                displayName: 'linux-worker-1',
+                daemonVersion: '5.1.0',
+                origin: 'https://linux-worker-1:8443',
+                config: InboundA2aConfigSchema.parse({ enabled: true }),
+              }),
+              remoteKp.privateKeyPem,
+              remoteKp.hostId,
+            ),
+          ),
+        );
+        const existingKnown = service.store.loadKnownHosts().find((h) => h.hostId === remoteKp.hostId);
+        assert.ok(existingKnown);
+        service.store.upsertKnownHost({
+          ...existingKnown,
+          agentCard: signedAgentCard,
+          a2aBinding: 'JSONRPC',
+        });
+
+        const listWithCardRes = await mcp.handleMessage({
+          jsonrpc: '2.0',
+          id: 201,
+          method: 'tools/call',
+          params: { name: 'list_hosts', arguments: { includeAgentCard: true } },
+        });
+        assert.equal(listWithCardRes.result.isError, undefined);
+        assert.deepEqual(
+          listWithCardRes.result.structuredContent.agentCardsByHostId?.[remoteKp.hostId],
+          signedAgentCard,
+        );
+        assert.equal(
+          listWithCardRes.result.structuredContent.a2aBindingByHostId?.[remoteKp.hostId],
+          'JSONRPC',
+        );
+
+        const badCardNonce = await mcp.handleMessage({
+          jsonrpc: '2.0',
+          id: 202,
+          method: 'tools/call',
+          params: { name: 'app_get_agent_card', arguments: { hostId: remoteKp.hostId } },
+        });
+        assert.equal(badCardNonce.error?.code, -32001);
+
+        const getCardRes = await mcp.handleMessage({
+          jsonrpc: '2.0',
+          id: 203,
+          method: 'tools/call',
+          params: {
+            name: 'app_get_agent_card',
+            arguments: { hostId: remoteKp.hostId, _uiSessionNonce: mcp.uiSessionNonce },
+          },
+        });
+        assert.equal(getCardRes.result.isError, undefined);
+        assert.equal(getCardRes.result.structuredContent.hostId, remoteKp.hostId);
+        assert.equal(getCardRes.result.structuredContent.verified, true);
+        assert.equal(getCardRes.result.structuredContent.verifiedKid, remoteKp.hostId);
+        assert.equal(getCardRes.result.structuredContent.binding, 'JSONRPC');
+        assert.deepEqual(getCardRes.result.structuredContent.agentCard, signedAgentCard);
 
         // 3. app_manage_lease accepts 1-year ttlSec (31536000) and defaults bridged/sandbox_auto to 1y
         const oneYearRes = await mcp.handleMessage({

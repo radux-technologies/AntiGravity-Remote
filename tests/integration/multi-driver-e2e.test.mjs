@@ -463,7 +463,6 @@ async function startMockA2aServer(expectedToken) {
           name: 'E2E Research A2A Agent',
           description: 'Mock local A2A v1.0 streaming agent for E2E verification',
           version: '1.0.0',
-          protocolVersion: '1.0',
           supportedInterfaces: [
             {
               url: `${baseUrl}/a2a/rpc`,
@@ -473,7 +472,7 @@ async function startMockA2aServer(expectedToken) {
           ],
           defaultInputModes: ['text/plain'],
           defaultOutputModes: ['text/plain', 'text/x-diff'],
-          skills: [{ id: 'research', name: 'Research & Patch' }],
+          skills: [{ id: 'research', name: 'Research & Patch', description: 'Research & Patch' }],
           capabilities: { streaming: true },
         }),
       );
@@ -482,7 +481,19 @@ async function startMockA2aServer(expectedToken) {
 
     if (req.method === 'POST' && req.url === '/a2a/rpc') {
       const rpc = JSON.parse(await readRequestBody(req));
-      if (rpc.method === 'message/stream') {
+      if (req.headers['a2a-version'] !== '1.0') {
+        res.statusCode = 400;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id ?? null,
+            error: { code: -32009, message: 'Expected A2A-Version: 1.0' },
+          }),
+        );
+        return;
+      }
+      if (rpc.method === 'SendStreamingMessage') {
         const msg = rpc.params.message;
         res.statusCode = 200;
         res.setHeader('Content-Type', 'text/event-stream');
@@ -493,36 +504,36 @@ async function startMockA2aServer(expectedToken) {
             jsonrpc: '2.0',
             id: rpc.id,
             result: {
-              kind: 'status-update',
-              taskId: 'a2a-task-e2e-1',
-              contextId: msg.contextId,
-              status: {
-                state: 'working',
-                message: {
-                  kind: 'message',
-                  role: 'agent',
-                  parts: [{ kind: 'text', text: 'A2A analyzing request...\n' }],
+              statusUpdate: {
+                taskId: 'a2a-task-e2e-1',
+                contextId: msg.contextId,
+                status: {
+                  state: 'TASK_STATE_WORKING',
+                  message: {
+                    messageId: 'a2a-msg-work-1',
+                    role: 'ROLE_AGENT',
+                    parts: [{ text: 'A2A analyzing request...\n', mediaType: 'text/plain' }],
+                  },
                 },
               },
-              final: false,
             },
           });
           writeSseFrame(res, {
             jsonrpc: '2.0',
             id: rpc.id,
             result: {
-              kind: 'status-update',
-              taskId: 'a2a-task-e2e-1',
-              contextId: msg.contextId,
-              status: {
-                state: 'input-required',
-                message: {
-                  kind: 'message',
-                  role: 'agent',
-                  parts: [{ kind: 'text', text: 'Confirm A2A patch for src/a2a-change.ts?' }],
+              statusUpdate: {
+                taskId: 'a2a-task-e2e-1',
+                contextId: msg.contextId,
+                status: {
+                  state: 'TASK_STATE_INPUT_REQUIRED',
+                  message: {
+                    messageId: 'a2a-msg-input-1',
+                    role: 'ROLE_AGENT',
+                    parts: [{ text: 'Confirm A2A patch for src/a2a-change.ts?', mediaType: 'text/plain' }],
+                  },
                 },
               },
-              final: true,
             },
           });
           res.end();
@@ -534,56 +545,54 @@ async function startMockA2aServer(expectedToken) {
           jsonrpc: '2.0',
           id: rpc.id,
           result: {
-            kind: 'artifact-update',
-            taskId: msg.taskId,
-            contextId: msg.contextId,
-            artifact: {
-              artifactId: 'art-a2a-diff-1',
-              name: 'a2a-change.diff',
-              parts: [
-                {
-                  kind: 'file',
-                  file: {
-                    name: 'src/a2a-change.ts',
-                    mimeType: 'text/x-diff',
-                    bytes: diffBase64,
+            artifactUpdate: {
+              taskId: msg.taskId,
+              contextId: msg.contextId,
+              artifact: {
+                artifactId: 'art-a2a-diff-1',
+                name: 'a2a-change.diff',
+                parts: [
+                  {
+                    raw: diffBase64,
+                    filename: 'src/a2a-change.ts',
+                    mediaType: 'text/x-diff',
                   },
-                },
-              ],
+                ],
+              },
+              lastChunk: true,
             },
-            lastChunk: true,
           },
         });
         writeSseFrame(res, {
           jsonrpc: '2.0',
           id: rpc.id,
           result: {
-            kind: 'status-update',
-            taskId: msg.taskId,
-            contextId: msg.contextId,
-            status: {
-              state: 'completed',
-              message: {
-                kind: 'message',
-                role: 'agent',
-                parts: [{ kind: 'text', text: `A2A_ELICIT_OK:${answer}` }],
+            statusUpdate: {
+              taskId: msg.taskId,
+              contextId: msg.contextId,
+              status: {
+                state: 'TASK_STATE_COMPLETED',
+                message: {
+                  messageId: 'a2a-msg-done-1',
+                  role: 'ROLE_AGENT',
+                  parts: [{ text: `A2A_ELICIT_OK:${answer}`, mediaType: 'text/plain' }],
+                },
               },
             },
-            final: true,
           },
         });
         res.end();
         return;
       }
 
-      if (rpc.method === 'tasks/cancel') {
+      if (rpc.method === 'CancelTask') {
         res.statusCode = 200;
         res.setHeader('Content-Type', 'application/json');
         res.end(
           JSON.stringify({
             jsonrpc: '2.0',
             id: rpc.id,
-            result: { kind: 'task', id: rpc.params.id, status: { state: 'canceled' } },
+            result: { id: rpc.params.id, contextId: 'ctx-e2e', status: { state: 'TASK_STATE_CANCELED' } },
           }),
         );
         return;
@@ -613,7 +622,7 @@ async function startMockA2aServer(expectedToken) {
 }
 
 describe('Multi-Driver E2E: Concurrent agy-acp + a2a-v1.0 + agy-sdk on One HostDaemon + LocalHub + MCP Server', () => {
-  it('advertises all 3 live drivers + profiles, runs concurrent isolated sessions with approvals & cleanup, enforces exact 10/61 MCP tool counts, and fails closed on DRIVER_NOT_ALLOWED', async (t) => {
+  it('advertises all 3 live drivers + profiles, runs concurrent isolated sessions with approvals & cleanup, enforces exact 10/62 MCP tool counts, and fails closed on DRIVER_NOT_ALLOWED', async (t) => {
     const pythonExe = findPythonOnPath();
     if (!pythonExe) {
       t.skip('Python 3 executable is not available on PATH');
@@ -804,7 +813,7 @@ describe('Multi-Driver E2E: Concurrent agy-acp + a2a-v1.0 + agy-sdk on One HostD
       );
       hubService.pairHost({ pairingToken, transportKind: 'https-mtls' });
 
-      // 1. Verify exact MCP tool counts: agy CLI = 10 agent tools, App 2.0 = 36 tools
+      // 1. Verify exact MCP tool counts: agy CLI = 10 agent tools, App 2.0 = 62 tools
       const cliMcp = createMcpSession({
         agentHubClient: agentClient,
         appHubClient: appClient,
@@ -848,7 +857,7 @@ describe('Multi-Driver E2E: Concurrent agy-acp + a2a-v1.0 + agy-sdk on One HostD
         id: 2,
         method: 'tools/list',
       });
-      assert.equal(appToolsRes.result.tools.length, 61, 'App 2.0 must expose exact 61 tools');
+      assert.equal(appToolsRes.result.tools.length, 62, 'App 2.0 must expose exact 62 tools');
       const appResourcesRes = await appMcp.handleMessage({
         jsonrpc: '2.0',
         id: 3,

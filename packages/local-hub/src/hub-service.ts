@@ -62,10 +62,12 @@ import {
   unwrapSwarmBoardKey,
   validateRemoteSsrfUrl,
   verifyCapabilityLease,
+  verifyFleetAgentCard,
   verifyPairingToken,
   verifySignedDelegationToken,
   wrapSwarmBoardKeyForRecipient,
   writeFileAtomic,
+  type A2aProtocolBinding,
   type ApplyUpdateResult,
   type ApprovalActor,
   type ApprovalRequest,
@@ -607,6 +609,27 @@ function sessionKey(hostId: string, sessionId: string): string {
   return `${hostId}:${sessionId}`;
 }
 
+function readLocalHostDaemonPublicKeyPem(configDir: string): string | undefined {
+  const identityPath = join(configDir, 'host-identity.json');
+  if (!existsSync(identityPath)) return undefined;
+  try {
+    const st = statSync(identityPath);
+    if (!st.isFile() || st.size <= 0 || st.size > 16_384) return undefined;
+    const parsed = JSON.parse(readFileSync(identityPath, 'utf8')) as { publicKeyPem?: unknown };
+    return typeof parsed.publicKeyPem === 'string' && parsed.publicKeyPem.trim().length >= 32
+      ? parsed.publicKeyPem.trim()
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+interface CachedAgentCardRecord {
+  readonly agentCard: Record<string, unknown>;
+  readonly binding?: A2aProtocolBinding | undefined;
+  readonly fetchedAt: string;
+}
+
 function readLocalHostDaemonId(configDir: string): string | undefined {
   const identityPath = join(configDir, 'host-identity.json');
   if (!existsSync(identityPath)) return undefined;
@@ -696,6 +719,7 @@ export class LocalHubService {
   readonly #adapters = new Map<string, TransportAdapter>();
   readonly #eventUnsubs = new Map<string, () => void>();
   readonly #cards = new Map<string, HostCard>();
+  readonly #agentCards = new Map<string, CachedAgentCardRecord>();
   readonly #sessions = new Map<string, RemoteSessionState>();
   readonly #sessionStreams = new Map<string, SessionStreamRingBuffer>();
   readonly #swarmRemoteMessages = new Map<string, RemoteBoardViewerMessage[]>();
@@ -825,6 +849,13 @@ export class LocalHubService {
     for (const host of this.store.loadKnownHosts()) {
       if (host.cachedCard) {
         this.#cards.set(host.hostId, host.cachedCard);
+      }
+      if (host.agentCard) {
+        this.#agentCards.set(host.hostId, {
+          agentCard: host.agentCard,
+          ...(host.a2aBinding !== undefined ? { binding: host.a2aBinding } : {}),
+          fetchedAt: host.lastSeenAt ?? host.pairedAt,
+        });
       }
     }
     for (const sess of this.store.loadSessionsCache()) {
@@ -1032,6 +1063,9 @@ export class LocalHubService {
       getLastEventSeq: () => this.#cursors.get(card.hostId) ?? 0,
       getActiveTransportKind: () => primaryKind,
       getActiveTransportKinds: () => card.transports.map((t) => t.kind),
+      getVerifiedAgentCard: () => this.#localAttachClient?.getVerifiedAgentCard(),
+      getActiveA2aBinding: () => this.#localAttachClient?.getActiveA2aBinding(),
+      isUsingA2a: () => this.#localAttachClient?.isUsingA2a() === true,
       invoke: async <TResult = unknown>(req: TransportRequest): Promise<TResult> => {
         if (!this.#localAttachClient || !this.#localAttachClient.isConnected()) {
           const attached = await this.#ensureLocalHostAttached();
@@ -1083,6 +1117,8 @@ export class LocalHubService {
     this.#localAttachSyncInFlight = (async () => {
       try {
         if (!this.#localAttachClient) {
+          const localPubKey =
+            readLocalHostDaemonPublicKeyPem(this.store.configDir) ?? this.identity.publicKeyPem;
           this.#localAttachClient = new LocalHostAttachClient(
             this.store.configDir,
             (ev) => this.ingestEvent(ev),
@@ -1090,6 +1126,7 @@ export class LocalHubService {
               onGap: () => {
                 void this.#resyncLocalHostSessions();
               },
+              expectedPublicKeyPem: localPubKey,
             },
           );
         }
@@ -1102,6 +1139,15 @@ export class LocalHubService {
         const card = await this.#localAttachClient.invoke('host/card', {});
         this.#localHostCard = card;
         this.#cards.set(card.hostId, card);
+        const localAgentCard = this.#localAttachClient.getVerifiedAgentCard();
+        const localBinding = this.#localAttachClient.getActiveA2aBinding();
+        if (localAgentCard) {
+          this.#agentCards.set(card.hostId, {
+            agentCard: localAgentCard,
+            ...(localBinding !== undefined ? { binding: localBinding } : {}),
+            fetchedAt: new Date().toISOString(),
+          });
+        }
         this.#localAttachAdapter = this.#buildLocalAttachAdapter(card);
         await this.#resyncLocalHostSessions();
         return card;
@@ -1162,6 +1208,16 @@ export class LocalHubService {
     this.#cards.set(hostId, card);
     this.#trackHostTransportHealth(entry, card, adapter);
     const mergedEntry = mergeOverlayTransportsFromCard(entry, card);
+    const nowIso = new Date().toISOString();
+    const verifiedAgentCard = adapter.getVerifiedAgentCard?.();
+    const activeA2aBinding = adapter.getActiveA2aBinding?.();
+    if (verifiedAgentCard !== undefined) {
+      this.#agentCards.set(hostId, {
+        agentCard: verifiedAgentCard,
+        ...(activeA2aBinding !== undefined ? { binding: activeA2aBinding } : {}),
+        fetchedAt: nowIso,
+      });
+    }
     this.store.upsertKnownHost({
       ...mergedEntry,
       displayName: card.displayName,
@@ -1170,8 +1226,18 @@ export class LocalHubService {
         : entry.encryptionPublicKeyPem !== undefined
           ? { encryptionPublicKeyPem: entry.encryptionPublicKeyPem }
           : {}),
-      lastSeenAt: new Date().toISOString(),
+      lastSeenAt: nowIso,
       ...(HostCardSchema.safeParse(card).success ? { cachedCard: card } : {}),
+      ...(verifiedAgentCard !== undefined
+        ? { agentCard: verifiedAgentCard }
+        : mergedEntry.agentCard !== undefined
+          ? { agentCard: mergedEntry.agentCard }
+          : {}),
+      ...(activeA2aBinding !== undefined
+        ? { a2aBinding: activeA2aBinding }
+        : mergedEntry.a2aBinding !== undefined
+          ? { a2aBinding: mergedEntry.a2aBinding }
+          : {}),
     });
 
     if (!this.#eventUnsubs.has(hostId)) {
@@ -2084,8 +2150,25 @@ export class LocalHubService {
           pairedAt: existing?.pairedAt ?? nowIso,
           lastSeenAt: nowIso,
           cachedCard: card,
+          ...(item.agentCard !== undefined
+            ? { agentCard: item.agentCard }
+            : existing?.agentCard !== undefined
+              ? { agentCard: existing.agentCard }
+              : {}),
+          ...(item.a2aBinding !== undefined
+            ? { a2aBinding: item.a2aBinding }
+            : existing?.a2aBinding !== undefined
+              ? { a2aBinding: existing.a2aBinding }
+              : {}),
         };
         this.#cards.set(card.hostId, card);
+        if (item.agentCard !== undefined) {
+          this.#agentCards.set(card.hostId, {
+            agentCard: item.agentCard,
+            ...(item.a2aBinding !== undefined ? { binding: item.a2aBinding } : {}),
+            fetchedAt: nowIso,
+          });
+        }
         this.store.upsertKnownHost(nextEntry);
 
         // Mint a default <= sandbox_auto lease (1-year default or selectable permanent; NEVER turbo)
@@ -2123,6 +2206,164 @@ export class LocalHubService {
   // -------------------------------------------------------------------------
   // Public Hub Operations (backing LocalHubIpcMessages)
   // -------------------------------------------------------------------------
+
+  async getAgentCard(
+    params: LocalHubIpcMessages['hub/getAgentCard']['params'],
+  ): Promise<LocalHubIpcMessages['hub/getAgentCard']['result']> {
+    const hostId = typeof params.hostId === 'string' ? params.hostId.trim() : '';
+    if (!hostId) {
+      throw new Error('hostId is required for hub/getAgentCard.');
+    }
+
+    const entry = this.store.loadKnownHosts().find((h) => h.hostId === hostId);
+    const isLocal = this.#isLocalHostId(hostId);
+    if (!entry && !isLocal) {
+      throw new Error(`Unknown hostId "${hostId}".`);
+    }
+
+    const expectedPubKeyPem =
+      entry?.publicKeyPem ??
+      (isLocal
+        ? (readLocalHostDaemonPublicKeyPem(this.store.configDir) ??
+            (hostId === this.identity.hostId ? this.identity.publicKeyPem : undefined))
+        : undefined);
+
+    const verifyAndFormat = async (
+      agentCard: Record<string, unknown>,
+      binding: A2aProtocolBinding | undefined,
+      fetchedAt: string | undefined,
+    ): Promise<LocalHubIpcMessages['hub/getAgentCard']['result']> => {
+      const check = await verifyFleetAgentCard(agentCard, expectedPubKeyPem, hostId);
+      return {
+        hostId,
+        agentCard,
+        verified: check.valid,
+        ...(check.kid !== undefined ? { verifiedKid: check.kid } : {}),
+        ...(!check.valid && check.reason !== undefined ? { verificationError: check.reason } : {}),
+        ...(binding !== undefined ? { binding } : {}),
+        ...(fetchedAt !== undefined ? { fetchedAt } : {}),
+      };
+    };
+
+    const persistCard = (
+      agentCard: Record<string, unknown>,
+      binding: A2aProtocolBinding | undefined,
+      fetchedAt: string,
+    ): void => {
+      this.#agentCards.set(hostId, {
+        agentCard,
+        ...(binding !== undefined ? { binding } : {}),
+        fetchedAt,
+      });
+      const currentEntry = this.store.loadKnownHosts().find((h) => h.hostId === hostId);
+      if (currentEntry) {
+        this.store.upsertKnownHost({
+          ...currentEntry,
+          agentCard,
+          ...(binding !== undefined ? { a2aBinding: binding } : {}),
+          lastSeenAt: fetchedAt,
+        });
+      }
+    };
+
+    if (params.refresh !== true) {
+      const liveAdapter =
+        this.#adapters.get(hostId) ?? (isLocal ? (this.#localAttachAdapter ?? undefined) : undefined);
+      const cachedMem = this.#agentCards.get(hostId);
+      const cachedCard =
+        liveAdapter?.getVerifiedAgentCard?.() ?? cachedMem?.agentCard ?? entry?.agentCard;
+      if (cachedCard) {
+        const binding =
+          liveAdapter?.getActiveA2aBinding?.() ?? cachedMem?.binding ?? entry?.a2aBinding;
+        const fetchedAt = cachedMem?.fetchedAt ?? entry?.lastSeenAt ?? entry?.pairedAt;
+        return verifyAndFormat(cachedCard, binding, fetchedAt);
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    if (isLocal) {
+      try {
+        await this.#ensureLocalHostAttached();
+        const client = this.#localAttachClient;
+        if (client?.isConnected()) {
+          const refreshed =
+            params.refresh === true || !client.getVerifiedAgentCard()
+              ? await client.refreshAgentCard(this.#hostProbeTimeoutMs)
+              : {
+                  agentCardJson: client.getVerifiedAgentCard(),
+                  binding: client.getActiveA2aBinding(),
+                };
+          if (refreshed.agentCardJson) {
+            persistCard(refreshed.agentCardJson, refreshed.binding, nowIso);
+            return verifyAndFormat(refreshed.agentCardJson, refreshed.binding, nowIso);
+          }
+          return {
+            hostId,
+            agentCard: null,
+            verified: false,
+            ...(refreshed.binding !== undefined ? { binding: refreshed.binding } : {}),
+            verificationError:
+              'Local host daemon does not advertise an A2A v1.0 AgentCard (connected via legacy RPC).',
+            fetchedAt: nowIso,
+          };
+        }
+      } catch (err) {
+        return {
+          hostId,
+          agentCard: null,
+          verified: false,
+          verificationError: err instanceof Error ? err.message : String(err),
+          fetchedAt: nowIso,
+        };
+      }
+      if (!entry) {
+        return {
+          hostId,
+          agentCard: null,
+          verified: false,
+          verificationError: `Local host daemon (${hostId}) is not currently attached.`,
+          fetchedAt: nowIso,
+        };
+      }
+    }
+
+    try {
+      const { adapter } = await this.ensureConnected(hostId);
+      if (params.refresh === true && adapter.isUsingA2a?.() === true) {
+        await adapter
+          .invoke({
+            method: 'host/card',
+            params: {},
+            requestId: randomUUID(),
+            timeoutMs: this.#hostProbeTimeoutMs,
+          })
+          .catch(() => {});
+      }
+      const liveCard = adapter.getVerifiedAgentCard?.();
+      const binding = adapter.getActiveA2aBinding?.();
+      if (liveCard) {
+        persistCard(liveCard, binding, nowIso);
+        return verifyAndFormat(liveCard, binding, nowIso);
+      }
+      return {
+        hostId,
+        agentCard: null,
+        verified: false,
+        ...(binding !== undefined ? { binding } : {}),
+        verificationError:
+          'Host does not advertise an A2A v1.0 AgentCard (connected via legacy RPC).',
+        fetchedAt: nowIso,
+      };
+    } catch (err) {
+      return {
+        hostId,
+        agentCard: null,
+        verified: false,
+        verificationError: err instanceof Error ? err.message : String(err),
+        fetchedAt: nowIso,
+      };
+    }
+  }
 
   async getHosts(
     params: LocalHubIpcMessages['hub/getHosts']['params'] = {},
@@ -2187,8 +2428,11 @@ export class LocalHubService {
 
     const hubConfig = this.store.loadHubConfig();
     const nowMs = Date.now();
+    const includeAgentCard = params.includeAgentCard === true;
     const transportStatus: Record<string, HostTransportStatus> = {};
     const transportSummaryByHostId: Record<string, HostIdentityAndTransportSummary> = {};
+    const agentCardsByHostId: Record<string, Record<string, unknown>> = {};
+    const a2aBindingByHostId: Record<string, A2aProtocolBinding> = {};
     for (const card of filtered) {
       const entry = entryById.get(card.hostId);
       const adapter = this.#adapters.get(card.hostId);
@@ -2266,6 +2510,22 @@ export class LocalHubService {
         stepUpRequiredForTurbo,
         ...(relayQuotaExhausted ? { relayQuotaExhausted: true } : {}),
       };
+
+      const activeA2aAdapter =
+        adapter ?? (isLocalAttached ? (this.#localAttachAdapter ?? undefined) : undefined);
+      const cachedA2a = this.#agentCards.get(card.hostId);
+      const resolvedBinding =
+        activeA2aAdapter?.getActiveA2aBinding?.() ?? cachedA2a?.binding ?? entry?.a2aBinding;
+      if (resolvedBinding !== undefined) {
+        a2aBindingByHostId[card.hostId] = resolvedBinding;
+      }
+      if (includeAgentCard) {
+        const resolvedAgentCard =
+          activeA2aAdapter?.getVerifiedAgentCard?.() ?? cachedA2a?.agentCard ?? entry?.agentCard;
+        if (resolvedAgentCard !== undefined) {
+          agentCardsByHostId[card.hostId] = resolvedAgentCard;
+        }
+      }
     }
 
     const healthAlerts = this.computeHealthAlerts();
@@ -2332,6 +2592,8 @@ export class LocalHubService {
       transportSummaryByHostId,
       healthAlerts,
       ...(sessions !== undefined ? { sessions } : {}),
+      ...(includeAgentCard ? { agentCardsByHostId } : {}),
+      ...(Object.keys(a2aBindingByHostId).length > 0 ? { a2aBindingByHostId } : {}),
     };
   }
 
@@ -4224,6 +4486,7 @@ export class LocalHubService {
     }
 
     this.store.upsertKnownHost(entry);
+    this.#agentCards.delete(token.hostId);
 
     let mintedLease: CapabilityLease | undefined;
     if (params.permanent === true) {
@@ -4287,6 +4550,7 @@ export class LocalHubService {
       this.#adapters.delete(hostId);
     }
     this.#cards.delete(hostId);
+    this.#agentCards.delete(hostId);
     this.#relayQuotaExhaustedHosts.delete(hostId);
     this.#degradedTransports.delete(hostId);
     this.#lastObservedActiveTransport.delete(hostId);

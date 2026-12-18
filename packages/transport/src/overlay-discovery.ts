@@ -7,13 +7,25 @@ import { isIP, isIPv4, isIPv6 } from 'node:net';
 import { join } from 'node:path';
 import type { PeerCertificate } from 'node:tls';
 import {
+  A2A_PROTOCOL_VERSION,
+  A2A_VERSION_HEADER,
+  HTTP_EXTENSION_HEADER,
+} from '@a2a-js/sdk';
+import {
+  AG_A2A_EXT,
   signHttpPopHeaders,
   timingSafeEqualStrings,
+  verifyFleetAgentCard,
   verifyHostCard,
+  type A2aProtocolBinding,
   type Ed25519KeyPair,
   type HostCard,
   type HttpsTlsMode,
 } from '@ag-remote/protocol';
+import {
+  extractHostCardFromAgentCard,
+  selectPreferredA2aBinding,
+} from './a2a-client-transport.js';
 
 export const WINDOWS_TAILSCALED_PIPE =
   '\\\\.\\pipe\\ProtectedPrefix\\Administrators\\Tailscale\\tailscaled';
@@ -605,6 +617,8 @@ export interface DiscoveredOverlayHost {
   readonly tlsMode: HttpsTlsMode;
   readonly certFingerprintSha256?: string | undefined;
   readonly card?: HostCard | undefined;
+  readonly agentCard?: Record<string, unknown> | undefined;
+  readonly a2aBinding?: A2aProtocolBinding | undefined;
   readonly probeError?: string | undefined;
 }
 
@@ -667,8 +681,45 @@ function formatHostForUrl(host: string): string {
   return isIP(host) === 6 && !host.startsWith('[') ? `[${host}]` : host;
 }
 
-async function probeSingleOverlayHostCard(opts: {
+function verifyOverlayCardFingerprint(
+  verifiedCard: HostCard,
+  presentedFingerprint: string | undefined,
+  tlsMode: HttpsTlsMode,
+): string | null {
+  // Anti-MITM fingerprint verification: if the Ed25519-signed card advertises TLS
+  // cert fingerprints for overlay-https/https-mtls, the live TLS socket cert MUST match one.
+  // In pinned-pop mode, fail closed if no valid fingerprint is advertised.
+  const advertisedFingerprints = verifiedCard.transports
+    .filter(
+      (t) =>
+        (t.kind === 'overlay-https' || t.kind === 'https-mtls') &&
+        typeof t.certFingerprintSha256 === 'string',
+    )
+    .map((t) => t.certFingerprintSha256!.replace(/:/g, '').trim().toLowerCase())
+    .filter((fp) => /^[a-f0-9]{64}$/.test(fp));
+
+  if (tlsMode === 'pinned-pop' && advertisedFingerprints.length === 0) {
+    return 'Signed HostCard advertises no valid TLS certificate fingerprint for pinned-pop discovery';
+  }
+
+  if (advertisedFingerprints.length > 0) {
+    const matched =
+      typeof presentedFingerprint === 'string' &&
+      /^[a-f0-9]{64}$/.test(presentedFingerprint) &&
+      advertisedFingerprints.some((fp) => timingSafeEqualStrings(presentedFingerprint, fp));
+    if (!matched) {
+      return 'TLS certificate fingerprint does not match signed HostCard';
+    }
+  }
+  return null;
+}
+
+function postOverlayDiscoveryJsonRpc(opts: {
   readonly endpoint: string;
+  readonly path: string;
+  readonly method: string;
+  readonly params: Record<string, unknown>;
+  readonly extraHeaders?: Readonly<Record<string, string>> | undefined;
   readonly tlsMode: HttpsTlsMode;
   readonly targetHostId: string;
   readonly localIdentity: Ed25519KeyPair;
@@ -677,17 +728,18 @@ async function probeSingleOverlayHostCard(opts: {
   readonly caCert?: Buffer | undefined;
   readonly timeoutMs: number;
 }): Promise<{
-  readonly card?: HostCard | undefined;
+  readonly statusCode?: number | undefined;
+  readonly text?: string | undefined;
   readonly certFingerprintSha256?: string | undefined;
-  readonly error?: string | undefined;
+  readonly transportError?: string | undefined;
 }> {
-  const rpcUrl = new URL('/rpc', opts.endpoint);
+  const rpcUrl = new URL(opts.path, opts.endpoint);
   const reqId = randomUUID();
   const body = JSON.stringify({
     jsonrpc: '2.0',
     id: reqId,
-    method: 'host/card',
-    params: { requestId: reqId },
+    method: opts.method,
+    params: opts.params,
   });
 
   const pathAndQuery = `${rpcUrl.pathname}${rpcUrl.search}`;
@@ -717,6 +769,7 @@ async function probeSingleOverlayHostCard(opts: {
       'Content-Type': 'application/json',
       'Content-Length': String(Buffer.byteLength(body, 'utf8')),
       'X-Request-Id': reqId,
+      ...(opts.extraHeaders ?? {}),
       ...popHeaders,
     },
   };
@@ -726,9 +779,10 @@ async function probeSingleOverlayHostCard(opts: {
     let presentedFingerprint: string | undefined;
 
     const finish = (res: {
-      readonly card?: HostCard | undefined;
+      readonly statusCode?: number | undefined;
+      readonly text?: string | undefined;
       readonly certFingerprintSha256?: string | undefined;
-      readonly error?: string | undefined;
+      readonly transportError?: string | undefined;
     }) => {
       if (settled) return;
       settled = true;
@@ -753,7 +807,7 @@ async function probeSingleOverlayHostCard(opts: {
           res.destroy();
           finish({
             ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
-            error: `Discovery response exceeded ${MAX_DISCOVERY_RESPONSE_BYTES} byte limit.`,
+            transportError: `Discovery response exceeded ${MAX_DISCOVERY_RESPONSE_BYTES} byte limit.`,
           });
           return;
         }
@@ -761,109 +815,193 @@ async function probeSingleOverlayHostCard(opts: {
       });
       res.on('end', () => {
         if (oversized) return;
-        const text = Buffer.concat(chunks, totalBytes).toString('utf8');
-        if ((res.statusCode ?? 500) >= 400) {
-          finish({
-            ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
-            error: `HTTP ${res.statusCode ?? 500}: ${text.slice(0, 200)}`,
-          });
-          return;
-        }
-        try {
-          const parsed = JSON.parse(text) as { result?: HostCard; error?: { message?: string } };
-          if (parsed.error) {
-            finish({
-              ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
-              error: parsed.error.message || 'Remote RPC error',
-            });
-            return;
-          }
-          if (!parsed.result) {
-            finish({
-              ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
-              error: 'Missing HostCard result',
-            });
-            return;
-          }
-          const check = verifyHostCard(parsed.result);
-          if (!check.valid) {
-            finish({
-              ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
-              error: `Invalid HostCard signature: ${check.reason}`,
-            });
-            return;
-          }
-          const verifiedCard = check.card ?? parsed.result;
-
-          // Anti-MITM fingerprint verification: if the Ed25519-signed HostCard advertises TLS
-          // cert fingerprints for overlay-https/https-mtls, the live TLS socket cert MUST match one.
-          // In pinned-pop mode, fail closed if no valid fingerprint is advertised.
-          const advertisedFingerprints = verifiedCard.transports
-            .filter(
-              (t) =>
-                (t.kind === 'overlay-https' || t.kind === 'https-mtls') &&
-                typeof t.certFingerprintSha256 === 'string',
-            )
-            .map((t) => t.certFingerprintSha256!.replace(/:/g, '').trim().toLowerCase())
-            .filter((fp) => /^[a-f0-9]{64}$/.test(fp));
-
-          if (opts.tlsMode === 'pinned-pop' && advertisedFingerprints.length === 0) {
-            finish({
-              error: 'Signed HostCard advertises no valid TLS certificate fingerprint for pinned-pop discovery',
-            });
-            return;
-          }
-
-          if (advertisedFingerprints.length > 0) {
-            const matched =
-              typeof presentedFingerprint === 'string' &&
-              /^[a-f0-9]{64}$/.test(presentedFingerprint) &&
-              advertisedFingerprints.some((fp) =>
-                timingSafeEqualStrings(presentedFingerprint!, fp),
-              );
-            if (!matched) {
-              finish({
-                error: 'TLS certificate fingerprint does not match signed HostCard',
-              });
-              return;
-            }
-          }
-
-          finish({
-            card: verifiedCard,
-            ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
-          });
-        } catch (err) {
-          finish({
-            ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
+        finish({
+          statusCode: res.statusCode ?? 500,
+          text: Buffer.concat(chunks, totalBytes).toString('utf8'),
+          ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
+        });
       });
       res.on('error', (err) => {
         finish({
           ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
-          error: err.message,
+          transportError: err.message,
         });
       });
     });
 
     const timer = setTimeout(() => {
       req.destroy(new Error(`Overlay host probe timed out after ${opts.timeoutMs}ms`));
-      finish({ error: `Probe timed out after ${opts.timeoutMs}ms` });
+      finish({ transportError: `Probe timed out after ${opts.timeoutMs}ms` });
     }, opts.timeoutMs);
     timer.unref();
 
     req.on('error', (err) => {
       finish({
         ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
-        error: err.message,
+        transportError: err.message,
       });
     });
 
     req.write(body);
     req.end();
   });
+}
+
+async function probeSingleOverlayHostCard(opts: {
+  readonly endpoint: string;
+  readonly tlsMode: HttpsTlsMode;
+  readonly targetHostId: string;
+  readonly localIdentity: Ed25519KeyPair;
+  readonly clientCert?: Buffer | undefined;
+  readonly clientKey?: Buffer | undefined;
+  readonly caCert?: Buffer | undefined;
+  readonly timeoutMs: number;
+}): Promise<{
+  readonly card?: HostCard | undefined;
+  readonly agentCard?: Record<string, unknown> | undefined;
+  readonly a2aBinding?: A2aProtocolBinding | undefined;
+  readonly certFingerprintSha256?: string | undefined;
+  readonly error?: string | undefined;
+}> {
+  // Phase 1: probe A2A v1.0 GetExtendedAgentCard first; fall back to legacy POST /rpc host/card.
+  const a2aResp = await postOverlayDiscoveryJsonRpc({
+    ...opts,
+    path: '/a2a',
+    method: 'GetExtendedAgentCard',
+    params: { tenant: '' },
+    extraHeaders: {
+      [A2A_VERSION_HEADER]: A2A_PROTOCOL_VERSION,
+      [HTTP_EXTENSION_HEADER]: AG_A2A_EXT.HOST_TELEMETRY,
+    },
+  });
+
+  if (a2aResp.transportError) {
+    return {
+      ...(a2aResp.certFingerprintSha256
+        ? { certFingerprintSha256: a2aResp.certFingerprintSha256 }
+        : {}),
+      error: a2aResp.transportError,
+    };
+  }
+
+  if ((a2aResp.statusCode ?? 500) < 400 && a2aResp.text) {
+    try {
+      const parsed = JSON.parse(a2aResp.text) as {
+        result?: unknown;
+        error?: { code?: number; message?: string };
+      };
+      if (
+        !parsed.error &&
+        parsed.result &&
+        typeof parsed.result === 'object' &&
+        !Array.isArray(parsed.result)
+      ) {
+        const rawAgentCard = parsed.result as Record<string, unknown>;
+        const looksLikeLegacyHostCard =
+          rawAgentCard['schemaVersion'] === 1 &&
+          typeof rawAgentCard['signature'] === 'string' &&
+          !('supportedInterfaces' in rawAgentCard) &&
+          !('signatures' in rawAgentCard);
+        if (!looksLikeLegacyHostCard) {
+          const sigCheck = await verifyFleetAgentCard(
+            rawAgentCard,
+            undefined,
+            opts.targetHostId || undefined,
+          );
+          if (!sigCheck.valid) {
+            // Never return an unverified/MITM-presented TLS cert fingerprint on signature failure.
+            return {
+              error: `Invalid AgentCard signature: ${sigCheck.reason}`,
+            };
+          }
+          const projected = extractHostCardFromAgentCard(rawAgentCard);
+          if (projected) {
+            const fpErr = verifyOverlayCardFingerprint(
+              projected,
+              a2aResp.certFingerprintSha256,
+              opts.tlsMode,
+            );
+            if (fpErr) {
+              return { error: fpErr };
+            }
+            return {
+              card: projected,
+              agentCard: rawAgentCard,
+              a2aBinding: selectPreferredA2aBinding(rawAgentCard),
+              ...(a2aResp.certFingerprintSha256
+                ? { certFingerprintSha256: a2aResp.certFingerprintSha256 }
+                : {}),
+            };
+          }
+        }
+      }
+    } catch {
+      // Fall through to legacy POST /rpc host/card probe
+    }
+  }
+
+  const reqId = randomUUID();
+  const legacyResp = await postOverlayDiscoveryJsonRpc({
+    ...opts,
+    path: '/rpc',
+    method: 'host/card',
+    params: { requestId: reqId },
+  });
+  const presentedFingerprint = legacyResp.certFingerprintSha256;
+
+  if (legacyResp.transportError) {
+    return {
+      ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
+      error: legacyResp.transportError,
+    };
+  }
+
+  const statusCode = legacyResp.statusCode ?? 500;
+  const text = legacyResp.text ?? '';
+  if (statusCode >= 400) {
+    return {
+      ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
+      error: `HTTP ${statusCode}: ${text.slice(0, 200)}`,
+    };
+  }
+
+  try {
+    const parsed = JSON.parse(text) as { result?: HostCard; error?: { message?: string } };
+    if (parsed.error) {
+      return {
+        ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
+        error: parsed.error.message || 'Remote RPC error',
+      };
+    }
+    if (!parsed.result) {
+      return {
+        ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
+        error: 'Missing HostCard result',
+      };
+    }
+    const check = verifyHostCard(parsed.result);
+    if (!check.valid) {
+      return {
+        ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
+        error: `Invalid HostCard signature: ${check.reason}`,
+      };
+    }
+    const verifiedCard = check.card ?? parsed.result;
+    const fpErr = verifyOverlayCardFingerprint(verifiedCard, presentedFingerprint, opts.tlsMode);
+    if (fpErr) {
+      return { error: fpErr };
+    }
+
+    return {
+      card: verifiedCard,
+      ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
+    };
+  } catch (err) {
+    return {
+      ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 /**
@@ -968,6 +1106,8 @@ export async function discoverOverlayHosts(
           ? { certFingerprintSha256: probed.certFingerprintSha256 }
           : {}),
         ...(probed.card ? { card: probed.card } : {}),
+        ...(probed.agentCard ? { agentCard: probed.agentCard } : {}),
+        ...(probed.a2aBinding ? { a2aBinding: probed.a2aBinding } : {}),
         ...(probed.error ? { probeError: probed.error } : {}),
       };
     }

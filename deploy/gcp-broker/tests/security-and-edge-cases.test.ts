@@ -16,6 +16,7 @@ import {
   deriveHostIdFromPem,
   evaluateBrokerEdgeAllowlist,
   sha256Hex,
+  validateSupportedInterfaces,
   validateTransports,
 } from '../src/shared/crypto.js';
 import { InMemoryBrokerStore } from '../src/shared/firestore-store.js';
@@ -177,6 +178,92 @@ describe('GCP Broker & Relay Security Invariants', () => {
     );
   });
 
+  it('validateSupportedInterfaces accepts valid A2A v1.0 interfaces and rejects invalid or oversized ones', () => {
+    assert.equal(validateSupportedInterfaces(undefined), undefined);
+    assert.deepEqual(validateSupportedInterfaces([]), []);
+
+    const valid = validateSupportedInterfaces([
+      { url: 'https://host.example:8443/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0' },
+      {
+        url: 'https://host.example:8443/v1',
+        protocolBinding: 'HTTP+JSON',
+        protocolVersion: '1.0.0',
+        tenant: 'acme-prod',
+      },
+      { url: 'grpcs://host.example:8444', protocolBinding: 'GRPC', protocolVersion: '1.0' },
+      { url: 'host.tailnet.internal:8444', protocolBinding: 'GRPC', protocolVersion: '1.0' },
+      { url: '[2001:db8::1]:8444', protocolBinding: 'GRPC', protocolVersion: '1.0' },
+      { url: 'wss://relay.example/v1/relay/ws?hostId=0123456789abcdef', protocolBinding: 'JSONRPC', protocolVersion: '1.0' },
+    ]);
+    assert.ok(Array.isArray(valid));
+    assert.equal(valid.length, 6);
+    assert.equal(valid[1]?.tenant, 'acme-prod');
+
+    // Oversized array (> 8 entries)
+    const tooMany = Array.from({ length: 9 }, (_, i) => ({
+      url: `https://host-${i}.example:8443/a2a`,
+      protocolBinding: 'JSONRPC',
+      protocolVersion: '1.0',
+    }));
+    assert.equal(validateSupportedInterfaces(tooMany), null);
+
+    // Non-array / non-object / unknown keys
+    assert.equal(validateSupportedInterfaces('not-an-array'), null);
+    assert.equal(validateSupportedInterfaces([null]), null);
+    assert.equal(
+      validateSupportedInterfaces([
+        { url: 'https://host.example:8443/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0', extra: true },
+      ]),
+      null,
+    );
+
+    // Invalid bindings, versions, insecure URLs, credentials, oversized URLs, bad host:port, bad tenant
+    assert.equal(
+      validateSupportedInterfaces([{ url: 'https://host.example:8443/a2a', protocolBinding: 'SOAP', protocolVersion: '1.0' }]),
+      null,
+    );
+    assert.equal(
+      validateSupportedInterfaces([{ url: 'https://host.example:8443/a2a', protocolBinding: 'JSONRPC', protocolVersion: 'bad' }]),
+      null,
+    );
+    assert.equal(
+      validateSupportedInterfaces([{ url: 'http://insecure.example:8443/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0' }]),
+      null,
+    );
+    assert.equal(
+      validateSupportedInterfaces([{ url: 'grpc://insecure.example:8444', protocolBinding: 'GRPC', protocolVersion: '1.0' }]),
+      null,
+    );
+    assert.equal(
+      validateSupportedInterfaces([{ url: 'https://user:pass@host.example:8443/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0' }]),
+      null,
+    );
+    assert.equal(
+      validateSupportedInterfaces([{ url: `https://host.example/${'a'.repeat(500)}`, protocolBinding: 'JSONRPC', protocolVersion: '1.0' }]),
+      null,
+    );
+    assert.equal(
+      validateSupportedInterfaces([{ url: 'host.example:0', protocolBinding: 'GRPC', protocolVersion: '1.0' }]),
+      null,
+    );
+    assert.equal(
+      validateSupportedInterfaces([{ url: 'host.example:70000', protocolBinding: 'GRPC', protocolVersion: '1.0' }]),
+      null,
+    );
+    assert.equal(
+      validateSupportedInterfaces([{ url: '999.0.0.1:8444', protocolBinding: 'GRPC', protocolVersion: '1.0' }]),
+      null,
+    );
+    assert.equal(
+      validateSupportedInterfaces([{ url: 'host.example/no-port', protocolBinding: 'GRPC', protocolVersion: '1.0' }]),
+      null,
+    );
+    assert.equal(
+      validateSupportedInterfaces([{ url: 'https://host.example:8443/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0', tenant: 'bad tenant' }]),
+      null,
+    );
+  });
+
   it('enforces edge allowlist, PoP replay/skew protection, and self-revocation carve-out', async () => {
     assert.equal(
       evaluateBrokerEdgeAllowlist(
@@ -292,7 +379,15 @@ describe('GCP Broker & Relay Security Invariants', () => {
     assert.equal(selfRevRes.status, 200);
 
     // PoP nonce replay rejected with 401
-    const regBody = JSON.stringify({ attestation: allowedAtt, displayName: 'SecHost' });
+    const regInterfaces = [
+      { url: 'https://sechost.example:8443/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0' },
+      { url: 'sechost.example:8444', protocolBinding: 'GRPC', protocolVersion: '1.0' },
+    ];
+    const regBody = JSON.stringify({
+      attestation: allowedAtt,
+      displayName: 'SecHost',
+      supportedInterfaces: regInterfaces,
+    });
     const fixedNonce = 'fixed-replay-nonce-123456';
     const popHeaders = makePop(allowedDev, 'POST', '/v1/hosts/register', brokerOrigin, regBody, fixedNonce);
     const r1 = await fetch(`${brokerOrigin}/v1/hosts/register`, {
@@ -307,6 +402,36 @@ describe('GCP Broker & Relay Security Invariants', () => {
       body: regBody,
     });
     assert.equal(r2.status, 401);
+
+    // Invalid supportedInterfaces rejected with 400; discovery returns validated supportedInterfaces
+    const badIfBody = JSON.stringify({
+      attestation: allowedAtt,
+      displayName: 'SecHost',
+      supportedInterfaces: [{ url: 'http://bad.example/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0' }],
+    });
+    const badIfRes = await fetch(`${brokerOrigin}/v1/hosts/register`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...makePop(allowedDev, 'POST', '/v1/hosts/register', brokerOrigin, badIfBody),
+      },
+      body: badIfBody,
+    });
+    assert.equal(badIfRes.status, 400);
+
+    const discBody = JSON.stringify({ attestation: allowedAtt });
+    const discRes = await fetch(`${brokerOrigin}/v1/hosts/discover`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...makePop(allowedDev, 'POST', '/v1/hosts/discover', brokerOrigin, discBody),
+      },
+      body: discBody,
+    });
+    assert.equal(discRes.status, 200);
+    const discJson = (await discRes.json()) as { hosts: Array<{ hostId: string; supportedInterfaces?: unknown }> };
+    const foundSec = discJson.hosts.find((h) => h.hostId === allowedDev.hostId);
+    assert.deepEqual(foundSec?.supportedInterfaces, regInterfaces);
 
     // Relay invariants: ticket replay rejected, wrong relayOrigin rejected, caller Control frame rejected (1008), host replace (4001), maxCallersPerHost (429)
     const mint = async (role: 'host' | 'caller'): Promise<RelayTicketResponse> => {

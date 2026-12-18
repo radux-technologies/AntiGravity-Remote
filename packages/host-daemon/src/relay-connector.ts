@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   acceptClientHelloAndCreateServerHello,
+  CapabilityLeaseSchema,
   connIdToHex,
   decodeControlFrame,
   decodeHandshakeFrame,
@@ -13,6 +14,8 @@ import {
   encodeHandshakeFrame,
   fetchRevocations,
   GoogleOidcBrokerAttestationSchema,
+  isA2aCoreMethod,
+  isAgA2aExtensionMethod,
   isLoopbackOrigin,
   normalizeBrokerOrigin,
   registerHost,
@@ -26,6 +29,7 @@ import {
   writeFileAtomic,
   WS_CLOSE_REPLACED,
   WS_CLOSE_REVOKED,
+  type CapabilityLease,
   type E2eeClientHello,
   type GoogleOidcBrokerAttestation,
   type RevocationEntry,
@@ -33,6 +37,7 @@ import {
   type TrustedBrokerKey,
   type TunnelInnerMessage,
 } from '@ag-remote/protocol';
+import type { A2aServer } from './a2a-server.js';
 import { getHostDataPaths, type HostDaemon } from './daemon.js';
 import { isHttpForbiddenAdminError, type RevocationChecker } from './policy-engine.js';
 
@@ -70,6 +75,8 @@ export interface HostRelayConnectorOptions {
   readonly allowDeferredConnect?: boolean | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly webSocketFactory?: ((url: string) => RuntimeWebSocket) | undefined;
+  /** Optional `A2aServer` instance; falls back to `daemon.getA2aServer()` when omitted. */
+  readonly a2aServer?: A2aServer | undefined;
 }
 
 interface ValidatedRelayPrereqs {
@@ -85,6 +92,7 @@ interface ActiveRelayPeerSession {
   readonly cipher: E2eeCipherState;
   readonly transcriptHash: Buffer;
   readonly createdAtMs: number;
+  readonly abortController: AbortController;
   pendingAttestation: GoogleOidcBrokerAttestation | null;
   pendingPeerLabel: string | undefined;
   handshakeTimer: NodeJS.Timeout | null;
@@ -179,6 +187,7 @@ export class HostRelayConnector {
   readonly #allowDeferredConnect: boolean;
   readonly #fetchImpl: typeof fetch | undefined;
   readonly #webSocketFactory: (url: string) => RuntimeWebSocket;
+  readonly #a2aServer: A2aServer | undefined;
 
   readonly #sessions = new Map<string, ActiveRelayPeerSession>();
   readonly #revokedPeers = new Set<string>();
@@ -236,6 +245,7 @@ export class HostRelayConnector {
     this.#allowDeferredConnect = opts.allowDeferredConnect === true;
     this.#fetchImpl = opts.fetchImpl;
     this.#webSocketFactory = opts.webSocketFactory ?? ((url: string) => new globalThis.WebSocket(url));
+    this.#a2aServer = opts.a2aServer;
   }
 
   get isConnected(): boolean {
@@ -884,6 +894,7 @@ export class HostRelayConnector {
     const session = this.#sessions.get(connIdHex);
     if (!session) return;
     this.#sessions.delete(connIdHex);
+    session.abortController.abort();
     if (session.handshakeTimer) {
       clearTimeout(session.handshakeTimer);
       session.handshakeTimer = null;
@@ -1233,6 +1244,7 @@ export class HostRelayConnector {
       cipher: hs.cipherState,
       transcriptHash: hs.transcriptHash,
       createdAtMs: Date.now(),
+      abortController: new AbortController(),
       pendingAttestation,
       pendingPeerLabel,
       handshakeTimer: null,
@@ -1549,8 +1561,28 @@ export class HostRelayConnector {
       }
     }
 
-    if (msg.lease !== undefined) {
-      if (msg.lease.issuerHostId !== session.callerHostId) {
+    let resolvedLease: CapabilityLease | undefined = msg.lease;
+    if (resolvedLease === undefined && msg.headers) {
+      const rawLeaseHdr = Object.entries(msg.headers).find(
+        ([k]) => k.toLowerCase() === 'x-ag-lease',
+      )?.[1];
+      if (typeof rawLeaseHdr === 'string' && rawLeaseHdr.trim().length > 0) {
+        try {
+          const parsedJson = JSON.parse(
+            Buffer.from(rawLeaseHdr.trim(), 'base64url').toString('utf8'),
+          ) as unknown;
+          const parsedLease = CapabilityLeaseSchema.safeParse(parsedJson);
+          if (parsedLease.success) {
+            resolvedLease = parsedLease.data;
+          }
+        } catch {
+          // Malformed X-AG-Lease header over relay — ignore here and let downstream handler reject
+        }
+      }
+    }
+
+    if (resolvedLease !== undefined) {
+      if (resolvedLease.issuerHostId !== session.callerHostId) {
         this.#daemon.auditLog.append({
           event: 'relay.lease_peer_mismatch',
           decision: 'deny',
@@ -1558,7 +1590,7 @@ export class HostRelayConnector {
           details: {
             connIdHex: session.connIdHex,
             method: msg.method,
-            leaseIssuer: msg.lease.issuerHostId,
+            leaseIssuer: resolvedLease.issuerHostId,
           },
         });
         this.#sendEncrypted(session, {
@@ -1566,12 +1598,141 @@ export class HostRelayConnector {
           id: msg.id,
           error: {
             code: -32000,
-            message: `Lease issuerHostId "${msg.lease.issuerHostId}" does not match authenticated relay peer "${session.callerHostId}".`,
+            message: `Lease issuerHostId "${resolvedLease.issuerHostId}" does not match authenticated relay peer "${session.callerHostId}".`,
           },
         });
         return;
       }
-      rpcParams['lease'] = msg.lease;
+    }
+
+    const a2aServer = this.#a2aServer ?? this.#daemon.getA2aServer();
+    if (a2aServer && (isA2aCoreMethod(msg.method) || isAgA2aExtensionMethod(msg.method))) {
+      const headers = msg.headers ?? {};
+      let requestedVersion = '1.0';
+      let requestedExtensions: string | undefined;
+      for (const [k, v] of Object.entries(headers)) {
+        const lower = k.toLowerCase();
+        if (lower === 'a2a-version' && v.trim()) requestedVersion = v.trim();
+        else if (lower === 'a2a-extensions') requestedExtensions = v;
+      }
+      const knownPeer = this.#daemon.policyEngine.findTrustedPeer(session.callerHostId);
+      const context = a2aServer.createCallContext({
+        caller: {
+          authKind: 'fleet_pop_mtls',
+          actor: `peer:${session.callerHostId}`,
+          peerHostId: session.callerHostId,
+          ...(knownPeer ? { knownPeer } : {}),
+          ...(resolvedLease !== undefined ? { lease: resolvedLease } : {}),
+          serverVerifiedOverlayWhois: false,
+        },
+        requestedVersion,
+        ...(requestedExtensions !== undefined ? { requestedExtensions } : {}),
+        headers: { ...headers },
+        abortSignal: session.abortController.signal,
+      });
+
+      try {
+        const outcome = await a2aServer.handleJsonRpc(
+          { jsonrpc: '2.0', id: msg.id, method: msg.method, params: rpcParams },
+          context,
+        );
+        if (
+          typeof outcome === 'object' &&
+          outcome !== null &&
+          typeof (outcome as AsyncGenerator<unknown>)[Symbol.asyncIterator] === 'function'
+        ) {
+          const gen = outcome as AsyncGenerator<unknown>;
+          // Pump stream asynchronously so concurrent RPCs (e.g. CancelTask) are not blocked.
+          void (async () => {
+            let seq = 0;
+            try {
+              for await (const chunk of gen) {
+                if (
+                  !this.#sessions.has(session.connIdHex) ||
+                  session.abortController.signal.aborted
+                ) {
+                  return;
+                }
+                seq += 1;
+                const sent = this.#sendEncrypted(session, {
+                  t: 'rpc_stream_chunk',
+                  id: msg.id,
+                  seq,
+                  payload: chunk,
+                });
+                if (!sent) return;
+              }
+              if (
+                this.#sessions.has(session.connIdHex) &&
+                !session.abortController.signal.aborted
+              ) {
+                this.#sendEncrypted(session, {
+                  t: 'rpc_stream_end',
+                  id: msg.id,
+                });
+              }
+            } catch (err) {
+              if (
+                this.#sessions.has(session.connIdHex) &&
+                !session.abortController.signal.aborted
+              ) {
+                this.#sendEncrypted(session, {
+                  t: 'rpc_stream_end',
+                  id: msg.id,
+                  error: {
+                    code: isHttpForbiddenAdminError(err) ? 403 : -32000,
+                    message: err instanceof Error ? err.message : String(err),
+                  },
+                });
+              }
+            } finally {
+              await gen.return?.(undefined).catch(() => {});
+            }
+          })();
+          return;
+        }
+
+        if (!this.#sessions.has(session.connIdHex)) return;
+        const resp = outcome as { readonly result?: unknown; readonly error?: unknown };
+        if (resp.error !== undefined) {
+          const errObj =
+            resp.error && typeof resp.error === 'object'
+              ? (resp.error as Record<string, unknown>)
+              : {};
+          const code =
+            typeof errObj['code'] === 'number' && Number.isInteger(errObj['code'])
+              ? errObj['code']
+              : -32000;
+          const message =
+            typeof errObj['message'] === 'string' ? errObj['message'] : 'A2A RPC error.';
+          this.#sendEncrypted(session, {
+            t: 'rpc_res',
+            id: msg.id,
+            error: { code, message },
+          });
+        } else {
+          this.#sendEncrypted(session, {
+            t: 'rpc_res',
+            id: msg.id,
+            result: resp.result,
+          });
+        }
+      } catch (err) {
+        if (!this.#sessions.has(session.connIdHex)) return;
+        this.#sendEncrypted(session, {
+          t: 'rpc_res',
+          id: msg.id,
+          error: {
+            code: isHttpForbiddenAdminError(err) ? 403 : -32000,
+            message: err instanceof Error ? err.message : String(err),
+          },
+        });
+      }
+      return;
+    }
+
+    if (resolvedLease !== undefined) {
+      rpcParams['lease'] = resolvedLease;
     }
 
     try {

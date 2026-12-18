@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
+  A2aProtocolBindingSchema,
   AgentControlPolicySchema,
   canonicalJson,
   decodeSwarmBoardKey,
@@ -92,12 +93,29 @@ export function normalizeKnownHostEntry(entry: KnownHostEntry): KnownHostEntry {
   }
   const primary = transports[0] ?? entry.transport;
   const fallbacks = transports.slice(1);
-  const { fallbackTransports: _prevFallbacks, ...rest } = entry;
+  const {
+    fallbackTransports: _prevFallbacks,
+    agentCard: rawAgentCard,
+    a2aBinding: rawA2aBinding,
+    ...rest
+  } = entry;
+  const agentCard =
+    rawAgentCard !== undefined &&
+    typeof rawAgentCard === 'object' &&
+    rawAgentCard !== null &&
+    !Array.isArray(rawAgentCard)
+      ? rawAgentCard
+      : undefined;
+  const parsedBinding =
+    rawA2aBinding !== undefined ? A2aProtocolBindingSchema.safeParse(rawA2aBinding) : undefined;
+  const a2aBinding = parsedBinding?.success ? parsedBinding.data : undefined;
   return {
     ...rest,
     transport: primary,
     transports,
     ...(fallbacks.length > 0 ? { fallbackTransports: fallbacks } : {}),
+    ...(agentCard !== undefined ? { agentCard } : {}),
+    ...(a2aBinding !== undefined ? { a2aBinding } : {}),
   };
 }
 
@@ -600,9 +618,19 @@ export class LocalHubStore {
             recovered.push(normalizeKnownHostEntry(itemRes.data as KnownHostEntry));
             continue;
           }
-          if (item && typeof item === 'object' && !Array.isArray(item) && 'cachedCard' in item) {
-            const { cachedCard: _omit, ...withoutCachedCard } = item as Record<string, unknown>;
-            const strippedRes = KnownHostEntrySchema.safeParse(withoutCachedCard);
+          if (
+            item &&
+            typeof item === 'object' &&
+            !Array.isArray(item) &&
+            ('cachedCard' in item || 'agentCard' in item || 'a2aBinding' in item)
+          ) {
+            const {
+              cachedCard: _omitCachedCard,
+              agentCard: _omitAgentCard,
+              a2aBinding: _omitA2aBinding,
+              ...withoutCachedCards
+            } = item as Record<string, unknown>;
+            const strippedRes = KnownHostEntrySchema.safeParse(withoutCachedCards);
             if (strippedRes.success) {
               recovered.push(normalizeKnownHostEntry(strippedRes.data as KnownHostEntry));
             }

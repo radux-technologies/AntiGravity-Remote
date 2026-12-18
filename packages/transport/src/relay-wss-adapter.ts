@@ -18,6 +18,7 @@ import {
   WS_CLOSE_TRY_AGAIN_LATER,
   ZERO_CONN_ID,
   createClientHello,
+  type A2aProtocolBinding,
   type ClientHelloState,
   type E2eeServerHello,
   type EventEnvelope,
@@ -35,12 +36,22 @@ import {
   type TransportEventSub,
   type TransportRequest,
 } from './adapter.js';
+import {
+  A2aFleetClient,
+  RelayJsonRpcA2aTransport,
+  isA2aUnsupportedError,
+  isAgentCardVerificationError,
+  toRemoteRpcError,
+  type RelayA2aChannel,
+  type RelayA2aRequestOptions,
+} from './a2a-client-transport.js';
 
 export const DEFAULT_RELAY_PING_INTERVAL_MS = 45_000;
 export const DEFAULT_RELAY_PONG_TIMEOUT_MS = 10_000;
 export const DEFAULT_RELAY_QUOTA_COOLDOWN_MS = 15 * 60 * 1000;
 export const DEFAULT_RELAY_CONNECT_TIMEOUT_MS = 15_000;
 export const DEFAULT_RELAY_RPC_TIMEOUT_MS = 30_000;
+const MAX_PENDING_RELAY_STREAM_CHUNKS = 4096;
 
 type RuntimeWebSocket = InstanceType<typeof globalThis.WebSocket>;
 
@@ -50,12 +61,73 @@ export interface RelayWssTransportAdapterOptions {
   readonly defaultQuotaCooldownMs?: number | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly webSocketFactory?: ((url: string) => RuntimeWebSocket) | undefined;
+  readonly probeA2aOnConnect?: boolean | undefined;
 }
 
 interface PendingRpc {
   readonly resolve: (value: unknown) => void;
   readonly reject: (err: Error) => void;
   readonly timer: NodeJS.Timeout;
+  readonly cleanupAbort?: (() => void) | undefined;
+}
+
+interface PendingStreamWaiter {
+  readonly resolve: (result: IteratorResult<unknown, void>) => void;
+  readonly reject: (err: Error) => void;
+}
+
+class PendingRelayStream {
+  readonly #buffer: unknown[] = [];
+  readonly #waiters: PendingStreamWaiter[] = [];
+  #done = false;
+  #error: Error | null = null;
+
+  push(payload: unknown): void {
+    if (this.#done) return;
+    const waiter = this.#waiters.shift();
+    if (waiter) {
+      waiter.resolve({ value: payload, done: false });
+      return;
+    }
+    if (this.#buffer.length >= MAX_PENDING_RELAY_STREAM_CHUNKS) {
+      this.end(
+        new Error(
+          `Relay RPC stream buffer exceeded ${MAX_PENDING_RELAY_STREAM_CHUNKS} queued chunks.`,
+        ),
+      );
+      return;
+    }
+    this.#buffer.push(payload);
+  }
+
+  end(error?: Error): void {
+    if (this.#done) return;
+    this.#done = true;
+    this.#error = error ?? null;
+    while (this.#waiters.length > 0) {
+      const waiter = this.#waiters.shift()!;
+      if (this.#error) {
+        waiter.reject(this.#error);
+      } else {
+        waiter.resolve({ value: undefined, done: true });
+      }
+    }
+  }
+
+  next(): Promise<IteratorResult<unknown, void>> {
+    if (this.#buffer.length > 0) {
+      return Promise.resolve({ value: this.#buffer.shift()!, done: false });
+    }
+    if (this.#done) {
+      if (this.#error) {
+        return Promise.reject(this.#error);
+      }
+      return Promise.resolve({ value: undefined, done: true });
+    }
+    return new Promise<IteratorResult<unknown, void>>((resolve, reject) => {
+      this.#waiters.push({ resolve, reject });
+    });
+  }
 }
 
 function tryDeriveBrokerOrigin(config: HostConnectionConfig): string | null {
@@ -82,7 +154,7 @@ function toUint8Array(data: unknown): Uint8Array | null {
  * split-origin GCP `AuthBroker` (Cloud Run) + `HostRelay` (COS Relay VM) binary outer envelope
  * and 1-RTT forward-secret X25519 + Ed25519 + HKDF-SHA256 + AES-256-GCM tunnel.
  */
-export class RelayWssTransportAdapter implements TransportAdapter {
+export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChannel {
   readonly kind = 'relay-wss-e2ee' as const;
   readonly hostId: string;
 
@@ -93,9 +165,11 @@ export class RelayWssTransportAdapter implements TransportAdapter {
   readonly #defaultQuotaCooldownMs: number;
   readonly #fetchImpl: typeof fetch | undefined;
   readonly #webSocketFactory: (url: string) => RuntimeWebSocket;
+  readonly #probeA2aOnConnect: boolean;
 
   readonly #subs = new Set<TransportEventSub>();
   readonly #pendingRpcs = new Map<string, PendingRpc>();
+  readonly #pendingStreams = new Map<string, PendingRelayStream>();
   readonly #refreshedBrokerKeys: TrustedBrokerKey[] = [];
 
   #ws: RuntimeWebSocket | null = null;
@@ -108,6 +182,10 @@ export class RelayWssTransportAdapter implements TransportAdapter {
   #connectPromise: Promise<HostCard> | null = null;
   #pingTimer: NodeJS.Timeout | null = null;
   #pongTimer: NodeJS.Timeout | null = null;
+  #useA2a = false;
+  #a2aClient: A2aFleetClient | null = null;
+  #agentCardJson: Record<string, unknown> | undefined = undefined;
+  #activeA2aBinding: A2aProtocolBinding | undefined = undefined;
 
   constructor(config: HostConnectionConfig, opts: RelayWssTransportAdapterOptions = {}) {
     this.#config = config;
@@ -121,6 +199,7 @@ export class RelayWssTransportAdapter implements TransportAdapter {
     );
     this.#fetchImpl = opts.fetchImpl;
     this.#webSocketFactory = opts.webSocketFactory ?? ((url: string) => new globalThis.WebSocket(url));
+    this.#probeA2aOnConnect = opts.probeA2aOnConnect ?? true;
   }
 
   #getValidBrokerAttestation(nowMs: number = Date.now()): GoogleOidcBrokerAttestation | null {
@@ -168,6 +247,25 @@ export class RelayWssTransportAdapter implements TransportAdapter {
 
   getCachedCard(): HostCard | null {
     return this.#lastCard;
+  }
+
+  getVerifiedAgentCard(): Record<string, unknown> | undefined {
+    return this.#agentCardJson;
+  }
+
+  getActiveA2aBinding(): A2aProtocolBinding | undefined {
+    return this.#activeA2aBinding;
+  }
+
+  isUsingA2a(): boolean {
+    return this.#useA2a;
+  }
+
+  #resetA2aState(): void {
+    this.#useA2a = false;
+    this.#a2aClient = null;
+    this.#agentCardJson = undefined;
+    this.#activeA2aBinding = undefined;
   }
 
   #markQuotaExhausted(opts: {
@@ -514,7 +612,64 @@ export class RelayWssTransportAdapter implements TransportAdapter {
       ws.addEventListener('error', onError);
     });
 
+    if (this.#probeA2aOnConnect && this.isConnected()) {
+      const probedCard = await this.#probeA2aAfterHandshake(card, connectTimeoutMs);
+      if (probedCard) {
+        this.#lastCard = probedCard;
+        return probedCard;
+      }
+    }
+
     return card;
+  }
+
+  async #probeA2aAfterHandshake(
+    handshakeCard: HostCard,
+    connectTimeoutMs: number,
+  ): Promise<HostCard | null> {
+    const rawChannel: RelayA2aChannel = {
+      sendA2aRequest: <T = unknown>(
+        method: string,
+        params: Record<string, unknown>,
+        opts: RelayA2aRequestOptions = {},
+      ) => this.#sendRawRpc<T>(method, params, opts),
+      streamA2aRequest: (
+        method: string,
+        params: Record<string, unknown>,
+        opts: RelayA2aRequestOptions = {},
+      ) => this.streamA2aRequest(method, params, opts),
+    };
+    const relayTransport = new RelayJsonRpcA2aTransport(rawChannel);
+    const client = new A2aFleetClient({
+      targetHostId: this.hostId,
+      expectedPublicKeyPem: this.#config.publicKeyPem,
+      relayTransport,
+    });
+    const probeTimeoutMs = Math.min(connectTimeoutMs, 2_000);
+    try {
+      const res = await client.connectAndVerifyCard({
+        expectedPublicKeyPem: this.#config.publicKeyPem,
+        expectedHostId: this.hostId,
+        timeoutMs: probeTimeoutMs,
+        skipSameOriginCheck: true,
+      });
+      this.#a2aClient = client;
+      this.#useA2a = true;
+      this.#agentCardJson = res.agentCardJson;
+      this.#activeA2aBinding = 'JSONRPC';
+      return res.hostCard ?? handshakeCard;
+    } catch (err) {
+      this.#resetA2aState();
+      if (isAgentCardVerificationError(err)) {
+        this.#cleanupSocket(err, true);
+        throw err;
+      }
+      if (isA2aUnsupportedError(err) || this.isConnected()) {
+        // Phase 1 fallback: peer rejected or did not implement A2A v1.0 over relay; stay on legacy rpc_req.
+        return null;
+      }
+      throw err;
+    }
   }
 
   #attachActiveHandlers(ws: RuntimeWebSocket): void {
@@ -623,18 +778,62 @@ export class RelayWssTransportAdapter implements TransportAdapter {
   #handleInnerMessage(msg: TunnelInnerMessage): void {
     if (msg.t === 'rpc_res') {
       const pending = this.#pendingRpcs.get(msg.id);
-      if (!pending) return;
-      this.#pendingRpcs.delete(msg.id);
-      clearTimeout(pending.timer);
+      if (pending) {
+        this.#pendingRpcs.delete(msg.id);
+        clearTimeout(pending.timer);
+        pending.cleanupAbort?.();
+        if (msg.error) {
+          pending.reject(
+            new RemoteRpcError(
+              msg.error.message || `Remote RPC error ${msg.error.code}`,
+              msg.error.code,
+            ),
+          );
+        } else {
+          pending.resolve(msg.result);
+        }
+        return;
+      }
+      const pendingStream = this.#pendingStreams.get(msg.id);
+      if (pendingStream) {
+        this.#pendingStreams.delete(msg.id);
+        if (msg.error) {
+          pendingStream.end(
+            new RemoteRpcError(
+              msg.error.message || `Remote RPC error ${msg.error.code}`,
+              msg.error.code,
+            ),
+          );
+        } else {
+          if (msg.result !== undefined) {
+            pendingStream.push(msg.result);
+          }
+          pendingStream.end();
+        }
+      }
+      return;
+    }
+
+    if (msg.t === 'rpc_stream_chunk') {
+      const pendingStream = this.#pendingStreams.get(msg.id);
+      if (!pendingStream) return;
+      pendingStream.push(msg.payload);
+      return;
+    }
+
+    if (msg.t === 'rpc_stream_end') {
+      const pendingStream = this.#pendingStreams.get(msg.id);
+      if (!pendingStream) return;
+      this.#pendingStreams.delete(msg.id);
       if (msg.error) {
-        pending.reject(
+        pendingStream.end(
           new RemoteRpcError(
-            msg.error.message || `Remote RPC error ${msg.error.code}`,
+            msg.error.message || `Remote RPC stream error ${msg.error.code}`,
             msg.error.code,
           ),
         );
       } else {
-        pending.resolve(msg.result);
+        pendingStream.end();
       }
       return;
     }
@@ -749,8 +948,16 @@ export class RelayWssTransportAdapter implements TransportAdapter {
     for (const [id, pending] of this.#pendingRpcs.entries()) {
       this.#pendingRpcs.delete(id);
       clearTimeout(pending.timer);
+      pending.cleanupAbort?.();
       pending.reject(rejectReason);
     }
+
+    for (const [id, stream] of this.#pendingStreams.entries()) {
+      this.#pendingStreams.delete(id);
+      stream.end(rejectReason);
+    }
+
+    this.#resetA2aState();
   }
 
   #computeLowestSubSeq(): number {
@@ -785,48 +992,197 @@ export class RelayWssTransportAdapter implements TransportAdapter {
     this.#cleanupSocket(new Error(`Relay transport for ${this.hostId} disconnected.`), true);
   }
 
-  async invoke<TResult = unknown>(req: TransportRequest): Promise<TResult> {
+  async #ensureConnectedForRequest(): Promise<void> {
     if (this.#closed) {
       throw new Error(`Transport for ${this.hostId} is closed.`);
     }
-
     if (!this.isConnected() || this.#cipher?.needsRekey()) {
       if (this.#cipher?.needsRekey()) {
         this.#cleanupSocket(new Error('Re-keying E2EE session'), true);
       }
       await this.connect();
     }
+  }
 
-    const id = req.requestId || randomUUID();
-    const timeoutMs = req.timeoutMs ?? DEFAULT_RELAY_RPC_TIMEOUT_MS;
+  #sendRawRpc<TResult = unknown>(
+    method: string,
+    params: Record<string, unknown>,
+    opts: RelayA2aRequestOptions = {},
+  ): Promise<TResult> {
+    if (opts.signal?.aborted) {
+      const reason = opts.signal.reason;
+      return Promise.reject(
+        reason instanceof Error ? reason : new DOMException('Relay RPC request aborted.', 'AbortError'),
+      );
+    }
+
+    const id = opts.requestId || randomUUID();
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_RELAY_RPC_TIMEOUT_MS;
 
     return new Promise<TResult>((resolvePromise, rejectPromise) => {
+      let cleanupAbort: (() => void) | undefined;
       const timer = setTimeout(() => {
-        this.#pendingRpcs.delete(id);
-        rejectPromise(new Error(`Relay RPC "${req.method}" timed out after ${timeoutMs}ms`));
+        if (this.#pendingRpcs.delete(id)) {
+          cleanupAbort?.();
+          rejectPromise(new Error(`Relay RPC "${method}" timed out after ${timeoutMs}ms`));
+        }
       }, timeoutMs);
       timer.unref();
+
+      if (opts.signal) {
+        const onAbort = () => {
+          if (this.#pendingRpcs.delete(id)) {
+            clearTimeout(timer);
+            const reason = opts.signal?.reason;
+            rejectPromise(
+              reason instanceof Error
+                ? reason
+                : new DOMException(`Relay RPC "${method}" aborted.`, 'AbortError'),
+            );
+          }
+        };
+        opts.signal.addEventListener('abort', onAbort, { once: true });
+        cleanupAbort = () => opts.signal?.removeEventListener('abort', onAbort);
+      }
 
       this.#pendingRpcs.set(id, {
         resolve: resolvePromise as (v: unknown) => void,
         reject: rejectPromise,
         timer,
+        cleanupAbort,
       });
 
       try {
         this.#sendEncrypted({
           t: 'rpc_req',
           id,
-          method: req.method,
-          params: buildTransportRpcParams(req, id, { includeLease: false }),
-          ...(req.lease !== undefined ? { lease: req.lease } : {}),
+          method,
+          params,
+          ...(opts.lease !== undefined ? { lease: opts.lease } : {}),
+          ...(opts.headers !== undefined ? { headers: opts.headers } : {}),
         });
       } catch (err) {
         this.#pendingRpcs.delete(id);
         clearTimeout(timer);
+        cleanupAbort?.();
         rejectPromise(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  /**
+   * Sends a unary A2A v1.0 JSON-RPC request over the E2EE relay tunnel with optional
+   * `headers` (`A2A-Version`, `A2A-Extensions`) and `lease`.
+   */
+  async sendA2aRequest<TResult = unknown>(
+    method: string,
+    params: Record<string, unknown>,
+    opts: RelayA2aRequestOptions = {},
+  ): Promise<TResult> {
+    await this.#ensureConnectedForRequest();
+    return this.#sendRawRpc<TResult>(method, params, opts);
+  }
+
+  /**
+   * Sends a streaming A2A v1.0 JSON-RPC request over the E2EE relay tunnel and yields
+   * payloads from incoming `rpc_stream_chunk` frames until `rpc_stream_end`.
+   */
+  async *streamA2aRequest(
+    method: string,
+    params: Record<string, unknown>,
+    opts: RelayA2aRequestOptions = {},
+  ): AsyncGenerator<unknown, void, undefined> {
+    await this.#ensureConnectedForRequest();
+    if (opts.signal?.aborted) {
+      const reason = opts.signal.reason;
+      throw reason instanceof Error
+        ? reason
+        : new DOMException(`Relay RPC stream "${method}" aborted.`, 'AbortError');
+    }
+
+    const id = opts.requestId || randomUUID();
+    const stream = new PendingRelayStream();
+    this.#pendingStreams.set(id, stream);
+
+    const onAbort = () => {
+      this.#pendingStreams.delete(id);
+      const reason = opts.signal?.reason;
+      stream.end(
+        reason instanceof Error
+          ? reason
+          : new DOMException(`Relay RPC stream "${method}" aborted.`, 'AbortError'),
+      );
+    };
+    if (opts.signal) {
+      opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    try {
+      this.#sendEncrypted({
+        t: 'rpc_req',
+        id,
+        method,
+        params,
+        ...(opts.lease !== undefined ? { lease: opts.lease } : {}),
+        ...(opts.headers !== undefined ? { headers: opts.headers } : {}),
+      });
+
+      while (true) {
+        const next = await stream.next();
+        if (next.done) break;
+        yield next.value;
+      }
+    } finally {
+      this.#pendingStreams.delete(id);
+      if (opts.signal) {
+        opts.signal.removeEventListener('abort', onAbort);
+      }
+    }
+  }
+
+  async invoke<TResult = unknown>(req: TransportRequest): Promise<TResult> {
+    await this.#ensureConnectedForRequest();
+
+    if (this.#useA2a && this.#a2aClient) {
+      try {
+        const result = (await this.#a2aClient.invokeLegacyMapped(req.method, req.params, {
+          ...(req.lease !== undefined ? { lease: req.lease } : {}),
+          ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+          ...(req.requestId ? { requestId: req.requestId } : {}),
+        })) as TResult;
+        if (req.method === 'host/card' && this.#a2aClient.verifiedAgentCardJson) {
+          this.#agentCardJson = this.#a2aClient.verifiedAgentCardJson;
+          this.#activeA2aBinding = 'JSONRPC';
+          this.#lastCard = result as unknown as HostCard;
+        }
+        return result;
+      } catch (err) {
+        if (isA2aUnsupportedError(err)) {
+          return this.#invokeLegacy<TResult>(req);
+        }
+        if (isAgentCardVerificationError(err)) {
+          throw err;
+        }
+        const rpcErr = toRemoteRpcError(err);
+        if (rpcErr) throw rpcErr;
+        throw err;
+      }
+    }
+
+    return this.#invokeLegacy<TResult>(req);
+  }
+
+  #invokeLegacy<TResult = unknown>(req: TransportRequest): Promise<TResult> {
+    const id = req.requestId || randomUUID();
+    return this.#sendRawRpc<TResult>(
+      req.method,
+      buildTransportRpcParams(req, id, { includeLease: false }),
+      {
+        requestId: id,
+        ...(req.lease !== undefined ? { lease: req.lease } : {}),
+        ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+      },
+    );
   }
 
   async subscribeEvents(

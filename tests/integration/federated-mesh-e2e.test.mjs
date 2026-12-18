@@ -441,7 +441,8 @@ describe('Federated Mesh E2E: Local Attach, Durable History, Same-Owner Policies
           requestId: 'gg-1',
           params: { sessionId: created.sessionId, includePendingApprovals: false },
         }),
-      /FORBIDDEN|own/i,
+      // A2A v1.0 tenant isolation returns indistinguishable TaskNotFoundError (-32001) to avoid existence oracles
+      /FORBIDDEN|own|Task not found/i,
     );
     await assert.rejects(
       () =>
@@ -456,7 +457,7 @@ describe('Federated Mesh E2E: Local Attach, Durable History, Same-Owner Policies
             message: 'guest inject',
           },
         }),
-      /FORBIDDEN|own/i,
+      /FORBIDDEN|own|Task not found/i,
     );
 
     const peerMsgFull = await peerSameAdapter.invoke({

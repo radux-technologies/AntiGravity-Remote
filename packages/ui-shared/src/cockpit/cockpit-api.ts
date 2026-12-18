@@ -112,6 +112,9 @@ export interface CockpitApi {
   ): Promise<{ ok: boolean; action: string; restarted?: boolean; message?: string }>;
   getHostDiagnostics(hostId: string): Promise<HostDiagnosticsSnapshot>;
   getHostDaemonLogs(hostId: string, limit?: number): Promise<{ entries: DaemonLogEntry[] }>;
+  getAgentCard?(
+    input: McpToolSchemas['app_get_agent_card']['input'],
+  ): Promise<McpToolSchemas['app_get_agent_card']['output']>;
   getUpdateConfig(): Promise<UpdateStatusSnapshot & { hasGithubToken?: boolean }>;
   setUpdateConfig(patch: UpdateConfigPatch): Promise<UpdateStatusSnapshot & { hasGithubToken?: boolean }>;
   runFleetUpgrade(opts: {

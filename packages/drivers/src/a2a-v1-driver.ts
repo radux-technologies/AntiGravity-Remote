@@ -1,22 +1,66 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, X509Certificate } from 'node:crypto';
+import { readFileSync, statSync } from 'node:fs';
+import { isIP } from 'node:net';
 import {
-  A2aAgentCardSchema,
-  A2aJsonRpcResponseSchema,
-  A2aStreamResultSchema,
-  parseSseStream,
-  type A2aAgentCard,
-  type A2aArtifact,
-  type A2aInterfaceBinding,
-  type A2aMessage,
-  type A2aPart,
-  type A2aStreamResult,
+  checkServerIdentity as tlsCheckServerIdentity,
+  type PeerCertificate,
+  type TLSSocket,
+} from 'node:tls';
+import {
+  A2A_PROTOCOL_VERSION,
+  AGENT_CARD_PATH,
+  Role,
+  TaskState,
+  taskStateToJSON,
+  type AgentCard,
+  type Artifact,
+  type CancelTaskRequest,
+  type GetTaskRequest,
+  type Message,
+  type Part,
+  type SendMessageRequest,
+  type SendMessageResult,
+  type StreamResponse,
+  type Task,
+  type TaskArtifactUpdateEvent,
+  type TaskStatus,
+  type TaskStatusUpdateEvent,
+} from '@a2a-js/sdk';
+import {
+  ClientFactory,
+  DefaultAgentCardResolver,
+  JsonRpcTransportFactory,
+  RestTransportFactory,
+  ServiceParameters,
+  withA2AVersion,
+  type Client,
+  type RequestOptions,
+  type Transport,
+  type TransportFactory,
+} from '@a2a-js/sdk/client';
+import { GrpcTransportFactory } from '@a2a-js/sdk/client/grpc';
+import * as grpc from '@grpc/grpc-js';
+import {
+  assertSameOriginAgentCardInterfaces,
+  createGuardedA2aFetch,
+  createOAuth2ClientCredentialsProvider,
+  DEFAULT_A2A_CARD_CACHE_TTL_MS,
+  DEFAULT_A2A_FETCH_TIMEOUT_MS,
+  DEFAULT_MAX_A2A_JSON_RPC_BYTES,
+  DEFAULT_MAX_AGENT_CARD_BYTES,
+  DEFAULT_MAX_SSE_EVENT_BYTES,
+  ensureA2aPartText,
+  normalizeCertFingerprintSha256,
+  scrubA2aSecret,
+  signHttpPopHeaders,
+  timingSafeEqualStrings,
+  validateRemoteA2aUrl,
+  type A2aProtocolBinding,
+  type A2aTargetAuthMode,
   type A2aTargetConfig,
-  type A2aTask,
-  type A2aTaskArtifactUpdateEvent,
-  type A2aTaskStatus,
-  type A2aTaskStatusUpdateEvent,
   type DriverCapability,
   type HostDriverProfileDescriptor,
+  type HttpsTlsMode,
   type QueuedTurnSummary,
 } from '@ag-remote/protocol';
 import {
@@ -33,6 +77,7 @@ import {
   type DriverPermissionOption,
   type DriverPermissionPrompt,
   type DriverPermissionResponse,
+  type DriverPromptAttachment,
   type DriverResumeSessionOpts,
   type DriverSendPromptOpts,
   type DriverSendPromptResult,
@@ -41,33 +86,82 @@ import {
   type QueuedTurnRecord,
 } from './host-driver.js';
 
-export const A2A_DRIVER_CAPABILITIES = ['cancel', 'diffs'] as const satisfies readonly DriverCapability[];
-export const MAX_AGENT_CARD_BYTES = 256 * 1024; // 256 KiB
-export const MAX_A2A_SSE_EVENT_BYTES = 512 * 1024; // 512 KiB
-export const MAX_A2A_JSON_RPC_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const A2A_DRIVER_CAPABILITIES = [
+  'cancel',
+  'diffs',
+] as const satisfies readonly DriverCapability[];
+export const MAX_AGENT_CARD_BYTES = DEFAULT_MAX_AGENT_CARD_BYTES; // 256 KiB
+export const MAX_A2A_SSE_EVENT_BYTES = DEFAULT_MAX_SSE_EVENT_BYTES; // 512 KiB
+export const MAX_A2A_JSON_RPC_BYTES = DEFAULT_MAX_A2A_JSON_RPC_BYTES; // 2 MiB
 export const MAX_A2A_ERROR_BODY_BYTES = 4 * 1024; // 4 KiB
-export const DEFAULT_A2A_TIMEOUT_MS = 30_000;
+export const DEFAULT_A2A_TIMEOUT_MS = DEFAULT_A2A_FETCH_TIMEOUT_MS; // 30s
+
 const DEFAULT_POLL_INTERVAL_MS = 100;
 const MAX_NON_STREAMING_POLLS = 120;
 const MAX_ARGUMENTS_PREVIEW_CHARS = 4096;
 const MAX_TOOL_SUMMARY_CHARS = 256;
 const MAX_DETAILS_CHARS = 1024;
+const MAX_PEM_FILE_BYTES = 1024 * 1024; // 1 MiB
+const SKILL_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+const DEFAULT_ACCEPTED_OUTPUT_MODES = ['text/plain', 'text/markdown', 'text/x-diff'];
+
+export interface A2aV1TargetTlsOverrides {
+  readonly caPath?: string | undefined;
+  readonly caPem?: string | Buffer | undefined;
+  readonly clientCertPath?: string | undefined;
+  readonly clientCertPem?: string | Buffer | undefined;
+  readonly clientKeyPath?: string | undefined;
+  readonly clientKeyPem?: string | Buffer | undefined;
+}
+
+export interface A2aV1DriverTarget extends A2aTargetConfig {
+  readonly clientCertPath?: string | undefined;
+  readonly clientKeyPath?: string | undefined;
+  readonly targetHostId?: string | undefined;
+}
+
+export interface A2aV1PopIdentity {
+  readonly hostId: string;
+  readonly privateKeyPem: string;
+}
+
+export interface A2aHealthCheckOptions {
+  readonly forceRefresh?: boolean | undefined;
+}
 
 export interface A2aV1DriverOptions {
-  readonly targets: readonly A2aTargetConfig[];
+  readonly targets: readonly A2aV1DriverTarget[];
   readonly env?: NodeJS.ProcessEnv | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly defaultTimeoutMs?: number | undefined;
   readonly driverVersion?: string | undefined;
+  readonly caPath?: string | undefined;
+  readonly caPem?: string | Buffer | undefined;
+  readonly clientCertPath?: string | undefined;
+  readonly clientCertPem?: string | Buffer | undefined;
+  readonly clientKeyPath?: string | undefined;
+  readonly clientKeyPem?: string | Buffer | undefined;
+  readonly perTargetTls?: Readonly<Record<string, A2aV1TargetTlsOverrides>> | undefined;
+  readonly popIdentity?: A2aV1PopIdentity | undefined;
 }
 
+interface ResolvedTlsMaterials {
+  readonly caPem?: Buffer | undefined;
+  readonly clientCertPem?: Buffer | undefined;
+  readonly clientKeyPem?: Buffer | undefined;
+}
+
+type AuthHeaderProvider = () => Promise<Readonly<Record<string, string>>> | Readonly<Record<string, string>>;
+
 interface DiscoveredA2aTarget {
-  readonly target: A2aTargetConfig;
+  readonly target: A2aV1DriverTarget;
   readonly baseUrl: URL;
-  readonly rpcUrl: URL;
-  readonly card: A2aAgentCard;
+  readonly card: AgentCard;
+  readonly client: Client;
   readonly supportsStreaming: boolean;
   readonly discoveredAtMs: number;
+  readonly authProvider: AuthHeaderProvider | undefined;
+  readonly popIdentity: A2aV1PopIdentity | undefined;
 }
 
 type QueuedPrompt = QueuedTurnRecord;
@@ -92,6 +186,8 @@ interface A2aActiveTurn {
   readonly turnId: string;
   taskId: string | undefined;
   contextId: string;
+  readonly skillId: string | undefined;
+  readonly metadata: Readonly<Record<string, unknown>> | undefined;
   readonly abortController: AbortController;
   emittedText: string;
   lastStatusText: string;
@@ -107,8 +203,10 @@ interface A2aActiveTurn {
 
 interface A2aSessionEntry {
   readonly driverSessionId: string;
-  readonly target: A2aTargetConfig;
+  readonly target: A2aV1DriverTarget;
   readonly discovered: DiscoveredA2aTarget;
+  readonly skillId: string | undefined;
+  readonly metadata: Readonly<Record<string, unknown>> | undefined;
   contextId: string;
   activeTurn: A2aActiveTurn | null;
   readonly promptQueue: QueuedPrompt[];
@@ -121,6 +219,12 @@ type PayloadProcessOutcome =
   | { readonly outcome: 'input-required'; readonly promptMessage: string }
   | { readonly outcome: 'terminal' };
 
+type GrpcRpcMethodName = 'SendMessage' | 'SendStreamingMessage' | 'GetTask' | 'CancelTask';
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function createAbortError(signal?: AbortSignal): Error {
   const reason: unknown = signal?.reason;
   if (reason instanceof Error) return reason;
@@ -131,7 +235,11 @@ function createAbortError(signal?: AbortSignal): Error {
 function isAbortError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const name = (err as { name?: unknown }).name;
-  return name === 'AbortError' || name === 'TimeoutError';
+  if (name === 'AbortError' || name === 'TimeoutError') return true;
+  const code = (err as { code?: unknown }).code;
+  // grpc.status.CANCELLED === 1
+  if (code === grpc.status.CANCELLED) return true;
+  return false;
 }
 
 function clampString(value: string, maxChars: number): string {
@@ -139,21 +247,251 @@ function clampString(value: string, maxChars: number): string {
   return `${value.slice(0, Math.max(0, maxChars - 3))}...`;
 }
 
-import { validateRemoteSsrfUrl } from '@ag-remote/protocol';
+function normalizeHost(hostname: string): string {
+  const lower = hostname.trim().toLowerCase();
+  const unbracketed = lower.startsWith('[') && lower.endsWith(']') ? lower.slice(1, -1) : lower;
+  return unbracketed.replace(/\.+$/, '');
+}
+
+function isStrictLoopbackHost(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase();
+  const unbracketed = lower.startsWith('[') && lower.endsWith(']') ? lower.slice(1, -1) : lower;
+  return unbracketed === '127.0.0.1' || unbracketed === '::1' || unbracketed === 'localhost';
+}
+
+function toBuffer(value: string | Buffer): Buffer {
+  return Buffer.isBuffer(value) ? value : Buffer.from(value, 'utf8');
+}
+
+function readPemFileSafe(filePath: string, label: string): Buffer {
+  const trimmed = filePath.trim();
+  if (!trimmed) {
+    throw new Error(`Invalid empty ${label} file path.`);
+  }
+  let st: ReturnType<typeof statSync>;
+  try {
+    st = statSync(trimmed);
+  } catch (err) {
+    throw new Error(
+      `Failed to stat ${label} file "${trimmed}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!st.isFile()) {
+    throw new Error(`${label} path "${trimmed}" is not a regular file.`);
+  }
+  if (st.size === 0 || st.size > MAX_PEM_FILE_BYTES) {
+    throw new Error(
+      `${label} file "${trimmed}" size must be between 1 and ${MAX_PEM_FILE_BYTES} bytes.`,
+    );
+  }
+  return readFileSync(trimmed);
+}
+
+function verifyPeerCertFingerprint(
+  cert: PeerCertificate | undefined,
+  expectedFingerprintSha256: string,
+  targetLabel: string,
+): Error | undefined {
+  if (!cert || !cert.raw || cert.raw.byteLength === 0) {
+    return new Error(
+      `Remote peer "${targetLabel}" presented no TLS certificate for pin verification.`,
+    );
+  }
+  const actualFp = new X509Certificate(cert.raw).fingerprint256
+    .replace(/:/g, '')
+    .toLowerCase();
+  if (!timingSafeEqualStrings(actualFp, expectedFingerprintSha256)) {
+    return new Error(
+      `TLS certificate fingerprint mismatch for "${targetLabel}": expected ${expectedFingerprintSha256}, got ${actualFp}.`,
+    );
+  }
+  return undefined;
+}
+
+class IpSafeGrpcChannelCredentials extends grpc.ChannelCredentials {
+  readonly #base: grpc.ChannelCredentials;
+
+  constructor(base: grpc.ChannelCredentials) {
+    super();
+    this.#base = base;
+  }
+
+  override compose(callCredentials: grpc.CallCredentials): grpc.ChannelCredentials {
+    return new IpSafeGrpcChannelCredentials(this.#base.compose(callCredentials));
+  }
+
+  override _isSecure(): boolean {
+    return this.#base._isSecure();
+  }
+
+  override _equals(other: grpc.ChannelCredentials): boolean {
+    return other instanceof IpSafeGrpcChannelCredentials && this.#base._equals(other.#base);
+  }
+
+  override _createSecureConnector(
+    ...args: Parameters<grpc.ChannelCredentials['_createSecureConnector']>
+  ): ReturnType<grpc.ChannelCredentials['_createSecureConnector']> {
+    const inner = this.#base._createSecureConnector(...args);
+    const connOpts = (inner as { connectionOptions?: { servername?: string } }).connectionOptions;
+    if (
+      connOpts &&
+      typeof connOpts.servername === 'string' &&
+      isIP(connOpts.servername.replace(/^\[|\]$/g, '')) !== 0
+    ) {
+      delete connOpts.servername;
+    }
+    return inner;
+  }
+}
+
+class PinnedGrpcChannelCredentials extends grpc.ChannelCredentials {
+  readonly #base: grpc.ChannelCredentials;
+  readonly #expectedFingerprintSha256: string;
+  readonly #targetLabel: string;
+
+  constructor(
+    base: grpc.ChannelCredentials,
+    expectedFingerprintSha256: string,
+    targetLabel: string,
+  ) {
+    super();
+    this.#base = base;
+    this.#expectedFingerprintSha256 = expectedFingerprintSha256;
+    this.#targetLabel = targetLabel;
+  }
+
+  override compose(callCredentials: grpc.CallCredentials): grpc.ChannelCredentials {
+    return new PinnedGrpcChannelCredentials(
+      this.#base.compose(callCredentials),
+      this.#expectedFingerprintSha256,
+      this.#targetLabel,
+    );
+  }
+
+  override _isSecure(): boolean {
+    return true;
+  }
+
+  override _equals(other: grpc.ChannelCredentials): boolean {
+    return (
+      other instanceof PinnedGrpcChannelCredentials &&
+      this.#expectedFingerprintSha256 === other.#expectedFingerprintSha256 &&
+      this.#base._equals(other.#base)
+    );
+  }
+
+  override _createSecureConnector(
+    ...args: Parameters<grpc.ChannelCredentials['_createSecureConnector']>
+  ): ReturnType<grpc.ChannelCredentials['_createSecureConnector']> {
+    const inner = this.#base._createSecureConnector(...args);
+    const expectedFp = this.#expectedFingerprintSha256;
+    const label = this.#targetLabel;
+    return {
+      async connect(socket) {
+        const result = await inner.connect(socket);
+        const tlsSock = result.socket as TLSSocket;
+        const peerCert =
+          typeof tlsSock.getPeerCertificate === 'function'
+            ? tlsSock.getPeerCertificate(false)
+            : undefined;
+        const pinErr = verifyPeerCertFingerprint(peerCert, expectedFp, label);
+        if (pinErr) {
+          tlsSock.destroy(pinErr);
+          throw pinErr;
+        }
+        return result;
+      },
+      waitForReady: () => inner.waitForReady(),
+      getCallCredentials: () => inner.getCallCredentials(),
+      destroy: () => inner.destroy(),
+    };
+  }
+}
+
+function buildGrpcChannelCredentials(
+  parsedUrl: URL,
+  target: A2aV1DriverTarget,
+  allowHttpLocalhost: boolean,
+  tls: ResolvedTlsMaterials,
+): grpc.ChannelCredentials {
+  if (parsedUrl.protocol === 'http:') {
+    if (allowHttpLocalhost && isStrictLoopbackHost(parsedUrl.hostname)) {
+      return grpc.credentials.createInsecure();
+    }
+    throw new Error(
+      `Security refusal: insecure gRPC is strictly forbidden unless allowHttpLocalhost is true on a loopback host (got "${parsedUrl.origin}").`,
+    );
+  }
+
+  const expectedFp = target.certFingerprintSha256
+    ? normalizeCertFingerprintSha256(target.certFingerprintSha256)
+    : undefined;
+  if (target.tlsMode === 'pinned-pop' && !expectedFp) {
+    throw new Error('Security refusal: pinned-pop requires a valid 64-hex certFingerprintSha256.');
+  }
+
+  const caBuf = tls.caPem ?? null;
+  const clientKeyBuf = tls.clientKeyPem ?? null;
+  const clientCertBuf = tls.clientCertPem ?? null;
+  const targetLabel = target.targetHostId ?? parsedUrl.host;
+
+  const rejectUnauthorized =
+    target.tlsMode === 'pinned-pop'
+      ? false
+      : target.tlsMode === 'mtls'
+        ? Boolean(caBuf) || !expectedFp
+        : expectedFp && !caBuf && target.tlsMode !== 'system-ca-pop'
+          ? false
+          : true;
+
+  const verifyOpts: grpc.VerifyOptions = {
+    rejectUnauthorized,
+  };
+  if (expectedFp) {
+    verifyOpts.checkServerIdentity = (hostname: string, cert: PeerCertificate) => {
+      if (rejectUnauthorized) {
+        const hostErr = tlsCheckServerIdentity(hostname, cert);
+        if (hostErr) return hostErr;
+      }
+      return verifyPeerCertFingerprint(cert, expectedFp, targetLabel);
+    };
+  }
+
+  const baseCreds = new IpSafeGrpcChannelCredentials(
+    grpc.credentials.createSsl(caBuf, clientKeyBuf, clientCertBuf, verifyOpts),
+  );
+  if (expectedFp && !rejectUnauthorized) {
+    // Node tls.connect skips checkServerIdentity when rejectUnauthorized is false (self-signed
+    // pinned-pop certs), so verify the leaf SHA-256 fingerprint before resolving the TLS socket.
+    return new PinnedGrpcChannelCredentials(baseCreds, expectedFp, targetLabel);
+  }
+  return baseCreds;
+}
+
+function closeClientTransportBestEffort(client: Client): void {
+  const maybeTransport = client.transport as unknown as {
+    grpcClient?: { close?: () => void };
+    base?: { grpcClient?: { close?: () => void } };
+  };
+  try {
+    maybeTransport.grpcClient?.close?.();
+    maybeTransport.base?.grpcClient?.close?.();
+  } catch {
+    // best-effort channel close
+  }
+}
 
 /**
  * Validates an outbound A2A URL against SSRF and plaintext-transport rules:
  * - Only `https:` and `http:` schemes are accepted; embedded credentials and fragments are rejected.
- * - Unspecified (`0.0.0.0`, `::`) and link-local (`169.254.*`, `fe80::/10`) hosts are always rejected.
+ * - Unspecified (`0.0.0.0`, `::`), link-local (`169.254.*`, `fe80::/10`), broadcast, and cloud IMDS
+ *   hosts are always rejected.
  * - `http:` is strictly forbidden unless `allowHttpLocalhost === true` AND the hostname is
  *   strictly `127.0.0.1`, `::1`, or `localhost`.
  */
 export function validateA2aTargetUrl(rawUrl: string, allowHttpLocalhost: boolean): URL {
-  return validateRemoteSsrfUrl(rawUrl, {
-    allowedProtocols: ['https:', 'http:'],
-    allowLoopbackPlaintext: allowHttpLocalhost,
-    plaintextProtocols: ['http:'],
-    label: 'A2A target URL',
+  return validateRemoteA2aUrl(rawUrl, {
+    allowInsecureLoopbackHttp: allowHttpLocalhost,
   });
 }
 
@@ -200,7 +538,6 @@ export async function readBoundedResponseText(
   if (!Number.isInteger(maxBytes) || maxBytes < 1) {
     throw new Error('maxBytes must be a positive integer.');
   }
-
   if (signal?.aborted) {
     throw createAbortError(signal);
   }
@@ -209,11 +546,7 @@ export async function readBoundedResponseText(
   if (contentLengthHeader !== null) {
     const parsedLength = Number(contentLengthHeader.trim());
     if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
-      if (response.body) {
-        await response.body.cancel().catch(() => {
-          // ignore stream cancel errors
-        });
-      }
+      await response.body?.cancel().catch(() => {});
       throw new Error(`Response body exceeds maximum allowed size of ${maxBytes} bytes.`);
     }
   }
@@ -232,13 +565,9 @@ export async function readBoundedResponseText(
   let streamDone = false;
 
   const onAbort = () => {
-    void reader.cancel(createAbortError(signal)).catch(() => {
-      // ignore cancel errors
-    });
+    void reader.cancel(createAbortError(signal)).catch(() => {});
   };
-  if (signal) {
-    signal.addEventListener('abort', onAbort, { once: true });
-  }
+  signal?.addEventListener('abort', onAbort, { once: true });
 
   try {
     while (true) {
@@ -253,22 +582,16 @@ export async function readBoundedResponseText(
       if (!value || value.byteLength === 0) continue;
       totalBytes += value.byteLength;
       if (totalBytes > maxBytes) {
-        await reader.cancel().catch(() => {
-          // ignore cancel errors
-        });
+        await reader.cancel().catch(() => {});
         streamDone = true;
         throw new Error(`Response body exceeds maximum allowed size of ${maxBytes} bytes.`);
       }
       chunks.push(value);
     }
   } finally {
-    if (signal) {
-      signal.removeEventListener('abort', onAbort);
-    }
+    signal?.removeEventListener('abort', onAbort);
     if (!streamDone) {
-      await reader.cancel().catch(() => {
-        // ignore cleanup cancel errors
-      });
+      await reader.cancel().catch(() => {});
     }
     try {
       reader.releaseLock();
@@ -280,10 +603,68 @@ export async function readBoundedResponseText(
   return new TextDecoder('utf-8').decode(concatUint8Arrays(chunks, totalBytes));
 }
 
-function isJsonRpcInterface(iface: A2aInterfaceBinding): boolean {
-  const raw = (iface.protocolBinding ?? iface.transport ?? '').trim().toLowerCase();
-  if (raw === '') return true;
-  return raw.includes('jsonrpc') || raw.includes('json-rpc');
+/**
+ * Converts a `DriverPromptAttachment` into a canonical `@a2a-js/sdk` v1.0 `Part`
+ * (`text`, `raw`, `url`, or `data` via ts-proto `{ $case, value }`).
+ */
+export function buildA2aOutboundPart(attachment: DriverPromptAttachment): Part {
+  const metadata = attachment.metadata !== undefined ? { ...attachment.metadata } : undefined;
+  const filename = attachment.filename ?? '';
+
+  switch (attachment.kind) {
+    case 'text':
+      return {
+        content: { $case: 'text', value: attachment.text },
+        metadata,
+        filename,
+        mediaType: attachment.mediaType ?? 'text/plain',
+      };
+    case 'raw': {
+      const buf =
+        typeof attachment.raw === 'string'
+          ? Buffer.from(attachment.raw, attachment.encoding === 'utf8' ? 'utf8' : 'base64')
+          : Buffer.from(attachment.raw.buffer, attachment.raw.byteOffset, attachment.raw.byteLength);
+      return {
+        content: { $case: 'raw', value: buf },
+        metadata,
+        filename,
+        mediaType: attachment.mediaType ?? 'application/octet-stream',
+      };
+    }
+    case 'url':
+      return {
+        content: { $case: 'url', value: attachment.url },
+        metadata,
+        filename,
+        mediaType: attachment.mediaType ?? 'application/octet-stream',
+      };
+    case 'data':
+      return {
+        content: { $case: 'data', value: attachment.data },
+        metadata,
+        filename,
+        mediaType: attachment.mediaType ?? 'application/json',
+      };
+  }
+}
+
+/**
+ * Builds canonical A2A v1.0 outbound `Part[]` from prompt text and optional structured attachments.
+ */
+export function buildA2aOutboundParts(
+  prompt: string,
+  attachments?: readonly DriverPromptAttachment[],
+): Part[] {
+  const parts: Part[] = [];
+  if (prompt.length > 0 || !attachments || attachments.length === 0) {
+    parts.push(ensureA2aPartText(prompt));
+  }
+  if (attachments) {
+    for (const attachment of attachments) {
+      parts.push(buildA2aOutboundPart(attachment));
+    }
+  }
+  return parts;
 }
 
 function isDiffMimeType(mime: string | undefined): boolean {
@@ -311,26 +692,10 @@ function looksLikeUnifiedDiff(text: string): boolean {
   );
 }
 
-function decodeFileBytesText(rawBytes: string): string {
-  const trimmed = rawBytes.trim();
-  if (
-    trimmed.length > 0 &&
-    trimmed.length % 4 === 0 &&
-    !/[\r\n\s]/.test(trimmed) &&
-    /^[A-Za-z0-9+/]+={0,2}$/.test(trimmed)
-  ) {
-    try {
-      return Buffer.from(trimmed, 'base64').toString('utf8');
-    } catch {
-      return rawBytes;
-    }
-  }
-  return rawBytes;
-}
-
 function extractDiffTargetPath(
   diffText: string,
   candidates: readonly (string | undefined)[],
+  fallbacks: readonly (string | undefined)[] = [],
 ): string {
   for (const cand of candidates) {
     if (cand && cand.trim() && !looksLikeDiffFilename(cand)) {
@@ -350,7 +715,7 @@ function extractDiffTargetPath(
     if (p) return p;
   }
 
-  for (const cand of candidates) {
+  for (const cand of [...candidates, ...fallbacks]) {
     if (cand && cand.trim()) return cand.trim();
   }
   return 'changes.diff';
@@ -370,22 +735,35 @@ function metadataString(
   return undefined;
 }
 
-function extractPartsPlainText(parts: readonly A2aPart[] | undefined): string {
+function extractPartsPlainText(parts: readonly Part[] | undefined): string {
   if (!parts || parts.length === 0) return '';
   const segments: string[] = [];
   for (const part of parts) {
-    if (part.kind === 'text') {
-      if (part.text.length > 0) segments.push(part.text);
-    } else if (part.kind === 'data') {
-      const msg = part.data['message'] ?? part.data['prompt'] ?? part.data['text'];
-      if (typeof msg === 'string' && msg.trim()) {
-        segments.push(msg.trim());
-      } else {
-        segments.push(JSON.stringify(part.data));
+    const content = part.content;
+    if (!content) continue;
+    switch (content.$case) {
+      case 'text':
+        if (content.value.length > 0) segments.push(content.value);
+        break;
+      case 'data': {
+        if (isPlainRecord(content.value)) {
+          const msg =
+            content.value['message'] ?? content.value['prompt'] ?? content.value['text'];
+          if (typeof msg === 'string' && msg.trim()) {
+            segments.push(msg.trim());
+            break;
+          }
+        }
+        const serialized = JSON.stringify(content.value);
+        if (serialized !== undefined) segments.push(serialized);
+        break;
       }
-    } else if (part.kind === 'file') {
-      const label = part.file.name ?? part.file.uri ?? 'file';
-      segments.push(`[File: ${label}]`);
+      case 'raw':
+        segments.push(`[File: ${part.filename || 'file'}]`);
+        break;
+      case 'url':
+        segments.push(`[File: ${part.filename || content.value || 'file'}]`);
+        break;
     }
   }
   return segments.join('\n').trim();
@@ -434,7 +812,9 @@ function createLinkedController(
 
   if (timeoutMs !== undefined && timeoutMs > 0 && !controller.signal.aborted) {
     timer = setTimeout(() => {
-      controller.abort(new DOMException(`A2A request timed out after ${timeoutMs}ms.`, 'TimeoutError'));
+      controller.abort(
+        new DOMException(`A2A request timed out after ${timeoutMs}ms.`, 'TimeoutError'),
+      );
     }, timeoutMs);
     timer.unref();
   }
@@ -456,34 +836,101 @@ function createLinkedController(
   return { controller, clearTimer, cleanup };
 }
 
+function normalizeSkillId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!SKILL_ID_RE.test(trimmed)) {
+    throw new Error(`Invalid A2A skillId "${clampString(trimmed, 64)}".`);
+  }
+  return trimmed;
+}
+
+function isLegacyProtocolVersion(version: string | undefined): boolean {
+  if (!version) return false;
+  return version.trim().startsWith('0.');
+}
+
+function validateDiscoveredAgentCard(
+  rawCard: unknown,
+  targetId: string,
+  baseUrl: URL,
+  allowHttpLocalhost: boolean,
+): AgentCard {
+  if (!isPlainRecord(rawCard)) {
+    throw new Error(`A2A AgentCard for target "${targetId}" must be a JSON object.`);
+  }
+  if (typeof rawCard['name'] !== 'string' || rawCard['name'].trim().length === 0) {
+    throw new Error(`A2A AgentCard for target "${targetId}" is missing a valid "name".`);
+  }
+  const rawInterfaces = rawCard['supportedInterfaces'];
+  if (!Array.isArray(rawInterfaces) || rawInterfaces.length === 0) {
+    throw new Error(
+      `A2A AgentCard for target "${targetId}" is missing v1.0 "supportedInterfaces".`,
+    );
+  }
+
+  assertSameOriginAgentCardInterfaces(baseUrl, rawCard, {
+    allowGrpcSameHost: true,
+    allowInsecureLoopbackHttp: allowHttpLocalhost,
+  });
+
+  const card = rawCard as unknown as AgentCard;
+  const v1Interfaces = card.supportedInterfaces.filter(
+    (iface) => !isLegacyProtocolVersion(iface.protocolVersion),
+  );
+  if (v1Interfaces.length === 0) {
+    throw new Error(
+      `A2A AgentCard for target "${targetId}" does not advertise an A2A v1.0 interface (v0.3 legacy mode is disabled).`,
+    );
+  }
+
+  if (v1Interfaces.length === card.supportedInterfaces.length) {
+    return card;
+  }
+  return {
+    ...card,
+    supportedInterfaces: v1Interfaces,
+  };
+}
+
 /**
- * Pure-Node-26 outbound Agent2Agent (A2A) Protocol v1.0 `HostDriver`.
+ * Outbound Agent2Agent (A2A) Protocol v1.0 `HostDriver` backed by `@a2a-js/sdk/client`,
+ * `@a2a-js/sdk/client/grpc`, and `@ag-remote/protocol` `createGuardedA2aFetch`.
  *
  * Security & Sovereignty Invariants:
- * - Zero new npm runtime dependencies (uses Node 26 `fetch` + `@ag-remote/protocol` SSE/Zod).
+ * - Strict A2A v1.0 only (no legacy v0.3 compatibility layer).
  * - Strict host-local target allowlist: callers select a configured `driverProfile` ID, never URLs.
  * - Strict SSRF protection on both `baseUrl` and remote `AgentCard` `supportedInterfaces[].url`
- *   (HTTPS by default, loopback-only opt-in for `http:`, exact same-origin enforcement, `redirect: 'error'`).
- * - Strict `256 KiB` AgentCard body cap and `512 KiB` SSE event cap.
- * - Auth tokens resolved exclusively from host-local `env[authEnvVar]` and scrubbed from all errors/events.
+ *   (HTTPS by default, loopback-only opt-in for `http:`, exact same-origin / same-host gRPC,
+ *   `redirect: 'error'`, and raw UTF-8 byte caps on cards, JSON-RPC/REST responses, and SSE events).
+ * - TLS certificate SHA-256 fingerprint pinning on both HTTPS (`cork()`) and gRPC (`createSsl` +
+ *   pre-frame socket pin verification).
+ * - Supports `header`, `bearer`, `mtls`, `pop` (Ed25519 `ag-pop-v1`), and `oauth2` auth modes with
+ *   all secret credentials scrubbed from errors, `healthCheck()` details, and `DriverEvent` payloads.
  */
 export class A2aV1Driver implements HostDriver {
   readonly kind = 'a2a-v1.0' as const;
   readonly capabilities = A2A_DRIVER_CAPABILITIES;
 
-  readonly #targetsList: readonly A2aTargetConfig[];
-  readonly #targetsById = new Map<string, A2aTargetConfig>();
+  readonly #targetsList: readonly A2aV1DriverTarget[];
+  readonly #targetsById = new Map<string, A2aV1DriverTarget>();
   readonly #env: NodeJS.ProcessEnv;
-  readonly #fetchImpl: typeof fetch;
+  readonly #customFetchImpl: typeof fetch | undefined;
   readonly #defaultTimeoutMs: number;
   readonly #version: string;
+  readonly #defaultTls: A2aV1TargetTlsOverrides;
+  readonly #perTargetTls: Readonly<Record<string, A2aV1TargetTlsOverrides>>;
+  readonly #popIdentity: A2aV1PopIdentity | undefined;
 
   #started = false;
   #available = false;
   #lastDetails: string | undefined;
-  #nextRpcId = 1;
 
   readonly #discoveryCache = new Map<string, DiscoveredA2aTarget>();
+  readonly #failedTargets = new Set<string>();
+  readonly #oauth2Providers = new Map<string, () => Promise<Record<string, string>>>();
+  readonly #dynamicSecrets = new Set<string>();
   readonly #sessions = new Map<string, A2aSessionEntry>();
   readonly #pendingPermissions = new Map<string, PendingElicitation>();
   readonly #eventHandlers = new Set<(event: DriverEvent) => void>();
@@ -501,15 +948,26 @@ export class A2aV1Driver implements HostDriver {
       this.#targetsById.set(target.id, target);
     }
     this.#env = opts.env ?? process.env;
-    this.#fetchImpl = opts.fetchImpl ?? globalThis.fetch;
+    // Keep undefined when not injected so createGuardedA2aFetch can use node:https TLS pinning/mTLS.
+    this.#customFetchImpl = opts.fetchImpl;
     this.#defaultTimeoutMs = opts.defaultTimeoutMs ?? DEFAULT_A2A_TIMEOUT_MS;
     this.#version = opts.driverVersion ?? '5.1.0';
+    this.#defaultTls = {
+      caPath: opts.caPath,
+      caPem: opts.caPem,
+      clientCertPath: opts.clientCertPath,
+      clientCertPem: opts.clientCertPem,
+      clientKeyPath: opts.clientKeyPath,
+      clientKeyPem: opts.clientKeyPem,
+    };
+    this.#perTargetTls = opts.perTargetTls ?? {};
+    this.#popIdentity = opts.popIdentity;
   }
 
   async start(): Promise<void> {
     this.#started = true;
     try {
-      const health = await this.healthCheck();
+      const health = await this.healthCheck({ forceRefresh: true });
       this.#available = health.ok;
       this.#lastDetails = health.details;
     } catch (err) {
@@ -528,12 +986,33 @@ export class A2aV1Driver implements HostDriver {
         // best-effort shutdown cleanup
       }
     }
+    for (const cached of this.#discoveryCache.values()) {
+      closeClientTransportBestEffort(cached.client);
+    }
     this.#sessions.clear();
     this.#pendingPermissions.clear();
     this.#discoveryCache.clear();
+    this.#failedTargets.clear();
+    this.#oauth2Providers.clear();
+    this.#dynamicSecrets.clear();
   }
 
-  async healthCheck(): Promise<DriverHealth> {
+  invalidateDiscoveryCache(targetId?: string): void {
+    if (targetId !== undefined) {
+      const prev = this.#discoveryCache.get(targetId);
+      if (prev) closeClientTransportBestEffort(prev.client);
+      this.#discoveryCache.delete(targetId);
+      this.#failedTargets.delete(targetId);
+      return;
+    }
+    for (const prev of this.#discoveryCache.values()) {
+      closeClientTransportBestEffort(prev.client);
+    }
+    this.#discoveryCache.clear();
+    this.#failedTargets.clear();
+  }
+
+  async healthCheck(opts?: A2aHealthCheckOptions): Promise<DriverHealth> {
     const profiles = this.#getProfileDescriptors();
     if (this.#targetsList.length === 0) {
       this.#available = false;
@@ -547,13 +1026,17 @@ export class A2aV1Driver implements HostDriver {
       };
     }
 
+    const forceRefresh = opts?.forceRefresh === true;
     const probeResults = await Promise.all(
       this.#targetsList.map(async (target) => {
         try {
-          const discovered = await this.#discoverTarget(target);
+          const mustRefresh = forceRefresh || this.#failedTargets.has(target.id);
+          const discovered = await this.#getOrDiscoverTarget(target, mustRefresh);
+          this.#failedTargets.delete(target.id);
           return { id: target.id, ok: true as const, name: discovered.card.name };
         } catch (err) {
-          this.#discoveryCache.delete(target.id);
+          this.#evictDiscovery(target.id);
+          this.#failedTargets.add(target.id);
           return { id: target.id, ok: false as const, error: this.#sanitizeError(err) };
         }
       }),
@@ -566,7 +1049,9 @@ export class A2aV1Driver implements HostDriver {
 
     const parts: string[] = [];
     if (healthy.length > 0) {
-      parts.push(`healthy (${healthy.length}/${this.#targetsList.length}): ${healthy.map((h) => h.id).join(', ')}`);
+      parts.push(
+        `healthy (${healthy.length}/${this.#targetsList.length}): ${healthy.map((h) => h.id).join(', ')}`,
+      );
     }
     if (unhealthy.length > 0) {
       parts.push(
@@ -607,14 +1092,22 @@ export class A2aV1Driver implements HostDriver {
       throw new Error('Driver "a2a-v1.0" does not support session forking.');
     }
 
-    const target = this.#resolveTarget(opts.driverProfile);
-    const discovered = await this.#getOrDiscoverTarget(target);
+    const { target, profileSkillId } = this.#resolveTarget(opts.driverProfile);
+    const metadataSkillId = normalizeSkillId(opts.metadata?.['skillId']);
+    const explicitSkillId = normalizeSkillId(opts.skillId);
+    const targetSkillId = normalizeSkillId(target.skillId);
+    const skillId = explicitSkillId ?? metadataSkillId ?? profileSkillId ?? targetSkillId;
+
+    const discovered = await this.#getOrDiscoverTarget(target, false);
+    this.#failedTargets.delete(target.id);
 
     const driverSessionId = `a2a:${target.id}:${opts.sessionId || randomUUID()}`;
     const entry: A2aSessionEntry = {
       driverSessionId,
       target,
       discovered,
+      skillId,
+      metadata: opts.metadata !== undefined ? { ...opts.metadata } : undefined,
       contextId: randomUUID(),
       activeTurn: null,
       promptQueue: [],
@@ -666,7 +1159,7 @@ export class A2aV1Driver implements HostDriver {
       };
     }
 
-    this.#dispatchTurn(session, turnId, opts.prompt);
+    this.#dispatchTurn(session, turnId, opts.prompt, opts.attachments, opts.metadata);
     return {
       status: 'sent',
       turnId,
@@ -733,7 +1226,7 @@ export class A2aV1Driver implements HostDriver {
       turn.abortController.abort(new DOMException(cancelReason, 'AbortError'));
     }
 
-    await this.#sendTasksCancelOnce(session, turn, cancelReason);
+    await this.#sendTasksCancelOnce(session, turn);
   }
 
   async disposeSession(driverSessionId: string): Promise<void> {
@@ -759,7 +1252,7 @@ export class A2aV1Driver implements HostDriver {
       if (!turn.abortController.signal.aborted) {
         turn.abortController.abort(new DOMException('Session disposed', 'AbortError'));
       }
-      await this.#sendTasksCancelOnce(session, turn, 'Session disposed');
+      await this.#sendTasksCancelOnce(session, turn);
       session.activeTurn = null;
     }
   }
@@ -793,7 +1286,7 @@ export class A2aV1Driver implements HostDriver {
       (response.outcome === 'deny' ? 'Rejected by operator' : 'Cancelled by operator');
     pending.turn.cancelled = true;
     pending.turn.cancelReason = reason;
-    await this.#sendTasksCancelOnce(pending.session, pending.turn, reason);
+    await this.#sendTasksCancelOnce(pending.session, pending.turn);
     pending.resolve({ action: 'cancel', reason });
   }
 
@@ -812,7 +1305,7 @@ export class A2aV1Driver implements HostDriver {
   }
 
   // -------------------------------------------------------------------------
-  // Target Resolution, Discovery, Auth & Secret Redaction
+  // Target Resolution, Auth Modes, TLS, Discovery & Secret Redaction
   // -------------------------------------------------------------------------
 
   #getProfileDescriptors(): HostDriverProfileDescriptor[] {
@@ -823,20 +1316,35 @@ export class A2aV1Driver implements HostDriver {
     }));
   }
 
-  #resolveTarget(driverProfile: string | undefined): A2aTargetConfig {
+  #resolveTarget(driverProfile: string | undefined): {
+    readonly target: A2aV1DriverTarget;
+    readonly profileSkillId: string | undefined;
+  } {
     if (driverProfile !== undefined && driverProfile.trim() !== '') {
       const profileId = driverProfile.trim();
-      const target = this.#targetsById.get(profileId);
-      if (!target) {
-        throw new Error(
-          `Unknown A2A target profile "${profileId}". Only host-configured allowlisted A2A targets are permitted.`,
-        );
+      const direct = this.#targetsById.get(profileId);
+      if (direct) {
+        return { target: direct, profileSkillId: undefined };
       }
-      return target;
+      // Allow optional `<targetId>:<skillId>` or `<targetId>/<skillId>` selector for multi-skill targets
+      for (const sep of [':', '/'] as const) {
+        const idx = profileId.indexOf(sep);
+        if (idx > 0 && idx === profileId.lastIndexOf(sep)) {
+          const targetPart = profileId.slice(0, idx);
+          const skillPart = profileId.slice(idx + 1);
+          const matchedTarget = this.#targetsById.get(targetPart);
+          if (matchedTarget && SKILL_ID_RE.test(skillPart)) {
+            return { target: matchedTarget, profileSkillId: skillPart };
+          }
+        }
+      }
+      throw new Error(
+        `Unknown A2A target profile "${profileId}". Only host-configured allowlisted A2A targets are permitted.`,
+      );
     }
 
     if (this.#targetsList.length === 1) {
-      return this.#targetsList[0]!;
+      return { target: this.#targetsList[0]!, profileSkillId: undefined };
     }
     if (this.#targetsList.length === 0) {
       throw new Error('No A2A v1.0 targets are configured on this host.');
@@ -846,9 +1354,19 @@ export class A2aV1Driver implements HostDriver {
     );
   }
 
-  #resolveAuthHeader(target: A2aTargetConfig): { readonly name: string; readonly value: string } | null {
+  #effectiveAuthMode(target: A2aV1DriverTarget): A2aTargetAuthMode | 'none' {
+    if (target.authMode !== undefined) return target.authMode;
+    if (target.oauth2 !== undefined) return 'oauth2';
+    if (target.authHeader !== undefined) return 'header';
+    if (target.authEnvVar !== undefined) return 'bearer';
+    return 'none';
+  }
+
+  #resolveEnvSecret(target: A2aV1DriverTarget): string {
     if (!target.authEnvVar) {
-      return null;
+      throw new Error(
+        `A2A target "${target.id}" requires authEnvVar for the configured authMode.`,
+      );
     }
     const rawValue = this.#env[target.authEnvVar];
     const token = typeof rawValue === 'string' ? rawValue.trim() : '';
@@ -862,59 +1380,196 @@ export class A2aV1Driver implements HostDriver {
         `Invalid auth credential format in environment variable "${target.authEnvVar}" for A2A target "${target.id}".`,
       );
     }
+    return token;
+  }
+
+  #resolveStaticAuthHeaders(
+    target: A2aV1DriverTarget,
+    mode: 'header' | 'bearer',
+  ): Record<string, string> {
+    const token = this.#resolveEnvSecret(target);
+    if (mode === 'bearer') {
+      const value = /^bearer\s+/i.test(token) ? token : `Bearer ${token}`;
+      return { Authorization: value };
+    }
 
     const headerName = (target.authHeader ?? 'Authorization').trim();
     if (!headerName || /[\r\n:]/.test(headerName)) {
       throw new Error(`Invalid authHeader configured for A2A target "${target.id}".`);
     }
-
-    const headerValue =
-      headerName.toLowerCase() === 'authorization'
-        ? /^bearer\s+/i.test(token)
+    if (headerName.toLowerCase() === 'authorization') {
+      const value =
+        target.authMode === 'header'
           ? token
-          : `Bearer ${token}`
-        : token;
+          : /^bearer\s+/i.test(token)
+            ? token
+            : `Bearer ${token}`;
+      return { [headerName]: value };
+    }
+    return { [headerName]: token };
+  }
 
-    return { name: headerName, value: headerValue };
+  #resolveTargetTls(
+    target: A2aV1DriverTarget,
+    authMode: A2aTargetAuthMode | 'none',
+  ): ResolvedTlsMaterials {
+    const override = this.#perTargetTls[target.id];
+    const caPath = override?.caPath ?? target.caPath ?? this.#defaultTls.caPath;
+    const caRaw = override?.caPem ?? this.#defaultTls.caPem;
+    const caPem =
+      caRaw !== undefined
+        ? toBuffer(caRaw)
+        : caPath !== undefined
+          ? readPemFileSafe(caPath, 'CA certificate')
+          : undefined;
+
+    const clientCertPath =
+      override?.clientCertPath ??
+      target.clientCertPath ??
+      this.#defaultTls.clientCertPath ??
+      (authMode === 'mtls' ? this.#env['AG_REMOTE_A2A_CLIENT_CERT_PATH'] : undefined);
+    const clientCertRaw = override?.clientCertPem ?? this.#defaultTls.clientCertPem;
+    const clientCertPem =
+      clientCertRaw !== undefined
+        ? toBuffer(clientCertRaw)
+        : clientCertPath !== undefined && clientCertPath.trim().length > 0
+          ? readPemFileSafe(clientCertPath, 'client certificate')
+          : undefined;
+
+    const clientKeyPath =
+      override?.clientKeyPath ??
+      target.clientKeyPath ??
+      this.#defaultTls.clientKeyPath ??
+      (authMode === 'mtls' ? this.#env['AG_REMOTE_A2A_CLIENT_KEY_PATH'] : undefined);
+    const clientKeyRaw = override?.clientKeyPem ?? this.#defaultTls.clientKeyPem;
+    const clientKeyPem =
+      clientKeyRaw !== undefined
+        ? toBuffer(clientKeyRaw)
+        : clientKeyPath !== undefined && clientKeyPath.trim().length > 0
+          ? readPemFileSafe(clientKeyPath, 'client private key')
+          : undefined;
+
+    if (clientKeyPem) {
+      this.#rememberSecret(clientKeyPem.toString('utf8'));
+    }
+
+    if (authMode === 'mtls' && (!clientCertPem || !clientKeyPem)) {
+      throw new Error(
+        `A2A target "${target.id}" uses authMode "mtls" but client certificate/key material is not configured.`,
+      );
+    }
+
+    return { caPem, clientCertPem, clientKeyPem };
+  }
+
+  #resolvePopIdentity(target: A2aV1DriverTarget): A2aV1PopIdentity {
+    if (this.#popIdentity) {
+      this.#rememberSecret(this.#popIdentity.privateKeyPem);
+      return this.#popIdentity;
+    }
+    const hostId = this.#env['AG_REMOTE_A2A_POP_HOST_ID']?.trim() ?? '';
+    const keyPath = this.#env['AG_REMOTE_A2A_POP_PRIVATE_KEY_PATH']?.trim() ?? '';
+    const keyPemEnv = this.#env['AG_REMOTE_A2A_POP_PRIVATE_KEY_PEM']?.trim() ?? '';
+    const privateKeyPem = keyPath
+      ? readPemFileSafe(keyPath, 'Ed25519 PoP private key').toString('utf8')
+      : keyPemEnv;
+    if (!hostId || !privateKeyPem) {
+      throw new Error(
+        `A2A target "${target.id}" uses authMode "pop" but no Ed25519 popIdentity is configured.`,
+      );
+    }
+    this.#rememberSecret(privateKeyPem);
+    return { hostId, privateKeyPem };
+  }
+
+  #buildAuthProvider(
+    target: A2aV1DriverTarget,
+    authMode: A2aTargetAuthMode | 'none',
+    tls: ResolvedTlsMaterials,
+  ): AuthHeaderProvider | undefined {
+    switch (authMode) {
+      case 'none':
+      case 'mtls':
+      case 'pop':
+        return undefined;
+      case 'header':
+      case 'bearer':
+        // Validate eagerly so missing/malformed credentials fail before any network request.
+        this.#resolveStaticAuthHeaders(target, authMode);
+        return () => this.#resolveStaticAuthHeaders(target, authMode);
+      case 'oauth2': {
+        if (!target.oauth2) {
+          throw new Error(
+            `A2A target "${target.id}" uses authMode "oauth2" but oauth2 configuration is missing.`,
+          );
+        }
+        const oauthCfg = target.oauth2;
+        if (!this.#env[oauthCfg.clientIdEnvVar]?.trim()) {
+          throw new Error(
+            `Required OAuth2 client ID env var "${oauthCfg.clientIdEnvVar}" is not set for A2A target "${target.id}".`,
+          );
+        }
+        if (!this.#env[oauthCfg.clientSecretEnvVar]?.trim()) {
+          throw new Error(
+            `Required OAuth2 client secret env var "${oauthCfg.clientSecretEnvVar}" is not set for A2A target "${target.id}".`,
+          );
+        }
+        let provider = this.#oauth2Providers.get(target.id);
+        if (!provider) {
+          // Use a dedicated guarded fetch without allowedOrigin since the OAuth2 IdP may differ.
+          const oauthFetch = createGuardedA2aFetch({
+            ...(this.#customFetchImpl !== undefined ? { baseFetch: this.#customFetchImpl } : {}),
+            allowInsecureLoopbackHttp: oauthCfg.allowHttpLocalhost === true,
+            timeoutMs: this.#targetTimeoutMs(target),
+            secretsToScrub: () => this.#collectSecretValues(),
+            ...(tls.caPem !== undefined ? { caPem: tls.caPem } : {}),
+          });
+          const rawProvider = createOAuth2ClientCredentialsProvider(oauthCfg, oauthFetch, this.#env);
+          provider = async () => {
+            const headers = await rawProvider();
+            for (const val of Object.values(headers)) {
+              this.#rememberSecret(val);
+            }
+            return headers;
+          };
+          this.#oauth2Providers.set(target.id, provider);
+        }
+        return provider;
+      }
+    }
+  }
+
+  #rememberSecret(value: string): void {
+    const trimmed = value.trim();
+    if (trimmed.length >= 4) {
+      this.#dynamicSecrets.add(trimmed);
+    }
   }
 
   #collectSecretValues(): string[] {
-    const secrets = new Set<string>();
+    const secrets = new Set<string>(this.#dynamicSecrets);
+    if (this.#popIdentity?.privateKeyPem) {
+      secrets.add(this.#popIdentity.privateKeyPem.trim());
+    }
     for (const target of this.#targetsList) {
-      if (!target.authEnvVar) continue;
-      const raw = this.#env[target.authEnvVar];
-      if (typeof raw !== 'string') continue;
-      const trimmed = raw.trim();
-      if (trimmed.length >= 4) {
-        secrets.add(trimmed);
-        if (/^bearer\s+/i.test(trimmed)) {
-          const stripped = trimmed.replace(/^bearer\s+/i, '').trim();
-          if (stripped.length >= 4) secrets.add(stripped);
-        } else {
-          secrets.add(`Bearer ${trimmed}`);
+      if (target.authEnvVar) {
+        const raw = this.#env[target.authEnvVar];
+        if (typeof raw === 'string' && raw.trim().length >= 4) {
+          secrets.add(raw.trim());
         }
-        try {
-          const encoded = encodeURIComponent(trimmed);
-          if (encoded.length >= 4) secrets.add(encoded);
-        } catch {
-          // ignore encoding error
+      }
+      if (target.oauth2?.clientSecretEnvVar) {
+        const raw = this.#env[target.oauth2.clientSecretEnvVar];
+        if (typeof raw === 'string' && raw.trim().length >= 4) {
+          secrets.add(raw.trim());
         }
       }
     }
-    // Replace longer secret strings before shorter substrings so "Bearer <tok>" scrubs cleanly
-    return [...secrets].sort((a, b) => b.length - a.length);
+    return [...secrets];
   }
 
   #sanitizeText(text: string): string {
-    let out = text;
-    for (const secret of this.#collectSecretValues()) {
-      if (out.includes(secret)) {
-        out = out.split(secret).join('[REDACTED]');
-      }
-    }
-    // Also scrub any generic Authorization header dump
-    out = out.replace(/(authorization\s*:\s*bearer\s+)[^\s'",;}\]]+/gi, '$1[REDACTED]');
-    return out;
+    return scrubA2aSecret(text, this.#collectSecretValues());
   }
 
   #sanitizeError(err: unknown): string {
@@ -932,140 +1587,197 @@ export class A2aV1Driver implements HostDriver {
     return this.#sanitizeText(String(err));
   }
 
-  #targetTimeoutMs(target: A2aTargetConfig): number {
+  #targetTimeoutMs(target: A2aV1DriverTarget): number {
     return target.timeoutMs ?? this.#defaultTimeoutMs;
   }
 
-  async #getOrDiscoverTarget(target: A2aTargetConfig): Promise<DiscoveredA2aTarget> {
+  #evictDiscovery(targetId: string): void {
+    const prev = this.#discoveryCache.get(targetId);
+    if (prev) {
+      closeClientTransportBestEffort(prev.client);
+      this.#discoveryCache.delete(targetId);
+    }
+  }
+
+  async #getOrDiscoverTarget(
+    target: A2aV1DriverTarget,
+    forceRefresh: boolean,
+  ): Promise<DiscoveredA2aTarget> {
+    const ttlMs = target.cardCacheTtlMs ?? DEFAULT_A2A_CARD_CACHE_TTL_MS;
     const cached = this.#discoveryCache.get(target.id);
-    if (cached && cached.target.baseUrl === target.baseUrl) {
+    if (
+      !forceRefresh &&
+      cached &&
+      cached.target.baseUrl === target.baseUrl &&
+      ttlMs > 0 &&
+      Date.now() - cached.discoveredAtMs < ttlMs
+    ) {
       return cached;
     }
     return this.#discoverTarget(target);
   }
 
-  async #discoverTarget(target: A2aTargetConfig): Promise<DiscoveredA2aTarget> {
-    const allowHttpLocalhost = target.allowHttpLocalhost === true;
-    const baseUrl = validateA2aTargetUrl(target.baseUrl, allowHttpLocalhost);
-    const auth = this.#resolveAuthHeader(target);
-
-    const basePath = baseUrl.pathname.replace(/\/+$/, '');
-    const cardUrl = `${baseUrl.origin}${basePath}/.well-known/agent-card.json`;
-
-    const headers: Record<string, string> = {
-      Accept: 'application/json',
-    };
-    if (auth) {
-      headers[auth.name] = auth.value;
-    }
-
-    const { controller, cleanup } = createLinkedController(undefined, this.#targetTimeoutMs(target));
-    try {
-      let response: Response;
-      try {
-        response = await this.#fetchImpl(cardUrl, {
-          method: 'GET',
-          headers,
-          redirect: 'error',
-          signal: controller.signal,
+  #createGuardedGrpcTransportFactory(
+    target: A2aV1DriverTarget,
+    baseUrl: URL,
+    allowHttpLocalhost: boolean,
+    tls: ResolvedTlsMaterials,
+  ): TransportFactory {
+    const baseHost = normalizeHost(baseUrl.hostname);
+    return {
+      protocolName: 'GRPC',
+      async create(rawUrl: string, agentCard: AgentCard): Promise<Transport> {
+        const parsed = validateRemoteA2aUrl(rawUrl, {
+          allowInsecureLoopbackHttp: allowHttpLocalhost,
         });
-      } catch (err) {
-        throw new Error(
-          this.#sanitizeText(
-            `A2A AgentCard fetch failed for target "${target.id}": ${this.#sanitizeError(err)}`,
-          ),
-        );
-      }
-
-      if (response.status >= 300 && response.status < 400) {
-        await response.body?.cancel().catch(() => {});
-        throw new Error(
-          `SSRF protection rejected HTTP ${response.status} redirect during A2A AgentCard discovery for target "${target.id}".`,
-        );
-      }
-
-      if (!response.ok) {
-        let snippet = '';
-        try {
-          snippet = (await readBoundedResponseText(response, MAX_A2A_ERROR_BODY_BYTES, controller.signal)).trim();
-        } catch {
-          // ignore error body read failure
+        if (parsed.protocol !== baseUrl.protocol || normalizeHost(parsed.hostname) !== baseHost) {
+          throw new Error(
+            `SSRF protection rejected cross-host AgentCard GRPC interface URL (expected ${baseUrl.protocol}//${baseUrl.hostname}, got "${parsed.origin}").`,
+          );
         }
-        const safeSnippet = snippet ? `: ${this.#sanitizeText(clampString(snippet, 300))}` : '';
-        throw new Error(
-          `A2A AgentCard discovery failed for target "${target.id}" (HTTP ${response.status})${safeSnippet}`,
-        );
-      }
+        const creds = buildGrpcChannelCredentials(parsed, target, allowHttpLocalhost, tls);
+        const defaultPort = parsed.protocol === 'https:' ? '443' : '80';
+        const endpoint = parsed.port ? parsed.host : `${parsed.host}:${defaultPort}`;
+        const inner = new GrpcTransportFactory({ grpcChannelCredentials: creds });
+        return inner.create(endpoint, agentCard);
+      },
+    };
+  }
 
-      const rawText = await readBoundedResponseText(response, MAX_AGENT_CARD_BYTES, controller.signal);
+  async #discoverTarget(target: A2aV1DriverTarget): Promise<DiscoveredA2aTarget> {
+    const allowHttpLocalhost = target.allowHttpLocalhost === true;
+    const baseUrl = validateRemoteA2aUrl(target.baseUrl, {
+      allowInsecureLoopbackHttp: allowHttpLocalhost,
+    });
+    const authMode = this.#effectiveAuthMode(target);
+    const tls = this.#resolveTargetTls(target, authMode);
+    const popIdentity = authMode === 'pop' ? this.#resolvePopIdentity(target) : undefined;
+    const authProvider = this.#buildAuthProvider(target, authMode, tls);
+    const effectiveTlsMode: HttpsTlsMode | undefined =
+      target.tlsMode ?? (authMode === 'mtls' ? 'mtls' : undefined);
 
-      let parsedJson: unknown;
-      try {
-        parsedJson = JSON.parse(rawText);
-      } catch {
-        throw new Error(`A2A AgentCard for target "${target.id}" returned invalid JSON.`);
-      }
+    const guardedFetch = createGuardedA2aFetch({
+      ...(this.#customFetchImpl !== undefined ? { baseFetch: this.#customFetchImpl } : {}),
+      allowInsecureLoopbackHttp: allowHttpLocalhost,
+      allowedOrigin: baseUrl.origin,
+      maxCardBytes: MAX_AGENT_CARD_BYTES,
+      maxRpcBytes: MAX_A2A_JSON_RPC_BYTES,
+      maxSseEventBytes: MAX_A2A_SSE_EVENT_BYTES,
+      timeoutMs: this.#targetTimeoutMs(target),
+      secretsToScrub: () => this.#collectSecretValues(),
+      ...(target.certFingerprintSha256 !== undefined
+        ? { certFingerprintSha256: target.certFingerprintSha256 }
+        : {}),
+      ...(tls.caPem !== undefined ? { caPem: tls.caPem } : {}),
+      ...(tls.clientCertPem !== undefined ? { clientCertPem: tls.clientCertPem } : {}),
+      ...(tls.clientKeyPem !== undefined ? { clientKeyPem: tls.clientKeyPem } : {}),
+      ...(effectiveTlsMode !== undefined ? { tlsMode: effectiveTlsMode } : {}),
+      ...(target.targetHostId !== undefined ? { targetHostId: target.targetHostId } : {}),
+      ...(popIdentity !== undefined ? { popIdentity } : {}),
+      ...(authProvider !== undefined ? { authProvider } : {}),
+    });
 
-      const validated = A2aAgentCardSchema.safeParse(parsedJson);
-      if (!validated.success) {
-        throw new Error(
-          this.#sanitizeText(
-            `A2A AgentCard schema validation failed for target "${target.id}": ${validated.error.issues
-              .map((i) => `${i.path.join('.') || '<root>'}: ${i.message}`)
-              .join('; ')}`,
-          ),
-        );
-      }
+    const resolver = new DefaultAgentCardResolver({ fetchImpl: guardedFetch });
+    const basePath = baseUrl.pathname.replace(/\/+$/, '');
+    const resolverBase = `${baseUrl.origin}${basePath}/`;
 
-      const card = validated.data;
-
-      // Verify top-level `card.url` (if present) and EVERY `supportedInterfaces[].url` are strictly same-origin
-      let validatedCardUrl: URL | undefined;
-      if (card.url !== undefined) {
-        validatedCardUrl = verifyA2aSameOrigin(card.url, baseUrl, allowHttpLocalhost);
-      }
-
-      let selectedRpcUrl: URL | undefined;
-      for (const iface of card.supportedInterfaces) {
-        const verifiedUrl = verifyA2aSameOrigin(iface.url, baseUrl, allowHttpLocalhost);
-        if (!selectedRpcUrl && isJsonRpcInterface(iface)) {
-          selectedRpcUrl = verifiedUrl;
-        }
-      }
-
-      if (card.supportedInterfaces.length > 0 && !selectedRpcUrl) {
-        throw new Error(
-          `A2A AgentCard for target "${target.id}" does not advertise a compatible JSON-RPC interface.`,
-        );
-      }
-
-      const rpcUrl = selectedRpcUrl ?? validatedCardUrl ?? baseUrl;
-      const supportsStreaming = card.capabilities?.streaming !== false;
-
-      const discovered: DiscoveredA2aTarget = {
-        target,
-        baseUrl,
-        rpcUrl,
-        card,
-        supportsStreaming,
-        discoveredAtMs: Date.now(),
-      };
-      this.#discoveryCache.set(target.id, discovered);
-      return discovered;
-    } finally {
-      cleanup();
+    let rawCard: AgentCard;
+    try {
+      rawCard = await resolver.resolve(resolverBase, AGENT_CARD_PATH);
+    } catch (err) {
+      throw new Error(
+        this.#sanitizeText(
+          `A2A AgentCard fetch failed for target "${target.id}": ${this.#sanitizeError(err)}`,
+        ),
+      );
     }
+
+    const card = validateDiscoveredAgentCard(rawCard, target.id, baseUrl, allowHttpLocalhost);
+    const preferredBindings: readonly A2aProtocolBinding[] | undefined = target.preferredBindings;
+    const factory = new ClientFactory({
+      transports: [
+        new JsonRpcTransportFactory({ fetchImpl: guardedFetch }),
+        new RestTransportFactory({ fetchImpl: guardedFetch }),
+        this.#createGuardedGrpcTransportFactory(target, baseUrl, allowHttpLocalhost, tls),
+      ],
+      cardResolver: resolver,
+      ...(preferredBindings && preferredBindings.length > 0
+        ? { preferredTransports: [...preferredBindings] }
+        : {}),
+      clientConfig: {
+        acceptedOutputModes: [...DEFAULT_ACCEPTED_OUTPUT_MODES],
+        polling: card.capabilities?.streaming === false,
+      },
+    });
+
+    let client: Client;
+    try {
+      client = await factory.createFromAgentCard(card);
+    } catch (err) {
+      throw new Error(
+        this.#sanitizeText(
+          `Failed to initialize A2A client for target "${target.id}": ${this.#sanitizeError(err)}`,
+        ),
+      );
+    }
+
+    const discovered: DiscoveredA2aTarget = {
+      target,
+      baseUrl,
+      card,
+      client,
+      supportsStreaming: card.capabilities?.streaming !== false,
+      discoveredAtMs: Date.now(),
+      authProvider,
+      popIdentity,
+    };
+
+    const prev = this.#discoveryCache.get(target.id);
+    if (prev && prev.client !== client) {
+      closeClientTransportBestEffort(prev.client);
+    }
+    this.#discoveryCache.set(target.id, discovered);
+    return discovered;
   }
 
   // -------------------------------------------------------------------------
-  // Turn Execution, SSE Streaming, Non-Streaming Fallback & Elicitation
+  // Turn Execution, Streaming, Polling Fallback & Elicitation
   // -------------------------------------------------------------------------
 
-  #dispatchTurn(session: A2aSessionEntry, turnId: string, prompt: string): void {
+  #dispatchTurn(
+    session: A2aSessionEntry,
+    turnId: string,
+    prompt: string,
+    attachments: readonly DriverPromptAttachment[] | undefined,
+    metadata: Readonly<Record<string, unknown>> | undefined,
+  ): void {
+    let promptSkillId: string | undefined;
+    try {
+      promptSkillId = normalizeSkillId(metadata?.['skillId']);
+    } catch (err) {
+      this.#emitEvent({
+        type: 'turn.started',
+        driverSessionId: session.driverSessionId,
+        turnId,
+        timestamp: new Date().toISOString(),
+      });
+      this.#emitEvent({
+        type: 'turn.failed',
+        driverSessionId: session.driverSessionId,
+        turnId,
+        error: this.#sanitizeError(err),
+        timestamp: new Date().toISOString(),
+      });
+      this.#drainPromptQueue(session);
+      return;
+    }
+
     const turn: A2aActiveTurn = {
       turnId,
       taskId: undefined,
       contextId: session.contextId,
+      skillId: promptSkillId ?? session.skillId,
+      metadata: metadata !== undefined ? { ...metadata } : undefined,
       abortController: new AbortController(),
       emittedText: '',
       lastStatusText: '',
@@ -1087,17 +1799,31 @@ export class A2aV1Driver implements HostDriver {
       timestamp: new Date().toISOString(),
     });
 
-    void this.#runTurn(session, turn, prompt);
+    const initialParts = buildA2aOutboundParts(prompt, attachments);
+    void this.#runTurn(session, turn, initialParts);
   }
 
-  async #runTurn(session: A2aSessionEntry, turn: A2aActiveTurn, initialPrompt: string): Promise<void> {
-    let outboundText = initialPrompt;
+  async #runTurn(
+    session: A2aSessionEntry,
+    turn: A2aActiveTurn,
+    initialParts: Part[],
+  ): Promise<void> {
+    let outboundParts = initialParts;
 
     try {
       while (!turn.terminalEmitted && !turn.cancelled && !session.disposed) {
-        const outcome = session.discovered.supportsStreaming
-          ? await this.#executeStreamingCall(session, turn, outboundText)
-          : await this.#executeNonStreamingCall(session, turn, outboundText);
+        let outcome = session.discovered.supportsStreaming
+          ? await this.#executeStreamingCall(session, turn, outboundParts)
+          : await this.#executeNonStreamingCall(session, turn, outboundParts);
+
+        if (
+          outcome.outcome === 'poll' &&
+          !turn.terminalEmitted &&
+          !turn.cancelled &&
+          !session.disposed
+        ) {
+          outcome = await this.#pollTaskUntilSettled(session, turn);
+        }
 
         if (turn.terminalEmitted || session.disposed) {
           break;
@@ -1114,14 +1840,15 @@ export class A2aV1Driver implements HostDriver {
             break;
           }
           if (decision.action === 'cancel' || turn.cancelled) {
-            const reason = decision.action === 'cancel' ? decision.reason : (turn.cancelReason ?? 'Cancelled');
+            const reason =
+              decision.action === 'cancel' ? decision.reason : (turn.cancelReason ?? 'Cancelled');
             turn.cancelled = true;
             turn.cancelReason = reason;
-            await this.#sendTasksCancelOnce(session, turn, reason);
+            await this.#sendTasksCancelOnce(session, turn);
             this.#emitCancelledOnce(session, turn, reason);
             break;
           }
-          outboundText = decision.answerText;
+          outboundParts = [ensureA2aPartText(decision.answerText)];
           continue;
         }
 
@@ -1129,12 +1856,11 @@ export class A2aV1Driver implements HostDriver {
           break;
         }
 
-        // Stream or non-streaming call ended without reaching a terminal state or input-required
         throw new Error('A2A remote agent ended response before reaching a terminal task state.');
       }
     } catch (err) {
       if (!session.disposed && !turn.terminalEmitted) {
-        if (turn.cancelled || (isAbortError(err) && turn.abortController.signal.aborted)) {
+        if (turn.cancelled || (turn.abortController.signal.aborted && isAbortError(err))) {
           this.#emitCancelledOnce(session, turn, turn.cancelReason ?? 'Turn cancelled');
         } else {
           turn.terminalEmitted = true;
@@ -1163,372 +1889,243 @@ export class A2aV1Driver implements HostDriver {
     if (session.disposed || session.activeTurn !== null) return;
     const next = session.promptQueue.shift();
     if (!next) return;
-    this.#dispatchTurn(session, next.turnId, next.prompt);
+    this.#dispatchTurn(session, next.turnId, next.prompt, next.attachments, next.metadata);
   }
 
-  #buildMessageParams(turn: A2aActiveTurn, text: string): Record<string, unknown> {
-    const message: A2aMessage = {
-      kind: 'message',
-      messageId: randomUUID(),
-      role: 'user',
-      parts: [{ kind: 'text', text }],
-      ...(turn.taskId !== undefined ? { taskId: turn.taskId } : {}),
-      contextId: turn.contextId,
+  #buildSendMessageRequest(
+    session: A2aSessionEntry,
+    turn: A2aActiveTurn,
+    parts: Part[],
+    returnImmediately: boolean,
+  ): SendMessageRequest {
+    const mergedMetadata: Record<string, unknown> = {
+      ...(session.metadata ?? {}),
+      ...(turn.metadata ?? {}),
+      ...(turn.skillId !== undefined ? { skillId: turn.skillId } : {}),
     };
+    const metadata = Object.keys(mergedMetadata).length > 0 ? mergedMetadata : undefined;
+
     return {
-      message,
-      configuration: {
-        acceptedOutputModes: ['text/plain', 'text/markdown', 'text/x-diff'],
+      tenant: '',
+      message: {
+        messageId: randomUUID(),
+        contextId: turn.contextId,
+        taskId: turn.taskId ?? '',
+        role: Role.ROLE_USER,
+        parts,
+        metadata: undefined,
+        extensions: [],
+        referenceTaskIds: [],
       },
+      configuration: {
+        acceptedOutputModes: [...DEFAULT_ACCEPTED_OUTPUT_MODES],
+        taskPushNotificationConfig: undefined,
+        returnImmediately,
+      },
+      metadata,
+    };
+  }
+
+  async #buildRequestOptions(
+    discovered: DiscoveredA2aTarget,
+    signal: AbortSignal | undefined,
+    grpcMethod: GrpcRpcMethodName,
+  ): Promise<RequestOptions> {
+    const serviceParameters = ServiceParameters.create(withA2AVersion(A2A_PROTOCOL_VERSION));
+    if (discovered.client.transport.protocolName.toUpperCase() === 'GRPC') {
+      if (discovered.authProvider) {
+        const headers = await discovered.authProvider();
+        for (const [k, v] of Object.entries(headers)) {
+          serviceParameters[k.toLowerCase()] = v;
+        }
+      }
+      if (discovered.popIdentity) {
+        const popHeaders = signHttpPopHeaders({
+          method: 'POST',
+          pathAndQuery: `/lf.a2a.v1.A2AService/${grpcMethod}`,
+          targetHostId: discovered.target.targetHostId ?? discovered.baseUrl.origin,
+          peerHostId: discovered.popIdentity.hostId,
+          privateKeyPem: discovered.popIdentity.privateKeyPem,
+        });
+        for (const [k, v] of Object.entries(popHeaders)) {
+          serviceParameters[k.toLowerCase()] = v;
+        }
+      }
+    }
+    return {
+      serviceParameters,
+      ...(signal !== undefined ? { signal } : {}),
     };
   }
 
   async #executeStreamingCall(
     session: A2aSessionEntry,
     turn: A2aActiveTurn,
-    text: string,
+    parts: Part[],
   ): Promise<PayloadProcessOutcome> {
-    const rpcId = this.#nextRpcId++;
-    const body = JSON.stringify({
-      jsonrpc: '2.0',
-      id: rpcId,
-      method: 'message/stream',
-      params: this.#buildMessageParams(turn, text),
-    });
+    const req = this.#buildSendMessageRequest(session, turn, parts, false);
+    const reqOpts = await this.#buildRequestOptions(
+      session.discovered,
+      turn.abortController.signal,
+      'SendStreamingMessage',
+    );
+    let lastOutcome: PayloadProcessOutcome = { outcome: 'continue' };
 
-    const headers = this.#buildRpcHeaders(session.target, 'text/event-stream, application/json');
-    const timeoutMs = this.#targetTimeoutMs(session.target);
-
-    // Apply timeout to initial response headers; clear only the connect timer once headers arrive
-    // while keeping `connectController` linked to `turn.abortController` for full SSE stream abort teardown.
-    const {
-      controller: connectController,
-      clearTimer: clearConnectTimer,
-      cleanup: cleanupConnect,
-    } = createLinkedController(turn.abortController.signal, timeoutMs);
-
-    try {
-      let response: Response;
-      try {
-        response = await this.#fetchImpl(session.discovered.rpcUrl.href, {
-          method: 'POST',
-          headers,
-          body,
-          redirect: 'error',
-          signal: connectController.signal,
-        });
-      } catch (err) {
-        if (turn.cancelled || turn.abortController.signal.aborted) {
-          throw createAbortError(turn.abortController.signal);
-        }
-        throw new Error(
-          this.#sanitizeText(`A2A message/stream request failed: ${this.#sanitizeError(err)}`),
-        );
+    for await (const event of session.discovered.client.sendMessageStream(req, reqOpts)) {
+      if (turn.cancelled || session.disposed) {
+        return { outcome: 'terminal' };
       }
-      clearConnectTimer();
-
-      if (response.status >= 300 && response.status < 400) {
-        await response.body?.cancel().catch(() => {});
-        throw new Error(
-          `SSRF protection rejected HTTP ${response.status} redirect on A2A message/stream.`,
-        );
+      const outcome = this.#processStreamResponse(session, turn, event);
+      lastOutcome = outcome;
+      if (outcome.outcome === 'terminal' || outcome.outcome === 'input-required') {
+        return outcome;
       }
-
-      if (!response.ok) {
-        let snippet = '';
-        try {
-          snippet = (
-            await readBoundedResponseText(response, MAX_A2A_ERROR_BODY_BYTES, turn.abortController.signal)
-          ).trim();
-        } catch {
-          // ignore snippet read errors
-        }
-        const safeSnippet = snippet ? `: ${this.#sanitizeText(clampString(snippet, 300))}` : '';
-        throw new Error(`A2A message/stream failed (HTTP ${response.status})${safeSnippet}`);
-      }
-
-      const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
-      if (!contentType.includes('text/event-stream')) {
-        // A2A v1.0 allows returning an immediate JSON-RPC application/json response
-        const rawJsonText = await readBoundedResponseText(
-          response,
-          MAX_A2A_JSON_RPC_BYTES,
-          turn.abortController.signal,
-        );
-        return this.#processJsonRpcBody(session, turn, rawJsonText, 'message/stream');
-      }
-
-      if (!response.body) {
-        throw new Error('A2A message/stream returned an empty SSE response body.');
-      }
-
-      for await (const sseEvent of parseSseStream(response.body, {
-        maxEventBytes: MAX_A2A_SSE_EVENT_BYTES,
-        signal: turn.abortController.signal,
-      })) {
-        const data = sseEvent.data.trim();
-        if (!data || data === '[DONE]') continue;
-
-        const outcome = this.#processSseFrame(session, turn, data);
-        if (outcome.outcome === 'terminal' || outcome.outcome === 'input-required') {
-          return outcome;
-        }
-      }
-
-      return { outcome: 'continue' };
-    } finally {
-      cleanupConnect();
     }
+
+    return lastOutcome;
   }
 
   async #executeNonStreamingCall(
     session: A2aSessionEntry,
     turn: A2aActiveTurn,
-    text: string,
+    parts: Part[],
   ): Promise<PayloadProcessOutcome> {
-    const initialResult = await this.#sendJsonRpcRequest(
-      session.target,
-      session.discovered.rpcUrl,
-      'message/send',
-      this.#buildMessageParams(turn, text),
+    const req = this.#buildSendMessageRequest(session, turn, parts, false);
+    const { controller, cleanup } = createLinkedController(
       turn.abortController.signal,
+      this.#targetTimeoutMs(session.target),
     );
-
-    let outcome = this.#processA2aPayload(session, turn, initialResult);
-    let polls = 0;
-
-    while (outcome.outcome === 'poll' && !turn.terminalEmitted && !turn.cancelled && !session.disposed) {
-      if (!turn.taskId) {
-        throw new Error('A2A message/send returned non-terminal state without a taskId for polling.');
-      }
-      if (polls >= MAX_NON_STREAMING_POLLS) {
-        throw new Error(`A2A tasks/get polling exceeded ${MAX_NON_STREAMING_POLLS} attempts.`);
-      }
-      polls += 1;
-      await sleepAbortable(DEFAULT_POLL_INTERVAL_MS, turn.abortController.signal);
-      const polledResult = await this.#sendJsonRpcRequest(
-        session.target,
-        session.discovered.rpcUrl,
-        'tasks/get',
-        { id: turn.taskId },
-        turn.abortController.signal,
-      );
-      outcome = this.#processA2aPayload(session, turn, polledResult);
-    }
-
-    return outcome;
-  }
-
-  #buildRpcHeaders(target: A2aTargetConfig, accept: string): Record<string, string> {
-    const auth = this.#resolveAuthHeader(target);
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      Accept: accept,
-    };
-    if (auth) {
-      headers[auth.name] = auth.value;
-    }
-    return headers;
-  }
-
-  async #sendJsonRpcRequest(
-    target: A2aTargetConfig,
-    rpcUrl: URL,
-    method: string,
-    params: Record<string, unknown>,
-    parentSignal?: AbortSignal,
-  ): Promise<unknown> {
-    const rpcId = this.#nextRpcId++;
-    const body = JSON.stringify({
-      jsonrpc: '2.0',
-      id: rpcId,
-      method,
-      params,
-    });
-    const headers = this.#buildRpcHeaders(target, 'application/json');
-    const { controller, cleanup } = createLinkedController(parentSignal, this.#targetTimeoutMs(target));
-
     try {
-      let response: Response;
-      try {
-        response = await this.#fetchImpl(rpcUrl.href, {
-          method: 'POST',
-          headers,
-          body,
-          redirect: 'error',
-          signal: controller.signal,
-        });
-      } catch (err) {
-        if (parentSignal?.aborted) {
-          throw createAbortError(parentSignal);
-        }
-        throw new Error(
-          this.#sanitizeText(`A2A JSON-RPC "${method}" request failed: ${this.#sanitizeError(err)}`),
-        );
-      }
-
-      if (response.status >= 300 && response.status < 400) {
-        await response.body?.cancel().catch(() => {});
-        throw new Error(
-          `SSRF protection rejected HTTP ${response.status} redirect on A2A JSON-RPC "${method}".`,
-        );
-      }
-
-      if (!response.ok) {
-        let snippet = '';
-        try {
-          snippet = (
-            await readBoundedResponseText(response, MAX_A2A_ERROR_BODY_BYTES, controller.signal)
-          ).trim();
-        } catch {
-          // ignore snippet read errors
-        }
-        const safeSnippet = snippet ? `: ${this.#sanitizeText(clampString(snippet, 300))}` : '';
-        throw new Error(`A2A JSON-RPC "${method}" failed (HTTP ${response.status})${safeSnippet}`);
-      }
-
-      const rawText = await readBoundedResponseText(response, MAX_A2A_JSON_RPC_BYTES, controller.signal);
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        throw new Error(`A2A JSON-RPC "${method}" returned invalid JSON.`);
-      }
-
-      const rpc = A2aJsonRpcResponseSchema.safeParse(parsed);
-      if (!rpc.success) {
-        throw new Error(`A2A JSON-RPC "${method}" returned a malformed JSON-RPC 2.0 envelope.`);
-      }
-      if (rpc.data.error) {
-        throw new Error(
-          this.#sanitizeText(
-            `A2A JSON-RPC "${method}" error (${rpc.data.error.code}): ${rpc.data.error.message}`,
-          ),
-        );
-      }
-      return rpc.data.result;
+      const reqOpts = await this.#buildRequestOptions(
+        session.discovered,
+        controller.signal,
+        'SendMessage',
+      );
+      const result = await session.discovered.client.sendMessage(req, reqOpts);
+      return this.#processSendMessageResult(session, turn, result);
     } finally {
       cleanup();
     }
   }
 
-  async #sendTasksCancelOnce(
+  async #pollTaskUntilSettled(
     session: A2aSessionEntry,
     turn: A2aActiveTurn,
-    reason: string,
-  ): Promise<void> {
+  ): Promise<PayloadProcessOutcome> {
+    let outcome: PayloadProcessOutcome = { outcome: 'poll' };
+    let polls = 0;
+
+    while (
+      outcome.outcome === 'poll' &&
+      !turn.terminalEmitted &&
+      !turn.cancelled &&
+      !session.disposed
+    ) {
+      if (!turn.taskId) {
+        throw new Error('A2A SendMessage returned non-terminal state without a taskId for polling.');
+      }
+      if (polls >= MAX_NON_STREAMING_POLLS) {
+        throw new Error(`A2A GetTask polling exceeded ${MAX_NON_STREAMING_POLLS} attempts.`);
+      }
+      polls += 1;
+      await sleepAbortable(DEFAULT_POLL_INTERVAL_MS, turn.abortController.signal);
+
+      const getReq: GetTaskRequest = {
+        tenant: '',
+        id: turn.taskId,
+      };
+      const { controller, cleanup } = createLinkedController(
+        turn.abortController.signal,
+        this.#targetTimeoutMs(session.target),
+      );
+      try {
+        const reqOpts = await this.#buildRequestOptions(
+          session.discovered,
+          controller.signal,
+          'GetTask',
+        );
+        const task = await session.discovered.client.getTask(getReq, reqOpts);
+        outcome = this.#handleTaskSnapshot(session, turn, task);
+      } finally {
+        cleanup();
+      }
+    }
+
+    return outcome;
+  }
+
+  async #sendTasksCancelOnce(session: A2aSessionEntry, turn: A2aActiveTurn): Promise<void> {
     if (turn.remoteCancelSent || !turn.taskId) {
       return;
     }
     turn.remoteCancelSent = true;
+    const cancelReq: CancelTaskRequest = {
+      tenant: '',
+      id: turn.taskId,
+      metadata: undefined,
+    };
+    const { controller, cleanup } = createLinkedController(
+      undefined,
+      this.#targetTimeoutMs(session.target),
+    );
     try {
-      await this.#sendJsonRpcRequest(
-        session.target,
-        session.discovered.rpcUrl,
-        'tasks/cancel',
-        {
-          id: turn.taskId,
-          ...(reason ? { metadata: { reason } } : {}),
-        },
-        undefined,
+      const reqOpts = await this.#buildRequestOptions(
+        session.discovered,
+        controller.signal,
+        'CancelTask',
       );
+      await session.discovered.client.cancelTask(cancelReq, reqOpts);
     } catch {
-      // Best-effort remote cancellation: remote task may already be terminal or unreachable
+      // Best-effort remote cancellation: task may already be terminal or unreachable
+    } finally {
+      cleanup();
     }
   }
 
-  #processJsonRpcBody(
+  #processSendMessageResult(
     session: A2aSessionEntry,
     turn: A2aActiveTurn,
-    rawJsonText: string,
-    method: string,
+    result: SendMessageResult,
   ): PayloadProcessOutcome {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawJsonText);
-    } catch {
-      throw new Error(`A2A "${method}" returned invalid JSON.`);
+    if ('messageId' in result) {
+      return this.#handleDirectMessage(session, turn, result);
     }
-    const rpc = A2aJsonRpcResponseSchema.safeParse(parsed);
-    if (!rpc.success) {
-      throw new Error(`A2A "${method}" returned a malformed JSON-RPC 2.0 envelope.`);
-    }
-    if (rpc.data.error) {
-      throw new Error(
-        this.#sanitizeText(
-          `A2A "${method}" error (${rpc.data.error.code}): ${rpc.data.error.message}`,
-        ),
-      );
-    }
-    return this.#processA2aPayload(session, turn, rpc.data.result);
+    return this.#handleTaskSnapshot(session, turn, result);
   }
 
-  #processSseFrame(
+  #processStreamResponse(
     session: A2aSessionEntry,
     turn: A2aActiveTurn,
-    frameData: string,
+    event: StreamResponse,
   ): PayloadProcessOutcome {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(frameData);
-    } catch {
-      throw new Error('A2A SSE frame contained invalid JSON.');
+    const payload = event.payload;
+    if (!payload) {
+      throw new Error('A2A stream response is missing a payload.');
     }
-
-    const rpc = A2aJsonRpcResponseSchema.safeParse(parsed);
-    if (rpc.success) {
-      if (rpc.data.error) {
-        throw new Error(
-          this.#sanitizeText(
-            `A2A stream error (${rpc.data.error.code}): ${rpc.data.error.message}`,
-          ),
-        );
-      }
-      return this.#processA2aPayload(session, turn, rpc.data.result);
+    switch (payload.$case) {
+      case 'task':
+        return this.#handleTaskSnapshot(session, turn, payload.value);
+      case 'message':
+        return this.#handleDirectMessage(session, turn, payload.value);
+      case 'statusUpdate':
+        return this.#handleStatusUpdate(session, turn, payload.value);
+      case 'artifactUpdate':
+        return this.#handleArtifactUpdate(session, turn, payload.value);
     }
-
-    return this.#processA2aPayload(session, turn, parsed);
-  }
-
-  #processA2aPayload(
-    session: A2aSessionEntry,
-    turn: A2aActiveTurn,
-    rawPayload: unknown,
-  ): PayloadProcessOutcome {
-    const validated = A2aStreamResultSchema.safeParse(rawPayload);
-    if (!validated.success) {
-      throw new Error(
-        this.#sanitizeText(
-          `A2A payload schema validation failed: ${validated.error.issues
-            .map((i) => `${i.path.join('.') || '<root>'}: ${i.message}`)
-            .join('; ')}`,
-        ),
-      );
-    }
-
-    const item: A2aStreamResult = validated.data;
-
-    if ('artifact' in item) {
-      return this.#handleArtifactUpdate(session, turn, item);
-    }
-    if ('taskId' in item && 'status' in item) {
-      return this.#handleStatusUpdate(session, turn, item);
-    }
-    if ('id' in item && 'status' in item) {
-      return this.#handleTaskSnapshot(session, turn, item);
-    }
-    return this.#handleDirectMessage(session, turn, item);
   }
 
   #handleStatusUpdate(
     session: A2aSessionEntry,
     turn: A2aActiveTurn,
-    ev: A2aTaskStatusUpdateEvent,
+    ev: TaskStatusUpdateEvent,
   ): PayloadProcessOutcome {
-    turn.taskId = ev.taskId;
+    if (ev.taskId) turn.taskId = ev.taskId;
     if (ev.contextId) {
       turn.contextId = ev.contextId;
       session.contextId = ev.contextId;
+    }
+    if (!ev.status) {
+      return { outcome: 'continue' };
     }
     return this.#applyTaskStatus(session, turn, ev.status, false);
   }
@@ -1536,33 +2133,41 @@ export class A2aV1Driver implements HostDriver {
   #handleArtifactUpdate(
     session: A2aSessionEntry,
     turn: A2aActiveTurn,
-    ev: A2aTaskArtifactUpdateEvent,
+    ev: TaskArtifactUpdateEvent,
   ): PayloadProcessOutcome {
-    turn.taskId = ev.taskId;
+    if (ev.taskId) turn.taskId = ev.taskId;
     if (ev.contextId) {
       turn.contextId = ev.contextId;
       session.contextId = ev.contextId;
     }
-    this.#processArtifact(session, turn, ev.artifact, ev.append, ev.lastChunk);
+    if (ev.artifact) {
+      if (ev.artifact.artifactId && ev.lastChunk === true) {
+        turn.processedArtifacts.add(ev.artifact.artifactId);
+      }
+      this.#processArtifact(session, turn, ev.artifact, ev.append, ev.lastChunk);
+    }
     return { outcome: 'continue' };
   }
 
   #handleTaskSnapshot(
     session: A2aSessionEntry,
     turn: A2aActiveTurn,
-    task: A2aTask,
+    task: Task,
   ): PayloadProcessOutcome {
-    turn.taskId = task.id;
+    if (task.id) turn.taskId = task.id;
     if (task.contextId) {
       turn.contextId = task.contextId;
       session.contextId = task.contextId;
     }
-    if (task.artifacts) {
+    if (Array.isArray(task.artifacts)) {
       for (const artifact of task.artifacts) {
-        if (turn.processedArtifacts.has(artifact.artifactId)) continue;
-        turn.processedArtifacts.add(artifact.artifactId);
-        this.#processArtifact(session, turn, artifact, artifact.append, artifact.lastChunk);
+        if (artifact.artifactId && turn.processedArtifacts.has(artifact.artifactId)) continue;
+        if (artifact.artifactId) turn.processedArtifacts.add(artifact.artifactId);
+        this.#processArtifact(session, turn, artifact, false, true);
       }
+    }
+    if (!task.status) {
+      return { outcome: 'poll' };
     }
     return this.#applyTaskStatus(session, turn, task.status, true);
   }
@@ -1570,11 +2175,9 @@ export class A2aV1Driver implements HostDriver {
   #handleDirectMessage(
     session: A2aSessionEntry,
     turn: A2aActiveTurn,
-    msg: A2aMessage,
+    msg: Message,
   ): PayloadProcessOutcome {
-    if (msg.taskId) {
-      turn.taskId = msg.taskId;
-    }
+    if (msg.taskId) turn.taskId = msg.taskId;
     if (msg.contextId) {
       turn.contextId = msg.contextId;
       session.contextId = msg.contextId;
@@ -1588,13 +2191,14 @@ export class A2aV1Driver implements HostDriver {
   #applyTaskStatus(
     session: A2aSessionEntry,
     turn: A2aActiveTurn,
-    status: A2aTaskStatus,
+    status: TaskStatus,
     isTaskPoll: boolean,
   ): PayloadProcessOutcome {
     const parts = status.message?.parts;
     switch (status.state) {
-      case 'submitted':
-      case 'working': {
+      case TaskState.TASK_STATE_UNSPECIFIED:
+      case TaskState.TASK_STATE_SUBMITTED:
+      case TaskState.TASK_STATE_WORKING: {
         if (parts && parts.length > 0) {
           const textPreview = extractPartsPlainText(parts);
           if (!isTaskPoll || (textPreview && textPreview !== turn.lastStatusText)) {
@@ -1605,7 +2209,7 @@ export class A2aV1Driver implements HostDriver {
         return isTaskPoll ? { outcome: 'poll' } : { outcome: 'continue' };
       }
 
-      case 'input-required': {
+      case TaskState.TASK_STATE_INPUT_REQUIRED: {
         const rawPrompt = extractPartsPlainText(parts);
         const promptMessage = this.#sanitizeText(
           rawPrompt || 'Remote A2A agent requires additional input to continue.',
@@ -1613,7 +2217,7 @@ export class A2aV1Driver implements HostDriver {
         return { outcome: 'input-required', promptMessage };
       }
 
-      case 'completed': {
+      case TaskState.TASK_STATE_COMPLETED: {
         if (parts && parts.length > 0) {
           const textPreview = extractPartsPlainText(parts);
           if (!isTaskPoll || (textPreview && textPreview !== turn.lastStatusText)) {
@@ -1625,11 +2229,12 @@ export class A2aV1Driver implements HostDriver {
         return { outcome: 'terminal' };
       }
 
-      case 'failed':
-      case 'rejected': {
+      case TaskState.TASK_STATE_FAILED:
+      case TaskState.TASK_STATE_REJECTED:
+      case TaskState.TASK_STATE_AUTH_REQUIRED: {
         const rawError = extractPartsPlainText(parts);
         const errorText = this.#sanitizeText(
-          rawError || `Remote A2A task ended with state "${status.state}".`,
+          rawError || `Remote A2A task ended with state "${taskStateToJSON(status.state)}".`,
         );
         if (!turn.terminalEmitted) {
           turn.terminalEmitted = true;
@@ -1644,12 +2249,26 @@ export class A2aV1Driver implements HostDriver {
         return { outcome: 'terminal' };
       }
 
-      case 'canceled': {
+      case TaskState.TASK_STATE_CANCELED: {
         const rawReason = extractPartsPlainText(parts);
         const cancelReason = this.#sanitizeText(
           rawReason || turn.cancelReason || 'Task canceled by remote A2A agent.',
         );
         this.#emitCancelledOnce(session, turn, cancelReason);
+        return { outcome: 'terminal' };
+      }
+
+      default: {
+        if (!turn.terminalEmitted) {
+          turn.terminalEmitted = true;
+          this.#emitEvent({
+            type: 'turn.failed',
+            driverSessionId: session.driverSessionId,
+            turnId: turn.turnId,
+            error: `Remote A2A task returned unrecognized state "${String(status.state)}".`,
+            timestamp: new Date().toISOString(),
+          });
+        }
         return { outcome: 'terminal' };
       }
     }
@@ -1658,28 +2277,25 @@ export class A2aV1Driver implements HostDriver {
   #processMessageParts(
     session: A2aSessionEntry,
     turn: A2aActiveTurn,
-    parts: readonly A2aPart[],
+    parts: readonly Part[],
   ): void {
     for (const part of parts) {
-      this.#processPart(session, turn, part, undefined, undefined, undefined);
+      this.#processPart(session, turn, part, undefined, false, true);
     }
   }
 
   #processArtifact(
     session: A2aSessionEntry,
     turn: A2aActiveTurn,
-    artifact: A2aArtifact,
-    appendOverride: boolean | undefined,
-    lastChunkOverride: boolean | undefined,
+    artifact: Artifact,
+    append: boolean,
+    lastChunk: boolean,
   ): void {
-    const append = appendOverride ?? artifact.append ?? false;
-    const lastChunk = lastChunkOverride ?? artifact.lastChunk;
-
     for (const part of artifact.parts) {
       this.#processPart(session, turn, part, artifact, append, lastChunk);
     }
 
-    if (lastChunk === true) {
+    if (lastChunk === true && artifact.artifactId) {
       this.#flushBufferedDiff(session, turn, artifact.artifactId);
     }
   }
@@ -1687,93 +2303,117 @@ export class A2aV1Driver implements HostDriver {
   #processPart(
     session: A2aSessionEntry,
     turn: A2aActiveTurn,
-    part: A2aPart,
-    artifact: A2aArtifact | undefined,
-    append: boolean | undefined,
-    lastChunk: boolean | undefined,
+    part: Part,
+    artifact: Artifact | undefined,
+    append: boolean,
+    lastChunk: boolean,
   ): void {
-    const artifactMime = metadataString(artifact?.metadata, ['mimeType', 'mediaType', 'contentType']);
-    const partMime = metadataString(part.metadata, ['mimeType', 'mediaType', 'contentType']);
+    const content = part.content;
+    if (!content) return;
+
+    const artifactMeta = isPlainRecord(artifact?.metadata) ? artifact.metadata : undefined;
+    const partMeta = isPlainRecord(part.metadata) ? part.metadata : undefined;
+    const artifactMime = metadataString(artifactMeta, ['mimeType', 'mediaType', 'contentType']);
+    const partMime =
+      (part.mediaType.trim() || undefined) ??
+      metadataString(partMeta, ['mimeType', 'mediaType', 'contentType']);
+    const mime = partMime ?? artifactMime;
+    const filename = part.filename.trim() || undefined;
+    const artifactName = artifact?.name.trim() || undefined;
+    const artifactId = artifact?.artifactId.trim() || undefined;
     const metaPath =
-      metadataString(part.metadata, ['path', 'filePath', 'file']) ??
-      metadataString(artifact?.metadata, ['path', 'filePath', 'file']);
+      metadataString(partMeta, ['path', 'filePath', 'file']) ??
+      metadataString(artifactMeta, ['path', 'filePath', 'file']);
 
-    if (part.kind === 'file') {
-      const mime = part.file.mimeType ?? part.file.mediaType ?? partMime ?? artifactMime;
-      const isDiff =
-        isDiffMimeType(mime) ||
-        looksLikeDiffFilename(part.file.name) ||
-        looksLikeDiffFilename(artifact?.name);
+    switch (content.$case) {
+      case 'raw': {
+        const isDiff =
+          isDiffMimeType(mime) ||
+          looksLikeDiffFilename(filename) ||
+          looksLikeDiffFilename(artifactName);
+        const rawBuf = Buffer.isBuffer(content.value)
+          ? content.value
+          : Buffer.from(content.value);
 
-      if (isDiff && part.file.bytes !== undefined) {
-        const decoded = this.#sanitizeText(decodeFileBytesText(part.file.bytes));
-        const path = extractDiffTargetPath(decoded, [
-          metaPath,
-          part.file.name,
-          artifact?.name,
-          artifact?.artifactId,
-        ]);
-        this.#recordOrEmitDiff(session, turn, artifact?.artifactId, path, decoded, append, lastChunk);
+        if (isDiff) {
+          const decoded = this.#sanitizeText(rawBuf.toString('utf8'));
+          const path = extractDiffTargetPath(
+            decoded,
+            [metaPath, filename, artifactName],
+            [artifactId],
+          );
+          this.#recordOrEmitDiff(session, turn, artifactId, path, decoded, append, lastChunk);
+          return;
+        }
+
+        if (!mime || mime.toLowerCase().startsWith('text/')) {
+          const decoded = this.#sanitizeText(rawBuf.toString('utf8'));
+          const prefix = filename ? `[Artifact: ${filename}]\n` : '';
+          this.#emitTextDelta(session, turn, `${prefix}${decoded}`);
+          return;
+        }
+
+        const label = filename ?? artifactName ?? artifactId ?? 'file';
+        this.#emitTextDelta(session, turn, `[Artifact: ${label}]`);
         return;
       }
 
-      if (part.file.bytes !== undefined && (!mime || mime.toLowerCase().startsWith('text/'))) {
-        const decoded = this.#sanitizeText(decodeFileBytesText(part.file.bytes));
-        const prefix = part.file.name ? `[Artifact: ${part.file.name}]\n` : '';
-        this.#emitTextDelta(session, turn, `${prefix}${decoded}`);
+      case 'url': {
+        const label = filename ?? artifactName ?? artifactId ?? 'file';
+        const detail = content.value ? ` (${this.#sanitizeText(content.value)})` : '';
+        this.#emitTextDelta(session, turn, `[Artifact: ${label}${detail}]`);
         return;
       }
 
-      const label = part.file.name ?? artifact?.name ?? artifact?.artifactId ?? 'file';
-      const detail = part.file.uri ? ` (${this.#sanitizeText(part.file.uri)})` : '';
-      this.#emitTextDelta(session, turn, `[Artifact: ${label}${detail}]`);
-      return;
-    }
+      case 'text': {
+        const safeText = this.#sanitizeText(content.value);
+        const isDiff =
+          isDiffMimeType(mime) ||
+          looksLikeDiffFilename(filename) ||
+          (artifact !== undefined &&
+            looksLikeDiffFilename(artifactName) &&
+            looksLikeUnifiedDiff(safeText));
 
-    if (part.kind === 'text') {
-      const safeText = this.#sanitizeText(part.text);
-      const mime = partMime ?? artifactMime;
-      const isDiff =
-        isDiffMimeType(mime) ||
-        (artifact !== undefined &&
-          looksLikeDiffFilename(artifact.name) &&
-          looksLikeUnifiedDiff(safeText));
+        if (isDiff) {
+          const path = extractDiffTargetPath(
+            safeText,
+            [metaPath, filename, artifactName],
+            [artifactId],
+          );
+          this.#recordOrEmitDiff(session, turn, artifactId, path, safeText, append, lastChunk);
+          return;
+        }
 
-      if (isDiff) {
-        const path = extractDiffTargetPath(safeText, [
-          metaPath,
-          artifact?.name,
-          artifact?.artifactId,
-        ]);
-        this.#recordOrEmitDiff(session, turn, artifact?.artifactId, path, safeText, append, lastChunk);
+        if (safeText.length > 0) {
+          this.#emitTextDelta(session, turn, safeText);
+        }
         return;
       }
 
-      if (safeText.length > 0) {
-        this.#emitTextDelta(session, turn, safeText);
-      }
-      return;
-    }
+      case 'data': {
+        if (isPlainRecord(content.value)) {
+          const diffVal = content.value['diff'];
+          if (typeof diffVal === 'string' && diffVal.length > 0) {
+            const safeDiff = this.#sanitizeText(diffVal);
+            const dataPath =
+              typeof content.value['path'] === 'string' ? content.value['path'] : undefined;
+            const path = extractDiffTargetPath(
+              safeDiff,
+              [dataPath, metaPath, filename, artifactName],
+              [artifactId],
+            );
+            this.#recordOrEmitDiff(session, turn, artifactId, path, safeDiff, append, lastChunk);
+            return;
+          }
+        }
 
-    if (part.kind === 'data') {
-      const diffVal = part.data['diff'];
-      if (typeof diffVal === 'string' && diffVal.length > 0) {
-        const safeDiff = this.#sanitizeText(diffVal);
-        const dataPath = typeof part.data['path'] === 'string' ? part.data['path'] : undefined;
-        const path = extractDiffTargetPath(safeDiff, [
-          dataPath,
-          metaPath,
-          artifact?.name,
-          artifact?.artifactId,
-        ]);
-        this.#recordOrEmitDiff(session, turn, artifact?.artifactId, path, safeDiff, append, lastChunk);
+        const serialized = JSON.stringify(content.value);
+        const summary = serialized !== undefined ? this.#sanitizeText(serialized) : '';
+        if (summary && summary !== '{}' && summary !== 'null') {
+          const label = artifactName ? `[Artifact: ${artifactName}] ` : '';
+          this.#emitTextDelta(session, turn, `${label}${summary}`);
+        }
         return;
-      }
-
-      const summary = this.#sanitizeText(JSON.stringify(part.data));
-      if (summary && summary !== '{}') {
-        const label = artifact?.name ? `[Artifact: ${artifact.name}] ` : '';
-        this.#emitTextDelta(session, turn, `${label}${summary}`);
       }
     }
   }
@@ -1784,8 +2424,8 @@ export class A2aV1Driver implements HostDriver {
     artifactId: string | undefined,
     path: string,
     diffChunk: string,
-    append: boolean | undefined,
-    lastChunk: boolean | undefined,
+    append: boolean,
+    lastChunk: boolean,
   ): void {
     if (artifactId && lastChunk === false) {
       const existing = turn.bufferedDiffs.get(artifactId);
@@ -1813,7 +2453,11 @@ export class A2aV1Driver implements HostDriver {
     turn.bufferedDiffs.delete(artifactId);
     const fullDiff = buffered.chunks.join('');
     if (fullDiff.length > 0) {
-      const path = extractDiffTargetPath(fullDiff, [buffered.path]);
+      const path = extractDiffTargetPath(
+        fullDiff,
+        buffered.path !== artifactId ? [buffered.path] : [],
+        [artifactId],
+      );
       this.#emitDiffEvent(session, turn, path, fullDiff);
     }
   }
@@ -1870,7 +2514,11 @@ export class A2aV1Driver implements HostDriver {
     });
   }
 
-  #emitCancelledOnce(session: A2aSessionEntry, turn: A2aActiveTurn, reason: string | undefined): void {
+  #emitCancelledOnce(
+    session: A2aSessionEntry,
+    turn: A2aActiveTurn,
+    reason: string | undefined,
+  ): void {
     if (turn.terminalEmitted || session.disposed) return;
     turn.terminalEmitted = true;
     this.#emitEvent({
@@ -1948,8 +2596,10 @@ export class A2aV1Driver implements HostDriver {
       };
 
       if (this.#permissionHandlers.size === 0) {
-        // Fail closed if no permission handler is subscribed
-        settle({ action: 'cancel', reason: 'No permission handler registered for A2A input-required.' });
+        settle({
+          action: 'cancel',
+          reason: 'No permission handler registered for A2A input-required.',
+        });
         return;
       }
 
@@ -1973,3 +2623,12 @@ export class A2aV1Driver implements HostDriver {
     }
   }
 }
+
+/**
+ * Default A2A v1.0 driver version, derived directly from `A2aV1Driver`'s default
+ * constructor assignment so it stays in strict lockstep with `scripts/bump-version.mjs`.
+ */
+export const A2A_DRIVER_VERSION: string = new A2aV1Driver({
+  targets: [],
+  env: {},
+}).getDescriptor().version;
