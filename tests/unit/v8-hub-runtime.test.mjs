@@ -39,6 +39,10 @@ import {
 } from '../../packages/sidecar-board/dist/index.js';
 import { runCli } from '../../packages/cli/dist/index.js';
 
+const CURRENT_REPO_VERSION = JSON.parse(
+  readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
+).version;
+
 const tempDirs = [];
 function makeTempDir(prefix = 'ag-v8-hub-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -803,7 +807,7 @@ describe('v8 LocalHubService, IPC Gating, Remote Hub Proxy & Health Alerts', () 
       // Diagnostics tracks connected IPC clients and kinds
       const diag = await humanClient.request('hub/getDiagnostics', {});
       assert.equal(diag.pid, process.pid);
-      assert.equal(diag.version, '7.0.0');
+      assert.equal(diag.version, CURRENT_REPO_VERSION);
       assert.ok(diag.connectedIpcClients >= 2);
       assert.equal(diag.ipcClientsByKind['mcp_app_ui'], 1);
       assert.equal(diag.ipcClientsByKind['mcp_agent'], 1);
