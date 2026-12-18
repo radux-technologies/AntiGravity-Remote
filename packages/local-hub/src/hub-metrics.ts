@@ -9,6 +9,7 @@ import {
 const MAX_LATENCY_SAMPLES = 512;
 const DEFAULT_RING_CAPACITY = 24; // 24 * 5m = 2 hours
 const DEFAULT_FLUSH_TICK_MS = 60_000;
+const MAX_PENDING_BUCKET_AGE_MS = 14 * 86_400_000;
 
 export const METRICS_RANGE_WINDOW_MS: Readonly<Record<HubMetricsRange, number>> = {
   '1h': 3_600_000,
@@ -238,14 +239,40 @@ export class HubMetricsCollector {
     }
     this.#flushing = true;
     let flushed = 0;
+    const removeBucket = (target: HubMetricsBucket): void => {
+      if (this.#pendingFlush[0] === target) {
+        this.#pendingFlush.shift();
+        return;
+      }
+      const idx = this.#pendingFlush.indexOf(target);
+      if (idx >= 0) {
+        this.#pendingFlush.splice(idx, 1);
+      }
+    };
     try {
       while (this.#pendingFlush.length > 0) {
         const next = this.#pendingFlush[0]!;
+        if (this.#nowMs() - next.bucketStartMs > MAX_PENDING_BUCKET_AGE_MS) {
+          removeBucket(next);
+          continue;
+        }
         try {
           await this.#flushBucket(next);
-          this.#pendingFlush.shift();
+          removeBucket(next);
           flushed += 1;
-        } catch {
+        } catch (err: unknown) {
+          const errObj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+          const status =
+            typeof errObj?.['status'] === 'number'
+              ? errObj['status']
+              : typeof errObj?.['statusCode'] === 'number'
+                ? errObj['statusCode']
+                : undefined;
+          // Drop permanently rejected buckets (e.g. HTTP 400 bucket_start_out_of_range) instead of blocking the queue.
+          if (status === 400 || status === 413 || status === 422) {
+            removeBucket(next);
+            continue;
+          }
           // Stop draining on transient offline/auth failure; retain bounded queue for retry.
           break;
         }

@@ -143,6 +143,11 @@ async function signedBrokerRequest(opts: {
     );
   }
   const reqUrl = new URL(opts.pathAndQuery, origin);
+  if (reqUrl.origin !== origin) {
+    throw new Error(
+      `Security refusal: request path resolved to unexpected origin "${reqUrl.origin}" (expected "${origin}").`,
+    );
+  }
   const canonicalPathAndQuery = `${reqUrl.pathname}${reqUrl.search}`;
   const bodyStr = opts.bodyObj !== undefined ? JSON.stringify(opts.bodyObj) : undefined;
 

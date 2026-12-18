@@ -4791,6 +4791,12 @@ export async function createStandaloneSidecarServer(
             sendJson(res, 405, { error: 'Method Not Allowed' });
             return;
           }
+          if (!isJsonContentType(getHeaderString(req, 'content-type'))) {
+            sendJson(res, 415, {
+              error: 'Unsupported Media Type: Content-Type must be application/json.',
+            });
+            return;
+          }
           if (!opts.bridge.headscaleNodeAction) {
             sendJson(res, 501, { error: 'Headscale node actions are not supported by this hub bridge.' });
             return;
@@ -4809,6 +4815,12 @@ export async function createStandaloneSidecarServer(
         if (hsRouteMatch) {
           if (method !== 'POST') {
             sendJson(res, 405, { error: 'Method Not Allowed' });
+            return;
+          }
+          if (!isJsonContentType(getHeaderString(req, 'content-type'))) {
+            sendJson(res, 415, {
+              error: 'Unsupported Media Type: Content-Type must be application/json.',
+            });
             return;
           }
           if (!opts.bridge.headscaleRouteAction) {

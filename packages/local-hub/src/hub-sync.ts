@@ -81,6 +81,18 @@ export interface HubSyncNowResult {
   readonly error?: string | undefined;
 }
 
+function isForbiddenObjectKey(key: string): boolean {
+  return !key || key === '__proto__' || key === 'constructor' || key === 'prototype';
+}
+
+function buildHubStateAad(updatedByHostId: string): string {
+  return canonicalJson({
+    v: 1,
+    purpose: HUB_SYNC_KEY_WRAP_CONTEXT,
+    updatedByHostId,
+  });
+}
+
 export function encryptHubStatePayload(opts: {
   readonly payload: HubStatePayload;
   readonly recipients: readonly HubSyncRecipientKey[];
@@ -90,11 +102,7 @@ export function encryptHubStatePayload(opts: {
   const dek = randomBytes(32);
   const dekB64u = dek.toString('base64url');
   const iv = randomBytes(AES_GCM_IV_BYTES);
-  const aad = canonicalJson({
-    v: 1,
-    purpose: HUB_SYNC_KEY_WRAP_CONTEXT,
-    updatedByHostId: validated.updatedByHostId,
-  });
+  const aad = buildHubStateAad(validated.updatedByHostId);
 
   const cipher = createCipheriv('aes-256-gcm', dek, iv);
   cipher.setAAD(Buffer.from(aad, 'utf8'));
@@ -110,6 +118,7 @@ export function encryptHubStatePayload(opts: {
   // Plain object required by Firestore (never Object.create(null)).
   const wrappedKeys: Record<string, string> = {};
   for (const recipient of opts.recipients) {
+    if (isForbiddenObjectKey(recipient.hostId)) continue;
     if (
       Object.keys(wrappedKeys).length >= HUB_SYNC_MAX_WRAPPED_KEYS &&
       !Object.prototype.hasOwnProperty.call(wrappedKeys, recipient.hostId)
@@ -148,6 +157,7 @@ export function decryptHubStatePayload(opts: {
   readonly envelope: HubSyncEnvelope;
   readonly selfHostIds: readonly string[];
   readonly x25519PrivateKeyPem: string;
+  readonly expectedUpdatedByHostId?: string | undefined;
 }): HubStatePayload {
   const envelope = HubSyncEnvelopeSchema.parse(opts.envelope);
   if (envelope.alg !== HUB_SYNC_ENVELOPE_ALG) {
@@ -187,13 +197,27 @@ export function decryptHubStatePayload(opts: {
   }
   const ciphertext = combined.subarray(0, combined.byteLength - AES_GCM_TAG_BYTES);
   const tag = combined.subarray(combined.byteLength - AES_GCM_TAG_BYTES);
-  const decipher = createDecipheriv('aes-256-gcm', dek, iv);
-  if (envelope.aad !== undefined) {
-    decipher.setAAD(Buffer.from(envelope.aad, 'utf8'));
+  if (typeof envelope.aad !== 'string' || envelope.aad.length === 0) {
+    throw new Error('Hub state envelope is missing required authenticated AAD.');
   }
+  const decipher = createDecipheriv('aes-256-gcm', dek, iv);
+  decipher.setAAD(Buffer.from(envelope.aad, 'utf8'));
   decipher.setAuthTag(tag);
   const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
-  return HubStatePayloadSchema.parse(JSON.parse(plaintext));
+  const parsed = HubStatePayloadSchema.parse(JSON.parse(plaintext));
+  const expectedAad = buildHubStateAad(parsed.updatedByHostId);
+  if (envelope.aad !== expectedAad) {
+    throw new Error('Hub state envelope AAD does not match payload writer metadata.');
+  }
+  if (
+    opts.expectedUpdatedByHostId !== undefined &&
+    parsed.updatedByHostId !== opts.expectedUpdatedByHostId
+  ) {
+    throw new Error(
+      `Hub state payload updatedByHostId "${parsed.updatedByHostId}" does not match expected writer "${opts.expectedUpdatedByHostId}".`,
+    );
+  }
+  return parsed;
 }
 
 function parseTimestampMs(iso: string | undefined): number {
@@ -205,7 +229,7 @@ function parseTimestampMs(iso: string | undefined): number {
 function pruneTombstones(raw: Readonly<Record<string, number>>, nowMs: number): Record<string, number> {
   const cutoff = nowMs - TOMBSTONE_RETENTION_MS;
   const entries = Object.entries(raw)
-    .filter(([k, v]) => k && k !== '__proto__' && Number.isFinite(v) && v >= cutoff)
+    .filter(([k, v]) => !isForbiddenObjectKey(k) && Number.isFinite(v) && v >= cutoff)
     .sort((a, b) => b[1] - a[1])
     .slice(0, MAX_TOMBSTONES);
   const out: Record<string, number> = {};
@@ -318,7 +342,23 @@ export function mergeHubStatePayloads(opts: {
         }
       : undefined;
 
-  const defaultBrokerUrl = pickShared(
+  const pickClearableShared = (
+    field: 'defaultBrokerUrl' | 'autoRolloutHubId',
+    lVal: string | undefined,
+    rVal: string | undefined,
+  ): string | undefined => {
+    const tombKey = `config:${field}`;
+    const tomb = Object.prototype.hasOwnProperty.call(tombstones, tombKey) ? tombstones[tombKey]! : 0;
+    const lAlive = lVal !== undefined && (tomb === 0 || local.updatedAtMs > tomb);
+    const rAlive = rVal !== undefined && (tomb === 0 || remote.updatedAtMs > tomb);
+    if (!lAlive && !rAlive) return undefined;
+    if (lAlive && !rAlive) return lVal;
+    if (!lAlive && rAlive) return rVal;
+    return preferRemote ? rVal : lVal;
+  };
+
+  const defaultBrokerUrl = pickClearableShared(
+    'defaultBrokerUrl',
     local.sharedConfig.defaultBrokerUrl,
     remote.sharedConfig.defaultBrokerUrl,
   );
@@ -326,7 +366,8 @@ export function mergeHubStatePayloads(opts: {
     local.sharedConfig.defaultTransportOrder,
     remote.sharedConfig.defaultTransportOrder,
   );
-  const autoRolloutHubId = pickShared(
+  const autoRolloutHubId = pickClearableShared(
+    'autoRolloutHubId',
     local.sharedConfig.autoRolloutHubId,
     remote.sharedConfig.autoRolloutHubId,
   );
@@ -575,16 +616,33 @@ export class HubSyncManager {
   markLocalChange(
     opts: {
       readonly tombstoneKey?: string | undefined;
+      readonly tombstoneKeys?: readonly string[] | undefined;
+      readonly clearTombstoneKeys?: readonly string[] | undefined;
       readonly agentControlPolicyChanged?: boolean | undefined;
       readonly byHuman?: boolean | undefined;
       readonly schedule?: boolean | undefined;
     } = {},
   ): void {
-    const now = this.#nowMs();
     const prev = this.loadState();
     const tombstones = { ...(prev.tombstones ?? {}) };
-    if (opts.tombstoneKey && opts.tombstoneKey !== '__proto__') {
-      tombstones[opts.tombstoneKey] = now;
+    let now = this.#nowMs();
+    for (const clearKey of opts.clearTombstoneKeys ?? []) {
+      if (isForbiddenObjectKey(clearKey)) continue;
+      if (Object.prototype.hasOwnProperty.call(tombstones, clearKey)) {
+        const prevTomb = tombstones[clearKey]!;
+        if (Number.isFinite(prevTomb) && now <= prevTomb) {
+          now = Math.floor(prevTomb) + 1;
+        }
+        delete tombstones[clearKey];
+      }
+    }
+    const keysToAdd: string[] = [];
+    if (opts.tombstoneKey) keysToAdd.push(opts.tombstoneKey);
+    if (opts.tombstoneKeys) keysToAdd.push(...opts.tombstoneKeys);
+    for (const key of keysToAdd) {
+      if (!isForbiddenObjectKey(key)) {
+        tombstones[key] = now;
+      }
     }
     let localPolicyUpdatedByHuman = prev.localPolicyUpdatedByHuman;
     if (opts.agentControlPolicyChanged) {
@@ -688,7 +746,7 @@ export class HubSyncManager {
     // Apply sharedConfig onto hub-config.json while strictly preserving local-only `syncEnabled` and TLS paths.
     const currentCfg = this.#deps.store.loadHubConfig();
     const sc = payload.sharedConfig;
-    const nextCfg: HubConfig = {
+    const nextCfgRec: Record<string, unknown> = {
       ...currentCfg,
       ...(sc.defaultBrokerUrl !== undefined ? { defaultBrokerUrl: sc.defaultBrokerUrl } : {}),
       ...(sc.defaultTransportOrder !== undefined
@@ -701,6 +759,15 @@ export class HubSyncManager {
       // Explicitly keep local-only syncEnabled untouched!
       ...(currentCfg.syncEnabled !== undefined ? { syncEnabled: currentCfg.syncEnabled } : {}),
     };
+    for (const clearable of ['defaultBrokerUrl', 'autoRolloutHubId'] as const) {
+      if (
+        sc[clearable] === undefined &&
+        Object.prototype.hasOwnProperty.call(payload.tombstones, `config:${clearable}`)
+      ) {
+        delete nextCfgRec[clearable];
+      }
+    }
+    const nextCfg = nextCfgRec as HubConfig;
     this.#deps.store.saveHubConfig(nextCfg);
 
     if (sc.updateConfig && Object.keys(sc.updateConfig).length > 0) {
@@ -779,6 +846,7 @@ export class HubSyncManager {
           envelope: remoteGet.envelope,
           selfHostIds,
           x25519PrivateKeyPem: this.#deps.x25519Identity.privateKeyPem,
+          ...(remoteGet.updatedByHostId ? { expectedUpdatedByHostId: remoteGet.updatedByHostId } : {}),
         });
         remoteUpdatedBy = remoteGet.updatedByHostId;
         remoteUpdatedAtMs = remoteGet.updatedAtMs;
@@ -930,6 +998,11 @@ export class HubSyncManager {
           payload: payloadToSend,
           recipients,
         });
+        if (!Object.prototype.hasOwnProperty.call(envelope.wrappedKeys, this.#deps.identity.hostId)) {
+          throw new Error(
+            'Refusing to push hub state envelope: missing wrapped key for local hub hostId.',
+          );
+        }
         const putRes = await putBrokerHubState({
           ...reqBase,
           expectedRevision: currentRevision,
@@ -965,6 +1038,9 @@ export class HubSyncManager {
             envelope: putRes.result.envelope,
             selfHostIds,
             x25519PrivateKeyPem: this.#deps.x25519Identity.privateKeyPem,
+            ...(putRes.result.updatedByHostId
+              ? { expectedUpdatedByHostId: putRes.result.updatedByHostId }
+              : {}),
           });
           const retryMerge = mergeHubStatePayloads({
             local: payloadToSend,

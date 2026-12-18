@@ -3086,7 +3086,9 @@ export class LocalHubService {
     swarmId: string,
     post: SwarmBoardDecryptedPost,
   ): SwarmBoardDecryptedPost {
-    const actor = this.#verifiedHumanBoardPosts.get(`${swarmId}:${post.clientPostId}`);
+    const actor = this.#verifiedHumanBoardPosts.get(
+      `${swarmId}\0${post.senderHostId}\0${post.clientPostId}`,
+    );
     if (!actor) return post;
     return { ...post, verifiedActor: actor } as SwarmBoardDecryptedPost;
   }
@@ -4383,7 +4385,10 @@ export class LocalHubService {
         verifiedActor === 'human_mcp_app' ||
         verifiedActor === 'human_sidecar'
       ) {
-        this.#verifiedHumanBoardPosts.set(`${swarmId}:${posted.post.clientPostId}`, verifiedActor);
+        this.#verifiedHumanBoardPosts.set(
+          `${swarmId}\0${posted.post.senderHostId}\0${posted.post.clientPostId}`,
+          verifiedActor,
+        );
         if (this.#verifiedHumanBoardPosts.size > 2048) {
           const oldestKey = this.#verifiedHumanBoardPosts.keys().next().value;
           if (oldestKey !== undefined) this.#verifiedHumanBoardPosts.delete(oldestKey);
@@ -6837,7 +6842,19 @@ export class LocalHubService {
       ),
     );
     if (syncedHubFieldsTouched) {
+      const tombstoneKeys: string[] = [];
+      const clearTombstoneKeys: string[] = [];
+      for (const clearable of ['defaultBrokerUrl', 'autoRolloutHubId'] as const) {
+        if (!res.updatedFields.includes(clearable)) continue;
+        if (res.config[clearable] === undefined) {
+          tombstoneKeys.push(`config:${clearable}`);
+        } else {
+          clearTombstoneKeys.push(`config:${clearable}`);
+        }
+      }
       this.syncManager.markLocalChange({
+        ...(tombstoneKeys.length > 0 ? { tombstoneKeys } : {}),
+        ...(clearTombstoneKeys.length > 0 ? { clearTombstoneKeys } : {}),
         agentControlPolicyChanged: res.updatedFields.includes('agentControlPolicy'),
         byHuman: actor !== 'mcp_agent',
       });

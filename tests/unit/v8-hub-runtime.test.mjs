@@ -147,6 +147,28 @@ describe('v8 Hub Store & Log Tail', () => {
     assert.equal(tail.lines[0], 'line-201');
     assert.equal(tail.lines[999], 'line-1200');
     assert.equal(tail.truncated, true);
+
+    // Redacts bearer tokens, tickets, pre-auth keys, bootToken, and PEM private keys
+    writeFileSync(
+      store.logFilePath,
+      [
+        'ok line',
+        'Authorization: Bearer super_secret_token_1234567890',
+        'key=tskey-auth-k12345-secret999 bootToken="abcdef0123456789"',
+        'ticket agba1.verysecretpayload123456',
+        '-----BEGIN PRIVATE KEY-----',
+        'MC4CAQAwBQYDK2VwBCIEINotARealKeyMaterialAtAll12345',
+        '-----END PRIVATE KEY-----',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const redacted = store.readHubLogTail(20).lines.join('\n');
+    assert.equal(redacted.includes('super_secret_token'), false);
+    assert.equal(redacted.includes('tskey-auth-'), false);
+    assert.equal(redacted.includes('abcdef0123456789'), false);
+    assert.equal(redacted.includes('verysecretpayload'), false);
+    assert.equal(redacted.includes('NotARealKeyMaterial'), false);
+    assert.ok(redacted.includes('[REDACTED_PRIVATE_KEY]'));
   });
 });
 
@@ -218,6 +240,72 @@ describe('v8 HubMetricsCollector', () => {
     });
     assert.equal(filtered.buckets.length, 1);
     assert.equal(filtered.liveBucket, undefined);
+  });
+
+  it('guards in-flight queue eviction and drops expired or permanently rejected (400) buckets', async () => {
+    let now = 1_700_000_000_000;
+    let mode = 'evict';
+    const flushedStarts = [];
+    const collector = new HubMetricsCollector({
+      sourceId: 'hub-beta',
+      ringCapacity: 2,
+      nowMs: () => now,
+      flushBucket: async (b) => {
+        if (mode === 'evict') {
+          mode = 'ok';
+          // Advance 3 buckets while b is in flight so ringCapacity=2 evicts b from #pendingFlush.
+          now += HUB_METRICS_BUCKET_MS * 3;
+          collector.recordEvent();
+          now += HUB_METRICS_BUCKET_MS;
+          collector.recordEvent();
+          now += HUB_METRICS_BUCKET_MS;
+          collector.recordEvent();
+        }
+        flushedStarts.push(b.bucketStartMs);
+      },
+    });
+
+    collector.recordEvent();
+    const firstStart = Math.floor(now / HUB_METRICS_BUCKET_MS) * HUB_METRICS_BUCKET_MS;
+    now += HUB_METRICS_BUCKET_MS;
+    collector.recordEvent(); // rolls firstStart into #pendingFlush
+    const count = await collector.flushPending();
+    assert.equal(count, 3);
+    assert.equal(flushedStarts[0], firstStart);
+    assert.equal(collector.getPendingFlushCount(), 0);
+
+    // Expired (>14d) bucket is skipped and HTTP 400 bucket is dropped without blocking later valid bucket.
+    const flushed2 = [];
+    let rejectFirst = true;
+    let now2 = 1_700_000_000_000;
+    const collector2 = new HubMetricsCollector({
+      sourceId: 'hub-gamma',
+      ringCapacity: 4,
+      nowMs: () => now2,
+      flushBucket: async (b) => {
+        if (rejectFirst) {
+          rejectFirst = false;
+          throw Object.assign(new Error('bucket_start_out_of_range'), { statusCode: 400 });
+        }
+        flushed2.push(b.bucketStartMs);
+      },
+    });
+    collector2.recordEvent();
+    const expiredStart = Math.floor(now2 / HUB_METRICS_BUCKET_MS) * HUB_METRICS_BUCKET_MS;
+    now2 += 15 * 86_400_000;
+    collector2.recordEvent(); // rolls expiredStart
+    const badStart = Math.floor(now2 / HUB_METRICS_BUCKET_MS) * HUB_METRICS_BUCKET_MS;
+    now2 += HUB_METRICS_BUCKET_MS;
+    collector2.recordEvent(); // rolls badStart
+    const goodStart = Math.floor(now2 / HUB_METRICS_BUCKET_MS) * HUB_METRICS_BUCKET_MS;
+    now2 += HUB_METRICS_BUCKET_MS;
+    collector2.recordEvent(); // rolls goodStart
+    const flushedCount2 = await collector2.flushPending();
+    assert.equal(flushedCount2, 1);
+    assert.deepEqual(flushed2, [goodStart]);
+    assert.equal(flushed2.includes(expiredStart), false);
+    assert.equal(flushed2.includes(badStart), false);
+    assert.equal(collector2.getPendingFlushCount(), 0);
   });
 });
 
@@ -416,6 +504,143 @@ describe('v8 Hub E2EE State Sync', () => {
     assert.equal(appliedPolicies.length, 1);
     assert.equal(appliedPolicies[0].nextPolicy, 'standard');
     assert.equal(appliedPolicies[0].updatedByHostId, 'bbbbbbbbbbbbbbbb');
+  });
+
+  it('enforces AAD/writer binding, skips proto-polluting keys, refuses push without self key, and tombstones cleared config fields', async () => {
+    const xA = generateStaticX25519KeyPair();
+    const payload = {
+      version: 1,
+      updatedAtMs: 1_700_000_000_000,
+      updatedByHostId: 'aaaaaaaaaaaaaaaa',
+      knownHosts: [],
+      desktopBookmarks: [],
+      sharedConfig: { defaultBrokerUrl: 'https://broker.example.com', autoRolloutHubId: 'aaaaaaaaaaaaaaaa' },
+      tombstones: {},
+    };
+    const env = encryptHubStatePayload({
+      payload,
+      recipients: [
+        { hostId: '__proto__', encryptionPublicKeyPem: xA.publicKeyPem },
+        { hostId: 'constructor', encryptionPublicKeyPem: xA.publicKeyPem },
+        { hostId: 'prototype', encryptionPublicKeyPem: xA.publicKeyPem },
+        { hostId: 'aaaaaaaaaaaaaaaa', encryptionPublicKeyPem: xA.publicKeyPem },
+      ],
+    });
+    assert.equal(Object.prototype.hasOwnProperty.call(env.wrappedKeys, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(env.wrappedKeys, 'constructor'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(env.wrappedKeys, 'prototype'), false);
+
+    // Missing AAD or mismatched writer rejected
+    const noAad = { ...env };
+    delete noAad.aad;
+    assert.throws(
+      () => decryptHubStatePayload({ envelope: noAad, selfHostIds: ['aaaaaaaaaaaaaaaa'], x25519PrivateKeyPem: xA.privateKeyPem }),
+      /missing required authenticated AAD/i,
+    );
+    assert.throws(
+      () =>
+        decryptHubStatePayload({
+          envelope: env,
+          selfHostIds: ['aaaaaaaaaaaaaaaa'],
+          x25519PrivateKeyPem: xA.privateKeyPem,
+          expectedUpdatedByHostId: 'bbbbbbbbbbbbbbbb',
+        }),
+      /does not match expected writer/i,
+    );
+
+    // Clearing defaultBrokerUrl/autoRolloutHubId via tombstone does NOT resurrect, and deletes on peer pull
+    const clearedLocal = {
+      version: 1,
+      updatedAtMs: 2_000_000,
+      updatedByHostId: 'aaaaaaaaaaaaaaaa',
+      knownHosts: [],
+      desktopBookmarks: [],
+      sharedConfig: {},
+      tombstones: { 'config:defaultBrokerUrl': 2_000_000, 'config:autoRolloutHubId': 2_000_000 },
+    };
+    const olderRemote = {
+      version: 1,
+      updatedAtMs: 1_500_000,
+      updatedByHostId: 'bbbbbbbbbbbbbbbb',
+      knownHosts: [],
+      desktopBookmarks: [],
+      sharedConfig: { defaultBrokerUrl: 'https://broker.example.com', autoRolloutHubId: 'bbbbbbbbbbbbbbbb' },
+      tombstones: {},
+    };
+    const mergedCleared = mergeHubStatePayloads({
+      local: clearedLocal,
+      remote: olderRemote,
+      selfHostId: 'aaaaaaaaaaaaaaaa',
+      nowMs: 2_000_000,
+      preferRemoteSharedConfig: false,
+    });
+    assert.equal(mergedCleared.merged.sharedConfig.defaultBrokerUrl, undefined);
+    assert.equal(mergedCleared.merged.sharedConfig.autoRolloutHubId, undefined);
+
+    // Peer hub pulling cleared state deletes both fields locally; fresh hub without tombstone still pulls values
+    const peerDir = makeTempDir();
+    const peerStore = new LocalHubStore(peerDir);
+    const peerId = peerStore.loadOrCreateIdentity();
+    const peerX = generateStaticX25519KeyPair();
+    const brokerUrl = 'http://127.0.0.1:49994';
+    const peerAuth = makeSignedAuthSession(brokerUrl, peerId);
+    peerStore.saveAuthSession(peerAuth);
+    peerStore.updateHubConfig({ defaultBrokerUrl: brokerUrl, autoRolloutHubId: peerId.hostId });
+    const now = Date.now();
+    const remoteCleared = {
+      version: 1,
+      updatedAtMs: now + 5000,
+      updatedByHostId: 'cccccccccccccccc',
+      knownHosts: [],
+      desktopBookmarks: [],
+      sharedConfig: {},
+      tombstones: { 'config:defaultBrokerUrl': now + 5000, 'config:autoRolloutHubId': now + 5000 },
+    };
+    const peerSync = new HubSyncManager({
+      store: peerStore,
+      identity: peerId,
+      x25519Identity: peerX,
+      getSelfHostIds: () => [peerId.hostId],
+      getRecipients: () => [{ hostId: 'cccccccccccccccc', encryptionPublicKeyPem: xA.publicKeyPem }], // missing self!
+      getAuthContext: () => ({ brokerUrl, identity: peerId, attestation: peerAuth.attestation }),
+      getSharedUpdateConfig: () => ({}),
+      applySharedUpdateConfig: () => {},
+      onAppliedRemotePolicy: () => {},
+      fetchImpl: async (url, init) => {
+        if (init.method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              exists: true,
+              revision: 1,
+              updatedAtMs: remoteCleared.updatedAtMs,
+              updatedByHostId: 'cccccccccccccccc',
+              envelope: encryptHubStatePayload({
+                payload: remoteCleared,
+                recipients: [{ hostId: peerId.hostId, encryptionPublicKeyPem: peerX.publicKeyPem }],
+              }),
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('unexpected', { status: 500 });
+      },
+    });
+    const pullRes = await peerSync.syncNow({ direction: 'pull', force: true });
+    assert.equal(pullRes.ok, true);
+    assert.equal(peerStore.loadHubConfig().defaultBrokerUrl, undefined);
+    assert.equal(peerStore.loadHubConfig().autoRolloutHubId, undefined);
+
+    // Push fails closed when self hostId is missing from wrappedKeys
+    peerSync.markLocalChange({
+      tombstoneKeys: ['constructor', 'prototype', '__proto__', 'config:autoRolloutHubId'],
+      schedule: false,
+    });
+    const st = peerSync.loadState();
+    assert.equal(Object.prototype.hasOwnProperty.call(st.tombstones, 'constructor'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(st.tombstones, 'prototype'), false);
+    const pushFail = await peerSync.syncNow({ direction: 'push', force: true });
+    assert.equal(pushFail.status, 'error');
+    assert.match(pushFail.error, /missing wrapped key for local hub hostId/i);
   });
 });
 
@@ -965,13 +1190,15 @@ describe('v8 Sidecar Backend Fixes & /api/hub/** Routes', () => {
         true,
       );
       assert.equal((await (await req('/api/hub/headscale/overview')).json()).configured, false);
-      assert.equal((await req('/api/hub/headscale/nodes/not-a-num/expire', { method: 'POST' })).status, 400);
+      assert.equal((await req('/api/hub/headscale/nodes/12/delete', { method: 'POST' })).status, 415);
+      assert.equal((await req('/api/hub/headscale/routes/5/disable', { method: 'POST' })).status, 415);
+      assert.equal((await req('/api/hub/headscale/nodes/not-a-num/expire', { method: 'POST', body: '{}' })).status, 400);
       assert.equal(
-        (await (await req('/api/hub/headscale/nodes/12/delete', { method: 'POST' })).json()).action,
+        (await (await req('/api/hub/headscale/nodes/12/delete', { method: 'POST', body: '{}' })).json()).action,
         'delete',
       );
       assert.equal(
-        (await (await req('/api/hub/headscale/routes/5/disable', { method: 'POST' })).json()).action,
+        (await (await req('/api/hub/headscale/routes/5/disable', { method: 'POST', body: '{}' })).json()).action,
         'disable',
       );
       const created = await (
