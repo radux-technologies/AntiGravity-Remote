@@ -501,7 +501,8 @@ describe('v8 UI Surfaces, Hub Dashboard & QA fixes', () => {
       { httpsPort: 8443, nested: { a: 1, b: 2 }, readOnly: 'keep', removedKey: 'old' },
       JSON.parse('{"httpsPort":8443,"nested":{"a":1,"b":3},"readOnly":"keep","__proto__":{"polluted":true},"constructor":"bad"}'),
     );
-    assert.deepEqual(diff, { nested: { b: 3 }, removedKey: null });
+    assert.deepEqual(diff, { nested: { b: 3 } });
+    assert.equal(Object.prototype.hasOwnProperty.call(diff, 'removedKey'), false);
     assert.equal(Object.prototype.hasOwnProperty.call(diff, '__proto__'), false);
     assert.equal(Object.prototype.hasOwnProperty.call(diff, 'constructor'), false);
 

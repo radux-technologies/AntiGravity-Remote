@@ -111,6 +111,11 @@ function openEnrollHostDialog(
 
 const FORBIDDEN_DIFF_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
+/**
+ * Computes a minimal additive patch from `base` to `next`.
+ * Omitted keys are intentionally skipped (never emitted as `null`) because
+ * `DaemonConfigPatchSchema` is non-nullable and preserves omitted fields.
+ */
 export function computeMinimalConfigDiff(
   base: Record<string, unknown>,
   next: Record<string, unknown>,
@@ -137,12 +142,6 @@ export function computeMinimalConfigDiff(
     }
     if (JSON.stringify(prev) !== JSON.stringify(val)) {
       diff[key] = val;
-    }
-  }
-  for (const key of Object.keys(base)) {
-    if (FORBIDDEN_DIFF_KEYS.has(key)) continue;
-    if (base[key] !== undefined && !Object.prototype.hasOwnProperty.call(next, key)) {
-      diff[key] = null;
     }
   }
   return diff;
@@ -755,7 +754,7 @@ function renderHostAdminPanel(opts: {
             doc,
             'div',
             'agr-muted',
-            'Edit daemonConfig fields (httpsPort, grpcEnabled, grpcPort, restEnabled, overlayEnabled, overlayTlsMode, relay, drivers.a2a/agySdk/ahp, inboundA2a):',
+            'Edit daemonConfig fields (httpsPort, grpcEnabled, grpcPort, restEnabled, overlayEnabled, overlayTlsMode, relay, drivers.a2a/agySdk/ahp, inboundA2a). Omitted keys are preserved; edit daemon-config.json locally to remove optional keys.',
           ),
         );
         const ta = domEl(doc, 'textarea', 'agr-code-textarea');
@@ -794,7 +793,10 @@ function renderHostAdminPanel(opts: {
             parsed,
           );
           if (Object.keys(minimalPatch).length === 0) {
-            ctx.controller.showToast('No daemon config fields changed.', 'warn');
+            ctx.controller.showToast(
+              'No daemon config fields changed (omitted keys are preserved; edit daemon-config.json locally to remove keys).',
+              'warn',
+            );
             return;
           }
           void api
