@@ -59,11 +59,11 @@ async function main(): Promise<void> {
 
   publicServer.listen(publicPort, '0.0.0.0', () => {
     console.log(
-      `[ag-remote-relay] public gateway listening on 0.0.0.0:${publicPort} (channel=${channel}, origin=${relayPublicOrigin})`,
+      `[relay-gateway] public gateway listening on 0.0.0.0:${publicPort} (channel=${channel}, origin=${relayPublicOrigin})`,
     );
   });
   internalServer.listen(internalPort, '0.0.0.0', () => {
-    console.log(`[ag-remote-relay] internal VPC disconnect listener on 0.0.0.0:${internalPort}`);
+    console.log(`[relay-gateway] internal VPC disconnect listener on 0.0.0.0:${internalPort}`);
   });
 
   const shutdown = () => {
@@ -74,6 +74,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error('[ag-remote-relay] Fatal startup error:', err);
+  console.error('[relay-gateway] Fatal startup error:', err);
   process.exit(1);
 });

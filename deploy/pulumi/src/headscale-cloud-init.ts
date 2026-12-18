@@ -474,6 +474,7 @@ fi
 if [ "$FORCE" -eq 0 ] && [ "$TARGET_SHA" = "$CURRENT_SHA" ] \\
    && systemctl is-active --quiet headscale.service \\
    && systemctl is-active --quiet caddy.service; then
+  /usr/local/sbin/ensure-headscale-api-key.sh || log "WARN: Headscale Admin API key auto-mint check returned non-zero."
   exit 0
 fi
 
@@ -566,10 +567,148 @@ fi
 printf '%s\n' "$TARGET_SHA" > "$APPLIED_SHA_FILE"
 chown headscale:headscale "$APPLIED_SHA_FILE"
 chmod 0600 "$APPLIED_SHA_FILE"
+/usr/local/sbin/ensure-headscale-api-key.sh || log "WARN: Headscale Admin API key auto-mint returned non-zero."
 log "Applied Headscale + Caddy configuration (\${TARGET_SHA:0:12}) cleanly."
 APPLY_EOF
   chmod 0750 /usr/local/sbin/apply-headscale-config.sh
   chown root:root /usr/local/sbin/apply-headscale-config.sh
+
+  cat <<'KEY_EOF' > /usr/local/sbin/ensure-headscale-api-key.sh
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+META_BASE="http://metadata.google.internal/computeMetadata/v1/instance/attributes"
+EXPIRES_FILE="/var/lib/headscale/.api-key-expires-at"
+ROTATE_FILE="/var/lib/headscale/.api-key-rotate-nonce"
+ROTATE_WINDOW_SEC=2592000 # 30 days
+
+log() {
+  echo "[ensure-headscale-api-key] $*" >&2
+}
+
+fetch_meta() {
+  local key="$1"
+  curl -fsS --retry 3 --retry-delay 2 -H "Metadata-Flavor: Google" "\${META_BASE}/\${key}" 2>/dev/null || true
+}
+
+SECRET_NAME="$(fetch_meta "ag-headscale-api-key-secret-name")"
+if [ -z "$SECRET_NAME" ]; then
+  exit 0
+fi
+
+# Wait briefly for Headscale daemon readiness after startup/restart
+for _ in $(seq 1 30); do
+  if systemctl is-active --quiet headscale.service && headscale apikeys list -o json >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+
+if ! systemctl is-active --quiet headscale.service; then
+  log "ERROR: headscale.service is not active; cannot mint Admin API key."
+  exit 1
+fi
+
+ACCESS_TOKEN="$(curl -fsS --retry 3 --retry-delay 2 -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token" | jq -r '.access_token')"
+if [ -z "$ACCESS_TOKEN" ]; then
+  log "ERROR: Failed to obtain GCE metadata OAuth token for Secret Manager."
+  exit 1
+fi
+
+TMP_JSON="$(mktemp)"
+trap 'rm -f "$TMP_JSON"; unset NEW_KEY AG_HS_KEY ACCESS_TOKEN' EXIT
+
+HTTP_CODE="$(curl -sS -o "$TMP_JSON" -w '%{http_code}' -H "Authorization: Bearer \${ACCESS_TOKEN}" "https://secretmanager.googleapis.com/v1/\${SECRET_NAME}/versions/latest" || echo "000")"
+LATEST_STATE=""
+if [ "$HTTP_CODE" = "200" ]; then
+  LATEST_STATE="$(jq -r '.state // ""' "$TMP_JSON" 2>/dev/null || true)"
+fi
+
+ROTATE_NONCE="$(fetch_meta "ag-headscale-api-key-rotate-at")"
+PREV_NONCE=""
+if [ -f "$ROTATE_FILE" ]; then
+  PREV_NONCE="$(cat "$ROTATE_FILE" 2>/dev/null || true)"
+fi
+
+SHOULD_MINT=0
+if [ "$HTTP_CODE" != "200" ] || [ "$LATEST_STATE" != "ENABLED" ]; then
+  SHOULD_MINT=1
+elif [ -n "$ROTATE_NONCE" ] && [ "$ROTATE_NONCE" != "$PREV_NONCE" ]; then
+  SHOULD_MINT=1
+elif [ -f "$EXPIRES_FILE" ]; then
+  EXP_RAW="$(cat "$EXPIRES_FILE" 2>/dev/null || true)"
+  EXP_EPOCH="$(date -u -d "$EXP_RAW" '+%s' 2>/dev/null || echo "0")"
+  NOW_EPOCH="$(date -u '+%s')"
+  if [ $((EXP_EPOCH - NOW_EPOCH)) -lt "$ROTATE_WINDOW_SEC" ]; then
+    SHOULD_MINT=1
+  fi
+fi
+
+if [ "$SHOULD_MINT" -eq 0 ]; then
+  exit 0
+fi
+
+# Never echo, log, or write plaintext key to disk; pass via env into JSON stdin for curl
+NEW_KEY="$(headscale apikeys create --expiration 365d | tail -n 1 | tr -d '\r\n')"
+if [ -z "$NEW_KEY" ]; then
+  log "ERROR: headscale apikeys create returned an empty key."
+  exit 1
+fi
+
+export AG_HS_KEY="$NEW_KEY"
+ADD_CODE="$(python3 -c 'import base64, json, os; print(json.dumps({"payload": {"data": base64.b64encode(os.environ["AG_HS_KEY"].encode("utf-8")).decode("ascii")}}))' | curl -sS -o "$TMP_JSON" -w '%{http_code}' -X POST -H "Authorization: Bearer \${ACCESS_TOKEN}" -H "Content-Type: application/json" --data-binary @- "https://secretmanager.googleapis.com/v1/\${SECRET_NAME}:addVersion")"
+unset NEW_KEY AG_HS_KEY
+
+if [ "$ADD_CODE" -lt 200 ] || [ "$ADD_CODE" -ge 300 ]; then
+  log "ERROR: Secret Manager :addVersion failed (HTTP \${ADD_CODE})."
+  exit 1
+fi
+
+date -u -d '+365 days' '+%Y-%m-%dT%H:%M:%SZ' > "$EXPIRES_FILE"
+chown headscale:headscale "$EXPIRES_FILE"
+chmod 0600 "$EXPIRES_FILE"
+
+if [ -n "$ROTATE_NONCE" ]; then
+  printf '%s' "$ROTATE_NONCE" > "$ROTATE_FILE"
+  chown headscale:headscale "$ROTATE_FILE"
+  chmod 0600 "$ROTATE_FILE"
+fi
+
+log "Minted and uploaded 365-day Headscale Admin API key to Secret Manager cleanly."
+KEY_EOF
+  chmod 0750 /usr/local/sbin/ensure-headscale-api-key.sh
+  chown root:root /usr/local/sbin/ensure-headscale-api-key.sh
+}
+
+write_apikey_rotate_timer() {
+  cat <<'SVC_EOF' > /etc/systemd/system/ag-headscale-apikey-rotate.service
+[Unit]
+Description=AntiGravity-Remote Headscale Admin API Key Auto-Rotation
+After=network-online.target headscale.service
+Requires=headscale.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ensure-headscale-api-key.sh
+User=root
+Group=root
+SVC_EOF
+  chmod 0644 /etc/systemd/system/ag-headscale-apikey-rotate.service
+
+  cat <<'TMR_EOF' > /etc/systemd/system/ag-headscale-apikey-rotate.timer
+[Unit]
+Description=Daily check for Headscale Admin API key minting and <30d rotation
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=15m
+
+[Install]
+WantedBy=timers.target
+TMR_EOF
+  chmod 0644 /etc/systemd/system/ag-headscale-apikey-rotate.timer
 }
 
 write_metadata_watcher() {
@@ -629,10 +768,12 @@ main() {
   install_headscale
   ensure_directories
   write_apply_script
+  write_apikey_rotate_timer
   write_metadata_watcher
   /usr/local/sbin/apply-headscale-config.sh --force
   systemctl daemon-reload
   systemctl enable --now ag-headscale-config-watch.service
+  systemctl enable --now ag-headscale-apikey-rotate.timer
   log "Headscale + Caddy bootstrap complete."
 }
 

@@ -24,6 +24,7 @@ export interface AgRemoteAuthBrokerArgs {
   readonly allowedDomains: readonly string[];
   readonly headscaleUrl?: pulumi.Input<string>;
   readonly headscaleApiKey?: pulumi.Output<string>;
+  readonly deployHeadscale?: boolean;
   readonly apiDependencies: readonly pulumi.Resource[];
 }
 
@@ -48,6 +49,8 @@ export class AgRemoteAuthBroker extends pulumi.ComponentResource {
   public readonly service: gcp.cloudrunv2.Service;
   public readonly runServiceUrl: pulumi.Output<string>;
   public readonly effectiveBrokerUrl: pulumi.Output<string>;
+  public readonly headscaleApiKeySecret?: gcp.secretmanager.Secret;
+  public readonly headscaleApiKeySecretId?: pulumi.Output<string>;
   public readonly headscaleApiKeySecretName?: pulumi.Output<string>;
 
   constructor(
@@ -336,8 +339,12 @@ export class AgRemoteAuthBroker extends pulumi.ComponentResource {
       );
     }
 
-    // Optional Secret Manager secret for Headscale Admin API proxy (`/v1/headscale/*`)
-    if (args.headscaleApiKey) {
+    // Secret Manager secret for Headscale Admin API proxy (`/v1/headscale/*`):
+    // created unconditionally whenever deployHeadscale is active so the Headscale VM can
+    // mint and rotate versions without recreating Cloud Run or putting keys in Pulumi state.
+    const shouldProvisionHeadscaleSecret =
+      args.deployHeadscale ?? (Boolean(args.headscaleUrl) || Boolean(args.headscaleApiKey));
+    if (shouldProvisionHeadscaleSecret) {
       const hsApiKeySecret = new gcp.secretmanager.Secret(
         `ag-remote-broker-headscale-api-key${sfx}`,
         {
@@ -346,15 +353,6 @@ export class AgRemoteAuthBroker extends pulumi.ComponentResource {
           replication: { auto: {} },
         },
         { ...childOpts, dependsOn: [...args.apiDependencies] },
-      );
-
-      const hsApiKeySecretVersion = new gcp.secretmanager.SecretVersion(
-        `ag-remote-broker-headscale-api-key-v1${sfx}`,
-        {
-          secret: hsApiKeySecret.id,
-          secretData: args.headscaleApiKey,
-        },
-        { ...childOpts, dependsOn: [hsApiKeySecret] },
       );
 
       const hsApiKeySecretIam = new gcp.secretmanager.SecretIamMember(
@@ -368,17 +366,38 @@ export class AgRemoteAuthBroker extends pulumi.ComponentResource {
         { ...childOpts, dependsOn: [hsApiKeySecret, args.brokerServiceAccount] },
       );
 
-      serviceDeps.push(hsApiKeySecret, hsApiKeySecretVersion, hsApiKeySecretIam);
+      serviceDeps.push(hsApiKeySecret, hsApiKeySecretIam);
+      this.headscaleApiKeySecret = hsApiKeySecret;
+      this.headscaleApiKeySecretId = hsApiKeySecret.secretId;
       this.headscaleApiKeySecretName = pulumi.interpolate`projects/${args.gcpProjectId}/secrets/${hsApiKeySecret.secretId}`;
+
+      // Plain env var (not secretKeyRef) avoids failing Cloud Run deploys before version 1 is minted
+      // and enables zero-redeploy rotation via runtime Secret Manager lookups in AuthBroker.
       containerEnvs.push({
-        name: "HEADSCALE_API_KEY",
-        valueSource: {
-          secretKeyRef: {
-            secret: hsApiKeySecret.secretId,
-            version: "latest",
-          },
-        },
+        name: "HEADSCALE_API_KEY_SECRET_NAME",
+        value: pulumi.interpolate`projects/${args.gcpProjectId}/secrets/${hsApiKeySecret.secretId}/versions/latest`,
       });
+
+      if (args.headscaleApiKey) {
+        const hsApiKeySecretVersion = new gcp.secretmanager.SecretVersion(
+          `ag-remote-broker-headscale-api-key-v1${sfx}`,
+          {
+            secret: hsApiKeySecret.id,
+            secretData: args.headscaleApiKey,
+          },
+          { ...childOpts, dependsOn: [hsApiKeySecret] },
+        );
+        serviceDeps.push(hsApiKeySecretVersion);
+        containerEnvs.push({
+          name: "HEADSCALE_API_KEY",
+          valueSource: {
+            secretKeyRef: {
+              secret: hsApiKeySecret.secretId,
+              version: "latest",
+            },
+          },
+        });
+      }
     }
 
     // 4. Cloud Run v2 Service with Direct VPC Egress (PRIVATE_RANGES_ONLY -> $0 fixed connector fee)

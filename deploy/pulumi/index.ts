@@ -57,6 +57,10 @@ const plannedRelayInternalUrl = pulumi.interpolate`http://${foundation.relayInte
 //    Instantiated before AuthBroker so `headscale.headscaleUrl` can be passed cleanly into
 //    AuthBroker's optional `/v1/headscale/*` Admin API proxy (zero circular dependency).
 //    Preserves live Headscale VM in-place on `stable` (set deployHeadscale=false to omit).
+const plannedHeadscaleSecretName = cfg.deployHeadscale
+  ? `projects/${cfg.gcpProjectId}/secrets/ag-remote-broker-headscale-api-key${cfg.resourceSuffix}`
+  : undefined;
+
 let headscale: AgRemoteHeadscale | undefined;
 if (cfg.deployHeadscale) {
   headscale = new AgRemoteHeadscale(
@@ -82,6 +86,7 @@ if (cfg.deployHeadscale) {
       allowedDomains: cfg.allowedDomains,
       customHeadscaleDomain: cfg.customHeadscaleDomain,
       acmeEmail: cfg.acmeEmail,
+      headscaleApiKeySecretName: plannedHeadscaleSecretName,
       apiDependencies: foundation.apis,
     },
     providerOpts,
@@ -113,10 +118,32 @@ const authBroker = new AgRemoteAuthBroker(
     allowedDomains: cfg.allowedDomains,
     headscaleUrl: headscale?.headscaleUrl,
     headscaleApiKey: cfg.headscaleApiKey,
+    deployHeadscale: cfg.deployHeadscale,
     apiDependencies: foundation.apis,
   },
   providerOpts,
 );
+
+// Least-privilege per-secret IAM for Headscale VM auto-mint & daily rotation into Secret Manager
+if (headscale && authBroker.headscaleApiKeySecret && authBroker.headscaleApiKeySecretId) {
+  const secretIamDeps = [authBroker.headscaleApiKeySecret, headscale.serviceAccount];
+  for (const [suffix, role] of [
+    ["adder", "roles/secretmanager.secretVersionAdder"],
+    ["accessor", "roles/secretmanager.secretAccessor"],
+    ["viewer", "roles/secretmanager.viewer"],
+  ] as const) {
+    new gcp.secretmanager.SecretIamMember(
+      `ag-remote-headscale-apikey-${suffix}${cfg.resourceSuffix}`,
+      {
+        project: cfg.gcpProjectId,
+        secretId: authBroker.headscaleApiKeySecretId,
+        role,
+        member: headscale.serviceAccount.member,
+      },
+      { ...providerOpts, dependsOn: secretIamDeps },
+    );
+  }
+}
 
 // 4. Track A Data Plane: Auto-Healed COS Managed Instance Group (HostRelay + SwarmBoard + Caddy Auto-TLS)
 const relayGateway = new AgRemoteRelayGateway(

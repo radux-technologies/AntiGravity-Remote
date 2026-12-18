@@ -30,6 +30,7 @@ export interface AgRemoteHeadscaleArgs {
   readonly allowedDomains: readonly string[];
   readonly customHeadscaleDomain?: string;
   readonly acmeEmail?: string;
+  readonly headscaleApiKeySecretName?: string;
   readonly apiDependencies: readonly pulumi.Resource[];
 }
 
@@ -313,6 +314,7 @@ export class AgRemoteHeadscale extends pulumi.ComponentResource {
         },
         metadata: {
           "block-project-ssh-keys": "true",
+        ...(args.headscaleApiKeySecretName ? { "ag-headscale-api-key-secret-name": args.headscaleApiKeySecretName } : {}),
           "startup-script": pulumi.secret(startupScript),
           "ag-headscale-bundle-b64": configBundle.apply((b) => b.bundleBase64),
           "ag-headscale-bundle-sha": configBundle.apply((b) => b.bundleSha256),

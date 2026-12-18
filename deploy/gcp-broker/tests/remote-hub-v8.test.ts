@@ -6,6 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { WebSocket } from 'ws';
 
 import { createAuthBrokerServer } from '../src/broker/server.js';
+import { HeadscaleApiKeyResolver } from '../src/broker/headscale-proxy.js';
 import { createRelayGatewayServers } from '../src/relay/server.js';
 import {
   base64UrlEncode,
@@ -174,6 +175,7 @@ describe('Remote Hub v8.0.0 Telemetry, Management, E2EE Hub State, Metrics & Hea
   async function startEnv(opts?: {
     readonly headscaleUrl?: string;
     readonly headscaleApiKey?: string;
+    readonly headscaleApiKeySecretName?: string;
     readonly headscaleFetch?: (url: URL, init?: RequestInit) => Promise<Response> | Response;
     readonly omitRelayInternal?: boolean;
   }) {
@@ -190,7 +192,12 @@ describe('Remote Hub v8.0.0 Telemetry, Management, E2EE Hub State, Metrics & Hea
 
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = new URL(String(input));
-      if (url.hostname === 'mock-headscale.test' && opts?.headscaleFetch) {
+      if (
+        (url.hostname === 'mock-headscale.test' ||
+          url.hostname === 'metadata.google.internal' ||
+          url.hostname === 'secretmanager.googleapis.com') &&
+        opts?.headscaleFetch
+      ) {
         return opts.headscaleFetch(url, init);
       }
       return globalThis.fetch(input, init);
@@ -206,6 +213,7 @@ describe('Remote Hub v8.0.0 Telemetry, Management, E2EE Hub State, Metrics & Hea
         allowedDomains: 'radux.example',
         headscaleUrl: opts?.headscaleUrl,
         headscaleApiKey: opts?.headscaleApiKey,
+        headscaleApiKeySecretName: opts?.headscaleApiKeySecretName,
         fetchImpl,
       },
       store,
@@ -1053,5 +1061,105 @@ describe('Remote Hub v8.0.0 Telemetry, Management, E2EE Hub State, Metrics & Hea
     assert.ok(seenRequests.includes('GET /api/v1/preauthkey?user=alice'));
     assert.ok(seenRequests.includes('POST /api/v1/routes/7/enable'));
     assert.ok(seenRequests.includes('POST /api/v1/routes/7/disable'));
+  });
+
+  it('resolves Headscale key dynamically from Secret Manager with 5m cache, handles unminted 404->503, and retries once on 401 rotation', async () => {
+    let secretState: 'unminted' | 'v1' | 'v2' = 'unminted';
+    let secretAccessCalls = 0;
+
+    const env = await startEnv({
+      headscaleUrl: 'https://mock-headscale.test',
+      headscaleApiKeySecretName: 'projects/test-proj/secrets/ag-remote-broker-headscale-api-key/versions/latest',
+      headscaleFetch: (url, init) => {
+        if (url.hostname === 'metadata.google.internal') {
+          return new Response(JSON.stringify({ access_token: 'gcp-meta-tok' }), { status: 200 });
+        }
+        if (url.hostname === 'secretmanager.googleapis.com') {
+          secretAccessCalls += 1;
+          if (secretState === 'unminted') {
+            return new Response(
+              JSON.stringify({ error: { code: 404, status: 'NOT_FOUND', message: 'no versions' } }),
+              { status: 404 },
+            );
+          }
+          const activeSecret = secretState === 'v1' ? 'hs-key-v1-secret' : 'hs-key-v2-rotated';
+          return new Response(
+            JSON.stringify({
+              payload: { data: Buffer.from(activeSecret, 'utf8').toString('base64') },
+            }),
+            { status: 200 },
+          );
+        }
+        const authHdr = (init?.headers as Record<string, string>)['authorization'];
+        if (secretState === 'v2' && authHdr === 'Bearer hs-key-v1-secret') {
+          return new Response(JSON.stringify({ message: 'Unauthorized key hs-key-v1-secret' }), { status: 401 });
+        }
+        if (url.pathname === '/api/v1/routes/7/enable') {
+          return new Response('{}', { status: 200 });
+        }
+        return new Response(JSON.stringify({ databaseConnectivity: true }), { status: 200 });
+      },
+    });
+
+    const alice = makeDevice();
+    const aliceAtt = await mintAttestation(env.signer, env.brokerOrigin, alice, {
+      iss: 'https://accounts.google.com',
+      sub: 'sub-alice',
+      email: 'alice@radux.example',
+      emailVerified: true,
+    });
+
+    // 1. Unminted secret -> /v1/status reports headscaleConfigured=false; /v1/headscale/overview -> 503
+    const stUnminted = await env.callBroker(alice, aliceAtt, 'GET', '/v1/status');
+    assert.equal(stUnminted.status, 200);
+    assert.equal(stUnminted.json['headscaleConfigured'], false);
+
+    const ovUnminted = await env.callBroker(alice, aliceAtt, 'GET', '/v1/headscale/overview');
+    assert.equal(ovUnminted.status, 503);
+    assert.equal(ovUnminted.json['configured'], false);
+    assert.equal(ovUnminted.json['error'], 'Headscale Admin API key has not been minted yet.');
+
+    // 2. Mint v1 in Secret Manager -> cached across status + headscale route call
+    secretState = 'v1';
+    const stMinted = await env.callBroker(alice, aliceAtt, 'GET', '/v1/status');
+    assert.equal(stMinted.json['headscaleConfigured'], true);
+    const beforeCalls = secretAccessCalls;
+    const en1 = await env.callBroker(alice, aliceAtt, 'POST', '/v1/headscale/routes/7/enable', {});
+    assert.equal(en1.status, 200);
+    assert.equal(secretAccessCalls, beforeCalls); // served from 5m in-memory cache!
+
+    // 3. Rotate to v2: next call hits 401 once, invalidates cache, fetches v2 once, and succeeds
+    secretState = 'v2';
+    const en2 = await env.callBroker(alice, aliceAtt, 'POST', '/v1/headscale/routes/7/enable', {});
+    assert.equal(en2.status, 200);
+    assert.equal(secretAccessCalls, beforeCalls + 1);
+
+    // 4. Unit test resolver TTL & single-flight deduplication
+    let clockMs = 1_000_000;
+    let resolverFetches = 0;
+    const resolver = new HeadscaleApiKeyResolver({
+      secretName: 'projects/test-proj/secrets/hs-key',
+      cacheTtlMs: 300_000,
+      now: () => clockMs,
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        if (u.hostname === 'metadata.google.internal') {
+          return new Response(JSON.stringify({ access_token: 'meta-tok' }), { status: 200 });
+        }
+        resolverFetches += 1;
+        return new Response(
+          JSON.stringify({ payload: { data: Buffer.from(`key-${resolverFetches}`, 'utf8').toString('base64') } }),
+          { status: 200 },
+        );
+      },
+    });
+    const [r1, r2] = await Promise.all([resolver.resolve(), resolver.resolve()]);
+    assert.equal(r1.ok && r1.apiKey, 'key-1');
+    assert.equal(r2.ok && r2.apiKey, 'key-1');
+    assert.equal(resolverFetches, 1);
+    clockMs += 300_001;
+    const r3 = await resolver.resolve();
+    assert.equal(r3.ok && r3.apiKey, 'key-2');
+    assert.equal(resolverFetches, 2);
   });
 });

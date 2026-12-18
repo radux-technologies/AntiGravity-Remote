@@ -104,9 +104,11 @@ import {
   HEADSCALE_ACL_TAG_REGEX,
   HEADSCALE_NOT_CONFIGURED_ERROR,
   HEADSCALE_NUMERIC_ID_REGEX,
+  HeadscaleApiKeyResolver,
   headscaleRequest,
   sanitizeHeadscaleNode,
   validateHeadscaleUrl,
+  type HeadscaleFetchResult,
 } from './headscale-proxy.js';
 
 const DEVICE_FORM_ACTION_CSP = "'self' https://accounts.google.com";
@@ -324,7 +326,7 @@ export class AuthBrokerHandler {
   readonly #relayOrigin: string;
   readonly #relayWsOrigin: string;
   readonly #headscaleUrl: string | undefined;
-  readonly #headscaleApiKey: string | undefined;
+  readonly #headscaleKeyResolver: HeadscaleApiKeyResolver;
   readonly #startedAtMs = Date.now();
 
   #deviceCodeFailureState = { windowStartMs: 0, count: 0 };
@@ -340,7 +342,11 @@ export class AuthBrokerHandler {
     this.#relayOrigin = normalizeOrigin(opts.config.relayPublicOrigin);
     this.#relayWsOrigin = toWsOrigin(this.#relayOrigin);
     this.#headscaleUrl = validateHeadscaleUrl(opts.config.headscaleUrl);
-    this.#headscaleApiKey = opts.config.headscaleApiKey?.trim() || undefined;
+    this.#headscaleKeyResolver = new HeadscaleApiKeyResolver({
+      staticApiKey: opts.config.headscaleApiKey,
+      secretName: opts.config.headscaleApiKeySecretName,
+      fetchImpl: this.#fetchImpl,
+    });
   }
 
   #resolveBrokerOrigin(req: IncomingMessage): string {
@@ -2354,7 +2360,10 @@ export class AuthBrokerHandler {
       });
     }
 
-    const headscaleConfigured = Boolean(this.#headscaleUrl && this.#headscaleApiKey);
+    const keyCheck = this.#headscaleUrl
+      ? await this.#headscaleKeyResolver.resolve()
+      : null;
+    const headscaleConfigured = Boolean(this.#headscaleUrl && keyCheck?.ok);
     sendJson(res, 200, {
       ok: true,
       broker: {
@@ -2770,8 +2779,10 @@ export class AuthBrokerHandler {
     });
   }
 
-  #requireHeadscaleConfig(res: ServerResponse): { readonly baseUrl: string; readonly apiKey: string } | null {
-    if (!this.#headscaleUrl || !this.#headscaleApiKey) {
+  async #requireHeadscaleConfig(
+    res: ServerResponse,
+  ): Promise<{ readonly baseUrl: string; readonly apiKey: string } | null> {
+    if (!this.#headscaleUrl) {
       sendJson(res, 503, {
         ok: false,
         configured: false,
@@ -2779,7 +2790,55 @@ export class AuthBrokerHandler {
       });
       return null;
     }
-    return { baseUrl: this.#headscaleUrl, apiKey: this.#headscaleApiKey };
+    const keyRes = await this.#headscaleKeyResolver.resolve();
+    if (!keyRes.ok) {
+      sendJson(res, keyRes.status, {
+        ok: false,
+        configured: false,
+        error: keyRes.message,
+      });
+      return null;
+    }
+    return { baseUrl: this.#headscaleUrl, apiKey: keyRes.apiKey };
+  }
+
+  async #callHeadscaleRequestWithRetry(
+    res: ServerResponse,
+    opts: {
+      readonly pathAndQuery: string;
+      readonly method?: 'GET' | 'POST' | 'DELETE' | 'PUT' | undefined;
+      readonly body?: unknown | undefined;
+    },
+  ): Promise<HeadscaleFetchResult | null> {
+    const hs = await this.#requireHeadscaleConfig(res);
+    if (!hs) return null;
+    let result = await headscaleRequest({
+      baseUrl: hs.baseUrl,
+      apiKey: hs.apiKey,
+      fetchImpl: this.#fetchImpl,
+      pathAndQuery: opts.pathAndQuery,
+      method: opts.method,
+      body: opts.body,
+    });
+    if (
+      !result.ok &&
+      result.upstreamStatus === 401 &&
+      this.#headscaleKeyResolver.supportsRotationRefresh
+    ) {
+      this.#headscaleKeyResolver.invalidateCache();
+      const refreshed = await this.#headscaleKeyResolver.resolve({ forceRefresh: true });
+      if (refreshed.ok) {
+        result = await headscaleRequest({
+          baseUrl: hs.baseUrl,
+          apiKey: refreshed.apiKey,
+          fetchImpl: this.#fetchImpl,
+          pathAndQuery: opts.pathAndQuery,
+          method: opts.method,
+          body: opts.body,
+        });
+      }
+    }
+    return result;
   }
 
   async #handleHeadscaleOverview(
@@ -2791,14 +2850,29 @@ export class AuthBrokerHandler {
     // Allowlisted broker operators (verified OIDC + PoP + edge allowlist) share the single Headscale Admin API key.
     const auth = await this.#authenticateEmptyBodyRequest(req, res, url, brokerOrigin);
     if (!auth) return;
-    const hs = this.#requireHeadscaleConfig(res);
+    const hs = await this.#requireHeadscaleConfig(res);
     if (!hs) return;
 
-    const overview = await fetchHeadscaleOverview({
+    let sawUnauthorized = false;
+    let overview = await fetchHeadscaleOverview({
       baseUrl: hs.baseUrl,
       apiKey: hs.apiKey,
       fetchImpl: this.#fetchImpl,
+      onUnauthorized: () => {
+        sawUnauthorized = true;
+      },
     });
+    if (sawUnauthorized && this.#headscaleKeyResolver.supportsRotationRefresh) {
+      this.#headscaleKeyResolver.invalidateCache();
+      const refreshed = await this.#headscaleKeyResolver.resolve({ forceRefresh: true });
+      if (refreshed.ok) {
+        overview = await fetchHeadscaleOverview({
+          baseUrl: hs.baseUrl,
+          apiKey: refreshed.apiKey,
+          fetchImpl: this.#fetchImpl,
+        });
+      }
+    }
     sendJson(res, 200, overview);
   }
 
@@ -2813,8 +2887,6 @@ export class AuthBrokerHandler {
       allowEmptyBody: true,
     });
     if (!auth) return;
-    const hs = this.#requireHeadscaleConfig(res);
-    if (!hs) return;
 
     let nodeId: string;
     try {
@@ -2827,13 +2899,11 @@ export class AuthBrokerHandler {
       sendJson(res, 400, { ok: false, error: 'invalid_node_id' });
       return;
     }
-    const result = await headscaleRequest({
-      baseUrl: hs.baseUrl,
-      apiKey: hs.apiKey,
-      fetchImpl: this.#fetchImpl,
+    const result = await this.#callHeadscaleRequestWithRetry(res, {
       pathAndQuery: `/api/v1/node/${nodeId}/expire`,
       method: 'POST',
     });
+    if (!result) return;
     if (!result.ok) {
       sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
       return;
@@ -2853,8 +2923,6 @@ export class AuthBrokerHandler {
   ): Promise<void> {
     const auth = await this.#authenticateEmptyBodyRequest(req, res, url, brokerOrigin);
     if (!auth) return;
-    const hs = this.#requireHeadscaleConfig(res);
-    if (!hs) return;
 
     let nodeId: string;
     try {
@@ -2867,13 +2935,11 @@ export class AuthBrokerHandler {
       sendJson(res, 400, { ok: false, error: 'invalid_node_id' });
       return;
     }
-    const result = await headscaleRequest({
-      baseUrl: hs.baseUrl,
-      apiKey: hs.apiKey,
-      fetchImpl: this.#fetchImpl,
+    const result = await this.#callHeadscaleRequestWithRetry(res, {
       pathAndQuery: `/api/v1/node/${nodeId}`,
       method: 'DELETE',
     });
+    if (!result) return;
     if (!result.ok) {
       sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
       return;
@@ -2893,8 +2959,6 @@ export class AuthBrokerHandler {
       allowEmptyBody: true,
     });
     if (!auth) return;
-    const hs = this.#requireHeadscaleConfig(res);
-    if (!hs) return;
 
     let routeId: string;
     try {
@@ -2907,13 +2971,11 @@ export class AuthBrokerHandler {
       sendJson(res, 400, { ok: false, error: 'invalid_route_id' });
       return;
     }
-    const result = await headscaleRequest({
-      baseUrl: hs.baseUrl,
-      apiKey: hs.apiKey,
-      fetchImpl: this.#fetchImpl,
+    const result = await this.#callHeadscaleRequestWithRetry(res, {
       pathAndQuery: `/api/v1/routes/${routeId}/${action}`,
       method: 'POST',
     });
+    if (!result) return;
     if (!result.ok) {
       sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
       return;
@@ -2929,8 +2991,8 @@ export class AuthBrokerHandler {
   ): Promise<void> {
     const auth = await this.#authenticateJsonBodyRequest(req, res, url, brokerOrigin, MAX_AUTH_BODY_BYTES);
     if (!auth) return;
-    const hs = this.#requireHeadscaleConfig(res);
-    if (!hs) return;
+    const hsPrecheck = await this.#requireHeadscaleConfig(res);
+    if (!hsPrecheck) return;
 
     const user = typeof auth.body['user'] === 'string' ? auth.body['user'].trim() : '';
     if (!user || user.length > 128 || /[\x00-\x1f\x7f]/.test(user)) {
@@ -2982,10 +3044,7 @@ export class AuthBrokerHandler {
       }
     }
 
-    const result = await headscaleRequest({
-      baseUrl: hs.baseUrl,
-      apiKey: hs.apiKey,
-      fetchImpl: this.#fetchImpl,
+    const result = await this.#callHeadscaleRequestWithRetry(res, {
       pathAndQuery: '/api/v1/preauthkey',
       method: 'POST',
       body: {
@@ -2996,6 +3055,7 @@ export class AuthBrokerHandler {
         ...(aclTags !== undefined ? { aclTags } : {}),
       },
     });
+    if (!result) return;
     if (!result.ok) {
       sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
       return;
@@ -3014,8 +3074,6 @@ export class AuthBrokerHandler {
   ): Promise<void> {
     const auth = await this.#authenticateJsonBodyRequest(req, res, url, brokerOrigin, MAX_AUTH_BODY_BYTES);
     if (!auth) return;
-    const hs = this.#requireHeadscaleConfig(res);
-    if (!hs) return;
 
     const user = typeof auth.body['user'] === 'string' ? auth.body['user'].trim() : '';
     const key = typeof auth.body['key'] === 'string' ? auth.body['key'].trim() : '';
@@ -3027,14 +3085,12 @@ export class AuthBrokerHandler {
       sendJson(res, 400, { ok: false, error: 'invalid_key' });
       return;
     }
-    const result = await headscaleRequest({
-      baseUrl: hs.baseUrl,
-      apiKey: hs.apiKey,
-      fetchImpl: this.#fetchImpl,
+    const result = await this.#callHeadscaleRequestWithRetry(res, {
       pathAndQuery: '/api/v1/preauthkey/expire',
       method: 'POST',
       body: { user, key },
     });
+    if (!result) return;
     if (!result.ok) {
       sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
       return;

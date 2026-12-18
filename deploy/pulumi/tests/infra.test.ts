@@ -9,7 +9,7 @@ import { AgRemoteGithubCi } from "../src/components/github-ci";
 import { AgRemoteHeadscale } from "../src/components/headscale";
 import { AgRemoteRelayGateway } from "../src/components/relay-gateway";
 import { buildSslipHostname, loadInfraConfig } from "../src/config";
-import { renderHeadscalePolicyHujson, renderLitestreamConfigYaml } from "../src/headscale-cloud-init";
+import { renderHeadscaleBootstrapScript, renderHeadscalePolicyHujson, renderLitestreamConfigYaml } from "../src/headscale-cloud-init";
 
 interface RecordedResource {
   readonly type: string;
@@ -155,6 +155,7 @@ describe("Pure-GCP v5.0.0 London (europe-west2) Pulumi ComponentResources", () =
       googleClientSecret: pulumi.secret("super-secret-oauth-value"),
       allowedEmails: ["ops@radux.example"],
       allowedDomains: [],
+      headscaleApiKeySecretName: "projects/test-project/secrets/ag-remote-broker-headscale-api-key",
       apiDependencies: foundation.apis,
     });
 
@@ -287,6 +288,75 @@ describe("Pure-GCP v5.0.0 London (europe-west2) Pulumi ComponentResources", () =
     assert.equal((relayTpl.inputs["metadata"] as Record<string, unknown>)["block-project-ssh-keys"], "true");
     const hsMetadata = await toPromise(headscale.instance.metadata);
     assert.equal(hsMetadata?.["block-project-ssh-keys"], "true");
+    assert.equal(
+      hsMetadata?.["ag-headscale-api-key-secret-name"],
+      "projects/test-project/secrets/ag-remote-broker-headscale-api-key",
+    );
+
+    const hsBoot = renderHeadscaleBootstrapScript("0.25.1");
+    assert.ok(hsBoot.includes("/usr/local/sbin/ensure-headscale-api-key.sh"));
+    assert.ok(hsBoot.includes("headscale apikeys create --expiration 365d"));
+    assert.ok(hsBoot.includes("ag-headscale-apikey-rotate.timer"));
+  });
+
+  it("provisions Headscale API key Secret unconditionally when deployHeadscale=true without static headscaleApiKey or secretKeyRef", async () => {
+    recordedResources.length = 0;
+    const foundation = new AgRemoteFoundation("foundation-auto-hs", {
+      channel: "stable",
+      resourceSuffix: "",
+      gcpProjectId: "test-project",
+      gcpRegion: "europe-west2",
+      sharedVpcName: "ag-remote-headscale-vpc",
+      sharedSubnetName: "ag-remote-subnet-euw2",
+      sharedSubnetCidr: "10.240.2.0/24",
+      artifactRepoId: "ag-remote-images",
+      relayInternalIp: "10.240.2.10",
+      enableCloudDnsApi: false,
+    });
+
+    const broker = new AgRemoteAuthBroker("auth-broker-auto-hs", {
+      channel: "stable",
+      resourceSuffix: "",
+      gcpProjectId: "test-project",
+      gcpRegion: "europe-west2",
+      firestoreLocation: "europe-west2",
+      firestoreDatabaseId: "(default)",
+      brokerImageDigest: "europe-west2-docker.pkg.dev/test-project/ag-remote-images/auth-broker@sha256:" + "d".repeat(64),
+      relayPublicOrigin: "https://relay-34-120-10-20.sslip.io",
+      relayInternalUrl: "http://10.240.2.10:8089",
+      vpcName: foundation.vpcName,
+      subnetworkName: foundation.subnetworkName,
+      brokerServiceAccount: foundation.brokerServiceAccount,
+      relayServiceAccount: foundation.relayServiceAccount,
+      enableOidc: false,
+      allowedEmails: ["ops@radux.example"],
+      allowedDomains: [],
+      headscaleUrl: "https://hs-34-120-10-30.sslip.io",
+      deployHeadscale: true,
+      apiDependencies: foundation.apis,
+    });
+
+    assert.ok(broker.headscaleApiKeySecret);
+    await toPromise(broker.headscaleApiKeySecret.id);
+    await toPromise(broker.service.id);
+
+    const secretRes = recordedResources.find(
+      (r) => r.type === "gcp:secretmanager/secret:Secret" && r.name === "ag-remote-broker-headscale-api-key",
+    );
+    assert.ok(secretRes, "Expected unconditional Secret Manager secret resource");
+    assert.equal(
+      recordedResources.some((r) => r.type === "gcp:secretmanager/secretVersion:SecretVersion"),
+      false,
+      "Must not create a placeholder SecretVersion in Pulumi when headscaleApiKey is unset",
+    );
+
+    const runSvc = recordedResources.find((r) => r.type === "gcp:cloudrunv2/service:Service");
+    assert.ok(runSvc);
+    const envs = ((runSvc.inputs["template"] as Record<string, unknown>)["containers"] as Array<Record<string, unknown>>)[0]!["envs"] as Array<Record<string, unknown>>;
+    const secretNameEnv = envs.find((e) => e["name"] === "HEADSCALE_API_KEY_SECRET_NAME");
+    assert.ok(secretNameEnv);
+    assert.equal(secretNameEnv["value"], "projects/test-project/secrets/ag-remote-broker-headscale-api-key/versions/latest");
+    assert.equal(envs.some((e) => e["name"] === "HEADSCALE_API_KEY"), false);
   });
 
   it("defaults loadInfraConfig to stable and rejects unsupported channels", () => {

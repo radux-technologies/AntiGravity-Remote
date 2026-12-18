@@ -444,6 +444,7 @@ export interface BrokerEnvConfig {
   readonly relayInternalUrl?: string | undefined;
   readonly headscaleUrl?: string | undefined;
   readonly headscaleApiKey?: string | undefined;
+  readonly headscaleApiKeySecretName?: string | undefined;
   readonly googleClientId?: string | undefined;
   readonly googleClientSecret?: string | undefined;
   readonly googleAuthUrl?: string | undefined;

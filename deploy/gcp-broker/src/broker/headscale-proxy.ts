@@ -27,6 +27,233 @@
 export const HEADSCALE_NUMERIC_ID_REGEX = /^[0-9]{1,20}$/;
 export const HEADSCALE_ACL_TAG_REGEX = /^tag:[a-zA-Z0-9._-]{1,64}$/;
 export const HEADSCALE_NOT_CONFIGURED_ERROR = 'Headscale Admin API not configured on AuthBroker.';
+export const HEADSCALE_KEY_NOT_MINTED_ERROR = 'Headscale Admin API key has not been minted yet.';
+export const DEFAULT_HEADSCALE_SECRET_CACHE_TTL_MS = 5 * 60 * 1000;
+
+const SECRET_VERSION_RESOURCE_REGEX =
+  /^projects\/[a-zA-Z0-9._-]+\/secrets\/[a-zA-Z0-9._-]+(?:\/versions\/(?:latest|[0-9]+))?$/;
+const GCE_METADATA_TOKEN_URL =
+  'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token';
+
+export function normalizeHeadscaleSecretVersionResource(
+  raw: string | undefined,
+): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim().replace(/^\/+|\/+$/g, '');
+  if (!trimmed) return undefined;
+  if (!SECRET_VERSION_RESOURCE_REGEX.test(trimmed)) {
+    throw new Error('HEADSCALE_API_KEY_SECRET_NAME must be a valid Secret Manager resource path.');
+  }
+  return trimmed.includes('/versions/') ? trimmed : `${trimmed}/versions/latest`;
+}
+
+export type ResolveHeadscaleApiKeyResult =
+  | { readonly ok: true; readonly apiKey: string; readonly source: 'static' | 'secret_manager' }
+  | {
+      readonly ok: false;
+      readonly status: number;
+      readonly error: string;
+      readonly message: string;
+      readonly notMinted?: boolean | undefined;
+    };
+
+/**
+ * Resolves the active Headscale Admin API key from either a static env var or a GCP Secret
+ * Manager version path (`HEADSCALE_API_KEY_SECRET_NAME`), caching fetched values in memory
+ * for 5 minutes with single-flight deduplication and 401 rotation invalidation support.
+ */
+export class HeadscaleApiKeyResolver {
+  readonly #staticApiKey: string | undefined;
+  readonly #secretResource: string | undefined;
+  readonly #fetchImpl: typeof fetch;
+  readonly #cacheTtlMs: number;
+  readonly #now: () => number;
+
+  #cached: { readonly apiKey: string; readonly expiresAtMs: number } | null = null;
+  #inflight: Promise<ResolveHeadscaleApiKeyResult> | null = null;
+
+  constructor(opts: {
+    readonly staticApiKey?: string | undefined;
+    readonly secretName?: string | undefined;
+    readonly fetchImpl: typeof fetch;
+    readonly cacheTtlMs?: number | undefined;
+    readonly now?: (() => number) | undefined;
+  }) {
+    this.#staticApiKey = opts.staticApiKey?.trim() || undefined;
+    this.#secretResource = normalizeHeadscaleSecretVersionResource(opts.secretName);
+    this.#fetchImpl = opts.fetchImpl;
+    this.#cacheTtlMs = Math.max(0, opts.cacheTtlMs ?? DEFAULT_HEADSCALE_SECRET_CACHE_TTL_MS);
+    this.#now = opts.now ?? (() => Date.now());
+  }
+
+  get supportsRotationRefresh(): boolean {
+    return this.#secretResource !== undefined;
+  }
+
+  hasAnySource(): boolean {
+    return Boolean(this.#staticApiKey || this.#secretResource);
+  }
+
+  invalidateCache(): void {
+    this.#cached = null;
+  }
+
+  async resolve(opts?: { readonly forceRefresh?: boolean | undefined }): Promise<ResolveHeadscaleApiKeyResult> {
+    if (!this.#secretResource) {
+      if (this.#staticApiKey) {
+        return { ok: true, apiKey: this.#staticApiKey, source: 'static' };
+      }
+      return {
+        ok: false,
+        status: 503,
+        error: 'headscale_not_configured',
+        message: HEADSCALE_NOT_CONFIGURED_ERROR,
+      };
+    }
+
+    const nowMs = this.#now();
+    if (!opts?.forceRefresh && this.#cached && this.#cached.expiresAtMs > nowMs) {
+      return { ok: true, apiKey: this.#cached.apiKey, source: 'secret_manager' };
+    }
+
+    if (opts?.forceRefresh) {
+      this.#cached = null;
+    }
+
+    if (this.#inflight && !opts?.forceRefresh) {
+      return this.#inflight;
+    }
+
+    const run = this.#fetchFromSecretManager();
+    this.#inflight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.#inflight === run) {
+        this.#inflight = null;
+      }
+    }
+  }
+
+  async #fetchFromSecretManager(): Promise<ResolveHeadscaleApiKeyResult> {
+    const resource = this.#secretResource!;
+    let token = '';
+    try {
+      const tokRes = await this.#fetchImpl(GCE_METADATA_TOKEN_URL, {
+        method: 'GET',
+        headers: { 'metadata-flavor': 'Google' },
+        signal: AbortSignal.timeout(HEADSCALE_DEFAULT_TIMEOUT_MS),
+      });
+      if (!tokRes.ok) {
+        if (this.#staticApiKey) {
+          return { ok: true, apiKey: this.#staticApiKey, source: 'static' };
+        }
+        return {
+          ok: false,
+          status: 503,
+          error: 'headscale_secret_token_failed',
+          message: `Failed to acquire GCP metadata access token (HTTP ${tokRes.status}).`,
+        };
+      }
+      const tokJson = (await tokRes.json()) as { access_token?: unknown };
+      token = typeof tokJson?.access_token === 'string' ? tokJson.access_token.trim() : '';
+      if (!token) {
+        throw new Error('Metadata server returned an empty OAuth access token.');
+      }
+
+      const secRes = await this.#fetchImpl(
+        `https://secretmanager.googleapis.com/v1/${resource}:access`,
+        {
+          method: 'GET',
+          headers: {
+            authorization: `Bearer ${token}`,
+            accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(HEADSCALE_DEFAULT_TIMEOUT_MS),
+        },
+      );
+      const text = await readBoundedResponseText(secRes, 256 * 1024);
+      let body: Record<string, unknown> = {};
+      if (text.trim()) {
+        try {
+          body = JSON.parse(text) as Record<string, unknown>;
+        } catch {
+          body = {};
+        }
+      }
+
+      const errObj = body['error'] as Record<string, unknown> | undefined;
+      const errStatus = typeof errObj?.['status'] === 'string' ? errObj['status'] : '';
+      if (secRes.status === 404 || errStatus === 'FAILED_PRECONDITION' || errStatus === 'NOT_FOUND') {
+        if (this.#staticApiKey) {
+          return { ok: true, apiKey: this.#staticApiKey, source: 'static' };
+        }
+        return {
+          ok: false,
+          status: 503,
+          notMinted: true,
+          error: 'headscale_key_not_minted',
+          message: HEADSCALE_KEY_NOT_MINTED_ERROR,
+        };
+      }
+
+      if (!secRes.ok) {
+        if (this.#staticApiKey) {
+          return { ok: true, apiKey: this.#staticApiKey, source: 'static' };
+        }
+        return {
+          ok: false,
+          status: 503,
+          error: 'headscale_secret_fetch_failed',
+          message: `Secret Manager :access failed (HTTP ${secRes.status}).`,
+        };
+      }
+
+      const payload = body['payload'] as Record<string, unknown> | undefined;
+      const dataB64 = typeof payload?.['data'] === 'string' ? payload['data'].trim() : '';
+      if (!dataB64) {
+        if (this.#staticApiKey) {
+          return { ok: true, apiKey: this.#staticApiKey, source: 'static' };
+        }
+        return {
+          ok: false,
+          status: 503,
+          notMinted: true,
+          error: 'headscale_key_not_minted',
+          message: HEADSCALE_KEY_NOT_MINTED_ERROR,
+        };
+      }
+
+      const decoded = Buffer.from(dataB64, 'base64').toString('utf8').trim();
+      if (!decoded) {
+        return {
+          ok: false,
+          status: 503,
+          notMinted: true,
+          error: 'headscale_key_not_minted',
+          message: HEADSCALE_KEY_NOT_MINTED_ERROR,
+        };
+      }
+
+      this.#cached = {
+        apiKey: decoded,
+        expiresAtMs: this.#now() + this.#cacheTtlMs,
+      };
+      return { ok: true, apiKey: decoded, source: 'secret_manager' };
+    } catch (err) {
+      if (this.#staticApiKey) {
+        return { ok: true, apiKey: this.#staticApiKey, source: 'static' };
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        status: 503,
+        error: 'headscale_secret_fetch_failed',
+        message: scrubSecret(msg, token).slice(0, 256),
+      };
+    }
+  }
+}
 
 const HEADSCALE_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const HEADSCALE_DEFAULT_TIMEOUT_MS = 5_000;
@@ -349,9 +576,10 @@ export async function fetchHeadscaleOverview(opts: {
   readonly apiKey: string;
   readonly fetchImpl: typeof fetch;
   readonly timeoutMs?: number | undefined;
+  readonly onUnauthorized?: (() => void) | undefined;
 }): Promise<HeadscaleOverviewResponse> {
-  const call = (pathAndQuery: string) =>
-    headscaleRequest({
+  const call = async (pathAndQuery: string) => {
+    const res = await headscaleRequest({
       baseUrl: opts.baseUrl,
       apiKey: opts.apiKey,
       fetchImpl: opts.fetchImpl,
@@ -359,6 +587,11 @@ export async function fetchHeadscaleOverview(opts: {
       method: 'GET',
       timeoutMs: opts.timeoutMs,
     });
+    if (!res.ok && res.upstreamStatus === 401) {
+      opts.onUnauthorized?.();
+    }
+    return res;
+  };
 
   const [healthRes, nodesRes, usersRes, routesRes, apiKeysRes, policyRes] = await Promise.all([
     call('/health'),
