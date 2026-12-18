@@ -241,8 +241,8 @@ export function isAgentCardVerificationError(err: unknown): err is AgentCardVeri
 
 /**
  * Returns `true` when an error indicates the remote peer does not support A2A v1.0
- * (or the requested A2A v1.0 operation) so Phase 1 clients can seamlessly fall back
- * to legacy `POST /rpc` + `GET /events` + `HostCard`.
+ * (or the requested A2A v1.0 operation). Retained for error classification; Phase 2
+ * (`v7.0.0`) removed automatic fallback to the legacy RPC endpoint so callers fail closed.
  *
  * Strictly returns `false` for `AgentCard` signature verification failures, TLS pin
  * mismatches, auth rejections (401/403), rate limits (429), and task-lifecycle state
@@ -441,16 +441,16 @@ function toProtoAgentCardRecord(card: AgentCard | Record<string, unknown>): Reco
 }
 
 /**
- * Extracts a legacy-compatible `HostCard` projection from an A2A v1.0 extended `AgentCard`'s
+ * Extracts a `HostCard` projection from an A2A v1.0 extended `AgentCard`'s
  * `capabilities.extensions` entry for `AG_A2A_EXT.HOST_TELEMETRY`.
  *
  * Accepts:
- * 1. `params.hostCard` (valid `HostCardSchema`) if a peer embeds the full legacy card,
+ * 1. `params.hostCard` (valid `HostCardSchema`) if a peer embeds the full card,
  * 2. flat `params` with `schemaVersion: 1` (valid `HostCardSchema`), or
- * 3. strict `HostTelemetryMetadataSchema` params, flattened onto `HostCard` using the
- *    `AgentCard`'s matching JWS `signature` (so `HostCardSchema` passes without inventing a
- *    fake signature). Note: the resulting `HostCard` is verified via the enclosing
- *    `AgentCard`'s Ed25519 JWS signature, NOT via legacy `verifyHostCard()`.
+ * 3. strict `HostTelemetryMetadataSchema` params, flattened onto `HostCard` (copying the
+ *    `AgentCard`'s matching JWS `signature` when present and omitting `signature` otherwise,
+ *    since `HostCard.signature` is optional). Wire verification is strictly via the enclosing
+ *    `AgentCard`'s Ed25519 JWS signature.
  *
  * Returns `null` when telemetry extension data is absent or lacks required `HostCard` fields
  * (`publicKeyPem` or `resources`).
@@ -512,7 +512,7 @@ export function extractHostCardFromAgentCard(
       ? protoJson['version'].trim().slice(0, 64)
       : '0.0.0');
   const issuedAt = meta.issuedAt ?? new Date().toISOString();
-  const signature = extractFirstJwsSignature(protoJson, meta.hostId) ?? 'a2a-jws-unverified';
+  const signature = extractFirstJwsSignature(protoJson, meta.hostId);
   const policies = meta.policies;
   const load = meta.load;
 
@@ -567,7 +567,7 @@ export function extractHostCardFromAgentCard(
       ? { transportDiagnostics: meta.transportDiagnostics }
       : {}),
     issuedAt,
-    signature,
+    ...(signature !== undefined ? { signature } : {}),
   };
 
   const validated = HostCardSchema.safeParse(candidate);

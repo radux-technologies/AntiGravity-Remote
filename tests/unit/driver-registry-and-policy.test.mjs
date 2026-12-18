@@ -759,7 +759,7 @@ describe('HostDaemon: Multi-Driver Routing, Collision Isolation, Fail-Closed Err
       a2a.setAvailable(false);
       await daemon.handleRpc('host/drivers', { refresh: true });
       assert.equal(
-        daemon.getSignedHostCard().drivers.find((d) => d.kind === 'a2a-v1.0')?.available,
+        daemon.getHostCard().drivers.find((d) => d.kind === 'a2a-v1.0')?.available,
         false,
       );
       await assert.rejects(

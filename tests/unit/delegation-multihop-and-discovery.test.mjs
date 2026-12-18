@@ -15,7 +15,6 @@ import {
   encodeDelegationToken,
   generateEd25519KeyPair,
   isWellFormedEncodedDelegationToken,
-  signHostCard,
   verifySignedDelegationToken,
 } from '../../packages/protocol/dist/index.js';
 import {
@@ -251,49 +250,46 @@ describe('Stage 1: Cross-Session Discovery, Swarm Wait Filtering & Subagent Attr
     const dir = makeTmpDir('ag-stage1-hub-');
     const store = new LocalHubStore(dir);
     const remoteKp = generateEd25519KeyPair();
-    const card = signHostCard(
-      {
-        schemaVersion: 1,
-        hostId: remoteKp.hostId,
-        displayName: 'linux-stage1',
-        publicKeyPem: remoteKp.publicKeyPem,
-        daemonVersion: '2.2.0',
-        resources: {
-          platform: 'linux',
-          arch: 'x64',
-          cpuCount: 8,
-          memoryBytes: 16 * 1024 ** 3,
-          freeMemoryBytes: 10 * 1024 ** 3,
-        },
-        drivers: [
-          {
-            kind: 'agy-acp',
-            version: '1.5.23',
-            available: true,
-            capabilities: ['fork', 'steer', 'cancel', 'diffs', 'subagent_approvals', 'sandbox'],
-          },
-        ],
-        transports: [{ kind: 'relay-wss-e2ee', endpoint: 'wss://broker.example/v1/relay/ws' }],
-        workspaces: [
-          {
-            id: 'repo-1',
-            rootPath: '/srv/repo-1',
-            isGitRepo: true,
-            defaultBranch: 'main',
-            allowedIsolations: ['worktree', 'folder'],
-            maxAllowedMode: 'sandbox_auto',
-            allowTurbo: false,
-            allowArtifactRead: true,
-            allowContextStage: true,
-          },
-        ],
-        maxAllowedMode: 'sandbox_auto',
-        activeSessions: 1,
-        pendingCreations: 0,
-        issuedAt: new Date().toISOString(),
+    const card = {
+      schemaVersion: 1,
+      hostId: remoteKp.hostId,
+      displayName: 'linux-stage1',
+      publicKeyPem: remoteKp.publicKeyPem,
+      daemonVersion: '2.2.0',
+      resources: {
+        platform: 'linux',
+        arch: 'x64',
+        cpuCount: 8,
+        memoryBytes: 16 * 1024 ** 3,
+        freeMemoryBytes: 10 * 1024 ** 3,
       },
-      remoteKp.privateKeyPem,
-    );
+      drivers: [
+        {
+          kind: 'agy-acp',
+          version: '1.5.23',
+          available: true,
+          capabilities: ['fork', 'steer', 'cancel', 'diffs', 'subagent_approvals', 'sandbox'],
+        },
+      ],
+      transports: [{ kind: 'relay-wss-e2ee', endpoint: 'wss://broker.example/v1/relay/ws' }],
+      workspaces: [
+        {
+          id: 'repo-1',
+          rootPath: '/srv/repo-1',
+          isGitRepo: true,
+          defaultBranch: 'main',
+          allowedIsolations: ['worktree', 'folder'],
+          maxAllowedMode: 'sandbox_auto',
+          allowTurbo: false,
+          allowArtifactRead: true,
+          allowContextStage: true,
+        },
+      ],
+      maxAllowedMode: 'sandbox_auto',
+      activeSessions: 1,
+      pendingCreations: 0,
+      issuedAt: new Date().toISOString(),
+    };
 
     let eventHandler = null;
     const capturedCreates = [];
@@ -511,49 +507,46 @@ describe('Stage 1: Cross-Session Discovery, Swarm Wait Filtering & Subagent Attr
     const store = new LocalHubStore(dir);
     const remoteKp = generateEd25519KeyPair();
     const attackerKp = generateEd25519KeyPair();
-    const card = signHostCard(
-      {
-        schemaVersion: 1,
-        hostId: remoteKp.hostId,
-        displayName: 'trust-target',
-        publicKeyPem: remoteKp.publicKeyPem,
-        daemonVersion: '2.1.0',
-        resources: {
-          platform: 'linux',
-          arch: 'x64',
-          cpuCount: 4,
-          memoryBytes: 8 * 1024 ** 3,
-          freeMemoryBytes: 4 * 1024 ** 3,
-        },
-        drivers: [
-          {
-            kind: 'agy-acp',
-            version: '1.5.23',
-            available: true,
-            capabilities: ['fork', 'steer', 'cancel', 'diffs', 'subagent_approvals', 'sandbox'],
-          },
-        ],
-        transports: [{ kind: 'https-mtls', endpoint: 'https://trust-target.local:8443' }],
-        workspaces: [
-          {
-            id: 'ws-1',
-            rootPath: '/srv/ws-1',
-            isGitRepo: true,
-            defaultBranch: 'main',
-            allowedIsolations: ['folder'],
-            maxAllowedMode: 'sandbox_auto',
-            allowTurbo: false,
-            allowArtifactRead: true,
-            allowContextStage: true,
-          },
-        ],
-        maxAllowedMode: 'sandbox_auto',
-        activeSessions: 0,
-        pendingCreations: 0,
-        issuedAt: new Date().toISOString(),
+    const card = {
+      schemaVersion: 1,
+      hostId: remoteKp.hostId,
+      displayName: 'trust-target',
+      publicKeyPem: remoteKp.publicKeyPem,
+      daemonVersion: '2.1.0',
+      resources: {
+        platform: 'linux',
+        arch: 'x64',
+        cpuCount: 4,
+        memoryBytes: 8 * 1024 ** 3,
+        freeMemoryBytes: 4 * 1024 ** 3,
       },
-      remoteKp.privateKeyPem,
-    );
+      drivers: [
+        {
+          kind: 'agy-acp',
+          version: '1.5.23',
+          available: true,
+          capabilities: ['fork', 'steer', 'cancel', 'diffs', 'subagent_approvals', 'sandbox'],
+        },
+      ],
+      transports: [{ kind: 'https-mtls', endpoint: 'https://trust-target.local:8443' }],
+      workspaces: [
+        {
+          id: 'ws-1',
+          rootPath: '/srv/ws-1',
+          isGitRepo: true,
+          defaultBranch: 'main',
+          allowedIsolations: ['folder'],
+          maxAllowedMode: 'sandbox_auto',
+          allowTurbo: false,
+          allowArtifactRead: true,
+          allowContextStage: true,
+        },
+      ],
+      maxAllowedMode: 'sandbox_auto',
+      activeSessions: 0,
+      pendingCreations: 0,
+      issuedAt: new Date().toISOString(),
+    };
 
     const capturedRpc = [];
     const hub = new LocalHubService({

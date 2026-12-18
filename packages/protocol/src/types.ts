@@ -541,7 +541,7 @@ export interface HostCard {
   readonly autoUpdateEnabled?: boolean | undefined;
   readonly transportDiagnostics?: readonly HostTransportDiagnostic[] | undefined;
   readonly issuedAt: string;
-  readonly signature: string;
+  readonly signature?: string | undefined;
 }
 
 export interface DelegationHop {

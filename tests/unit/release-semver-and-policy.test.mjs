@@ -12,10 +12,9 @@ import {
 } from '../../scripts/bump-version.mjs';
 import {
   generateEd25519KeyPair,
+  HostCardSchema,
   signApprovalDecision,
-  signHostCard,
   verifyApprovalDecision,
-  verifyHostCard,
 } from '../../packages/protocol/dist/index.js';
 import {
   assertHostDaemonHumanPrivilege,
@@ -146,29 +145,26 @@ describe('UpdateEngine Stable-Only Channel, Configurable Polling, Legacy Read To
     assert.equal(loadedHubCfg.defaultBrokerUrl, 'https://ag-remote-broker.example.run.app');
     assert.equal('brokerUrlsByChannel' in loadedHubCfg, false);
 
-    // Legacy signed HostCard with updateChannel: 'canary' must still pass Ed25519 verification
+    // Legacy HostCard with updateChannel: 'canary' must still parse cleanly under HostCardSchema
     const kp = generateEd25519KeyPair();
-    const legacyCard = signHostCard(
-      {
-        schemaVersion: 1,
-        hostId: kp.hostId,
-        displayName: 'LegacyPeer',
-        publicKeyPem: kp.publicKeyPem,
-        daemonVersion: '4.0.0-canary.6',
-        resources: { platform: 'win32', arch: 'x64', cpuCount: 4, memoryBytes: 8e9, freeMemoryBytes: 4e9 },
-        drivers: [],
-        transports: [{ kind: 'https-mtls', endpoint: 'https://legacy.example:8443' }],
-        workspaces: [],
-        maxAllowedMode: 'bridged',
-        defaultMode: 'bridged',
-        activeSessions: 0,
-        pendingCreations: 0,
-        updateChannel: 'canary',
-        issuedAt: '2026-12-17T00:00:00.000Z',
-      },
-      kp.privateKeyPem,
-    );
-    assert.equal(verifyHostCard(legacyCard, kp.publicKeyPem).valid, true);
+    const legacyCard = {
+      schemaVersion: 1,
+      hostId: kp.hostId,
+      displayName: 'LegacyPeer',
+      publicKeyPem: kp.publicKeyPem,
+      daemonVersion: '4.0.0-canary.6',
+      resources: { platform: 'win32', arch: 'x64', cpuCount: 4, memoryBytes: 8e9, freeMemoryBytes: 4e9 },
+      drivers: [],
+      transports: [{ kind: 'https-mtls', endpoint: 'https://legacy.example:8443' }],
+      workspaces: [],
+      maxAllowedMode: 'bridged',
+      defaultMode: 'bridged',
+      activeSessions: 0,
+      pendingCreations: 0,
+      updateChannel: 'canary',
+      issuedAt: '2026-12-17T00:00:00.000Z',
+    };
+    assert.equal(HostCardSchema.safeParse(legacyCard).success, true);
 
     let nowMs = Date.parse('2026-12-15T12:00:00Z');
     const seenIfNoneMatch = [];

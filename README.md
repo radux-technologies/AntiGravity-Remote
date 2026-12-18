@@ -2,16 +2,16 @@
 
 # Remote Fleet (`antigravity-remote`)
 
-**Native cross-host agent-to-agent orchestration (`v6.0.0`, Phase 1 A2A v1.0 dual-stack) for Antigravity 2.0 Desktop App and `agy` CLI across Windows, Linux, and macOS.**  
+**Native cross-host agent-to-agent orchestration (`v7.0.0`, pure A2A v1.0 wire protocol) for Antigravity 2.0 Desktop App and `agy` CLI across Windows, Linux, and macOS.**  
 Built on **Node.js 26 Active LTS (`>=26.0.0`)** and the official Linux Foundation **`@a2a-js/sdk` (`^1.3.0`)** with Federated Mesh Hubs (`This Host` + shared same-owner fleet visibility), zero-port end-to-end encrypted cloud relay, commercial-safe mesh overlay support, sovereign human-in-the-loop approvals, and a dual-surface Onyx UI.
 
-[Quick Install](#quick-install-v600) · [Architecture Overview](#architecture-overview) · [Graphical Highlights](#graphical-highlights) · [Technical Overview](./docs/TECHNICAL_OVERVIEW.md)
+[Quick Install](#quick-install-v700) · [Architecture Overview](#architecture-overview) · [Graphical Highlights](#graphical-highlights) · [Technical Overview](./docs/TECHNICAL_OVERVIEW.md)
 
-![Remote Fleet v6.0.0 Cockpit Walkthrough](./docs/media/fleet-cockpit-tour.gif)
+![Remote Fleet v7.0.0 Cockpit Walkthrough](./docs/media/fleet-cockpit-tour.gif)
 
 ## Highlights
 
-- **A2A v1.0 Dual-Stack Architecture (`@a2a-js/sdk` `^1.3.0`):** Speaks the **11 core A2A v1.0 methods** in strict no-`v0.3` mode (`legacyCompat` omitted) across **JSON-RPC 2.0** (`POST /a2a` on `:8443`), **HTTP+JSON / REST** (`/v1/*` via Express on `:8443`, toggleable via `restEnabled`), and optional **gRPC** (`:8444` default, pure `lf.a2a.v1.A2AService`, toggleable via `grpcEnabled` / `grpcPort`). Backed by persistent SQLite `DatabaseTaskStore` & `DatabasePushNotificationStore` (`kysely` + Node 26 built-in `node:sqlite`, zero native addons), **RFC 8785 JCS + JWS `EdDSA`-signed `AgentCard`s** (`GET /.well-known/agent-card.json` minimal + authenticated `GetExtendedAgentCard`), and **8 official A2A extensions** (`https://radux.uk/a2a/ext/*/v1`) plus **28 `ag.*` Method Extensions** (strictly on `:8443` `POST /a2a`, `/v1/extensions/ag/...`, `relay-wss-e2ee`, and the local attach pipe; `:8444` stays pure `lf.a2a.v1.A2AService`). Phase 1 (`v6.0.0`) retains legacy `POST /rpc` + `HostCard` fallback to upgrade `v5.1.0` peers seamlessly (to be removed in Phase 2 `v7.0.0`).
+- **Pure A2A v1.0 Wire Protocol (`@a2a-js/sdk` `^1.3.0`):** Speaks the **11 core A2A v1.0 methods** in strict no-`v0.3` mode (`legacyCompat` omitted) across **JSON-RPC 2.0** (`POST /a2a` on `:8443`), **HTTP+JSON / REST** (`/v1/*` via Express on `:8443`, toggleable via `restEnabled`), and optional **gRPC** (`:8444` default, pure `lf.a2a.v1.A2AService`, toggleable via `grpcEnabled` / `grpcPort`). Backed by persistent SQLite `DatabaseTaskStore` & `DatabasePushNotificationStore` (`kysely` + Node 26 built-in `node:sqlite`, zero native addons), **RFC 8785 JCS + JWS `EdDSA`-signed `AgentCard`s** (`GET /.well-known/agent-card.json` minimal + authenticated `GetExtendedAgentCard`), and **8 official A2A extensions** (`https://radux.uk/a2a/ext/*/v1`) plus **28 `ag.*` Method Extensions** (strictly on `:8443` `POST /a2a`, `/v1/extensions/ag/...`, `relay-wss-e2ee`, and the local attach pipe; `:8444` stays pure `lf.a2a.v1.A2AService`). In `v7.0.0` (Phase 2), legacy `POST /rpc` was removed and returns `404`, and `signHostCard`/`verifyHostCard` were removed in favor of RFC 8785 JCS + JWS `EdDSA`-signed `AgentCard`s; `GET /events` SSE, relay `ev_sub`, and local attach `events/push` remain active alongside `ag.events/subscribe`.
 - **Global-First 3-Transport Failover:** Seamless ordered fallback across `overlay-https` (self-hosted Headscale / Tailscale), `relay-wss-e2ee` (zero-port GCP Split-Origin Cloud Run AuthBroker + COS E2EE Relay Gateway with Cloud KMS Ed25519 signed tickets and X25519 + AES-256-GCM E2EE carrying A2A JSON-RPC 2.0 streaming), and `https-mtls` (TLS 1.3 LAN/domain), keeping exact lossless `eventSeq` cursors across switches.
 - **Multi-Driver Host Runtime:** Concurrent sessions per host across `agy-acp` (default), `a2a-v1.0` (outbound A2A v1.0 via `@a2a-js/sdk/client` with SSRF guards, JSON-RPC/REST/gRPC, and multi-skill routing), `agy-sdk` (isolated Python worker profiles), and `ahp-v1.1` (VS Code Agent Host Protocol), plus an opt-in external Inbound A2A `v1.0` surface with per-route mTLS for `<= sandbox_auto`-clamped `bearer_token` callers (`404` fail-closed for external callers by default).
 - **Sovereign Security & Explicit SAS Step-Up:** `effectiveMode = min(caller, lease, hostPolicy, workspacePolicy)`. Same-account discovery auto-enrolls up to `bridged` or `sandbox_auto` with a 1-year or permanent lease; `turbo` always requires out-of-band 6-digit + 3-word SAS verification, and instant per-device revocation immediately terminates streams and leases.
@@ -19,25 +19,25 @@ Built on **Node.js 26 Active LTS (`>=26.0.0`)** and the official Linux Foundatio
 - **Cross-Host Swarm Workstreams & E2EE Board:** Correlates local `/swarm` and `/council-swarm` plans and broker/overlay-discovered fleet swarms with remote workers (`worker@host`), visual SVG topology graphs, HKDF-SHA256 + AES-256-GCM distributed boards for autonomous `@mention` wakeups, and one-click **Hand Off to Chat** / `mirrorToDesktopConversations` Antigravity 2.0 bookmarks.
 - **Dual-Surface Stage 4.5 Cockpit:** Full telemetry, `This Host` card, session scope filter chips (`Hosted Here` / `Fleet Peer` / `History`), swarm topology, live diff drawer, Queue/Steer composer, setup readiness, and rolling fleet upgrades shared identically across both the **MCP App** (`open_remote_fleet`, `< 800 KiB`) and **Live Sidecar Cockpit** (`sidecar://antigravity-remote/fleet_board/`).
 - **100% Pure-GCP & Pure-Pulumi Releases (`stable`):** Automated single-stream SemVer 2.0 release pipeline on `main` uses `scripts/bump-version.mjs` with Conventional Commits to auto-release verified `vX.Y.Z` releases on push to `main`, builds immutable Node 26 container digests to GCP Artifact Registry via keyless Workload Identity Federation (WIF), and deploys the `stable` Pulumi stack (Track A: Cloud Run v2 AuthBroker + Firestore + Cloud KMS + COS Relay MIG, plus Track B Headscale VM with Litestream GCS WAL replication) when `deploy/` changes.
-- **Autonomous Hybrid Pull + Native RPC Fleet Auto-Updates:** Every `HostDaemon` runs a lightweight ETag-cached `HostSelfUpdateAgent` (12h default poll (configurable), mandatory `SHA256SUMS.txt` verification, rollback snapshot, detached restart) coordinated with `LocalHub` via a shared lockfile; `LocalHub` orchestrates ordered Remote -> Local rollouts over `ag.host/applyUpdate` (with Phase 1 `host/applyUpdate` legacy `/rpc` fallback for `v5.1.0` peers) across all 3 transports.
+- **Autonomous Hybrid Pull + Native RPC Fleet Auto-Updates:** Every `HostDaemon` runs a lightweight ETag-cached `HostSelfUpdateAgent` (12h default poll (configurable), mandatory `SHA256SUMS.txt` verification, rollback snapshot, detached restart) coordinated with `LocalHub` via a shared lockfile; `LocalHub` orchestrates ordered Remote -> Local rollouts over `ag.host/applyUpdate` across all 3 transports.
 - **Lean CLI Hygiene & 4-Tier `agentControlPolicy`:** Defaults strictly to `agentControlPolicy: "standard"` (**10 agent tools**, including optional `includeAgentCard` on `list_hosts`, zero `app_*` leakage, privileged CLI/IPC fail-closed for agent shells); owners can explicitly elevate individual hubs/hosts to `"updates"`, `"admin"`, or `"unrestricted"` to unlock matching CLI/IPC controls and a single conditional 11th multiplexed **`manage_fleet`** MCP tool with truthful `actor: "mcp_agent"` audit logging. UI hosts negotiate **52 UI tools** (`open_remote_fleet` + 51 `app_*` tools, including read-only `app_get_agent_card`; **62 tools total** in standard mode) strictly via `io.modelcontextprotocol/ui`.
 
 ---
 
-## Quick Install (`v6.0.0`)
+## Quick Install (`v7.0.0`)
 
 **Prerequisites:** **Node.js 26 Active LTS (`>=26.0.0`)**, **Git**, and authenticated **Antigravity CLI (`agy`)** on hosts you control.
 
 ### 1. Install the Antigravity Plugin (Pre-Built Release)
 
-Download and extract the latest pre-built [`v6.0.0` plugin archive](https://github.com/radux-technologies/AntiGravity-Remote/releases/tag/v6.0.0) into `~/.gemini/config/plugins/antigravity-remote` (verify hashes against [`SHA256SUMS.txt`](https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v6.0.0/SHA256SUMS.txt) if desired):
+Download and extract the latest pre-built [`v7.0.0` plugin archive](https://github.com/radux-technologies/AntiGravity-Remote/releases/tag/v7.0.0) into `~/.gemini/config/plugins/antigravity-remote` (verify hashes against [`SHA256SUMS.txt`](https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v7.0.0/SHA256SUMS.txt) if desired):
 
 #### Windows (PowerShell 5.1+ / `pwsh`)
 
 ```pwsh
-$tmp = Join-Path $env:TEMP 'ag-remote-v6.0.0'
+$tmp = Join-Path $env:TEMP 'ag-remote-v7.0.0'
 New-Item -ItemType Directory -Force $tmp | Out-Null
-Invoke-WebRequest -Uri 'https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v6.0.0/antigravity-remote-plugin-v6.0.0.zip' -OutFile "$tmp\plugin.zip"
+Invoke-WebRequest -Uri 'https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v7.0.0/antigravity-remote-plugin-v7.0.0.zip' -OutFile "$tmp\plugin.zip"
 Expand-Archive "$tmp\plugin.zip" "$tmp\extracted" -Force
 $src = (Get-ChildItem "$tmp\extracted" -Recurse -Filter plugin.json | Select-Object -First 1).DirectoryName
 $dest = Join-Path $HOME '.gemini\config\plugins\antigravity-remote'
@@ -50,7 +50,7 @@ agy plugin validate --strict $dest
 
 ```bash
 tmp=$(mktemp -d)
-curl -fsSL "https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v6.0.0/antigravity-remote-plugin-v6.0.0.tar.gz" -o "$tmp/plugin.tar.gz"
+curl -fsSL "https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v7.0.0/antigravity-remote-plugin-v7.0.0.tar.gz" -o "$tmp/plugin.tar.gz"
 mkdir -p "$tmp/extracted" "$HOME/.gemini/config/plugins/antigravity-remote"
 tar -xzf "$tmp/plugin.tar.gz" -C "$tmp/extracted"
 src=$(dirname "$(find "$tmp/extracted" -name plugin.json | head -n 1)")
@@ -67,10 +67,10 @@ Run on each workstation you want to orchestrate or pair with. Both installers de
 #### Windows Host (PowerShell)
 
 ```pwsh
-$bin = Join-Path $env:TEMP 'ag-remote-host-v6.0.0'
+$bin = Join-Path $env:TEMP 'ag-remote-host-v7.0.0'
 New-Item -ItemType Directory -Force $bin | Out-Null
 foreach ($f in @('install-host-service.ps1', 'antigravity-remote-host.mjs', 'antigravity-remote-cli.mjs')) {
-  Invoke-WebRequest -Uri "https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v6.0.0/$f" -OutFile (Join-Path $bin $f)
+  Invoke-WebRequest -Uri "https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v7.0.0/$f" -OutFile (Join-Path $bin $f)
 }
 # Registers Scheduled Task "AntiGravityRemoteHost" in strict bridged default mode
 # (add -UnrestrictedTurbo -HttpsPort 8443 for autonomous turbo + LAN mTLS; add -EnableGrpc [-GrpcPort 8444] for A2A v1.0 gRPC)
@@ -82,7 +82,7 @@ pwsh -NoProfile -File "$bin\install-host-service.ps1" -SourceBundle "$bin\antigr
 ```bash
 bin=$(mktemp -d)
 for f in install-host-service.sh antigravity-remote-host.mjs antigravity-remote-cli.mjs; do
-  curl -fsSL "https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v6.0.0/$f" -o "$bin/$f"
+  curl -fsSL "https://github.com/radux-technologies/AntiGravity-Remote/releases/download/v7.0.0/$f" -o "$bin/$f"
 done
 chmod +x "$bin/install-host-service.sh"
 # Use --systemd on Linux or --launchd on macOS (add --enable-grpc [--grpc-port 8444] for A2A v1.0 gRPC)
@@ -158,7 +158,7 @@ flowchart TB
         D2["a2a-v1.0 (Outbound @a2a-js/sdk Client)"]
         D3["agy-sdk (Python Worker Profiles)"]
         D4["ahp-v1.1 (VS Code AHP WS / Stdio)"]
-        InA2A["11 Core A2A + 28 ag.* Ext (:8443) | Pure gRPC (:8444) | P1 Legacy /rpc"]
+        InA2A["11 Core A2A + 28 ag.* Ext (:8443) | Pure gRPC (:8444)"]
     end
 
     AGApp --> Coord
@@ -280,7 +280,7 @@ Pre-flight diagnostics for Node 26, Local Hub pipe, GCP Split-Origin E2EE Relay,
 
 | Document | Scope |
 | :--- | :--- |
-| [Technical Overview](./docs/TECHNICAL_OVERVIEW.md) | Full `v6.0.0` A2A v1.0 dual-stack architecture, Cross-Host Swarm E2EE Sequence Diagram, security model, source build guide, and complete CLI reference |
+| [Technical Overview](./docs/TECHNICAL_OVERVIEW.md) | Full `v7.0.0` pure A2A v1.0 architecture, Cross-Host Swarm E2EE Sequence Diagram, security model, source build guide, and complete CLI reference |
 | [Plugin Reference](./plugins/antigravity-remote/README.md) | Bundled plugin manifest highlights, dual-surface controls, and operator CLI summary |
 | [GCP Split-Origin Broker & Relay](./deploy/gcp-broker/README.md) | Track A: Cloud Run v2 AuthBroker (Cloud KMS Ed25519 + Firestore Native) and auto-healed COS E2EE WSS Relay & SwarmBoard Gateway |
 | [Self-Hosted Headscale Mesh](./deploy/headscale/README.md) | Track B: Commercial-safe Headscale v0.25+ WireGuard mesh overlay + Litestream GCS WAL backup setup |

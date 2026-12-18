@@ -12,7 +12,6 @@ import {
   generateSelfSignedTlsCert,
   inspectX509Cert,
   issueCaSignedTlsCert,
-  signHostCard,
 } from '../../packages/protocol/dist/index.js';
 import { initHostDataDir } from '../../packages/host-daemon/dist/index.js';
 import {
@@ -781,31 +780,27 @@ describe('SetupEngine Preflight, Dry-Run PlanHash Enforcement, Execution & Hybri
     const fastKp = generateEd25519KeyPair();
     const slowKp = generateEd25519KeyPair();
 
-    const makeCard = (kp, name) =>
-      signHostCard(
-        {
-          schemaVersion: 1,
-          hostId: kp.hostId,
-          displayName: name,
-          publicKeyPem: kp.publicKeyPem,
-          daemonVersion: '3.1.0',
-          resources: {
-            platform: 'win32',
-            arch: 'x64',
-            cpuCount: 8,
-            memoryBytes: 16 * 1024 ** 3,
-            freeMemoryBytes: 8 * 1024 ** 3,
-          },
-          drivers: [],
-          transports: [{ kind: 'https-mtls', endpoint: `https://${name}.test:8443` }],
-          workspaces: [],
-          maxAllowedMode: 'turbo',
-          activeSessions: 0,
-          pendingCreations: 0,
-          issuedAt: new Date().toISOString(),
-        },
-        kp.privateKeyPem,
-      );
+    const makeCard = (kp, name) => ({
+      schemaVersion: 1,
+      hostId: kp.hostId,
+      displayName: name,
+      publicKeyPem: kp.publicKeyPem,
+      daemonVersion: '3.1.0',
+      resources: {
+        platform: 'win32',
+        arch: 'x64',
+        cpuCount: 8,
+        memoryBytes: 16 * 1024 ** 3,
+        freeMemoryBytes: 8 * 1024 ** 3,
+      },
+      drivers: [],
+      transports: [{ kind: 'https-mtls', endpoint: `https://${name}.test:8443` }],
+      workspaces: [],
+      maxAllowedMode: 'turbo',
+      activeSessions: 0,
+      pendingCreations: 0,
+      issuedAt: new Date().toISOString(),
+    });
 
     const fastCard = makeCard(fastKp, 'FAST-HOST');
     const slowCard = makeCard(slowKp, 'SLOW-HOST');

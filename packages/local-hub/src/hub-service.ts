@@ -2302,8 +2302,7 @@ export class LocalHubService {
             agentCard: null,
             verified: false,
             ...(refreshed.binding !== undefined ? { binding: refreshed.binding } : {}),
-            verificationError:
-              'Local host daemon does not advertise an A2A v1.0 AgentCard (connected via legacy RPC).',
+            verificationError: 'Local host daemon does not advertise an A2A v1.0 AgentCard.',
             fetchedAt: nowIso,
           };
         }
@@ -2350,8 +2349,7 @@ export class LocalHubService {
         agentCard: null,
         verified: false,
         ...(binding !== undefined ? { binding } : {}),
-        verificationError:
-          'Host does not advertise an A2A v1.0 AgentCard (connected via legacy RPC).',
+        verificationError: 'Host does not advertise an A2A v1.0 AgentCard.',
         fetchedAt: nowIso,
       };
     } catch (err) {

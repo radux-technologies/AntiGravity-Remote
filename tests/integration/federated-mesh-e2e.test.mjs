@@ -10,6 +10,7 @@ import {
   generateEd25519KeyPair,
 } from '../../packages/protocol/dist/index.js';
 import {
+  A2aServer,
   createHostHttpsServer,
   generateSelfSignedOverlayCert,
   HostDaemon,
@@ -237,8 +238,10 @@ describe('Federated Mesh E2E: Local Attach, Durable History, Same-Owner Policies
       cert: tlsCert.certPem,
       key: tlsCert.keyPem,
     });
-    cleanups.push(() => serverB1.stop());
+    daemonB1.attachA2aServer(serverB1.a2aServer);
     cleanups.push(() => daemonB1.stop());
+    cleanups.push(() => serverB1.stop());
+    cleanups.push(() => daemonB1.attachA2aServer(null));
 
     const addrB1 = await serverB1.start();
     const endpointUrlB = `https://127.0.0.1:${addrB1.port}`;
@@ -249,7 +252,7 @@ describe('Federated Mesh E2E: Local Attach, Durable History, Same-Owner Policies
       certFingerprintSha256: tlsCert.certFingerprintSha256,
     });
     await daemonB1.start();
-    const cardB = daemonB1.getSignedHostCard();
+    const cardB = daemonB1.getHostCard();
     assert.ok(cardB.encryptionPublicKeyPem, 'HostDaemon HostCard must advertise X25519 key');
 
     // Pair Host B onto Host A's Hub as auto-enrolled same-owner peer (with X25519 key)
@@ -518,6 +521,7 @@ describe('Federated Mesh E2E: Local Attach, Durable History, Same-Owner Policies
     await peerSameAdapter.disconnect();
     await guestAdapter.disconnect();
     await hubB.stop();
+    daemonB1.attachA2aServer(null);
     await serverB1.stop();
     await daemonB1.stop();
 
@@ -532,7 +536,13 @@ describe('Federated Mesh E2E: Local Attach, Durable History, Same-Owner Policies
       enableLocalAttachIpc: true,
       driverRecoveryDelaysMs: [],
     });
+    const a2aB2 = new A2aServer({ daemon: daemonB2 });
+    daemonB2.attachA2aServer(a2aB2);
     cleanups.push(() => daemonB2.stop());
+    cleanups.push(async () => {
+      daemonB2.attachA2aServer(null);
+      await a2aB2.close();
+    });
     await daemonB2.start();
 
     const hubB2 = new LocalHubService({

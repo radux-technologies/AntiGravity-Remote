@@ -4,7 +4,6 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_TRANSPORT_ORDER,
   generateEd25519KeyPair,
-  signHostCard,
 } from '../../packages/protocol/dist/index.js';
 import {
   BrokerQuotaExhaustedError,
@@ -22,34 +21,31 @@ import {
 } from '../../packages/transport/dist/index.js';
 
 function makeHostCard(kp) {
-  return signHostCard(
-    {
-      schemaVersion: 1,
-      hostId: kp.hostId,
-      displayName: 'multi-transport-host',
-      publicKeyPem: kp.publicKeyPem,
-      daemonVersion: '1.0.0',
-      resources: {
-        platform: 'linux',
-        arch: 'x64',
-        cpuCount: 8,
-        memoryBytes: 16 * 1024 ** 3,
-        freeMemoryBytes: 8 * 1024 ** 3,
-      },
-      drivers: [],
-      transports: [
-        { kind: 'overlay-https', endpoint: 'https://100.64.0.10:8443' },
-        { kind: 'relay-wss-e2ee', endpoint: 'wss://broker.example/v1/relay/ws' },
-        { kind: 'https-mtls', endpoint: 'https://192.0.2.10:8443' },
-      ],
-      workspaces: [],
-      maxAllowedMode: 'sandbox_auto',
-      activeSessions: 0,
-      pendingCreations: 0,
-      issuedAt: new Date().toISOString(),
+  return {
+    schemaVersion: 1,
+    hostId: kp.hostId,
+    displayName: 'multi-transport-host',
+    publicKeyPem: kp.publicKeyPem,
+    daemonVersion: '1.0.0',
+    resources: {
+      platform: 'linux',
+      arch: 'x64',
+      cpuCount: 8,
+      memoryBytes: 16 * 1024 ** 3,
+      freeMemoryBytes: 8 * 1024 ** 3,
     },
-    kp.privateKeyPem,
-  );
+    drivers: [],
+    transports: [
+      { kind: 'overlay-https', endpoint: 'https://100.64.0.10:8443' },
+      { kind: 'relay-wss-e2ee', endpoint: 'wss://broker.example/v1/relay/ws' },
+      { kind: 'https-mtls', endpoint: 'https://192.0.2.10:8443' },
+    ],
+    workspaces: [],
+    maxAllowedMode: 'sandbox_auto',
+    activeSessions: 0,
+    pendingCreations: 0,
+    issuedAt: new Date().toISOString(),
+  };
 }
 
 class OverlayUnavailableError extends Error {

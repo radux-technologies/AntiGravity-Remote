@@ -25,15 +25,14 @@ import {
   generateEd25519KeyPair,
   hardenOwnerOnlyAcl,
   hashLease,
+  HostCardSchema,
   KnownHostEntrySchema,
   MAX_FINITE_LEASE_TTL_SEC,
   probeIpcEndpoint,
   signApprovalDecision,
-  signHostCard,
   UiToolInputSchemas,
   verifyApprovalDecision,
   verifyCapabilityLease,
-  verifyHostCard,
   verifyPairingToken,
   writeFileAtomic,
 } from '../../packages/protocol/dist/index.js';
@@ -58,54 +57,46 @@ describe('Ed25519 identity, canonical JSON, HostCard & PairingToken', () => {
     assert.equal(canonicalJson(a), canonicalJson(b));
   });
 
-  it('signs and verifies HostCard and rejects tampering or wrong pinned key', () => {
+  it('derives hostId deterministically and accepts unsigned HostCard projections via HostCardSchema', () => {
     const kp = generateEd25519KeyPair();
-    const other = generateEd25519KeyPair();
     assert.equal(kp.hostId, deriveHostId(kp.publicKeyPem));
     assert.match(kp.hostId, /^[a-f0-9]{16}$/);
 
-    const card = signHostCard(
-      {
-        schemaVersion: 1,
-        hostId: kp.hostId,
-        displayName: 'build-box-01',
-        publicKeyPem: kp.publicKeyPem,
-        daemonVersion: '1.0.0',
-        resources: {
-          platform: 'linux',
-          arch: 'x64',
-          cpuCount: 16,
-          memoryBytes: 32 * 1024 ** 3,
-          freeMemoryBytes: 20 * 1024 ** 3,
-        },
-        drivers: [
-          {
-            kind: 'agy-acp',
-            version: '1.5.23',
-            available: true,
-            capabilities: ['fork', 'steer', 'cancel', 'diffs', 'subagent_approvals', 'sandbox'],
-          },
-        ],
-        transports: [{ kind: 'https-mtls', endpoint: 'https://build-box-01.local:8443' }],
-        workspaces: [],
-        maxAllowedMode: 'sandbox_auto',
-        activeSessions: 0,
-        pendingCreations: 0,
-        issuedAt: new Date().toISOString(),
+    const card = {
+      schemaVersion: 1,
+      hostId: kp.hostId,
+      displayName: 'build-box-01',
+      publicKeyPem: kp.publicKeyPem,
+      daemonVersion: '1.0.0',
+      resources: {
+        platform: 'linux',
+        arch: 'x64',
+        cpuCount: 16,
+        memoryBytes: 32 * 1024 ** 3,
+        freeMemoryBytes: 20 * 1024 ** 3,
       },
-      kp.privateKeyPem,
-    );
+      drivers: [
+        {
+          kind: 'agy-acp',
+          version: '1.5.23',
+          available: true,
+          capabilities: ['fork', 'steer', 'cancel', 'diffs', 'subagent_approvals', 'sandbox'],
+        },
+      ],
+      transports: [{ kind: 'https-mtls', endpoint: 'https://build-box-01.local:8443' }],
+      workspaces: [],
+      maxAllowedMode: 'sandbox_auto',
+      activeSessions: 0,
+      pendingCreations: 0,
+      issuedAt: new Date().toISOString(),
+    };
 
-    const okRes = verifyHostCard(card);
-    assert.equal(okRes.valid, true);
-    assert.equal(verifyHostCard(card, kp.publicKeyPem).valid, true);
-    assert.equal(verifyHostCard(card, other.publicKeyPem).valid, false);
-
-    const tampered = { ...card, displayName: 'evil-box' };
-    assert.equal(verifyHostCard(tampered).valid, false);
+    const parsed = HostCardSchema.parse(card);
+    assert.equal(parsed.hostId, kp.hostId);
+    assert.equal(parsed.signature, undefined);
   });
 
-  it('verifyHostCard strictly rejects ssh-stdio and unknown transports even when validly signed (R2)', () => {
+  it('HostCardSchema strictly rejects ssh-stdio and unknown transports (R2)', () => {
     const kp = generateEd25519KeyPair();
     const nowIso = new Date().toISOString();
     const baseCard = {
@@ -129,38 +120,27 @@ describe('Ed25519 identity, canonical JSON, HostCard & PairingToken', () => {
       issuedAt: nowIso,
     };
 
-    const sshTransportCard = signHostCard(
-      {
-        ...baseCard,
-        transports: [
-          { kind: 'https-mtls', endpoint: 'https://legacy-peer-01.local:8443' },
-          { kind: 'ssh-stdio', endpoint: 'ops@legacy-peer-01.local' },
-        ],
-      },
-      kp.privateKeyPem,
-    );
-    const res1 = verifyHostCard(sshTransportCard, kp.publicKeyPem);
-    assert.equal(res1.valid, false);
-    assert.match(res1.reason ?? '', /Invalid HostCard schema/);
+    const sshTransportCard = {
+      ...baseCard,
+      transports: [
+        { kind: 'https-mtls', endpoint: 'https://legacy-peer-01.local:8443' },
+        { kind: 'ssh-stdio', endpoint: 'ops@legacy-peer-01.local' },
+      ],
+    };
+    assert.equal(HostCardSchema.safeParse(sshTransportCard).success, false);
 
-    const sshDiagCard = signHostCard(
-      {
-        ...baseCard,
-        transports: [{ kind: 'https-mtls', endpoint: 'https://legacy-peer-01.local:8443' }],
-        transportDiagnostics: [{ transport: 'ssh-stdio', healthy: false }],
-      },
-      kp.privateKeyPem,
-    );
-    assert.equal(verifyHostCard(sshDiagCard, kp.publicKeyPem).valid, false);
+    const sshDiagCard = {
+      ...baseCard,
+      transports: [{ kind: 'https-mtls', endpoint: 'https://legacy-peer-01.local:8443' }],
+      transportDiagnostics: [{ transport: 'ssh-stdio', healthy: false }],
+    };
+    assert.equal(HostCardSchema.safeParse(sshDiagCard).success, false);
 
-    const unknownCard = signHostCard(
-      {
-        ...baseCard,
-        transports: [{ kind: 'telnet-raw', endpoint: 'legacy-peer-01:23' }],
-      },
-      kp.privateKeyPem,
-    );
-    assert.equal(verifyHostCard(unknownCard, kp.publicKeyPem).valid, false);
+    const unknownCard = {
+      ...baseCard,
+      transports: [{ kind: 'telnet-raw', endpoint: 'legacy-peer-01:23' }],
+    };
+    assert.equal(HostCardSchema.safeParse(unknownCard).success, false);
   });
 
   it('creates, encodes, decodes, verifies PairingToken and rejects expiry/tampering', () => {
@@ -586,34 +566,32 @@ describe('CapabilityLease verification & strict attenuation', () => {
 
   it('validates new HostCard, KnownHostEntry (fallbackTransports/defaultMode), and create_remote_session (cwd) schemas', () => {
     const kp = generateEd25519KeyPair();
-    const card = signHostCard(
-      {
-        schemaVersion: 1,
-        hostId: kp.hostId,
-        displayName: 'turbo-node',
-        publicKeyPem: kp.publicKeyPem,
-        daemonVersion: '1.0.0',
-        resources: {
-          platform: 'win32',
-          arch: 'x64',
-          cpuCount: 8,
-          memoryBytes: 16 * 1024 ** 3,
-          freeMemoryBytes: 8 * 1024 ** 3,
-        },
-        drivers: [],
-        transports: [{ kind: 'https-mtls', endpoint: 'https://10.0.0.5:8443' }],
-        workspaces: [],
-        maxAllowedMode: 'turbo',
-        unrestrictedTurbo: true,
-        allowArbitraryCwd: true,
-        defaultMode: 'turbo',
-        activeSessions: 0,
-        pendingCreations: 0,
-        issuedAt: new Date().toISOString(),
+    const card = {
+      schemaVersion: 1,
+      hostId: kp.hostId,
+      displayName: 'turbo-node',
+      publicKeyPem: kp.publicKeyPem,
+      daemonVersion: '1.0.0',
+      resources: {
+        platform: 'win32',
+        arch: 'x64',
+        cpuCount: 8,
+        memoryBytes: 16 * 1024 ** 3,
+        freeMemoryBytes: 8 * 1024 ** 3,
       },
-      kp.privateKeyPem,
-    );
-    assert.equal(verifyHostCard(card, kp.publicKeyPem).valid, true);
+      drivers: [],
+      transports: [{ kind: 'https-mtls', endpoint: 'https://10.0.0.5:8443' }],
+      workspaces: [],
+      maxAllowedMode: 'turbo',
+      unrestrictedTurbo: true,
+      allowArbitraryCwd: true,
+      defaultMode: 'turbo',
+      activeSessions: 0,
+      pendingCreations: 0,
+      issuedAt: new Date().toISOString(),
+    };
+    const parsedCard = HostCardSchema.parse(card);
+    assert.equal(parsedCard.signature, undefined);
 
     const known = KnownHostEntrySchema.parse({
       hostId: kp.hostId,

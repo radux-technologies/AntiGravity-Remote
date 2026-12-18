@@ -1489,12 +1489,30 @@ describe('Cross-Stack E2E: LocalHub + HostDaemon + Sidecar + Transports + Compil
       assert.equal(enrolledPeer?.maxAllowedMode, 'sandbox_auto');
       assert.equal(enrolledPeer?.enrolledVia, 'google_oidc_auto');
 
-      // 4. Invalid-signature PoP requests MUST NOT pollute the replay cache; valid nonce replay gets 401; body tamper gets 403!
-      const replayBody = JSON.stringify({ jsonrpc: '2.0', id: 'r1', method: 'host/card', params: {} });
+      // Verify legacy POST /rpc returns 404 for authenticated peers in Phase 2 (strict A2A v1.0 cutover)
+      const legacyRpcBody = JSON.stringify({ jsonrpc: '2.0', id: 'legacy-404', method: 'host/card', params: {} });
+      const legacyRpcHeaders = signHttpPopHeaders({
+        method: 'POST',
+        pathAndQuery: '/rpc',
+        targetHostId: hostIdentity.hostId,
+        peerHostId: hubIdentity.hostId,
+        privateKeyPem: hubIdentity.privateKeyPem,
+        body: legacyRpcBody,
+      });
+      const legacyRpcResp = await rawHttpsCall(
+        'POST',
+        '/rpc',
+        { 'Content-Type': 'application/json', ...legacyRpcHeaders },
+        legacyRpcBody,
+      );
+      assert.equal(legacyRpcResp.status, 404);
+
+      // 4. Invalid-signature PoP requests MUST NOT pollute the replay cache; bad sig, nonce replay, and body tamper all get 401 on POST /a2a!
+      const replayBody = JSON.stringify({ jsonrpc: '2.0', id: 'r1', method: 'GetExtendedAgentCard', params: { tenant: '' } });
       const badSigHeaders = {
         ...signHttpPopHeaders({
           method: 'POST',
-          pathAndQuery: '/rpc',
+          pathAndQuery: '/a2a',
           targetHostId: hostIdentity.hostId,
           peerHostId: hubIdentity.hostId,
           privateKeyPem: hubIdentity.privateKeyPem,
@@ -1505,16 +1523,16 @@ describe('Cross-Stack E2E: LocalHub + HostDaemon + Sidecar + Transports + Compil
       };
       const badSigResp = await rawHttpsCall(
         'POST',
-        '/rpc',
-        { 'Content-Type': 'application/json', ...badSigHeaders },
+        '/a2a',
+        { 'Content-Type': 'application/json', 'A2A-Version': '1.0', ...badSigHeaders },
         replayBody,
       );
-      assert.equal(badSigResp.status, 403);
+      assert.equal(badSigResp.status, 401);
 
       // Legitimate request reusing the SAME nonce that was sent with a forged signature MUST STILL SUCCEED!
       const replayHeaders = signHttpPopHeaders({
         method: 'POST',
-        pathAndQuery: '/rpc',
+        pathAndQuery: '/a2a',
         targetHostId: hostIdentity.hostId,
         peerHostId: hubIdentity.hostId,
         privateKeyPem: hubIdentity.privateKeyPem,
@@ -1523,23 +1541,23 @@ describe('Cross-Stack E2E: LocalHub + HostDaemon + Sidecar + Transports + Compil
       });
       const firstOk = await rawHttpsCall(
         'POST',
-        '/rpc',
-        { 'Content-Type': 'application/json', ...replayHeaders },
+        '/a2a',
+        { 'Content-Type': 'application/json', 'A2A-Version': '1.0', ...replayHeaders },
         replayBody,
       );
       assert.equal(firstOk.status, 200);
       // Replaying the valid request MUST now be rejected with HTTP 401
       const replayBlocked = await rawHttpsCall(
         'POST',
-        '/rpc',
-        { 'Content-Type': 'application/json', ...replayHeaders },
+        '/a2a',
+        { 'Content-Type': 'application/json', 'A2A-Version': '1.0', ...replayHeaders },
         replayBody,
       );
       assert.equal(replayBlocked.status, 401);
 
       const tamperedHeaders = signHttpPopHeaders({
         method: 'POST',
-        pathAndQuery: '/rpc',
+        pathAndQuery: '/a2a',
         targetHostId: hostIdentity.hostId,
         peerHostId: hubIdentity.hostId,
         privateKeyPem: hubIdentity.privateKeyPem,
@@ -1547,11 +1565,11 @@ describe('Cross-Stack E2E: LocalHub + HostDaemon + Sidecar + Transports + Compil
       });
       const tamperedResp = await rawHttpsCall(
         'POST',
-        '/rpc',
-        { 'Content-Type': 'application/json', ...tamperedHeaders },
-        replayBody.replace('host/card', 'session/list'),
+        '/a2a',
+        { 'Content-Type': 'application/json', 'A2A-Version': '1.0', ...tamperedHeaders },
+        replayBody.replace('GetExtendedAgentCard', 'ListTasks'),
       );
-      assert.equal(tamperedResp.status, 403);
+      assert.equal(tamperedResp.status, 401);
 
       // Client-forged overlay-whois JSON without serverVerifiedOverlayWhois MUST fail closed
       const forgedOverlayKp = generateEd25519KeyPair();

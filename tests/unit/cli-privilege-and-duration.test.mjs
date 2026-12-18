@@ -26,6 +26,7 @@ import {
   runCli,
 } from '../../packages/cli/dist/index.js';
 import {
+  A2aServer,
   assertHostDaemonHumanPrivilege,
   HOST_ENROLLMENT_INDEPENDENCE_BANNER,
   HostDaemon,
@@ -240,6 +241,8 @@ describe('CLI Human Privilege Guard & Delegation Parity (Plan 4 Component 1)', (
       ipcUserSeed: `live-revoke-${peerKp.hostId}`,
       enableLocalAttachIpc: true,
     });
+    const a2a = new A2aServer({ daemon });
+    daemon.attachA2aServer(a2a);
     const revokedEvents = [];
     daemon.onPeerRevoked((id, reason) => revokedEvents.push({ id, reason }));
     await daemon.start();
@@ -272,6 +275,8 @@ describe('CLI Human Privilege Guard & Delegation Parity (Plan 4 Component 1)', (
       assert.equal(revokedEvents[0].id, peerKp.hostId);
       assert.equal(revokedEvents[0].reason, 'live kill-switch');
     } finally {
+      daemon.attachA2aServer(null);
+      await a2a.close();
       await daemon.stop();
     }
   });

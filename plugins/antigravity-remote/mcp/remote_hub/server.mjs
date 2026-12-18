@@ -44851,56 +44851,6 @@ function validateX25519PrivateKeyPem(pem) {
     return false;
   }
 }
-function verifyCanonicalPayload(payload, signatureBase64Url, publicKeyPem) {
-  try {
-    const bytes = Buffer.from(canonicalJson(payload), "utf8");
-    const sig2 = Buffer.from(signatureBase64Url, "base64url");
-    const key = createPublicKey(publicKeyPem);
-    return cryptoVerify(null, bytes, key, sig2);
-  } catch {
-    return false;
-  }
-}
-function stripSignature(obj) {
-  const { signature: _sig, ...rest } = obj;
-  return rest;
-}
-function verifyHostCardSignature(rawCard, meta3, expectedPublicKeyPem) {
-  const pubKey = expectedPublicKeyPem ?? meta3.publicKeyPem;
-  let derivedCardHostId;
-  let derivedPubKeyHostId;
-  try {
-    derivedCardHostId = deriveHostId(meta3.publicKeyPem);
-    derivedPubKeyHostId = expectedPublicKeyPem ? deriveHostId(expectedPublicKeyPem) : derivedCardHostId;
-  } catch {
-    return { valid: false, reason: "HostCard publicKeyPem is invalid." };
-  }
-  if (expectedPublicKeyPem && derivedPubKeyHostId !== derivedCardHostId) {
-    return { valid: false, reason: "HostCard publicKeyPem does not match pinned host key." };
-  }
-  if (derivedPubKeyHostId !== meta3.hostId) {
-    return { valid: false, reason: "HostCard hostId does not match derived public key hash." };
-  }
-  const ok = verifyCanonicalPayload(
-    stripSignature(rawCard),
-    meta3.signature,
-    pubKey
-  );
-  return ok ? { valid: true } : { valid: false, reason: "HostCard Ed25519 signature invalid." };
-}
-function verifyHostCard(card, expectedPublicKeyPem) {
-  const parsed = HostCardSchema.safeParse(card);
-  if (!parsed.success) {
-    return { valid: false, reason: `Invalid HostCard schema: ${parsed.error.message}` };
-  }
-  const sigCheck = verifyHostCardSignature(
-    card,
-    parsed.data,
-    expectedPublicKeyPem
-  );
-  if (!sigCheck.valid) return sigCheck;
-  return { valid: true, card: parsed.data };
-}
 var ENCODED_DELEGATION_BODY_RE = /^[A-Za-z0-9_-]{16,16384}$/;
 var MAX_DELEGATION_TOKEN_TTL_SEC = 7 * 86400;
 function isWellFormedEncodedDelegationToken(raw) {
@@ -45798,7 +45748,7 @@ var HostCardSchema = external_exports.object({
   autoUpdateEnabled: external_exports.boolean().optional(),
   transportDiagnostics: external_exports.array(HostTransportDiagnosticSchema).optional(),
   issuedAt: IsoTimestamp,
-  signature: external_exports.string().min(16).max(512)
+  signature: external_exports.string().min(1).max(512).optional()
 }).strict();
 var DelegationHopSchema = external_exports.object({
   hostId: NonEmptyId,
@@ -51776,14 +51726,14 @@ function buildHandoffConversationPrompt(input2) {
 }
 
 // packages/local-hub/src/hub-service.ts
-import { randomUUID as randomUUID10 } from "node:crypto";
+import { randomUUID as randomUUID9 } from "node:crypto";
 import { existsSync as existsSync15, mkdirSync as mkdirSync7, readFileSync as readFileSync9, statSync as statSync3 } from "node:fs";
 import { createConnection as createConnection4 } from "node:net";
 import { arch as osArch2, cpus as osCpus, freemem as osFreemem, platform as osPlatform, totalmem as osTotalmem } from "node:os";
 import { dirname as dirname8, join as join14 } from "node:path";
 
 // packages/transport/src/https-mtls-adapter.ts
-import { createHash as createHash6, randomUUID as randomUUID5 } from "node:crypto";
+import { createHash as createHash6 } from "node:crypto";
 import { existsSync as existsSync5, readFileSync } from "node:fs";
 import { request as httpsRequest } from "node:http";
 import { request as tlsHttpsRequest } from "node:https";
@@ -51793,24 +51743,6 @@ import {
 } from "node:tls";
 
 // packages/transport/src/adapter.ts
-var STRICT_NO_ENVELOPE_PARAM_METHODS = /* @__PURE__ */ new Set([
-  "host/updatePolicy",
-  "host/updateDaemonConfig",
-  "host/reloadOrRestart",
-  "host/setUpdateConfig",
-  "host/applyUpdate",
-  "session/updateControl"
-]);
-function buildTransportRpcParams(req, requestId, opts) {
-  if (STRICT_NO_ENVELOPE_PARAM_METHODS.has(req.method)) {
-    return { ...req.params };
-  }
-  return {
-    ...req.params,
-    ...opts?.includeLease !== false && req.lease !== void 0 && req.params["lease"] === void 0 ? { lease: req.lease } : {},
-    ...requestId !== void 0 && req.params["requestId"] === void 0 ? { requestId } : {}
-  };
-}
 var RemoteRpcError = class extends Error {
   isRemoteRpcError = true;
   code;
@@ -69507,66 +69439,6 @@ var AgentCardVerificationError = class extends Error {
 function isAgentCardVerificationError(err) {
   return err instanceof AgentCardVerificationError || typeof err === "object" && err !== null && err.isAgentCardVerificationError === true;
 }
-function isA2aUnsupportedError(err, depth = 0) {
-  if (!err || depth > 4) return false;
-  if (isAgentCardVerificationError(err)) return false;
-  const message2 = err instanceof Error ? err.message : typeof err.message === "string" ? err.message : "";
-  if (/terminal state|cannot be modified|\bUNTRUSTED_PEER\b|unseen peer may only invoke|authentication required|requires fleet_pop_mtls|^forbidden:/i.test(
-    message2
-  )) {
-    return false;
-  }
-  if (err instanceof VersionNotSupportedError3 || err instanceof UnsupportedOperationError3) {
-    return true;
-  }
-  if (err instanceof A2aHttpError) {
-    if (err.statusCode === 404 && /task not found/i.test(`${message2} ${err.responseBody}`)) {
-      return false;
-    }
-    return err.statusCode === 404 || err.statusCode === 405 || err.statusCode === 501;
-  }
-  if (isRestError(err)) {
-    if (err.statusCode === 404 || err.statusCode === 405 || err.statusCode === 501) {
-      if (err.statusCode === 404 && /task not found/i.test(message2)) {
-        return false;
-      }
-      return true;
-    }
-  }
-  if (isJsonRpcError(err)) {
-    const code2 = err.envelopeCode;
-    if (code2 === A2A_ERROR_CODE3.METHOD_NOT_FOUND || code2 === A2A_ERROR_CODE3.VERSION_NOT_SUPPORTED || code2 === A2A_ERROR_CODE3.UNSUPPORTED_OPERATION || code2 === A2A_ERROR_CODE3.EXTENDED_CARD_NOT_CONFIGURED) {
-      return true;
-    }
-  }
-  const rec = err;
-  if (rec.name === "VersionNotSupportedError" || rec.name === "UnsupportedOperationError" || rec.name === "JsonRpcVersionNotSupportedError" || rec.name === "RestVersionNotSupportedError" || rec.name === "JsonRpcUnsupportedOperationError" || rec.name === "RestUnsupportedOperationError") {
-    return true;
-  }
-  const statusCode = typeof rec.statusCode === "number" ? rec.statusCode : typeof rec.status === "number" ? rec.status : void 0;
-  if (statusCode === 404 || statusCode === 405 || statusCode === 501) {
-    if (statusCode === 404 && /task not found/i.test(message2)) {
-      return false;
-    }
-    return true;
-  }
-  const code = typeof rec.envelopeCode === "number" ? rec.envelopeCode : typeof rec.code === "number" ? rec.code : void 0;
-  if (code === -32601 || code === -32009 || code === -32007 || code === -32004) {
-    return true;
-  }
-  if (rec.code === "METHOD_NOT_FOUND" || rec.code === "VERSION_NOT_SUPPORTED") {
-    return true;
-  }
-  if (message2) {
-    if (/\bmethod not found\b/i.test(message2) || /\bunknown (?:rpc )?method\b/i.test(message2) || /\bunsupported (?:a2a )?version\b/i.test(message2) || /\bversion not supported\b/i.test(message2) || /\bunsupported operation\b/i.test(message2) || /\bnot implemented\b/i.test(message2) || /\bnot found:\s*\/a2a\b/i.test(message2) || /\bmethod not allowed\b/i.test(message2) || /status:\s*(?:404|405|501)\b/i.test(message2) || /\bhttp error.*:\s*(?:404|405|501)\b/i.test(message2)) {
-      return true;
-    }
-  }
-  if (rec.cause !== void 0 && rec.cause !== err) {
-    return isA2aUnsupportedError(rec.cause, depth + 1);
-  }
-  return false;
-}
 function toRemoteRpcError(err) {
   if (isRemoteRpcError(err)) return err;
   if (isJsonRpcError(err)) {
@@ -69654,7 +69526,7 @@ function extractHostCardFromAgentCard(agentCardJson, fallbackPublicKeyPem) {
   const displayName = meta3.displayName ?? (typeof protoJson["name"] === "string" && protoJson["name"].trim().length > 0 ? protoJson["name"].trim().slice(0, 128) : meta3.hostId);
   const daemonVersion = meta3.daemonVersion ?? (typeof protoJson["version"] === "string" && protoJson["version"].trim().length > 0 ? protoJson["version"].trim().slice(0, 64) : "0.0.0");
   const issuedAt = meta3.issuedAt ?? (/* @__PURE__ */ new Date()).toISOString();
-  const signature = extractFirstJwsSignature(protoJson, meta3.hostId) ?? "a2a-jws-unverified";
+  const signature = extractFirstJwsSignature(protoJson, meta3.hostId);
   const policies = meta3.policies;
   const load = meta3.load;
   const candidate = {
@@ -69690,7 +69562,7 @@ function extractHostCardFromAgentCard(agentCardJson, fallbackPublicKeyPem) {
     ...policies?.autoUpdateEnabled !== void 0 ? { autoUpdateEnabled: policies.autoUpdateEnabled } : {},
     ...meta3.transportDiagnostics !== void 0 ? { transportDiagnostics: meta3.transportDiagnostics } : {},
     issuedAt,
-    signature
+    ...signature !== void 0 ? { signature } : {}
   };
   const validated = HostCardSchema.safeParse(candidate);
   return validated.success ? validated.data : null;
@@ -70817,7 +70689,6 @@ var HttpsRpcHttpError = class extends Error {
     this.responseBody = responseBody;
   }
 };
-var MAX_HTTPS_RPC_RESPONSE_BYTES = 16 * 1024 * 1024;
 var MAX_HTTPS_SSE_BUFFER_BYTES = 4 * 1024 * 1024;
 function normalizeFingerprint(hex3) {
   return hex3.replace(/:/g, "").trim().toLowerCase();
@@ -70955,118 +70826,67 @@ var HttpsMtlsTransportAdapter = class {
   async connect() {
     this.#closed = false;
     const timeoutMs = this.#config.connectTimeoutMs ?? 15e3;
-    const canTryA2a = (Boolean(this.#config.publicKeyPem) || Boolean(this.#config.localIdentity) || this.#tlsMode === "mtls") && (Boolean(this.#config.localIdentity) || this.#tlsMode === "mtls");
-    if (canTryA2a) {
-      const a2aClient = this.#getOrCreateA2aClient();
-      const attemptA2aConnect = async () => a2aClient.connectAndVerifyCard({
-        ...this.#config.publicKeyPem ? { expectedPublicKeyPem: this.#config.publicKeyPem } : {},
-        expectedHostId: this.hostId,
-        timeoutMs
-      });
-      let a2aRes = null;
-      try {
-        a2aRes = await attemptA2aConnect();
-      } catch (err) {
-        if (isAgentCardVerificationError(err)) {
-          this.#resetA2aState();
-          throw err;
-        }
-        const errMsg = err instanceof Error ? err.message : String(err);
-        const errEnvelopeCode = err?.envelopeCode ?? err?.code;
-        const errDataCode = (err?.data ?? void 0)?.code;
-        const isUntrustedPeer = err instanceof A2aHttpError && err.statusCode === 403 && /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(err.responseBody) || errDataCode === "UNTRUSTED_PEER" || (errEnvelopeCode === 403 || errEnvelopeCode === -32e3 || errEnvelopeCode === -32004) && /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(errMsg) || /\bUNTRUSTED_PEER\b/.test(errMsg);
-        if (isUntrustedPeer) {
-          if (this.#config.identityAttestation && this.#config.localIdentity) {
-            try {
-              await a2aClient.invokeExtension(
-                "ag.peer/enroll",
-                {
-                  attestation: this.#config.identityAttestation,
-                  ...this.#config.displayName ? { peerLabel: this.#config.displayName } : {}
-                },
-                { timeoutMs }
-              );
-              a2aRes = await attemptA2aConnect();
-            } catch (enrollErr) {
-              if (isAgentCardVerificationError(enrollErr)) {
-                this.#resetA2aState();
-                throw enrollErr;
-              }
-              this.#resetA2aState();
-            }
-          } else {
-            this.#resetA2aState();
-            throw new HttpsRpcHttpError(
-              err instanceof A2aHttpError ? err.statusCode : 403,
-              err instanceof A2aHttpError ? err.responseBody : errMsg
+    const a2aClient = this.#getOrCreateA2aClient();
+    const attemptA2aConnect = async () => a2aClient.connectAndVerifyCard({
+      ...this.#config.publicKeyPem ? { expectedPublicKeyPem: this.#config.publicKeyPem } : {},
+      expectedHostId: this.hostId,
+      timeoutMs
+    });
+    let a2aRes;
+    try {
+      a2aRes = await attemptA2aConnect();
+    } catch (err) {
+      if (isAgentCardVerificationError(err)) {
+        this.#resetA2aState();
+        throw err;
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const errEnvelopeCode = err?.envelopeCode ?? err?.code;
+      const errDataCode = (err?.data ?? void 0)?.code;
+      const isUntrustedPeer = err instanceof A2aHttpError && err.statusCode === 403 && /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(err.responseBody) || errDataCode === "UNTRUSTED_PEER" || (errEnvelopeCode === 403 || errEnvelopeCode === -32e3 || errEnvelopeCode === -32004) && /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(errMsg) || /\bUNTRUSTED_PEER\b/.test(errMsg);
+      if (isUntrustedPeer) {
+        if (this.#config.identityAttestation && this.#config.localIdentity) {
+          try {
+            await a2aClient.invokeExtension(
+              "ag.peer/enroll",
+              {
+                attestation: this.#config.identityAttestation,
+                ...this.#config.displayName ? { peerLabel: this.#config.displayName } : {}
+              },
+              { timeoutMs }
             );
+            a2aRes = await attemptA2aConnect();
+          } catch (enrollErr) {
+            this.#resetA2aState();
+            throw enrollErr;
           }
         } else {
-          const isFallbackProbeError = isA2aUnsupportedError(err) || err instanceof A2aHttpError && (err.statusCode === 400 || err.statusCode === 404 || err.statusCode === 405 || err.statusCode === 501 || err.statusText === "Invalid JSON-RPC response" || (err.statusCode === 401 || err.statusCode === 403) && /bearer|inbound.?a2a|a2a.*auth/i.test(err.responseBody));
-          if (isFallbackProbeError) {
-            this.#resetA2aState();
-          } else {
-            this.#resetA2aState();
-            throw err;
-          }
+          this.#resetA2aState();
+          throw new HttpsRpcHttpError(
+            err instanceof A2aHttpError ? err.statusCode : 403,
+            err instanceof A2aHttpError ? err.responseBody : errMsg
+          );
         }
-      }
-      if (a2aRes) {
-        this.#agentCardJson = a2aRes.agentCardJson;
-        this.#activeA2aBinding = a2aRes.binding;
-        if (a2aRes.hostCard) {
-          this.#useA2a = true;
-          this.#connected = true;
-          this.#lastCard = a2aRes.hostCard;
-          if (this.#subs.size > 0 && !this.#sseReq) {
-            this.#openSseStream();
-          }
-          return a2aRes.hostCard;
-        }
-        this.#useA2a = false;
-      }
-    }
-    let card;
-    try {
-      card = await this.#invokeLegacy({
-        method: "host/card",
-        params: {},
-        requestId: randomUUID5(),
-        timeoutMs
-      });
-    } catch (err) {
-      const isUntrustedPeer = err instanceof HttpsRpcHttpError && err.statusCode === 403 && /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(err.responseBody);
-      if (isUntrustedPeer && this.#config.identityAttestation && this.#config.localIdentity) {
-        await this.#invokeLegacy({
-          method: "peer/enroll",
-          params: {
-            attestation: this.#config.identityAttestation,
-            ...this.#config.displayName ? { peerLabel: this.#config.displayName } : {}
-          },
-          requestId: randomUUID5(),
-          timeoutMs
-        });
-        card = await this.#invokeLegacy({
-          method: "host/card",
-          params: {},
-          requestId: randomUUID5(),
-          timeoutMs
-        });
       } else {
+        this.#resetA2aState();
         throw err;
       }
     }
-    const verified = verifyHostCard(card, this.#config.publicKeyPem);
-    if (!verified.valid) {
-      throw new Error(`Remote HostCard verification failed for ${this.hostId}: ${verified.reason}`);
+    if (!a2aRes.hostCard) {
+      this.#resetA2aState();
+      throw new Error(
+        `Remote AgentCard for ${this.hostId} is missing required host-telemetry metadata.`
+      );
     }
-    const verifiedCard = verified.card ?? card;
+    this.#agentCardJson = a2aRes.agentCardJson;
+    this.#activeA2aBinding = a2aRes.binding;
+    this.#useA2a = true;
     this.#connected = true;
-    this.#lastCard = verifiedCard;
+    this.#lastCard = a2aRes.hostCard;
     if (this.#subs.size > 0 && !this.#sseReq) {
       this.#openSseStream();
     }
-    return verifiedCard;
+    return a2aRes.hostCard;
   }
   async disconnect() {
     this.#closed = true;
@@ -71085,114 +70905,31 @@ var HttpsMtlsTransportAdapter = class {
     if (this.#closed) {
       throw new Error(`Transport for ${this.hostId} is closed.`);
     }
-    if (this.#useA2a && this.#a2aClient) {
-      try {
-        const result = await this.#a2aClient.invokeLegacyMapped(req.method, req.params, {
-          ...req.lease !== void 0 ? { lease: req.lease } : {},
-          ...req.timeoutMs !== void 0 ? { timeoutMs: req.timeoutMs } : {},
-          ...req.requestId ? { requestId: req.requestId } : {}
-        });
-        if (req.method === "host/card" && this.#a2aClient.verifiedAgentCardJson) {
-          this.#agentCardJson = this.#a2aClient.verifiedAgentCardJson;
-          this.#activeA2aBinding = this.#a2aClient.activeBinding;
-          this.#lastCard = result;
-        }
-        return result;
-      } catch (err) {
-        if (isA2aUnsupportedError(err)) {
-          return this.#invokeLegacy(req);
-        }
-        if (isAgentCardVerificationError(err)) {
-          throw err;
-        }
-        const rpcErr = toRemoteRpcError(err);
-        if (rpcErr) throw rpcErr;
-        if (err instanceof A2aHttpError) {
-          throw new HttpsRpcHttpError(err.statusCode, err.responseBody);
-        }
+    const client = this.#a2aClient ?? this.#getOrCreateA2aClient();
+    try {
+      const result = await client.invokeLegacyMapped(req.method, req.params, {
+        ...req.lease !== void 0 ? { lease: req.lease } : {},
+        ...req.timeoutMs !== void 0 ? { timeoutMs: req.timeoutMs } : {},
+        ...req.requestId ? { requestId: req.requestId } : {}
+      });
+      if (req.method === "host/card" && client.verifiedAgentCardJson) {
+        this.#useA2a = true;
+        this.#agentCardJson = client.verifiedAgentCardJson;
+        this.#activeA2aBinding = client.activeBinding;
+        this.#lastCard = result;
+      }
+      return result;
+    } catch (err) {
+      if (isAgentCardVerificationError(err)) {
         throw err;
       }
-    }
-    return this.#invokeLegacy(req);
-  }
-  async #invokeLegacy(req) {
-    if (this.#closed) {
-      throw new Error(`Transport for ${this.hostId} is closed.`);
-    }
-    const rpcUrl = new URL("/rpc", this.#baseUrl);
-    const id = req.requestId || randomUUID5();
-    const timeoutMs = req.timeoutMs ?? 3e4;
-    const body = JSON.stringify({
-      jsonrpc: "2.0",
-      id,
-      method: req.method,
-      params: buildTransportRpcParams(req, id)
-    });
-    const pathAndQuery = `${rpcUrl.pathname}${rpcUrl.search}`;
-    const popHeaders = this.#buildPopHeaders("POST", pathAndQuery, body);
-    const opts = this.#buildRequestOptions(rpcUrl, "POST", {
-      "Content-Type": "application/json",
-      "Content-Length": String(Buffer.byteLength(body, "utf8")),
-      "X-Request-Id": id,
-      ...popHeaders,
-      ...req.lease ? { "X-AG-Lease": Buffer.from(JSON.stringify(req.lease), "utf8").toString("base64url") } : {}
-    });
-    const rawText = await new Promise((resolvePromise, rejectPromise) => {
-      const transportReq = rpcUrl.protocol === "https:" ? tlsHttpsRequest(opts, handleResponse) : httpsRequest(opts, handleResponse);
-      const timer = setTimeout(() => {
-        transportReq.destroy(new Error(`HTTPS RPC "${req.method}" timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-      timer.unref();
-      function handleResponse(res) {
-        const chunks = [];
-        let totalBytes = 0;
-        let aborted2 = false;
-        res.on("data", (c) => {
-          if (aborted2) return;
-          totalBytes += c.byteLength;
-          if (totalBytes > MAX_HTTPS_RPC_RESPONSE_BYTES) {
-            aborted2 = true;
-            clearTimeout(timer);
-            res.destroy();
-            rejectPromise(
-              new Error(`HTTPS RPC response exceeded ${MAX_HTTPS_RPC_RESPONSE_BYTES} byte limit.`)
-            );
-            return;
-          }
-          chunks.push(c);
-        });
-        res.on("end", () => {
-          if (aborted2) return;
-          clearTimeout(timer);
-          const text = Buffer.concat(chunks, totalBytes).toString("utf8");
-          if ((res.statusCode ?? 500) >= 400) {
-            rejectPromise(new HttpsRpcHttpError(res.statusCode ?? 500, text));
-            return;
-          }
-          resolvePromise(text);
-        });
-        res.on("error", (err) => {
-          if (aborted2) return;
-          clearTimeout(timer);
-          rejectPromise(err);
-        });
+      const rpcErr = toRemoteRpcError(err);
+      if (rpcErr) throw rpcErr;
+      if (err instanceof A2aHttpError) {
+        throw new HttpsRpcHttpError(err.statusCode, err.responseBody);
       }
-      transportReq.on("error", (err) => {
-        clearTimeout(timer);
-        rejectPromise(err);
-      });
-      this.#attachPinCheck(transportReq);
-      transportReq.write(body);
-      transportReq.end();
-    });
-    const parsed = JSON.parse(rawText);
-    if (parsed.error) {
-      throw new RemoteRpcError(
-        parsed.error.message || `Remote RPC error ${parsed.error.code}`,
-        parsed.error.code
-      );
+      throw err;
     }
-    return parsed.result;
   }
   async subscribeEvents(afterEventSeq, onEvent, onGap) {
     const sub = {
@@ -71456,7 +71193,7 @@ import { join as join7 } from "node:path";
 
 // packages/transport/src/overlay-discovery.ts
 import { execFile } from "node:child_process";
-import { createHash as createHash7, randomUUID as randomUUID6 } from "node:crypto";
+import { createHash as createHash7, randomUUID as randomUUID5 } from "node:crypto";
 import { existsSync as existsSync6, readFileSync as readFileSync2 } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest2 } from "node:https";
@@ -71986,7 +71723,7 @@ var OverlayHttpsTransportAdapter = class {
 };
 
 // packages/transport/src/relay-wss-adapter.ts
-import { randomUUID as randomUUID7 } from "node:crypto";
+import { randomUUID as randomUUID6 } from "node:crypto";
 var DEFAULT_RELAY_PING_INTERVAL_MS = 45e3;
 var DEFAULT_RELAY_PONG_TIMEOUT_MS = 1e4;
 var DEFAULT_RELAY_QUOTA_COOLDOWN_MS = 15 * 60 * 1e3;
@@ -72070,7 +71807,6 @@ var RelayWssTransportAdapter = class {
   #defaultQuotaCooldownMs;
   #fetchImpl;
   #webSocketFactory;
-  #probeA2aOnConnect;
   #subs = /* @__PURE__ */ new Set();
   #pendingRpcs = /* @__PURE__ */ new Map();
   #pendingStreams = /* @__PURE__ */ new Map();
@@ -72101,7 +71837,6 @@ var RelayWssTransportAdapter = class {
     );
     this.#fetchImpl = opts.fetchImpl;
     this.#webSocketFactory = opts.webSocketFactory ?? ((url2) => new globalThis.WebSocket(url2));
-    this.#probeA2aOnConnect = opts.probeA2aOnConnect ?? true;
   }
   #getValidBrokerAttestation(nowMs = Date.now()) {
     const att = this.#config.identityAttestation;
@@ -72406,19 +72141,27 @@ var RelayWssTransportAdapter = class {
             finishReject(new Error(`Expected inner message "host_card", got "${inner.t}".`));
             return;
           }
-          const verified = verifyHostCard(inner.card, this.#config.publicKeyPem);
-          if (!verified.valid) {
+          const parsed = HostCardSchema.safeParse(inner.card);
+          if (!parsed.success) {
             finishReject(
-              new Error(`Remote HostCard verification failed for ${this.hostId}: ${verified.reason}`)
+              new Error(`Remote HostCard validation failed for ${this.hostId}: ${parsed.error.message}`)
             );
             return;
           }
-          const verifiedCard = verified.card ?? inner.card;
+          if (parsed.data.hostId !== this.hostId) {
+            finishReject(
+              new Error(
+                `Remote HostCard hostId mismatch for ${this.hostId}: got "${parsed.data.hostId}".`
+              )
+            );
+            return;
+          }
+          const handshakeCard = parsed.data;
           ws.removeEventListener("open", onOpen);
           ws.removeEventListener("message", onMessage);
           ws.removeEventListener("close", onClose);
           ws.removeEventListener("error", onError);
-          finishResolve(verifiedCard);
+          finishResolve(handshakeCard);
         } catch (err) {
           finishReject(err instanceof Error ? err : new Error(String(err)));
         }
@@ -72455,14 +72198,12 @@ var RelayWssTransportAdapter = class {
       ws.addEventListener("close", onClose);
       ws.addEventListener("error", onError);
     });
-    if (this.#probeA2aOnConnect && this.isConnected()) {
-      const probedCard = await this.#probeA2aAfterHandshake(card, connectTimeoutMs);
-      if (probedCard) {
-        this.#lastCard = probedCard;
-        return probedCard;
-      }
+    if (!this.isConnected()) {
+      throw new Error(`Relay transport for ${this.hostId} disconnected before A2A v1.0 verification.`);
     }
-    return card;
+    const probedCard = await this.#probeA2aAfterHandshake(card, connectTimeoutMs);
+    this.#lastCard = probedCard;
+    return probedCard;
   }
   async #probeA2aAfterHandshake(handshakeCard, connectTimeoutMs) {
     const rawChannel = {
@@ -72490,13 +72231,8 @@ var RelayWssTransportAdapter = class {
       return res.hostCard ?? handshakeCard;
     } catch (err) {
       this.#resetA2aState();
-      if (isAgentCardVerificationError(err)) {
-        this.#cleanupSocket(err, true);
-        throw err;
-      }
-      if (isA2aUnsupportedError(err) || this.isConnected()) {
-        return null;
-      }
+      const failure2 = err instanceof Error ? err : new Error(String(err));
+      this.#cleanupSocket(failure2, true);
       throw err;
     }
   }
@@ -72795,7 +72531,7 @@ var RelayWssTransportAdapter = class {
         reason instanceof Error ? reason : new DOMException("Relay RPC request aborted.", "AbortError")
       );
     }
-    const id = opts.requestId || randomUUID7();
+    const id = opts.requestId || randomUUID6();
     const timeoutMs = opts.timeoutMs ?? DEFAULT_RELAY_RPC_TIMEOUT_MS;
     return new Promise((resolvePromise, rejectPromise) => {
       let cleanupAbort;
@@ -72860,7 +72596,7 @@ var RelayWssTransportAdapter = class {
       const reason = opts.signal.reason;
       throw reason instanceof Error ? reason : new DOMException(`Relay RPC stream "${method}" aborted.`, "AbortError");
     }
-    const id = opts.requestId || randomUUID7();
+    const id = opts.requestId || randomUUID6();
     const stream = new PendingRelayStream();
     this.#pendingStreams.set(id, stream);
     const onAbort = () => {
@@ -72896,44 +72632,30 @@ var RelayWssTransportAdapter = class {
   }
   async invoke(req) {
     await this.#ensureConnectedForRequest();
-    if (this.#useA2a && this.#a2aClient) {
-      try {
-        const result = await this.#a2aClient.invokeLegacyMapped(req.method, req.params, {
-          ...req.lease !== void 0 ? { lease: req.lease } : {},
-          ...req.timeoutMs !== void 0 ? { timeoutMs: req.timeoutMs } : {},
-          ...req.requestId ? { requestId: req.requestId } : {}
-        });
-        if (req.method === "host/card" && this.#a2aClient.verifiedAgentCardJson) {
-          this.#agentCardJson = this.#a2aClient.verifiedAgentCardJson;
-          this.#activeA2aBinding = "JSONRPC";
-          this.#lastCard = result;
-        }
-        return result;
-      } catch (err) {
-        if (isA2aUnsupportedError(err)) {
-          return this.#invokeLegacy(req);
-        }
-        if (isAgentCardVerificationError(err)) {
-          throw err;
-        }
-        const rpcErr = toRemoteRpcError(err);
-        if (rpcErr) throw rpcErr;
+    const client = this.#a2aClient;
+    if (!client) {
+      throw new Error(`Relay transport for ${this.hostId} is not connected.`);
+    }
+    try {
+      const result = await client.invokeLegacyMapped(req.method, req.params, {
+        ...req.lease !== void 0 ? { lease: req.lease } : {},
+        ...req.timeoutMs !== void 0 ? { timeoutMs: req.timeoutMs } : {},
+        ...req.requestId ? { requestId: req.requestId } : {}
+      });
+      if (req.method === "host/card" && client.verifiedAgentCardJson) {
+        this.#agentCardJson = client.verifiedAgentCardJson;
+        this.#activeA2aBinding = "JSONRPC";
+        this.#lastCard = result;
+      }
+      return result;
+    } catch (err) {
+      if (isAgentCardVerificationError(err)) {
         throw err;
       }
+      const rpcErr = toRemoteRpcError(err);
+      if (rpcErr) throw rpcErr;
+      throw err;
     }
-    return this.#invokeLegacy(req);
-  }
-  #invokeLegacy(req) {
-    const id = req.requestId || randomUUID7();
-    return this.#sendRawRpc(
-      req.method,
-      buildTransportRpcParams(req, id, { includeLease: false }),
-      {
-        requestId: id,
-        ...req.lease !== void 0 ? { lease: req.lease } : {},
-        ...req.timeoutMs !== void 0 ? { timeoutMs: req.timeoutMs } : {}
-      }
-    );
   }
   async subscribeEvents(afterEventSeq, onEvent, onGap) {
     const sub = {
@@ -73674,7 +73396,7 @@ var LocalHubStore = class {
 };
 
 // packages/local-hub/src/local-attach-client.ts
-import { randomUUID as randomUUID8 } from "node:crypto";
+import { randomUUID as randomUUID7 } from "node:crypto";
 import { existsSync as existsSync9, readFileSync as readFileSync4 } from "node:fs";
 import { createConnection as createConnection2 } from "node:net";
 import { join as join9 } from "node:path";
@@ -73686,7 +73408,7 @@ import { dirname as dirname5, resolve as resolve5 } from "node:path";
 
 // packages/local-hub/src/setup-engine.ts
 import { execFile as execFile2 } from "node:child_process";
-import { randomUUID as randomUUID9 } from "node:crypto";
+import { randomUUID as randomUUID8 } from "node:crypto";
 import {
   existsSync as existsSync11,
   lstatSync as lstatSync3,
@@ -74559,7 +74281,7 @@ ${preview.text}`
 }
 
 // packages/mcp-server/src/handlers-app.ts
-import { randomUUID as randomUUID11 } from "node:crypto";
+import { randomUUID as randomUUID10 } from "node:crypto";
 import { isAbsolute as isAbsolute4 } from "node:path";
 async function resolveSessionHostId(hub, sessionId, explicitHostId) {
   const trimmed = explicitHostId?.trim();
@@ -75299,7 +75021,7 @@ async function handleAppToolCall(name, rawArgs, hub) {
           {
             ...args,
             prompt,
-            requestId: args.requestId ?? randomUUID11(),
+            requestId: args.requestId ?? randomUUID10(),
             actor: "human_mcp_app"
           },
           6e4
@@ -75325,7 +75047,7 @@ async function handleAppToolCall(name, rawArgs, hub) {
           {
             ...args,
             ...resolvedHostId !== void 0 ? { hostId: resolvedHostId } : {},
-            requestId: args.requestId ?? randomUUID11(),
+            requestId: args.requestId ?? randomUUID10(),
             actor: "human_mcp_app"
           },
           6e4

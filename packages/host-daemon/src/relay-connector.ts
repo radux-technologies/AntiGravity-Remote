@@ -448,7 +448,7 @@ export class HostRelayConnector {
     const policy = this.#daemon.policyEngine.getPolicy();
     if (!policy.enrollment?.enabled) return;
 
-    const card = this.#daemon.getSignedHostCard();
+    const card = this.#daemon.getHostCard();
     const res = await registerHost({
       brokerUrl: this.#brokerOrigin,
       identity: this.#daemon.identity,
@@ -1443,7 +1443,7 @@ export class HostRelayConnector {
       // Only send Encrypted(HostCard, s2c counter=0) AFTER ClientFinish authentication & trust check pass!
       this.#sendEncrypted(session, {
         t: 'host_card',
-        card: this.#daemon.getSignedHostCard(),
+        card: this.#daemon.getHostCard(),
       });
       return;
     }
@@ -1606,7 +1606,18 @@ export class HostRelayConnector {
     }
 
     const a2aServer = this.#a2aServer ?? this.#daemon.getA2aServer();
-    if (a2aServer && (isA2aCoreMethod(msg.method) || isAgA2aExtensionMethod(msg.method))) {
+    if (isA2aCoreMethod(msg.method) || isAgA2aExtensionMethod(msg.method)) {
+      if (!a2aServer) {
+        this.#sendEncrypted(session, {
+          t: 'rpc_res',
+          id: msg.id,
+          error: {
+            code: -32601,
+            message: 'A2A server is not attached on this host.',
+          },
+        });
+        return;
+      }
       const headers = msg.headers ?? {};
       let requestedVersion = '1.0';
       let requestedExtensions: string | undefined;
@@ -1731,32 +1742,13 @@ export class HostRelayConnector {
       return;
     }
 
-    if (resolvedLease !== undefined) {
-      rpcParams['lease'] = resolvedLease;
-    }
-
-    try {
-      const result = await this.#daemon.handleRpc(msg.method, rpcParams, {
-        isRemote: true,
-        authenticatedPeerHostId: session.callerHostId,
-        serverVerifiedOverlayWhois: false,
-      });
-      if (!this.#sessions.has(session.connIdHex)) return;
-      this.#sendEncrypted(session, {
-        t: 'rpc_res',
-        id: msg.id,
-        result,
-      });
-    } catch (err) {
-      if (!this.#sessions.has(session.connIdHex)) return;
-      this.#sendEncrypted(session, {
-        t: 'rpc_res',
-        id: msg.id,
-        error: {
-          code: isHttpForbiddenAdminError(err) ? 403 : -32000,
-          message: err instanceof Error ? err.message : String(err),
-        },
-      });
-    }
+    this.#sendEncrypted(session, {
+      t: 'rpc_res',
+      id: msg.id,
+      error: {
+        code: -32601,
+        message: `Method not found: ${msg.method}`,
+      },
+    });
   }
 }

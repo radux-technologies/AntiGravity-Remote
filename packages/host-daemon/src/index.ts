@@ -21,6 +21,7 @@ import {
   type HostDriver,
 } from '@ag-remote/drivers';
 import {
+  AG_A2A_EXT,
   agentControlPolicyAllows,
   createPairingToken,
   DEFAULT_A2A_GRPC_PORT,
@@ -35,6 +36,7 @@ import {
   generateSelfSignedTlsCert,
   GOOGLE_OIDC_ISSUER,
   HostDriversConfigSchema,
+  HostTelemetryMetadataSchema,
   HttpsTlsModeSchema,
   InboundA2aConfigSchema,
   isProcessAlive,
@@ -60,10 +62,10 @@ import {
   type AgentControlPolicy,
   type DriverKind,
   type GoogleOidcBrokerAttestation,
-  type HostCard,
   type HostDriversConfig,
   type HostDriversListResult,
   type HostEnrollmentPolicy,
+  type HostTelemetryMetadata,
   type HostTransportDescriptor,
   type HttpsTlsMode,
   type HubEndpointDescriptor,
@@ -484,8 +486,10 @@ async function queryLocalAttachRpc<T>(
   desc: HubEndpointDescriptor,
   method: string,
   params: Record<string, unknown> = {},
-  timeoutMs = 5_000,
+  options: { readonly headers?: Record<string, string> | undefined; readonly timeoutMs?: number | undefined } = {},
 ): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? 5_000;
+  const headers = options.headers;
   const socket = createConnection(desc.pipeOrSocket);
   const framer = new NdjsonFramer();
   const helloId = `h-${randomUUID()}`;
@@ -531,7 +535,15 @@ async function queryLocalAttachRpc<T>(
             fail(new Error(String((rec['error'] as Record<string, unknown>)['message'] ?? 'hello error')));
             return;
           }
-          socket.write(encodeNdjsonLine({ jsonrpc: '2.0', id: reqId, method, params }));
+          socket.write(
+            encodeNdjsonLine({
+              jsonrpc: '2.0',
+              id: reqId,
+              method,
+              params,
+              ...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
+            }),
+          );
         } else if (rec['id'] === reqId) {
           clearTimeout(timer);
           socket.end();
@@ -546,6 +558,69 @@ async function queryLocalAttachRpc<T>(
       }
     });
   });
+}
+
+async function queryLocalAttachHostTelemetry(
+  desc: HubEndpointDescriptor,
+): Promise<HostTelemetryMetadata> {
+  const rawCard = await queryLocalAttachRpc<unknown>(
+    desc,
+    'GetExtendedAgentCard',
+    { tenant: '' },
+    { headers: { 'A2A-Extensions': AG_A2A_EXT.HOST_TELEMETRY } },
+  );
+  if (!rawCard || typeof rawCard !== 'object' || Array.isArray(rawCard)) {
+    throw new Error('GetExtendedAgentCard returned an invalid AgentCard payload.');
+  }
+  const caps = (rawCard as Record<string, unknown>)['capabilities'];
+  const exts =
+    caps && typeof caps === 'object' && !Array.isArray(caps)
+      ? (caps as Record<string, unknown>)['extensions']
+      : undefined;
+  if (!Array.isArray(exts)) {
+    throw new Error('GetExtendedAgentCard response missing capabilities.extensions.');
+  }
+  for (const ext of exts) {
+    if (!ext || typeof ext !== 'object' || Array.isArray(ext)) continue;
+    const rec = ext as Record<string, unknown>;
+    if (rec['uri'] !== AG_A2A_EXT.HOST_TELEMETRY) continue;
+    const parsed = HostTelemetryMetadataSchema.safeParse(rec['params']);
+    if (parsed.success) return parsed.data;
+    throw new Error(`Invalid host telemetry extension payload: ${parsed.error.message}`);
+  }
+  throw new Error('GetExtendedAgentCard response missing host-telemetry extension.');
+}
+
+async function queryLocalAttachSessions(
+  desc: HubEndpointDescriptor,
+): Promise<RemoteSessionState[]> {
+  const sessions: RemoteSessionState[] = [];
+  let pageToken = '';
+  for (let page = 0; page < 50; page += 1) {
+    const resp = await queryLocalAttachRpc<{
+      tasks?: ReadonlyArray<{ metadata?: Record<string, unknown> }>;
+      nextPageToken?: string;
+    }>(
+      desc,
+      'ListTasks',
+      { tenant: '', contextId: '', pageToken, pageSize: 100 },
+      { headers: { 'A2A-Extensions': AG_A2A_EXT.SESSION_CONTROL } },
+    );
+    for (const task of resp?.tasks ?? []) {
+      const meta = task?.metadata?.[AG_A2A_EXT.SESSION_CONTROL];
+      if (!meta || typeof meta !== 'object' || Array.isArray(meta)) continue;
+      const rec = meta as Record<string, unknown>;
+      const nested = rec['session'];
+      if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+        sessions.push(nested as unknown as RemoteSessionState);
+      } else if (typeof rec['sessionId'] === 'string') {
+        sessions.push(rec as unknown as RemoteSessionState);
+      }
+    }
+    if (!resp?.nextPageToken) break;
+    pageToken = resp.nextPageToken;
+  }
+  return sessions;
 }
 
 // ---------------------------------------------------------------------------
@@ -1325,13 +1400,18 @@ export async function runHostDaemonCli(
         maxAllowedMode: 'turbo';
         turboPromotedAt: string;
         turboSasFingerprint: string;
-      }>(desc, 'host/confirmTurboStepUp', {
-        challengeId,
-        peerHostId,
-        sasDigits: normalizedInputSas,
-        confirmTurbo: true,
-        actor: 'human_cli',
-      });
+      }>(
+        desc,
+        'ag.host/confirmTurboStepUp',
+        {
+          challengeId,
+          peerHostId,
+          sasDigits: normalizedInputSas,
+          confirmTurbo: true,
+          actor: 'human_cli',
+        },
+        { headers: { 'A2A-Extensions': AG_A2A_EXT.FLEET_ADMIN } },
+      );
       promotedAt = rpcRes.turboPromotedAt;
       sasFingerprint = rpcRes.turboSasFingerprint;
     } else {
@@ -1405,8 +1485,9 @@ export async function runHostDaemonCli(
         try {
           await queryLocalAttachRpc<{ revoked: boolean; peerHostId: string }>(
             desc,
-            'host/revokePeer',
+            'ag.host/revokePeer',
             { peerHostId, reason },
+            { headers: { 'A2A-Extensions': AG_A2A_EXT.FLEET_ADMIN } },
           );
           daemonNotified = true;
         } catch (err) {
@@ -1712,8 +1793,8 @@ export async function runHostDaemonCli(
         const running = await probeIpcEndpoint(desc.pipeOrSocket, 1000);
         if (running) {
           try {
-            const card = await queryLocalAttachRpc<HostCard>(desc, 'host/card');
-            for (const transport of card.transports) {
+            const telemetry = await queryLocalAttachHostTelemetry(desc);
+            for (const transport of telemetry.transports ?? []) {
               pushSupportedTransport(transport);
             }
           } catch {
@@ -1758,19 +1839,15 @@ export async function runHostDaemonCli(
   if (parsed.command === 'status') {
     const desc = readHostEndpointDescriptor(dataDir);
     let running = false;
-    let card: HostCard | undefined;
+    let telemetry: HostTelemetryMetadata | undefined;
     let sessions: RemoteSessionState[] = [];
 
     if (desc && isProcessAlive(desc.pid)) {
       running = await probeIpcEndpoint(desc.pipeOrSocket, 1000);
       if (running) {
         try {
-          card = await queryLocalAttachRpc<HostCard>(desc, 'host/card');
-          const listRes = await queryLocalAttachRpc<{ sessions: RemoteSessionState[] }>(
-            desc,
-            'session/list',
-          );
-          sessions = listRes.sessions;
+          telemetry = await queryLocalAttachHostTelemetry(desc);
+          sessions = await queryLocalAttachSessions(desc);
         } catch {
           // status degrades gracefully if RPC fails
         }
@@ -1781,16 +1858,16 @@ export async function runHostDaemonCli(
       status: running ? 'running' : 'stopped',
       dataDir,
       ...(desc ? { pid: desc.pid, endpoint: desc.pipeOrSocket, hostId: desc.hostId } : {}),
-      ...(card
+      ...(telemetry
         ? {
-            displayName: card.displayName,
-            maxAllowedMode: card.maxAllowedMode,
-            unrestrictedTurbo: card.unrestrictedTurbo === true,
-            allowArbitraryCwd: card.allowArbitraryCwd === true,
-            defaultMode: card.defaultMode ?? 'bridged',
-            transports: card.transports,
-            activeSessions: card.activeSessions,
-            workspaces: card.workspaces.length,
+            displayName: telemetry.displayName ?? desc?.hostId ?? '',
+            maxAllowedMode: telemetry.policies?.maxAllowedMode ?? 'bridged',
+            unrestrictedTurbo: telemetry.policies?.unrestrictedTurbo === true,
+            allowArbitraryCwd: telemetry.policies?.allowArbitraryCwd === true,
+            defaultMode: telemetry.policies?.defaultMode ?? 'bridged',
+            transports: telemetry.transports ?? [],
+            activeSessions: telemetry.load?.activeSessions ?? 0,
+            workspaces: (telemetry.workspaces ?? []).length,
           }
         : {}),
       sessions: sessions.map((s) => ({
@@ -1808,8 +1885,8 @@ export async function runHostDaemonCli(
         `AntiGravity Remote Host Status: ${report.status}\n` +
           `  dataDir: ${report.dataDir}\n` +
           (desc ? `  pid:     ${desc.pid} (${desc.hostId})\n` : '') +
-          (card
-            ? `  mode:    ${card.maxAllowedMode} (unrestrictedTurbo: ${String(card.unrestrictedTurbo === true)}), activeSessions: ${card.activeSessions}\n`
+          (telemetry
+            ? `  mode:    ${telemetry.policies?.maxAllowedMode ?? 'bridged'} (unrestrictedTurbo: ${String(telemetry.policies?.unrestrictedTurbo === true)}), activeSessions: ${telemetry.load?.activeSessions ?? 0}\n`
             : ''),
       );
     }

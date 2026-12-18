@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { request as httpsRequest, type ClientRequest } from 'node:http';
 import { request as tlsHttpsRequest, type RequestOptions as HttpsRequestOptions } from 'node:https';
@@ -12,16 +12,13 @@ import {
   EventEnvelopeSchema,
   signHttpPopHeaders,
   timingSafeEqualStrings,
-  verifyHostCard,
   type A2aProtocolBinding,
   type EventEnvelope,
   type HostCard,
   type HttpsTlsMode,
 } from '@ag-remote/protocol';
 import {
-  buildTransportRpcParams,
   computeBackoffDelay,
-  RemoteRpcError,
   type HostConnectionConfig,
   type TransportAdapter,
   type TransportEventSub,
@@ -30,7 +27,6 @@ import {
 import {
   A2aFleetClient,
   A2aHttpError,
-  isA2aUnsupportedError,
   isAgentCardVerificationError,
   toRemoteRpcError,
 } from './a2a-client-transport.js';
@@ -47,7 +43,6 @@ class HttpsRpcHttpError extends Error {
   }
 }
 
-const MAX_HTTPS_RPC_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MiB
 const MAX_HTTPS_SSE_BUFFER_BYTES = 4 * 1024 * 1024; // 4 MiB
 
 function normalizeFingerprint(hex: string): string {
@@ -74,9 +69,9 @@ function getCertSha256(cert: PeerCertificate | undefined): string | null {
 }
 
 /**
- * Direct TLS 1.3 mTLS transport over LAN / Tailscale / WireGuard.
- * Uses `POST /rpc` for JSON-RPC 2.0 requests and `GET /events` (`text/event-stream`)
- * with `Last-Event-ID` automatic replay on disconnect.
+ * Direct TLS 1.3 mTLS / PoP transport over LAN / Tailscale / WireGuard.
+ * Uses strict A2A v1.0 (`POST /a2a` JSON-RPC 2.0, `/v1/*` REST, and optional `:8444` gRPC)
+ * for RPCs and `GET /events` (`text/event-stream`) with `Last-Event-ID` automatic replay on disconnect.
  */
 export class HttpsMtlsTransportAdapter implements TransportAdapter {
   readonly kind = 'https-mtls' as const;
@@ -222,150 +217,82 @@ export class HttpsMtlsTransportAdapter implements TransportAdapter {
     this.#closed = false;
     const timeoutMs = this.#config.connectTimeoutMs ?? 15_000;
 
-    // Phase 1 dual-stack: probe A2A v1.0 GetExtendedAgentCard first when identity/mTLS is available.
-    const canTryA2a =
-      (Boolean(this.#config.publicKeyPem) || Boolean(this.#config.localIdentity) || this.#tlsMode === 'mtls') &&
-      (Boolean(this.#config.localIdentity) || this.#tlsMode === 'mtls');
-    if (canTryA2a) {
-      const a2aClient = this.#getOrCreateA2aClient();
-      const attemptA2aConnect = async () =>
-        a2aClient.connectAndVerifyCard({
-          ...(this.#config.publicKeyPem ? { expectedPublicKeyPem: this.#config.publicKeyPem } : {}),
-          expectedHostId: this.hostId,
-          timeoutMs,
-        });
-
-      let a2aRes: Awaited<ReturnType<A2aFleetClient['connectAndVerifyCard']>> | null = null;
-      try {
-        a2aRes = await attemptA2aConnect();
-      } catch (err) {
-        if (isAgentCardVerificationError(err)) {
-          this.#resetA2aState();
-          throw err;
-        }
-        const errMsg = err instanceof Error ? err.message : String(err);
-        const errEnvelopeCode =
-          (err as { envelopeCode?: unknown; code?: unknown } | null)?.envelopeCode ??
-          (err as { code?: unknown } | null)?.code;
-        const errDataCode = (
-          (err as { data?: { code?: unknown } } | null)?.data ?? undefined
-        )?.code;
-        const isUntrustedPeer =
-          (err instanceof A2aHttpError &&
-            err.statusCode === 403 &&
-            /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(err.responseBody)) ||
-          errDataCode === 'UNTRUSTED_PEER' ||
-          ((errEnvelopeCode === 403 || errEnvelopeCode === -32000 || errEnvelopeCode === -32004) &&
-            /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(errMsg)) ||
-          /\bUNTRUSTED_PEER\b/.test(errMsg);
-        if (isUntrustedPeer) {
-          if (this.#config.identityAttestation && this.#config.localIdentity) {
-            try {
-              await a2aClient.invokeExtension(
-                'ag.peer/enroll',
-                {
-                  attestation: this.#config.identityAttestation,
-                  ...(this.#config.displayName ? { peerLabel: this.#config.displayName } : {}),
-                },
-                { timeoutMs },
-              );
-              a2aRes = await attemptA2aConnect();
-            } catch (enrollErr) {
-              if (isAgentCardVerificationError(enrollErr)) {
-                this.#resetA2aState();
-                throw enrollErr;
-              }
-              // Fall back to legacy POST /rpc peer/enroll + host/card for v5.1.0 peers.
-              this.#resetA2aState();
-            }
-          } else {
-            this.#resetA2aState();
-            throw new HttpsRpcHttpError(
-              err instanceof A2aHttpError ? err.statusCode : 403,
-              err instanceof A2aHttpError ? err.responseBody : errMsg,
-            );
-          }
-        } else {
-          const isFallbackProbeError =
-            isA2aUnsupportedError(err) ||
-            (err instanceof A2aHttpError &&
-              (err.statusCode === 400 ||
-                err.statusCode === 404 ||
-                err.statusCode === 405 ||
-                err.statusCode === 501 ||
-                err.statusText === 'Invalid JSON-RPC response' ||
-                ((err.statusCode === 401 || err.statusCode === 403) &&
-                  /bearer|inbound.?a2a|a2a.*auth/i.test(err.responseBody))));
-          if (isFallbackProbeError) {
-            this.#resetA2aState();
-          } else {
-            this.#resetA2aState();
-            throw err;
-          }
-        }
-      }
-
-      if (a2aRes) {
-        this.#agentCardJson = a2aRes.agentCardJson;
-        this.#activeA2aBinding = a2aRes.binding;
-        if (a2aRes.hostCard) {
-          this.#useA2a = true;
-          this.#connected = true;
-          this.#lastCard = a2aRes.hostCard;
-          if (this.#subs.size > 0 && !this.#sseReq) {
-            this.#openSseStream();
-          }
-          return a2aRes.hostCard;
-        }
-        // Minimal card without host-telemetry HostCard projection: fall back to legacy host/card.
-        this.#useA2a = false;
-      }
-    }
-
-    let card: HostCard;
-    try {
-      card = await this.#invokeLegacy<HostCard>({
-        method: 'host/card',
-        params: {},
-        requestId: randomUUID(),
+    const a2aClient = this.#getOrCreateA2aClient();
+    const attemptA2aConnect = async () =>
+      a2aClient.connectAndVerifyCard({
+        ...(this.#config.publicKeyPem ? { expectedPublicKeyPem: this.#config.publicKeyPem } : {}),
+        expectedHostId: this.hostId,
         timeoutMs,
       });
+
+    let a2aRes: Awaited<ReturnType<A2aFleetClient['connectAndVerifyCard']>>;
+    try {
+      a2aRes = await attemptA2aConnect();
     } catch (err) {
+      if (isAgentCardVerificationError(err)) {
+        this.#resetA2aState();
+        throw err;
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const errEnvelopeCode =
+        (err as { envelopeCode?: unknown; code?: unknown } | null)?.envelopeCode ??
+        (err as { code?: unknown } | null)?.code;
+      const errDataCode = (
+        (err as { data?: { code?: unknown } } | null)?.data ?? undefined
+      )?.code;
       const isUntrustedPeer =
-        err instanceof HttpsRpcHttpError &&
-        err.statusCode === 403 &&
-        /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(err.responseBody);
-      if (isUntrustedPeer && this.#config.identityAttestation && this.#config.localIdentity) {
-        await this.#invokeLegacy({
-          method: 'peer/enroll',
-          params: {
-            attestation: this.#config.identityAttestation,
-            ...(this.#config.displayName ? { peerLabel: this.#config.displayName } : {}),
-          },
-          requestId: randomUUID(),
-          timeoutMs,
-        });
-        card = await this.#invokeLegacy<HostCard>({
-          method: 'host/card',
-          params: {},
-          requestId: randomUUID(),
-          timeoutMs,
-        });
+        (err instanceof A2aHttpError &&
+          err.statusCode === 403 &&
+          /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(err.responseBody)) ||
+        errDataCode === 'UNTRUSTED_PEER' ||
+        ((errEnvelopeCode === 403 || errEnvelopeCode === -32000 || errEnvelopeCode === -32004) &&
+          /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(errMsg)) ||
+        /\bUNTRUSTED_PEER\b/.test(errMsg);
+      if (isUntrustedPeer) {
+        if (this.#config.identityAttestation && this.#config.localIdentity) {
+          try {
+            await a2aClient.invokeExtension(
+              'ag.peer/enroll',
+              {
+                attestation: this.#config.identityAttestation,
+                ...(this.#config.displayName ? { peerLabel: this.#config.displayName } : {}),
+              },
+              { timeoutMs },
+            );
+            a2aRes = await attemptA2aConnect();
+          } catch (enrollErr) {
+            this.#resetA2aState();
+            throw enrollErr;
+          }
+        } else {
+          this.#resetA2aState();
+          throw new HttpsRpcHttpError(
+            err instanceof A2aHttpError ? err.statusCode : 403,
+            err instanceof A2aHttpError ? err.responseBody : errMsg,
+          );
+        }
       } else {
+        this.#resetA2aState();
         throw err;
       }
     }
-    const verified = verifyHostCard(card, this.#config.publicKeyPem);
-    if (!verified.valid) {
-      throw new Error(`Remote HostCard verification failed for ${this.hostId}: ${verified.reason}`);
+
+    if (!a2aRes.hostCard) {
+      this.#resetA2aState();
+      throw new Error(
+        `Remote AgentCard for ${this.hostId} is missing required host-telemetry metadata.`,
+      );
     }
-    const verifiedCard = verified.card ?? card;
+
+    this.#agentCardJson = a2aRes.agentCardJson;
+    this.#activeA2aBinding = a2aRes.binding;
+    this.#useA2a = true;
     this.#connected = true;
-    this.#lastCard = verifiedCard;
+    this.#lastCard = a2aRes.hostCard;
     if (this.#subs.size > 0 && !this.#sseReq) {
       this.#openSseStream();
     }
-    return verifiedCard;
+    return a2aRes.hostCard;
   }
 
   async disconnect(): Promise<void> {
@@ -387,132 +314,31 @@ export class HttpsMtlsTransportAdapter implements TransportAdapter {
       throw new Error(`Transport for ${this.hostId} is closed.`);
     }
 
-    if (this.#useA2a && this.#a2aClient) {
-      try {
-        const result = (await this.#a2aClient.invokeLegacyMapped(req.method, req.params, {
-          ...(req.lease !== undefined ? { lease: req.lease } : {}),
-          ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
-          ...(req.requestId ? { requestId: req.requestId } : {}),
-        })) as TResult;
-        if (req.method === 'host/card' && this.#a2aClient.verifiedAgentCardJson) {
-          this.#agentCardJson = this.#a2aClient.verifiedAgentCardJson;
-          this.#activeA2aBinding = this.#a2aClient.activeBinding;
-          this.#lastCard = result as unknown as HostCard;
-        }
-        return result;
-      } catch (err) {
-        if (isA2aUnsupportedError(err)) {
-          return this.#invokeLegacy<TResult>(req);
-        }
-        if (isAgentCardVerificationError(err)) {
-          throw err;
-        }
-        const rpcErr = toRemoteRpcError(err);
-        if (rpcErr) throw rpcErr;
-        if (err instanceof A2aHttpError) {
-          throw new HttpsRpcHttpError(err.statusCode, err.responseBody);
-        }
+    const client = this.#a2aClient ?? this.#getOrCreateA2aClient();
+    try {
+      const result = (await client.invokeLegacyMapped(req.method, req.params, {
+        ...(req.lease !== undefined ? { lease: req.lease } : {}),
+        ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+        ...(req.requestId ? { requestId: req.requestId } : {}),
+      })) as TResult;
+      if (req.method === 'host/card' && client.verifiedAgentCardJson) {
+        this.#useA2a = true;
+        this.#agentCardJson = client.verifiedAgentCardJson;
+        this.#activeA2aBinding = client.activeBinding;
+        this.#lastCard = result as unknown as HostCard;
+      }
+      return result;
+    } catch (err) {
+      if (isAgentCardVerificationError(err)) {
         throw err;
       }
-    }
-
-    return this.#invokeLegacy<TResult>(req);
-  }
-
-  async #invokeLegacy<TResult = unknown>(req: TransportRequest): Promise<TResult> {
-    if (this.#closed) {
-      throw new Error(`Transport for ${this.hostId} is closed.`);
-    }
-
-    const rpcUrl = new URL('/rpc', this.#baseUrl);
-    const id = req.requestId || randomUUID();
-    const timeoutMs = req.timeoutMs ?? 30_000;
-    const body = JSON.stringify({
-      jsonrpc: '2.0',
-      id,
-      method: req.method,
-      params: buildTransportRpcParams(req, id),
-    });
-
-    const pathAndQuery = `${rpcUrl.pathname}${rpcUrl.search}`;
-    const popHeaders = this.#buildPopHeaders('POST', pathAndQuery, body);
-    const opts = this.#buildRequestOptions(rpcUrl, 'POST', {
-      'Content-Type': 'application/json',
-      'Content-Length': String(Buffer.byteLength(body, 'utf8')),
-      'X-Request-Id': id,
-      ...popHeaders,
-      ...(req.lease
-        ? { 'X-AG-Lease': Buffer.from(JSON.stringify(req.lease), 'utf8').toString('base64url') }
-        : {}),
-    });
-
-    const rawText = await new Promise<string>((resolvePromise, rejectPromise) => {
-      const transportReq =
-        rpcUrl.protocol === 'https:'
-          ? tlsHttpsRequest(opts, handleResponse)
-          : httpsRequest(opts, handleResponse);
-
-      const timer = setTimeout(() => {
-        transportReq.destroy(new Error(`HTTPS RPC "${req.method}" timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-      timer.unref();
-
-      function handleResponse(res: import('node:http').IncomingMessage) {
-        const chunks: Buffer[] = [];
-        let totalBytes = 0;
-        let aborted = false;
-        res.on('data', (c: Buffer) => {
-          if (aborted) return;
-          totalBytes += c.byteLength;
-          if (totalBytes > MAX_HTTPS_RPC_RESPONSE_BYTES) {
-            aborted = true;
-            clearTimeout(timer);
-            res.destroy();
-            rejectPromise(
-              new Error(`HTTPS RPC response exceeded ${MAX_HTTPS_RPC_RESPONSE_BYTES} byte limit.`),
-            );
-            return;
-          }
-          chunks.push(c);
-        });
-        res.on('end', () => {
-          if (aborted) return;
-          clearTimeout(timer);
-          const text = Buffer.concat(chunks, totalBytes).toString('utf8');
-          if ((res.statusCode ?? 500) >= 400) {
-            rejectPromise(new HttpsRpcHttpError(res.statusCode ?? 500, text));
-            return;
-          }
-          resolvePromise(text);
-        });
-        res.on('error', (err) => {
-          if (aborted) return;
-          clearTimeout(timer);
-          rejectPromise(err);
-        });
+      const rpcErr = toRemoteRpcError(err);
+      if (rpcErr) throw rpcErr;
+      if (err instanceof A2aHttpError) {
+        throw new HttpsRpcHttpError(err.statusCode, err.responseBody);
       }
-
-      transportReq.on('error', (err) => {
-        clearTimeout(timer);
-        rejectPromise(err);
-      });
-
-      this.#attachPinCheck(transportReq);
-      transportReq.write(body);
-      transportReq.end();
-    });
-
-    const parsed = JSON.parse(rawText) as {
-      result?: TResult;
-      error?: { code: number; message: string };
-    };
-    if (parsed.error) {
-      throw new RemoteRpcError(
-        parsed.error.message || `Remote RPC error ${parsed.error.code}`,
-        parsed.error.code,
-      );
+      throw err;
     }
-    return parsed.result as TResult;
   }
 
   async subscribeEvents(

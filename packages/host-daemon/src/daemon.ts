@@ -23,6 +23,7 @@ import {
 } from '@ag-remote/drivers';
 import {
   ApprovalDecisionSchema,
+  CapabilityLeaseSchema,
   canonicalJson,
   createLocalIpcServer,
   createSignedDelegationToken,
@@ -70,7 +71,6 @@ import {
   SessionControlUpdateSchema,
   sha256Hex,
   shouldWakeSwarmWorker,
-  signHostCard,
   SWARM_BOARD_PIPE_ENV_VAR,
   SWARM_BOARD_TOKEN_ENV_VAR,
   SwarmBoardClient,
@@ -1641,7 +1641,7 @@ export class HostDaemon {
 
     switch (method) {
       case 'host/card':
-        return this.getSignedHostCard();
+        return this.getHostCard();
 
       case 'host/drivers':
         return this.#rpcHostDrivers(
@@ -1847,10 +1847,10 @@ export class HostDaemon {
     }
   }
 
-  getSignedHostCard(): HostCard {
+  getHostCard(): HostCard {
     const policy = this.policyEngine.getPolicy();
     const disk = probeDiskSpace(this.dataDir);
-    const unsigned: Omit<HostCard, 'signature'> = {
+    return {
       schemaVersion: 1,
       hostId: this.identity.hostId,
       displayName: this.identity.displayName,
@@ -1894,7 +1894,6 @@ export class HostDaemon {
       autoUpdateEnabled: this.selfUpdater.getConfig().autoApply,
       issuedAt: new Date().toISOString(),
     };
-    return signHostCard(unsigned, this.identity.privateKeyPem);
   }
 
   // -------------------------------------------------------------------------
@@ -2053,7 +2052,7 @@ export class HostDaemon {
       maxAllowedMode: enrolled.autoMaxMode,
       turboRequiresStepUp: true,
       sasCode: sas.formatted,
-      card: this.getSignedHostCard(),
+      card: this.getHostCard(),
     };
   }
 
@@ -2272,7 +2271,7 @@ export class HostDaemon {
       maxAllowedMode: 'turbo',
       turboPromotedAt: promoted.turboPromotedAt ?? new Date(nowMs).toISOString(),
       turboSasFingerprint: expectedSas.fingerprint,
-      card: this.getSignedHostCard(),
+      card: this.getHostCard(),
     };
   }
 
@@ -4223,25 +4222,57 @@ export class HostDaemon {
           continue;
         }
 
-        if (this.#a2aServer && (isA2aCoreMethod(method) || isAgA2aExtensionMethod(method))) {
+        if (isA2aCoreMethod(method) || isAgA2aExtensionMethod(method)) {
           const a2a = this.#a2aServer;
+          if (!a2a) {
+            if (id !== null) {
+              sendLine({
+                jsonrpc: '2.0',
+                id,
+                error: { code: -32601, message: 'A2A server is not attached on this host.' },
+              });
+            }
+            continue;
+          }
           const rawHeaders = asRecord(msg['headers']);
+          const normalizedHeaders: Record<string, string> = {};
           let extHeader: string | undefined;
           let versionHeader = '1.0';
+          let rawLeaseHeader: string | undefined;
           for (const [k, v] of Object.entries(rawHeaders)) {
             if (typeof v !== 'string') continue;
             const lower = k.toLowerCase();
+            normalizedHeaders[lower] = v;
             if (lower === 'a2a-extensions') extHeader = v;
             else if (lower === 'a2a-version' && v.trim()) versionHeader = v.trim();
+            else if (lower === 'x-ag-lease' && v.trim()) rawLeaseHeader = v.trim();
+          }
+          let resolvedLease: CapabilityLease | undefined;
+          if (msg['lease'] !== undefined) {
+            const parsedLease = CapabilityLeaseSchema.safeParse(msg['lease']);
+            if (parsedLease.success) resolvedLease = parsedLease.data;
+          }
+          if (resolvedLease === undefined && rawLeaseHeader !== undefined) {
+            try {
+              const decoded = JSON.parse(
+                Buffer.from(rawLeaseHeader, 'base64url').toString('utf8'),
+              ) as unknown;
+              const parsedLease = CapabilityLeaseSchema.safeParse(decoded);
+              if (parsedLease.success) resolvedLease = parsedLease.data;
+            } catch {
+              // ignore malformed X-AG-Lease header; downstream handler rejects if required
+            }
           }
           const ctx = a2a.createCallContext({
             caller: {
               authKind: 'fleet_pop_mtls',
               actor: 'local-attach',
               isLocalAttach: true,
+              ...(resolvedLease !== undefined ? { lease: resolvedLease } : {}),
             },
             requestedVersion: versionHeader,
             ...(extHeader !== undefined ? { requestedExtensions: extHeader } : {}),
+            headers: normalizedHeaders,
             abortSignal: disconnectController.signal,
           });
           void a2a
@@ -4298,36 +4329,13 @@ export class HostDaemon {
           continue;
         }
 
-        void this.handleRpc(method, params)
-          .then((result) => {
-            if (id !== null) {
-              sendLine({ jsonrpc: '2.0', id, result });
-            }
-          })
-          .catch((err) => {
-            if (id !== null) {
-              const forbidden = err instanceof RemoteAdminForbiddenError || err instanceof LocalOnlyEscalationError;
-              sendLine({
-                jsonrpc: '2.0',
-                id,
-                error: {
-                  code: forbidden ? err.statusCode : -32000,
-                  message: err instanceof Error ? err.message : String(err),
-                  ...(err instanceof DriverRpcError
-                    ? {
-                        data: {
-                          code: err.code,
-                          driverKind: err.driverKind,
-                          hostId: err.hostId,
-                        },
-                      }
-                    : forbidden
-                      ? { data: { code: err.code, statusCode: err.statusCode } }
-                      : {}),
-                },
-              });
-            }
+        if (id !== null) {
+          sendLine({
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32601, message: `Method not found: ${method}` },
           });
+        }
       }
     });
   }

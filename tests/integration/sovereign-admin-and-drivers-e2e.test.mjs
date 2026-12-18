@@ -24,9 +24,10 @@ import {
   encodeNdjsonLine,
   frameUntrustedRemoteOutput,
   generateEd25519KeyPair,
+  getA2aMethodExtension,
+  LEGACY_TO_AG_A2A_METHOD_MAP,
   NdjsonFramer,
   signHttpPopHeaders,
-  verifyHostCard,
 } from '../../packages/protocol/dist/index.js';
 import {
   A2aV1Driver,
@@ -135,16 +136,18 @@ function findPythonOnPath() {
 }
 
 async function postHttpsRpcWithPop(baseUrl, targetHostId, peerKp, method, params) {
-  const rpcUrl = new URL('/rpc', baseUrl);
+  const a2aMethod = LEGACY_TO_AG_A2A_METHOD_MAP[method] ?? method;
+  const extDesc = getA2aMethodExtension(a2aMethod);
+  const rpcUrl = new URL('/a2a', baseUrl);
   const body = JSON.stringify({
     jsonrpc: '2.0',
-    id: `${method}-${Date.now()}-${Math.random()}`,
-    method,
+    id: `${a2aMethod}-${Date.now()}-${Math.random()}`,
+    method: a2aMethod,
     params,
   });
   const popHeaders = signHttpPopHeaders({
     method: 'POST',
-    pathAndQuery: '/rpc',
+    pathAndQuery: '/a2a',
     targetHostId,
     peerHostId: peerKp.hostId,
     privateKeyPem: peerKp.privateKeyPem,
@@ -156,12 +159,14 @@ async function postHttpsRpcWithPop(baseUrl, targetHostId, peerKp, method, params
       {
         hostname: rpcUrl.hostname,
         port: Number(rpcUrl.port),
-        path: '/rpc',
+        path: '/a2a',
         method: 'POST',
         rejectUnauthorized: false,
         headers: {
           'Content-Type': 'application/json',
           'Content-Length': String(Buffer.byteLength(body, 'utf8')),
+          'A2A-Version': '1.0',
+          ...(extDesc ? { 'A2A-Extensions': extDesc.extensionUri } : {}),
           ...popHeaders,
         },
       },
@@ -227,12 +232,18 @@ async function callAttachIpcRpc(dataDir, method, params) {
             return;
           }
           step = 'rpc';
+          const a2aMethod = LEGACY_TO_AG_A2A_METHOD_MAP[method] ?? method;
+          const extDesc = getA2aMethodExtension(a2aMethod);
           socket.write(
             encodeNdjsonLine({
               jsonrpc: '2.0',
               id: 2,
-              method,
+              method: a2aMethod,
               params,
+              headers: {
+                'A2A-Version': '1.0',
+                ...(extDesc ? { 'A2A-Extensions': extDesc.extensionUri } : {}),
+              },
             }),
           );
           continue;
@@ -864,13 +875,15 @@ describe('Stage 4.5 E2E: Sovereign Remote Admin, Local Attach IPC, Telemetry, Tu
       key: tlsCert.keyPem,
       tlsMode: 'pinned-pop',
     });
+    daemon.attachA2aServer(httpsServer.a2aServer);
     cleanups.push(() => httpsServer.stop());
+    cleanups.push(() => daemon.attachA2aServer(null));
     await httpsServer.start();
     const baseUrl = httpsServer.url;
 
-    // 1. Extended signed HostCard telemetry & remoteAdminStatus
-    const card = daemon.getSignedHostCard();
-    assert.equal(verifyHostCard(card).valid, true);
+    // 1. Extended HostCard telemetry & remoteAdminStatus
+    const card = daemon.getHostCard();
+    assert.equal(card.hostId, identity.hostId);
     assert.equal(typeof card.cpuPercent, 'number');
     assert.ok(card.diskTotalBytes > 0);
     assert.ok(card.daemonUptimeSec >= 4);
@@ -990,7 +1003,7 @@ describe('Stage 4.5 E2E: Sovereign Remote Admin, Local Attach IPC, Telemetry, Tu
     });
     assert.equal(localEnable.policy.allowRemoteAdmin, true);
     assert.equal(localEnable.hotReloaded, true);
-    assert.equal(daemon.getSignedHostCard().remoteAdminStatus, 'operational');
+    assert.equal(daemon.getHostCard().remoteAdminStatus, 'operational');
 
     // Now remote Tier-1 succeeds while Tier-2 STILL fails closed with 403 LOCAL_ONLY_ESCALATION
     const stillBlockedTier2 = await postHttpsRpcWithPop(

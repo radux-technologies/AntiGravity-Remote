@@ -117,8 +117,8 @@ export const EventTypeSchema = z.enum([
 export const SetupCardModeSchema = z.enum(['core', 'relay', 'lan_mtls', 'overlay']);
 export const SetupModeSchema = z.enum(['core', 'relay', 'lan_mtls', 'overlay', 'all']);
 export const AgentControlPolicySchema = z.enum(['standard', 'updates', 'admin', 'unrestricted']);
-// Accept legacy 'canary' / 'prerelease' values on read (e.g. HostCards signed by older peers)
-// and coerce them to 'stable' without mutating raw inputs passed to verifyHostCard.
+// Accept legacy 'canary' / 'prerelease' values on read (e.g. legacy HostCards or cached files)
+// and coerce them to 'stable' without mutating raw input objects.
 export const UpdateChannelSchema = z
   .enum(['stable', 'canary', 'prerelease'])
   .transform((v) => normalizeUpdateChannel(v));
@@ -536,7 +536,7 @@ export const InboundA2aConfigSchema = z
 export type InboundA2aConfig = z.infer<typeof InboundA2aConfigSchema>;
 
 /**
- * Strictly sanitized summary advertised on signed `HostCard`s — NEVER includes
+ * Strictly sanitized summary advertised on `HostCard` projections — NEVER includes
  * bearer token env var names, secrets, or filesystem paths.
  */
 export const HostCardInboundA2aSummarySchema = z
@@ -844,7 +844,7 @@ export const HostCardSchema = z
     autoUpdateEnabled: z.boolean().optional(),
     transportDiagnostics: z.array(HostTransportDiagnosticSchema).optional(),
     issuedAt: IsoTimestamp,
-    signature: z.string().min(16).max(512),
+    signature: z.string().min(1).max(512).optional(),
   })
   .strict();
 

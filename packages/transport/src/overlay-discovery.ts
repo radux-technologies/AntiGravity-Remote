@@ -16,7 +16,6 @@ import {
   signHttpPopHeaders,
   timingSafeEqualStrings,
   verifyFleetAgentCard,
-  verifyHostCard,
   type A2aProtocolBinding,
   type Ed25519KeyPair,
   type HostCard,
@@ -863,7 +862,6 @@ async function probeSingleOverlayHostCard(opts: {
   readonly certFingerprintSha256?: string | undefined;
   readonly error?: string | undefined;
 }> {
-  // Phase 1: probe A2A v1.0 GetExtendedAgentCard first; fall back to legacy POST /rpc host/card.
   const a2aResp = await postOverlayDiscoveryJsonRpc({
     ...opts,
     path: '/a2a',
@@ -876,139 +874,73 @@ async function probeSingleOverlayHostCard(opts: {
   });
 
   if (a2aResp.transportError) {
-    return {
-      ...(a2aResp.certFingerprintSha256
-        ? { certFingerprintSha256: a2aResp.certFingerprintSha256 }
-        : {}),
-      error: a2aResp.transportError,
-    };
+    return { error: a2aResp.transportError };
   }
 
-  if ((a2aResp.statusCode ?? 500) < 400 && a2aResp.text) {
-    try {
-      const parsed = JSON.parse(a2aResp.text) as {
-        result?: unknown;
-        error?: { code?: number; message?: string };
-      };
-      if (
-        !parsed.error &&
-        parsed.result &&
-        typeof parsed.result === 'object' &&
-        !Array.isArray(parsed.result)
-      ) {
-        const rawAgentCard = parsed.result as Record<string, unknown>;
-        const looksLikeLegacyHostCard =
-          rawAgentCard['schemaVersion'] === 1 &&
-          typeof rawAgentCard['signature'] === 'string' &&
-          !('supportedInterfaces' in rawAgentCard) &&
-          !('signatures' in rawAgentCard);
-        if (!looksLikeLegacyHostCard) {
-          const sigCheck = await verifyFleetAgentCard(
-            rawAgentCard,
-            undefined,
-            opts.targetHostId || undefined,
-          );
-          if (!sigCheck.valid) {
-            // Never return an unverified/MITM-presented TLS cert fingerprint on signature failure.
-            return {
-              error: `Invalid AgentCard signature: ${sigCheck.reason}`,
-            };
-          }
-          const projected = extractHostCardFromAgentCard(rawAgentCard);
-          if (projected) {
-            const fpErr = verifyOverlayCardFingerprint(
-              projected,
-              a2aResp.certFingerprintSha256,
-              opts.tlsMode,
-            );
-            if (fpErr) {
-              return { error: fpErr };
-            }
-            return {
-              card: projected,
-              agentCard: rawAgentCard,
-              a2aBinding: selectPreferredA2aBinding(rawAgentCard),
-              ...(a2aResp.certFingerprintSha256
-                ? { certFingerprintSha256: a2aResp.certFingerprintSha256 }
-                : {}),
-            };
-          }
-        }
-      }
-    } catch {
-      // Fall through to legacy POST /rpc host/card probe
-    }
-  }
-
-  const reqId = randomUUID();
-  const legacyResp = await postOverlayDiscoveryJsonRpc({
-    ...opts,
-    path: '/rpc',
-    method: 'host/card',
-    params: { requestId: reqId },
-  });
-  const presentedFingerprint = legacyResp.certFingerprintSha256;
-
-  if (legacyResp.transportError) {
-    return {
-      ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
-      error: legacyResp.transportError,
-    };
-  }
-
-  const statusCode = legacyResp.statusCode ?? 500;
-  const text = legacyResp.text ?? '';
+  const statusCode = a2aResp.statusCode ?? 500;
+  const text = a2aResp.text ?? '';
   if (statusCode >= 400) {
-    return {
-      ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
-      error: `HTTP ${statusCode}: ${text.slice(0, 200)}`,
-    };
+    return { error: `HTTP ${statusCode}: ${text.slice(0, 200)}` };
   }
 
   try {
-    const parsed = JSON.parse(text) as { result?: HostCard; error?: { message?: string } };
+    const parsed = JSON.parse(text) as {
+      result?: unknown;
+      error?: { code?: number; message?: string };
+    };
     if (parsed.error) {
+      return { error: parsed.error.message || 'Remote RPC error' };
+    }
+    if (!parsed.result || typeof parsed.result !== 'object' || Array.isArray(parsed.result)) {
+      return { error: 'Missing AgentCard result' };
+    }
+
+    const rawAgentCard = parsed.result as Record<string, unknown>;
+    const sigCheck = await verifyFleetAgentCard(
+      rawAgentCard,
+      undefined,
+      opts.targetHostId || undefined,
+    );
+    if (!sigCheck.valid) {
+      // Never return an unverified/MITM-presented TLS cert fingerprint on signature failure.
       return {
-        ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
-        error: parsed.error.message || 'Remote RPC error',
+        error: `Invalid AgentCard signature: ${sigCheck.reason}`,
       };
     }
-    if (!parsed.result) {
-      return {
-        ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
-        error: 'Missing HostCard result',
-      };
+
+    const projected = extractHostCardFromAgentCard(rawAgentCard);
+    if (!projected) {
+      return { error: 'AgentCard missing required host-telemetry metadata' };
     }
-    const check = verifyHostCard(parsed.result);
-    if (!check.valid) {
-      return {
-        ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
-        error: `Invalid HostCard signature: ${check.reason}`,
-      };
-    }
-    const verifiedCard = check.card ?? parsed.result;
-    const fpErr = verifyOverlayCardFingerprint(verifiedCard, presentedFingerprint, opts.tlsMode);
+
+    const fpErr = verifyOverlayCardFingerprint(
+      projected,
+      a2aResp.certFingerprintSha256,
+      opts.tlsMode,
+    );
     if (fpErr) {
       return { error: fpErr };
     }
 
     return {
-      card: verifiedCard,
-      ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
+      card: projected,
+      agentCard: rawAgentCard,
+      a2aBinding: selectPreferredA2aBinding(rawAgentCard),
+      ...(a2aResp.certFingerprintSha256
+        ? { certFingerprintSha256: a2aResp.certFingerprintSha256 }
+        : {}),
     };
   } catch (err) {
-    return {
-      ...(presentedFingerprint ? { certFingerprintSha256: presentedFingerprint } : {}),
-      error: err instanceof Error ? err.message : String(err),
-    };
+    return { error: err instanceof Error ? err.message : String(err) };
   }
 }
 
 /**
  * Discovers candidate `antigravity-remote` hosts on the active Tailnet:
  * filters peers by `requiredTag` (default `'tag:ag-host'`) or matching `ownerLoginName`
- * (or `includeAllOnline`), concurrently probes `POST /rpc host/card` (bounded concurrency = 8,
- * 2500ms timeout) using Ed25519 Request PoP, and verifies each returned `HostCard` signature.
+ * (or `includeAllOnline`), concurrently probes `POST /a2a` `GetExtendedAgentCard`
+ * (bounded concurrency = 8, 2500ms timeout) using Ed25519 Request PoP, and verifies each
+ * returned JWS-signed A2A v1.0 `AgentCard` and its TLS certificate fingerprint.
  */
 export async function discoverOverlayHosts(
   opts: DiscoverOverlayHostsOptions,

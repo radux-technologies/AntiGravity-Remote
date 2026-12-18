@@ -9,7 +9,6 @@ import {
   DEFAULT_TRANSPORT_ORDER,
   generateEd25519KeyPair,
   KnownHostEntrySchema,
-  signHostCard,
 } from '../../packages/protocol/dist/index.js';
 import { LocalHubStore } from '../../packages/local-hub/dist/index.js';
 
@@ -174,33 +173,30 @@ describe('LocalHubStore Non-Destructive known-hosts.json Schema v1 -> v2 Migrati
     };
     assert.equal(KnownHostEntrySchema.safeParse(legacyKeyEntry).success, false);
 
-    const staleCard = signHostCard(
-      {
-        schemaVersion: 1,
-        hostId: staleCardKp.hostId,
-        displayName: 'STALE-CARD',
-        publicKeyPem: staleCardKp.publicKeyPem,
-        daemonVersion: '4.9.0',
-        resources: {
-          platform: 'linux',
-          arch: 'x64',
-          cpuCount: 4,
-          memoryBytes: 8 * 1024 ** 3,
-          freeMemoryBytes: 4 * 1024 ** 3,
-        },
-        drivers: [],
-        transports: [
-          { kind: 'https-mtls', endpoint: 'https://192.0.2.21:8443' },
-          { kind: 'ssh-stdio', endpoint: 'stale-box' },
-        ],
-        workspaces: [],
-        maxAllowedMode: 'sandbox_auto',
-        activeSessions: 0,
-        pendingCreations: 0,
-        issuedAt: nowIso,
+    const staleCard = {
+      schemaVersion: 1,
+      hostId: staleCardKp.hostId,
+      displayName: 'STALE-CARD',
+      publicKeyPem: staleCardKp.publicKeyPem,
+      daemonVersion: '4.9.0',
+      resources: {
+        platform: 'linux',
+        arch: 'x64',
+        cpuCount: 4,
+        memoryBytes: 8 * 1024 ** 3,
+        freeMemoryBytes: 4 * 1024 ** 3,
       },
-      staleCardKp.privateKeyPem,
-    );
+      drivers: [],
+      transports: [
+        { kind: 'https-mtls', endpoint: 'https://192.0.2.21:8443' },
+        { kind: 'ssh-stdio', endpoint: 'stale-box' },
+      ],
+      workspaces: [],
+      maxAllowedMode: 'sandbox_auto',
+      activeSessions: 0,
+      pendingCreations: 0,
+      issuedAt: nowIso,
+    };
 
     const v2Fixture = {
       schemaVersion: 2,

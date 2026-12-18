@@ -352,7 +352,7 @@ describe('Stage 3 E2E Self-Interop: Outbound A2aV1Driver <-> Inbound A2A v1.0 Ho
       assert.equal(health.profiles[0].id, 'host-b-refactor');
 
       // 2. HostCard advertises inboundA2a summary
-      const cardB = daemonB.getSignedHostCard();
+      const cardB = daemonB.getHostCard();
       assert.deepEqual(cardB.inboundA2a, {
         enabled: true,
         skillCount: 1,

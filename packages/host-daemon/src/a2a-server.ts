@@ -488,10 +488,10 @@ export function buildFleetAgentCard(opts: BuildFleetAgentCardOptions): AgentCard
 }
 
 /**
- * Projects `HostDaemon.getSignedHostCard()` onto the strict `HostTelemetryMetadataSchema` shape.
+ * Projects `HostDaemon.getHostCard()` onto the strict `HostTelemetryMetadataSchema` shape.
  */
 export function buildHostTelemetryMetadata(daemon: HostDaemon): HostTelemetryMetadata {
-  const card = daemon.getSignedHostCard();
+  const card = daemon.getHostCard();
   const policies: HostTelemetryMetadata['policies'] = {
     maxAllowedMode: card.maxAllowedMode,
     ...(card.unrestrictedTurbo !== undefined ? { unrestrictedTurbo: card.unrestrictedTurbo } : {}),

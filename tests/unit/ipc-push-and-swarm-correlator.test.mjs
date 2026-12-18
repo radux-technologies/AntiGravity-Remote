@@ -33,9 +33,7 @@ import {
   KnownHostPatchSchema,
   NdjsonFramer,
   SessionControlUpdateSchema,
-  signHostCard,
   SwarmWorkstreamSnapshotSchema,
-  verifyHostCard,
 } from '../../packages/protocol/dist/index.js';
 import {
   buildFleetUpgradeTargetsFromHosts,
@@ -420,58 +418,54 @@ describe('HostPolicySchema & Stage 4.5 protocol schemas', () => {
     }
   });
 
-  it('validates & signs HostCard telemetry/admin fields and SwarmWorkstreamSnapshot unified fields', () => {
+  it('validates HostCard telemetry/admin fields and SwarmWorkstreamSnapshot unified fields', () => {
     const kp = generateEd25519KeyPair();
     const now = new Date().toISOString();
 
-    const card = signHostCard(
-      {
-        schemaVersion: 1,
-        hostId: kp.hostId,
-        displayName: 'telemetry-host',
-        publicKeyPem: kp.publicKeyPem,
-        daemonVersion: '2.2.0',
-        resources: {
-          platform: 'linux',
-          arch: 'x64',
-          cpuCount: 16,
-          memoryBytes: 64 * 1024 * 1024 * 1024,
-          freeMemoryBytes: 32 * 1024 * 1024 * 1024,
-          gpuSummary: '1x GPU-A (24 GiB)',
-        },
-        drivers: [],
-        transports: [{ kind: 'overlay-https', endpoint: 'https://100.64.0.10:8443' }],
-        workspaces: [],
-        maxAllowedMode: 'turbo',
-        activeSessions: 2,
-        pendingCreations: 0,
-        cpuPercent: 18.5,
-        diskTotalBytes: 1_000_000_000_000,
-        diskFreeBytes: 420_000_000_000,
-        daemonUptimeSec: 86400,
-        daemonPid: 4321,
-        serviceStatus: 'service',
-        remoteAdminStatus: 'operational',
-        transportDiagnostics: [
-          {
-            transport: 'overlay-https',
-            healthy: true,
-            rttMs: 14,
-            lastSuccessAt: now,
-          },
-          {
-            transport: 'relay-wss-e2ee',
-            healthy: false,
-            lastError: 'relay quota warning',
-            lastErrorAt: now,
-          },
-        ],
-        issuedAt: now,
+    const card = {
+      schemaVersion: 1,
+      hostId: kp.hostId,
+      displayName: 'telemetry-host',
+      publicKeyPem: kp.publicKeyPem,
+      daemonVersion: '2.2.0',
+      resources: {
+        platform: 'linux',
+        arch: 'x64',
+        cpuCount: 16,
+        memoryBytes: 64 * 1024 * 1024 * 1024,
+        freeMemoryBytes: 32 * 1024 * 1024 * 1024,
+        gpuSummary: '1x GPU-A (24 GiB)',
       },
-      kp.privateKeyPem,
-    );
+      drivers: [],
+      transports: [{ kind: 'overlay-https', endpoint: 'https://100.64.0.10:8443' }],
+      workspaces: [],
+      maxAllowedMode: 'turbo',
+      activeSessions: 2,
+      pendingCreations: 0,
+      cpuPercent: 18.5,
+      diskTotalBytes: 1_000_000_000_000,
+      diskFreeBytes: 420_000_000_000,
+      daemonUptimeSec: 86400,
+      daemonPid: 4321,
+      serviceStatus: 'service',
+      remoteAdminStatus: 'operational',
+      transportDiagnostics: [
+        {
+          transport: 'overlay-https',
+          healthy: true,
+          rttMs: 14,
+          lastSuccessAt: now,
+        },
+        {
+          transport: 'relay-wss-e2ee',
+          healthy: false,
+          lastError: 'relay quota warning',
+          lastErrorAt: now,
+        },
+      ],
+      issuedAt: now,
+    };
 
-    assert.equal(verifyHostCard(card, kp.publicKeyPem).valid, true);
     assert.equal(HostCardSchema.safeParse(card).success, true);
 
     const invalidService = HostCardSchema.safeParse({
@@ -608,37 +602,34 @@ function makeMockHubServiceForPhase2B(options = {}) {
   const store = new LocalHubStore(dir);
   const remoteKp = generateEd25519KeyPair();
   const nowIso = new Date().toISOString();
-  const card = signHostCard(
-    {
-      schemaVersion: 1,
-      hostId: remoteKp.hostId,
-      displayName: 'Remote Alpha',
-      publicKeyPem: remoteKp.publicKeyPem,
-      daemonVersion: '2.1.0',
-      resources: { platform: 'linux', arch: 'x64', cpuCount: 8, memoryBytes: 16 * 1024 ** 3, freeMemoryBytes: 8 * 1024 ** 3 },
-      drivers: [{ kind: 'agy-acp', version: '1.0.0', available: true, capabilities: ['steer'] }],
-      transports: [{ kind: 'https-mtls', endpoint: 'https://remote-alpha.local:8443', tlsMode: 'mtls' }],
-      workspaces: [
-        {
-          id: 'ws-main',
-          rootPath: '/srv/ws',
-          isGitRepo: true,
-          allowedIsolations: ['worktree'],
-          maxAllowedMode: 'turbo',
-          allowTurbo: true,
-          allowArtifactRead: true,
-          allowContextStage: true,
-          allowEphemeralBranchPush: true,
-        },
-      ],
-      maxAllowedMode: 'turbo',
-      remoteAdminStatus: 'operational',
-      activeSessions: 0,
-      pendingCreations: 0,
-      issuedAt: nowIso,
-    },
-    remoteKp.privateKeyPem,
-  );
+  const card = {
+    schemaVersion: 1,
+    hostId: remoteKp.hostId,
+    displayName: 'Remote Alpha',
+    publicKeyPem: remoteKp.publicKeyPem,
+    daemonVersion: '2.1.0',
+    resources: { platform: 'linux', arch: 'x64', cpuCount: 8, memoryBytes: 16 * 1024 ** 3, freeMemoryBytes: 8 * 1024 ** 3 },
+    drivers: [{ kind: 'agy-acp', version: '1.0.0', available: true, capabilities: ['steer'] }],
+    transports: [{ kind: 'https-mtls', endpoint: 'https://remote-alpha.local:8443', tlsMode: 'mtls' }],
+    workspaces: [
+      {
+        id: 'ws-main',
+        rootPath: '/srv/ws',
+        isGitRepo: true,
+        allowedIsolations: ['worktree'],
+        maxAllowedMode: 'turbo',
+        allowTurbo: true,
+        allowArtifactRead: true,
+        allowContextStage: true,
+        allowEphemeralBranchPush: true,
+      },
+    ],
+    maxAllowedMode: 'turbo',
+    remoteAdminStatus: 'operational',
+    activeSessions: 0,
+    pendingCreations: 0,
+    issuedAt: nowIso,
+  };
   HostCardSchema.parse(card);
 
   store.upsertKnownHost({

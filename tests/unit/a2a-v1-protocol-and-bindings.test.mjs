@@ -9,6 +9,7 @@ import {
   UnsupportedOperationError,
   VersionNotSupportedError,
 } from '@a2a-js/sdk/errors';
+import * as protocolExports from '../../packages/protocol/dist/index.js';
 import {
   AG_A2A_EXT,
   DEFAULT_A2A_GRPC_PORT,
@@ -246,6 +247,24 @@ describe('A2A v1.0 Protocol, JWS Signing, Bindings, SetupEngine & Strict Source 
     assert.equal(validated.activeSessions, 2);
     assert.equal(validated.pendingCreations, 1);
     assert.equal(validated.signature, signedJson.signatures[0].signature);
+
+    // Unsigned AgentCard omits signature on projected HostCard, and HostCardSchema accepts both unsigned & legacy signature strings
+    const unsignedJson = { ...signedJson, signatures: [] };
+    const extractedUnsigned = extractHostCardFromAgentCard(unsignedJson);
+    assert.ok(extractedUnsigned, 'Expected valid HostCard extraction from unsigned AgentCard');
+    assert.equal(Object.prototype.hasOwnProperty.call(extractedUnsigned, 'signature'), false);
+    assert.equal(extractedUnsigned.signature, undefined);
+    assert.equal(HostCardSchema.safeParse(extractedUnsigned).success, true);
+
+    const legacySigned = HostCardSchema.parse({
+      ...extractedUnsigned,
+      signature: 'legacy-ed25519-signature-placeholder',
+    });
+    assert.equal(legacySigned.signature, 'legacy-ed25519-signature-placeholder');
+
+    // Legacy HostCard signing helpers are removed from @ag-remote/protocol
+    assert.equal('signHostCard' in protocolExports, false);
+    assert.equal('verifyHostCard' in protocolExports, false);
 
     // Missing publicKeyPem -> null (unless fallbackPublicKeyPem is supplied)
     const noKeyTelemetry = makeTelemetry(kp);

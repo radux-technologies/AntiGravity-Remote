@@ -39,7 +39,6 @@ import {
   resolveVerifiedSplitOriginHttpUrl,
   resolveVerifiedSplitOriginWsUrl,
   signBrokerAttestationPayload,
-  signHostCard,
   startBrokerAuth,
   SWARM_TICKET_PREFIX,
   verifyBrokerSignedRelayTicket,
@@ -49,32 +48,29 @@ import {
 } from '../../packages/protocol/dist/index.js';
 
 function makeHostCard(kp) {
-  return signHostCard(
-    {
-      schemaVersion: 1,
-      hostId: kp.hostId,
-      displayName: 'e2ee-test-host',
-      publicKeyPem: kp.publicKeyPem,
-      daemonVersion: '1.0.0',
-      resources: {
-        platform: 'linux',
-        arch: 'x64',
-        cpuCount: 8,
-        memoryBytes: 16 * 1024 ** 3,
-        freeMemoryBytes: 8 * 1024 ** 3,
-      },
-      drivers: [],
-      transports: [
-        { kind: 'relay-wss-e2ee', endpoint: `wss://broker.example/v1/relay/ws?hostId=${kp.hostId}` },
-      ],
-      workspaces: [],
-      maxAllowedMode: 'sandbox_auto',
-      activeSessions: 0,
-      pendingCreations: 0,
-      issuedAt: new Date().toISOString(),
+  return {
+    schemaVersion: 1,
+    hostId: kp.hostId,
+    displayName: 'e2ee-test-host',
+    publicKeyPem: kp.publicKeyPem,
+    daemonVersion: '1.0.0',
+    resources: {
+      platform: 'linux',
+      arch: 'x64',
+      cpuCount: 8,
+      memoryBytes: 16 * 1024 ** 3,
+      freeMemoryBytes: 8 * 1024 ** 3,
     },
-    kp.privateKeyPem,
-  );
+    drivers: [],
+    transports: [
+      { kind: 'relay-wss-e2ee', endpoint: `wss://broker.example/v1/relay/ws?hostId=${kp.hostId}` },
+    ],
+    workspaces: [],
+    maxAllowedMode: 'sandbox_auto',
+    activeSessions: 0,
+    pendingCreations: 0,
+    issuedAt: new Date().toISOString(),
+  };
 }
 
 function runHandshake(hostKp, callerKp, connId = new Uint8Array(randomBytes(16))) {

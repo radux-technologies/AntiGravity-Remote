@@ -6,13 +6,13 @@ import {
   E2eeCipherState,
   encodeHandshakeFrame,
   EventEnvelopeSchema,
+  HostCardSchema,
   isBrokerQuotaExhaustedError,
   normalizeBrokerOrigin,
   processServerHelloAndCreateClientFinish,
   RelayFrameKind,
   requestRelayTicket,
   resolveVerifiedSplitOriginWsUrl,
-  verifyHostCard,
   WS_CLOSE_HOST_OFFLINE,
   WS_CLOSE_REVOKED,
   WS_CLOSE_TRY_AGAIN_LATER,
@@ -28,7 +28,6 @@ import {
   type TunnelInnerMessage,
 } from '@ag-remote/protocol';
 import {
-  buildTransportRpcParams,
   QuotaExhaustedTransportError,
   RemoteRpcError,
   type HostConnectionConfig,
@@ -39,7 +38,6 @@ import {
 import {
   A2aFleetClient,
   RelayJsonRpcA2aTransport,
-  isA2aUnsupportedError,
   isAgentCardVerificationError,
   toRemoteRpcError,
   type RelayA2aChannel,
@@ -61,6 +59,7 @@ export interface RelayWssTransportAdapterOptions {
   readonly defaultQuotaCooldownMs?: number | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly webSocketFactory?: ((url: string) => RuntimeWebSocket) | undefined;
+  /** @deprecated Ignored in v7.0.0; A2A v1.0 `GetExtendedAgentCard` verification is always required on connect. */
   readonly probeA2aOnConnect?: boolean | undefined;
 }
 
@@ -165,7 +164,6 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
   readonly #defaultQuotaCooldownMs: number;
   readonly #fetchImpl: typeof fetch | undefined;
   readonly #webSocketFactory: (url: string) => RuntimeWebSocket;
-  readonly #probeA2aOnConnect: boolean;
 
   readonly #subs = new Set<TransportEventSub>();
   readonly #pendingRpcs = new Map<string, PendingRpc>();
@@ -199,7 +197,6 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
     );
     this.#fetchImpl = opts.fetchImpl;
     this.#webSocketFactory = opts.webSocketFactory ?? ((url: string) => new globalThis.WebSocket(url));
-    this.#probeA2aOnConnect = opts.probeA2aOnConnect ?? true;
   }
 
   #getValidBrokerAttestation(nowMs: number = Date.now()): GoogleOidcBrokerAttestation | null {
@@ -559,19 +556,27 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
             finishReject(new Error(`Expected inner message "host_card", got "${inner.t}".`));
             return;
           }
-          const verified = verifyHostCard(inner.card, this.#config.publicKeyPem);
-          if (!verified.valid) {
+          const parsed = HostCardSchema.safeParse(inner.card);
+          if (!parsed.success) {
             finishReject(
-              new Error(`Remote HostCard verification failed for ${this.hostId}: ${verified.reason}`),
+              new Error(`Remote HostCard validation failed for ${this.hostId}: ${parsed.error.message}`),
             );
             return;
           }
-          const verifiedCard = verified.card ?? inner.card;
+          if (parsed.data.hostId !== this.hostId) {
+            finishReject(
+              new Error(
+                `Remote HostCard hostId mismatch for ${this.hostId}: got "${parsed.data.hostId}".`,
+              ),
+            );
+            return;
+          }
+          const handshakeCard = parsed.data as HostCard;
           ws.removeEventListener('open', onOpen);
           ws.removeEventListener('message', onMessage);
           ws.removeEventListener('close', onClose);
           ws.removeEventListener('error', onError);
-          finishResolve(verifiedCard);
+          finishResolve(handshakeCard);
         } catch (err) {
           finishReject(err instanceof Error ? err : new Error(String(err)));
         }
@@ -612,21 +617,19 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
       ws.addEventListener('error', onError);
     });
 
-    if (this.#probeA2aOnConnect && this.isConnected()) {
-      const probedCard = await this.#probeA2aAfterHandshake(card, connectTimeoutMs);
-      if (probedCard) {
-        this.#lastCard = probedCard;
-        return probedCard;
-      }
+    if (!this.isConnected()) {
+      throw new Error(`Relay transport for ${this.hostId} disconnected before A2A v1.0 verification.`);
     }
 
-    return card;
+    const probedCard = await this.#probeA2aAfterHandshake(card, connectTimeoutMs);
+    this.#lastCard = probedCard;
+    return probedCard;
   }
 
   async #probeA2aAfterHandshake(
     handshakeCard: HostCard,
     connectTimeoutMs: number,
-  ): Promise<HostCard | null> {
+  ): Promise<HostCard> {
     const rawChannel: RelayA2aChannel = {
       sendA2aRequest: <T = unknown>(
         method: string,
@@ -660,14 +663,8 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
       return res.hostCard ?? handshakeCard;
     } catch (err) {
       this.#resetA2aState();
-      if (isAgentCardVerificationError(err)) {
-        this.#cleanupSocket(err, true);
-        throw err;
-      }
-      if (isA2aUnsupportedError(err) || this.isConnected()) {
-        // Phase 1 fallback: peer rejected or did not implement A2A v1.0 over relay; stay on legacy rpc_req.
-        return null;
-      }
+      const failure = err instanceof Error ? err : new Error(String(err));
+      this.#cleanupSocket(failure, true);
       throw err;
     }
   }
@@ -1143,46 +1140,31 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
   async invoke<TResult = unknown>(req: TransportRequest): Promise<TResult> {
     await this.#ensureConnectedForRequest();
 
-    if (this.#useA2a && this.#a2aClient) {
-      try {
-        const result = (await this.#a2aClient.invokeLegacyMapped(req.method, req.params, {
-          ...(req.lease !== undefined ? { lease: req.lease } : {}),
-          ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
-          ...(req.requestId ? { requestId: req.requestId } : {}),
-        })) as TResult;
-        if (req.method === 'host/card' && this.#a2aClient.verifiedAgentCardJson) {
-          this.#agentCardJson = this.#a2aClient.verifiedAgentCardJson;
-          this.#activeA2aBinding = 'JSONRPC';
-          this.#lastCard = result as unknown as HostCard;
-        }
-        return result;
-      } catch (err) {
-        if (isA2aUnsupportedError(err)) {
-          return this.#invokeLegacy<TResult>(req);
-        }
-        if (isAgentCardVerificationError(err)) {
-          throw err;
-        }
-        const rpcErr = toRemoteRpcError(err);
-        if (rpcErr) throw rpcErr;
-        throw err;
-      }
+    const client = this.#a2aClient;
+    if (!client) {
+      throw new Error(`Relay transport for ${this.hostId} is not connected.`);
     }
 
-    return this.#invokeLegacy<TResult>(req);
-  }
-
-  #invokeLegacy<TResult = unknown>(req: TransportRequest): Promise<TResult> {
-    const id = req.requestId || randomUUID();
-    return this.#sendRawRpc<TResult>(
-      req.method,
-      buildTransportRpcParams(req, id, { includeLease: false }),
-      {
-        requestId: id,
+    try {
+      const result = (await client.invokeLegacyMapped(req.method, req.params, {
         ...(req.lease !== undefined ? { lease: req.lease } : {}),
         ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
-      },
-    );
+        ...(req.requestId ? { requestId: req.requestId } : {}),
+      })) as TResult;
+      if (req.method === 'host/card' && client.verifiedAgentCardJson) {
+        this.#agentCardJson = client.verifiedAgentCardJson;
+        this.#activeA2aBinding = 'JSONRPC';
+        this.#lastCard = result as unknown as HostCard;
+      }
+      return result;
+    } catch (err) {
+      if (isAgentCardVerificationError(err)) {
+        throw err;
+      }
+      const rpcErr = toRemoteRpcError(err);
+      if (rpcErr) throw rpcErr;
+      throw err;
+    }
   }
 
   async subscribeEvents(

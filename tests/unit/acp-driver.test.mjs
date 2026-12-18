@@ -18,17 +18,19 @@ import { join } from 'node:path';
 import { createConnection } from 'node:net';
 
 import {
+  AG_A2A_EXT,
   createCapabilityLease,
   createPairingToken,
   decodePairingToken,
   encodeNdjsonLine,
   encodePairingToken,
   generateEd25519KeyPair,
+  HostCardSchema,
   isProcessAlive,
   NdjsonFramer,
   signApprovalDecision,
   signHttpPopHeaders,
-  verifyHostCard,
+  verifyFleetAgentCard,
   verifyPairingToken,
 } from '../../packages/protocol/dist/index.js';
 import {
@@ -43,6 +45,7 @@ import {
   reapProcessTree,
 } from '../../packages/drivers/dist/index.js';
 import {
+  A2aServer,
   computeCertFingerprintSha256,
   createDefaultHostPolicy,
   createHostHttpsServer,
@@ -1618,6 +1621,8 @@ describe('5. Persistent HostDaemon + local attach IPC reconnect & eventSeq repla
       ipcUserSeed: `test-attach-${process.pid}-${Date.now()}`,
       enableLocalAttachIpc: true,
     });
+    const a2a = new A2aServer({ daemon, taskDbPath: ':memory:', restEnabled: false, grpcEnabled: false });
+    daemon.attachA2aServer(a2a);
     await daemon.start();
 
     try {
@@ -1660,11 +1665,19 @@ describe('5. Persistent HostDaemon + local attach IPC reconnect & eventSeq repla
         });
 
         let nextId = 1;
-        const rpc = (method, params = {}) =>
+        const rpc = (method, params = {}, headers = undefined) =>
           new Promise((resolve, reject) => {
             const id = `c-${nextId++}`;
             pending.set(id, { resolve, reject });
-            socket.write(encodeNdjsonLine({ jsonrpc: '2.0', id, method, params }));
+            socket.write(
+              encodeNdjsonLine({
+                jsonrpc: '2.0',
+                id,
+                method,
+                params,
+                ...(headers ? { headers } : {}),
+              }),
+            );
           });
 
         const hello = await rpc('attach/hello', { bootToken: desc.bootToken });
@@ -1687,24 +1700,42 @@ describe('5. Persistent HostDaemon + local attach IPC reconnect & eventSeq repla
         };
       }
 
-      // Attach Client #1: verify signed HostCard, subscribe, start slow in-flight turn
+      // Attach Client #1: verify JWS-signed AgentCard, subscribe, start slow in-flight turn
       const client1 = await openAttachClient();
-      const card = await client1.rpc('host/card');
-      assert.equal(verifyHostCard(card, identity.publicKeyPem).valid, true);
-      assert.equal(card.hostId, identity.hostId);
+      const agentCard = await client1.rpc('GetExtendedAgentCard', { tenant: '' });
+      const cardVerify = await verifyFleetAgentCard(agentCard, identity.publicKeyPem, identity.hostId);
+      assert.equal(cardVerify.valid, true, cardVerify.reason);
+      assert.equal(cardVerify.kid, identity.hostId);
 
       await client1.rpc('events/subscribe', { afterEventSeq: 0 });
-      const created = await client1.rpc('session/create', {
-        requestId: 'req-survive-1',
-        lease,
-        callerMode: 'sandbox_auto',
-        prompt: 'SLOW:350',
-        workspaceId: 'ws-plain',
-        isolationMode: 'folder',
-        origin: { hostId: peerKp.hostId, depth: 1, onComplete: 'notify_origin' },
-        delegationChain: [],
-      });
-      const sessionId = created.session.sessionId;
+      const createdRes = await client1.rpc(
+        'SendMessage',
+        {
+          message: {
+            messageId: 'req-survive-1',
+            role: 'ROLE_USER',
+            parts: [{ text: 'SLOW:350' }],
+            extensions: [AG_A2A_EXT.WORKSPACE_ISOLATION],
+          },
+          metadata: {
+            [AG_A2A_EXT.WORKSPACE_ISOLATION]: {
+              action: 'create_session',
+              requestId: 'req-survive-1',
+              lease,
+              callerMode: 'sandbox_auto',
+              prompt: 'SLOW:350',
+              workspaceId: 'ws-plain',
+              isolationMode: 'folder',
+              origin: { hostId: peerKp.hostId, depth: 1, onComplete: 'notify_origin' },
+              delegationChain: [],
+            },
+          },
+        },
+        { 'A2A-Extensions': AG_A2A_EXT.WORKSPACE_ISOLATION },
+      );
+      const created = createdRes.task?.metadata?.[AG_A2A_EXT.WORKSPACE_ISOLATION];
+      const sessionId = created?.session?.sessionId;
+      assert.ok(sessionId, 'Expected sessionId from A2A SendMessage(create_session)');
 
       // Wait until at least session.created / turn.started arrived on client1
       await new Promise((resolve) => {
@@ -1754,20 +1785,31 @@ describe('5. Persistent HostDaemon + local attach IPC reconnect & eventSeq repla
       assert.ok(client2.pushedEvents.every((e) => e.eventSeq > lastSeqBeforeDrop));
       assert.ok(client2.pushedEvents.some((e) => e.type === 'turn.completed' && e.sessionId === sessionId));
 
-      const finalState = await client2.rpc('session/get', { sessionId });
+      const finalTask = await client2.rpc(
+        'GetTask',
+        { id: sessionId },
+        { 'A2A-Extensions': AG_A2A_EXT.SESSION_CONTROL },
+      );
+      const finalState = finalTask.metadata?.[AG_A2A_EXT.SESSION_CONTROL];
       assert.equal(finalState.lifecycle, 'completed');
       assert.match(finalState.latestSnapshot?.text ?? '', /done:SLOW:350/);
 
-      await client2.rpc('session/dispose', { sessionId });
+      await client2.rpc(
+        'ag.session/dispose',
+        { sessionId },
+        { 'A2A-Extensions': AG_A2A_EXT.SESSION_CONTROL },
+      );
       await client2.disconnect();
     } finally {
+      daemon.attachA2aServer(null);
+      await a2a.close();
       await daemon.stop();
     }
   });
 });
 
-describe('6. Loopback TLS 1.3 https-mtls server (POST /rpc + GET /events SSE Last-Event-ID replay)', () => {
-  it('enforces mTLS + optional lease header, dispatches POST /rpc, and replays SSE events via Last-Event-ID', async () => {
+describe('6. Loopback TLS 1.3 https-mtls server (POST /a2a + GET /events SSE Last-Event-ID replay)', () => {
+  it('enforces mTLS + optional lease header, rejects removed POST /rpc with 404, dispatches POST /a2a, and replays SSE events via Last-Event-ID', async () => {
     const pki = generateTestMtlsPki();
     const dataDir = join(rootTmp, 'daemon-https');
     const peerKp = generateEd25519KeyPair();
@@ -1840,12 +1882,13 @@ describe('6. Loopback TLS 1.3 https-mtls server (POST /rpc + GET /events SSE Las
 
       function mtlsRpc(bodyObj, opts = {}) {
         return new Promise((resolve, reject) => {
+          const reqPath = opts.path ?? '/a2a';
           const payload = JSON.stringify(bodyObj);
           const popHeaders = opts.omitPop
             ? {}
             : signHttpPopHeaders({
                 method: 'POST',
-                pathAndQuery: '/rpc',
+                pathAndQuery: reqPath,
                 targetHostId: identity.hostId,
                 peerHostId: peerKp.hostId,
                 privateKeyPem: peerKp.privateKeyPem,
@@ -1855,7 +1898,7 @@ describe('6. Loopback TLS 1.3 https-mtls server (POST /rpc + GET /events SSE Las
             {
               host: '127.0.0.1',
               port: addr.port,
-              path: '/rpc',
+              path: reqPath,
               method: 'POST',
               ca: pki.ca.certPem,
               cert: opts.cert ?? pki.client.certPem,
@@ -1864,7 +1907,9 @@ describe('6. Loopback TLS 1.3 https-mtls server (POST /rpc + GET /events SSE Las
               headers: {
                 'Content-Type': 'application/json',
                 'Content-Length': Buffer.byteLength(payload),
+                'A2A-Version': '1.0',
                 ...popHeaders,
+                ...(opts.extraHeaders ?? {}),
                 ...(opts.leaseHeader !== undefined ? { 'X-AG-Lease': opts.leaseHeader } : {}),
               },
             },
@@ -1885,32 +1930,42 @@ describe('6. Loopback TLS 1.3 https-mtls server (POST /rpc + GET /events SSE Las
       // 1. Untrusted client cert MUST fail TLS mTLS handshake
       await assert.rejects(() =>
         mtlsRpc(
-          { jsonrpc: '2.0', id: 1, method: 'host/card', params: {} },
+          { jsonrpc: '2.0', id: 1, method: 'GetExtendedAgentCard', params: {} },
           { cert: pki.untrustedClient.certPem, key: pki.untrustedClient.keyPem },
         ),
       );
 
       // 1.5 Missing Ed25519 PoP headers on mTLS MUST return HTTP 401 under hardened default requirePopOnMtls=true
       const missingPopResp = await mtlsRpc(
-        { jsonrpc: '2.0', id: 1.5, method: 'host/card', params: {} },
-        { omitPop: true },
+        { jsonrpc: '2.0', id: 1.5, method: 'GetExtendedAgentCard', params: {} },
+        { omitPop: true, extraHeaders: { 'X-AG-Peer-Id': peerKp.hostId } },
       );
       assert.equal(missingPopResp.statusCode, 401);
 
+      // 1.6 Removed legacy POST /rpc returns HTTP 404 for authenticated requests
+      const legacyRpcResp = await mtlsRpc(
+        { jsonrpc: '2.0', id: 1.6, method: 'host/card', params: {} },
+        { path: '/rpc', leaseHeader: encodedLease },
+      );
+      assert.equal(legacyRpcResp.statusCode, 404);
+
       // 2. Invalid X-AG-Lease header MUST return HTTP 403
       const badLeaseResp = await mtlsRpc(
-        { jsonrpc: '2.0', id: 2, method: 'host/card', params: {} },
+        { jsonrpc: '2.0', id: 2, method: 'GetExtendedAgentCard', params: {} },
         { leaseHeader: Buffer.from('{"invalid":true}').toString('base64url') },
       );
       assert.equal(badLeaseResp.statusCode, 403);
 
-      // 3. Valid mTLS + valid X-AG-Lease POST /rpc succeeds
+      // 3. Valid mTLS + valid X-AG-Lease POST /a2a succeeds and returns a JWS-signed AgentCard
       const cardResp = await mtlsRpc(
-        { jsonrpc: '2.0', id: 3, method: 'host/card', params: {} },
+        { jsonrpc: '2.0', id: 3, method: 'GetExtendedAgentCard', params: {} },
         { leaseHeader: encodedLease },
       );
       assert.equal(cardResp.statusCode, 200);
-      assert.equal(verifyHostCard(cardResp.body.result, identity.publicKeyPem).valid, true);
+      assert.equal(
+        (await verifyFleetAgentCard(cardResp.body.result, identity.publicKeyPem, identity.hostId)).valid,
+        true,
+      );
 
       // Capture baseline seq before creating a session
       const baselineSeq = daemon.currentEventSeq;
@@ -1919,22 +1974,36 @@ describe('6. Loopback TLS 1.3 https-mtls server (POST /rpc + GET /events SSE Las
         {
           jsonrpc: '2.0',
           id: 4,
-          method: 'session/create',
+          method: 'SendMessage',
           params: {
-            requestId: 'req-mtls-1',
-            lease,
-            callerMode: 'sandbox_auto',
-            prompt: 'hello over mtls',
-            workspaceId: 'ws-mtls',
-            isolationMode: 'folder',
-            origin: { hostId: peerKp.hostId, depth: 1, onComplete: 'notify_origin' },
-            delegationChain: [],
+            message: {
+              messageId: 'req-mtls-1',
+              role: 'ROLE_USER',
+              parts: [{ text: 'hello over mtls' }],
+              extensions: [AG_A2A_EXT.WORKSPACE_ISOLATION],
+            },
+            metadata: {
+              [AG_A2A_EXT.WORKSPACE_ISOLATION]: {
+                action: 'create_session',
+                requestId: 'req-mtls-1',
+                lease,
+                callerMode: 'sandbox_auto',
+                prompt: 'hello over mtls',
+                workspaceId: 'ws-mtls',
+                isolationMode: 'folder',
+                origin: { hostId: peerKp.hostId, depth: 1, onComplete: 'notify_origin' },
+                delegationChain: [],
+              },
+            },
           },
         },
-        { leaseHeader: encodedLease },
+        {
+          leaseHeader: encodedLease,
+          extraHeaders: { 'A2A-Extensions': AG_A2A_EXT.WORKSPACE_ISOLATION },
+        },
       );
       assert.equal(createResp.statusCode, 200);
-      assert.ok(createResp.body.result.session.sessionId);
+      assert.ok(createResp.body.result?.task?.metadata?.[AG_A2A_EXT.WORKSPACE_ISOLATION]?.session?.sessionId);
       await doneP;
 
       // 4. GET /events with Last-Event-ID replays all events after baselineSeq + sends : keepalive
@@ -2312,9 +2381,10 @@ describe('8. Full Unrestricted Turbo, arbitrary cwd, 0 unlimited caps, auditEnab
     await daemon.start();
 
     try {
-      // Verify HostCard advertises unrestrictedTurbo, allowArbitraryCwd, defaultMode, and transports
-      const card = await daemon.handleRpc('host/card', {});
-      assert.equal(verifyHostCard(card, identity.publicKeyPem).valid, true);
+      // Verify HostCard projection advertises unrestrictedTurbo, allowArbitraryCwd, defaultMode, and transports
+      const card = daemon.getHostCard();
+      HostCardSchema.parse(card);
+      assert.equal(card.signature, undefined);
       assert.equal(card.unrestrictedTurbo, true);
       assert.equal(card.allowArbitraryCwd, true);
       assert.equal(card.defaultMode, 'turbo');

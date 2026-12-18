@@ -17,7 +17,6 @@ import {
   generateEd25519KeyPair,
   InboundA2aConfigSchema,
   signFleetAgentCardJson,
-  signHostCard,
   UNTRUSTED_REMOTE_NOTICE,
 } from '../../packages/protocol/dist/index.js';
 import { buildFleetAgentCard } from '../../packages/host-daemon/dist/index.js';
@@ -64,55 +63,51 @@ function createMockHubFixture(extraKeyPairs = [], extraOpts = {}) {
   writeFileSync(htmlPath, '<!DOCTYPE html><html><body>Remote Fleet Test UI</body></html>', 'utf8');
 
   const remoteKp = generateEd25519KeyPair();
-  const makeSignedCard = (kp, name) =>
-    signHostCard(
+  const makeSignedCard = (kp, name) => ({
+    schemaVersion: 1,
+    hostId: kp.hostId,
+    displayName: name,
+    publicKeyPem: kp.publicKeyPem,
+    daemonVersion: '1.0.0',
+    resources: {
+      platform: 'linux',
+      arch: 'x64',
+      cpuCount: 8,
+      memoryBytes: 16 * 1024 ** 3,
+      freeMemoryBytes: 10 * 1024 ** 3,
+    },
+    drivers: [
       {
-        schemaVersion: 1,
-        hostId: kp.hostId,
-        displayName: name,
-        publicKeyPem: kp.publicKeyPem,
-        daemonVersion: '1.0.0',
-        resources: {
-          platform: 'linux',
-          arch: 'x64',
-          cpuCount: 8,
-          memoryBytes: 16 * 1024 ** 3,
-          freeMemoryBytes: 10 * 1024 ** 3,
-        },
-        drivers: [
-          {
-            kind: 'agy-acp',
-            version: '1.5.23',
-            available: true,
-            capabilities: ['fork', 'steer', 'cancel', 'diffs', 'subagent_approvals', 'sandbox'],
-          },
-        ],
-        transports: [
-          {
-            kind: 'https-mtls',
-            endpoint: `https://${name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}:8443`,
-          },
-        ],
-        workspaces: [
-          {
-            id: 'app-repo',
-            rootPath: '/srv/app-repo',
-            isGitRepo: true,
-            defaultBranch: 'main',
-            allowedIsolations: ['worktree', 'folder'],
-            maxAllowedMode: 'turbo',
-            allowTurbo: true,
-            allowArtifactRead: true,
-            allowContextStage: true,
-          },
-        ],
-        maxAllowedMode: 'turbo',
-        activeSessions: 0,
-        pendingCreations: 0,
-        issuedAt: new Date().toISOString(),
+        kind: 'agy-acp',
+        version: '1.5.23',
+        available: true,
+        capabilities: ['fork', 'steer', 'cancel', 'diffs', 'subagent_approvals', 'sandbox'],
       },
-      kp.privateKeyPem,
-    );
+    ],
+    transports: [
+      {
+        kind: 'https-mtls',
+        endpoint: `https://${name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}:8443`,
+      },
+    ],
+    workspaces: [
+      {
+        id: 'app-repo',
+        rootPath: '/srv/app-repo',
+        isGitRepo: true,
+        defaultBranch: 'main',
+        allowedIsolations: ['worktree', 'folder'],
+        maxAllowedMode: 'turbo',
+        allowTurbo: true,
+        allowArtifactRead: true,
+        allowContextStage: true,
+      },
+    ],
+    maxAllowedMode: 'turbo',
+    activeSessions: 0,
+    pendingCreations: 0,
+    issuedAt: new Date().toISOString(),
+  });
 
   const card = makeSignedCard(remoteKp, 'linux-worker-1');
   const cardsByHostId = new Map([[remoteKp.hostId, card]]);

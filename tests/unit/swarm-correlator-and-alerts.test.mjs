@@ -19,7 +19,6 @@ import {
   generateEd25519KeyPair,
   RemoteBoardViewerDocSchema,
   SessionStreamEntrySchema,
-  signHostCard,
   SwarmWorkstreamSnapshotSchema,
 } from '../../packages/protocol/dist/index.js';
 import {
@@ -962,30 +961,27 @@ describe('SessionStreamRingBuffer Bounding, Live Ingestion & Pruning', () => {
   it('populates LocalHubService session stream from live EventEnvelopes and prunes on session dispose', async () => {
     const dir = makeTmpDir('ag-hub-stream-');
     const remoteKp = generateEd25519KeyPair();
-    const card = signHostCard(
-      {
-        schemaVersion: 1,
-        hostId: remoteKp.hostId,
-        displayName: 'stream-host',
-        publicKeyPem: remoteKp.publicKeyPem,
-        daemonVersion: '1.2.1',
-        resources: {
-          platform: 'linux',
-          arch: 'x64',
-          cpuCount: 4,
-          memoryBytes: 8 * 1024 ** 3,
-          freeMemoryBytes: 4 * 1024 ** 3,
-        },
-        drivers: [],
-        transports: [{ kind: 'https-mtls', endpoint: 'https://stream-host.test:8443' }],
-        workspaces: [],
-        maxAllowedMode: 'bridged',
-        activeSessions: 0,
-        pendingCreations: 0,
-        issuedAt: new Date().toISOString(),
+    const card = {
+      schemaVersion: 1,
+      hostId: remoteKp.hostId,
+      displayName: 'stream-host',
+      publicKeyPem: remoteKp.publicKeyPem,
+      daemonVersion: '1.2.1',
+      resources: {
+        platform: 'linux',
+        arch: 'x64',
+        cpuCount: 4,
+        memoryBytes: 8 * 1024 ** 3,
+        freeMemoryBytes: 4 * 1024 ** 3,
       },
-      remoteKp.privateKeyPem,
-    );
+      drivers: [],
+      transports: [{ kind: 'https-mtls', endpoint: 'https://stream-host.test:8443' }],
+      workspaces: [],
+      maxAllowedMode: 'bridged',
+      activeSessions: 0,
+      pendingCreations: 0,
+      issuedAt: new Date().toISOString(),
+    };
 
     const store = new LocalHubStore(dir);
     const service = new LocalHubService({
@@ -1117,34 +1113,31 @@ describe('LocalHubService.computeHealthAlerts() Proactive Health & Redaction', (
     const store = new LocalHubStore(dir);
     const remoteKp = generateEd25519KeyPair();
 
-    const card = signHostCard(
-      {
-        schemaVersion: 1,
-        hostId: remoteKp.hostId,
-        displayName: 'SERVER-01',
-        publicKeyPem: remoteKp.publicKeyPem,
-        daemonVersion: '1.2.1',
-        resources: {
-          platform: 'win32',
-          arch: 'x64',
-          cpuCount: 16,
-          memoryBytes: 32 * 1024 ** 3,
-          freeMemoryBytes: 16 * 1024 ** 3,
-        },
-        drivers: [],
-        transports: [
-          { kind: 'overlay-https', endpoint: 'https://server-01.ts.net:8443' },
-          { kind: 'relay-wss-e2ee', endpoint: 'wss://broker.example.workers.dev/relay' },
-          { kind: 'https-mtls', endpoint: 'https://server-01.test:8443' },
-        ],
-        workspaces: [],
-        maxAllowedMode: 'turbo',
-        activeSessions: 0,
-        pendingCreations: 0,
-        issuedAt: new Date().toISOString(),
+    const card = {
+      schemaVersion: 1,
+      hostId: remoteKp.hostId,
+      displayName: 'SERVER-01',
+      publicKeyPem: remoteKp.publicKeyPem,
+      daemonVersion: '1.2.1',
+      resources: {
+        platform: 'win32',
+        arch: 'x64',
+        cpuCount: 16,
+        memoryBytes: 32 * 1024 ** 3,
+        freeMemoryBytes: 16 * 1024 ** 3,
       },
-      remoteKp.privateKeyPem,
-    );
+      drivers: [],
+      transports: [
+        { kind: 'overlay-https', endpoint: 'https://server-01.ts.net:8443' },
+        { kind: 'relay-wss-e2ee', endpoint: 'wss://broker.example.workers.dev/relay' },
+        { kind: 'https-mtls', endpoint: 'https://server-01.test:8443' },
+      ],
+      workspaces: [],
+      maxAllowedMode: 'turbo',
+      activeSessions: 0,
+      pendingCreations: 0,
+      issuedAt: new Date().toISOString(),
+    };
 
     let mockRelayQuotaExhausted = false;
     let mockActiveKind = 'overlay-https';

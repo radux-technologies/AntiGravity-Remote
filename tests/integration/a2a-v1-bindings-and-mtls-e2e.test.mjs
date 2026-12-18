@@ -40,7 +40,6 @@ import {
   RELAY_HEADER_BYTES,
   RELAY_MAX_FRAME_BYTES,
   RelayFrameKind,
-  signHostCard,
   signHttpPopHeaders,
   verifyClientFinish,
   verifyFleetAgentCard,
@@ -785,30 +784,27 @@ async function createMockRelayBroker() {
 }
 
 function makeSampleSignedHostCard(kp, displayName, daemonVersion = '5.1.0', endpoint = 'https://127.0.0.1:8443') {
-  return signHostCard(
-    {
-      schemaVersion: 1,
-      hostId: kp.hostId,
-      displayName,
-      publicKeyPem: kp.publicKeyPem,
-      daemonVersion,
-      resources: {
-        platform: 'linux',
-        arch: 'x64',
-        cpuCount: 4,
-        memoryBytes: 8 * 1024 ** 3,
-        freeMemoryBytes: 4 * 1024 ** 3,
-      },
-      drivers: [{ kind: 'agy-acp', version: '1.0.0', available: true, capabilities: ['cancel'] }],
-      transports: [{ kind: 'https-mtls', endpoint }],
-      workspaces: [],
-      maxAllowedMode: 'sandbox_auto',
-      activeSessions: 0,
-      pendingCreations: 0,
-      issuedAt: new Date().toISOString(),
+  return {
+    schemaVersion: 1,
+    hostId: kp.hostId,
+    displayName,
+    publicKeyPem: kp.publicKeyPem,
+    daemonVersion,
+    resources: {
+      platform: 'linux',
+      arch: 'x64',
+      cpuCount: 4,
+      memoryBytes: 8 * 1024 ** 3,
+      freeMemoryBytes: 4 * 1024 ** 3,
     },
-    kp.privateKeyPem,
-  );
+    drivers: [{ kind: 'agy-acp', version: '1.0.0', available: true, capabilities: ['cancel'] }],
+    transports: [{ kind: 'https-mtls', endpoint }],
+    workspaces: [],
+    maxAllowedMode: 'sandbox_auto',
+    activeSessions: 0,
+    pendingCreations: 0,
+    issuedAt: new Date().toISOString(),
+  };
 }
 
 describe('Plan 3 M6 E2E: A2A v1.0 Bindings (JSON-RPC / REST / gRPC), Per-Route mTLS, Lease, Relay Streaming & Fallback', () => {
@@ -2051,11 +2047,140 @@ describe('Plan 3 M6 E2E: A2A v1.0 Bindings (JSON-RPC / REST / gRPC), Per-Route m
     }
   });
 
-  it('supports Phase 1 mixed-version fallback for legacy v5.1.0 HTTPS (404 /a2a) and relay (Method not found) peers', async () => {
-    // 1. HTTPS v5.1.0 mock peer
-    const peerKp = generateEd25519KeyPair();
+  it('enforces Phase 2 strict rejection: /rpc 404, legacy relay rpc_req -32601, and zero fallback on HTTPS/relay connect()', async () => {
     const callerKp = generateEd25519KeyPair();
+    const broker = await createMockRelayBroker();
+    const ownerPrincipal = {
+      iss: GOOGLE_OIDC_ISSUER,
+      sub: 'sub-m6-phase2-strict',
+      email: 'phase2-strict@radux.example',
+      emailVerified: true,
+    };
+    const callerAtt = broker.mintAttestation(callerKp, ownerPrincipal);
+
+    // (a) & (b) Live HostHttpsServer + HostRelayConnector rejecting legacy /rpc and non-A2A rpc_req
+    const hostDir = makeTmpDir('ag-m6-p2-strict-');
+    const { identity: liveHostId } = initHostDataDir(hostDir, { displayName: 'p2-strict-host' });
+    const livePolicy = {
+      ...createDefaultHostPolicy(liveHostId.hostId, [], [
+        {
+          peerHostId: callerKp.hostId,
+          label: 'p2-caller',
+          publicKeyPem: callerKp.publicKeyPem,
+          maxAllowedMode: 'sandbox_auto',
+          allowedWorkspaces: ['*'],
+        },
+      ]),
+      maxAllowedMode: 'sandbox_auto',
+      enrollment: {
+        enabled: true,
+        ownerIdentity: ownerPrincipal,
+        allowedIdentities: [],
+        autoEnrollMaxMode: 'sandbox_auto',
+        turboRequiresStepUp: true,
+        trustedBrokers: broker.trustedBrokerKeys(),
+      },
+    };
+    saveHostPolicy(join(hostDir, 'host-policy.json'), livePolicy);
+    saveHostAttestation(hostDir, broker.mintAttestation(liveHostId, ownerPrincipal));
+
+    const liveCert = generateSelfSignedTlsCert({ commonName: '127.0.0.1', ipAddresses: ['127.0.0.1'] });
+    const liveDaemon = new HostDaemon({
+      dataDir: hostDir,
+      identity: liveHostId,
+      policy: livePolicy,
+      driver: createMockDriver().driver,
+      enableLocalAttachIpc: false,
+    });
+    let liveHttps = null;
+    let liveConnector = null;
+    let liveRelayAdapter = null;
+    try {
+      await liveDaemon.start();
+      liveHttps = createHostHttpsServer({
+        daemon: liveDaemon,
+        host: '127.0.0.1',
+        port: 0,
+        cert: liveCert.certPem,
+        key: liveCert.keyPem,
+        tlsMode: 'pinned-pop',
+        taskDbPath: ':memory:',
+      });
+      liveDaemon.attachA2aServer(liveHttps.a2aServer);
+      await liveHttps.start();
+
+      // (a) Authenticated POST /rpc and GET /rpc MUST return 404
+      const postRpcBody = JSON.stringify({ jsonrpc: '2.0', id: 'p2-post-rpc', method: 'host/card', params: {} });
+      const postRpcRes = await httpsRawRequest(`${liveHttps.url}/rpc`, {
+        method: 'POST',
+        rejectUnauthorized: false,
+        headers: {
+          'Content-Type': 'application/json',
+          ...signHttpPopHeaders({
+            method: 'POST',
+            pathAndQuery: '/rpc',
+            targetHostId: liveHostId.hostId,
+            peerHostId: callerKp.hostId,
+            privateKeyPem: callerKp.privateKeyPem,
+            body: postRpcBody,
+          }),
+        },
+        body: postRpcBody,
+      });
+      assert.equal(postRpcRes.status, 404, `Expected 404 on authenticated POST /rpc, got ${postRpcRes.status}: ${postRpcRes.text}`);
+
+      const getRpcRes = await httpsRawRequest(`${liveHttps.url}/rpc`, {
+        method: 'GET',
+        rejectUnauthorized: false,
+        headers: {
+          ...signHttpPopHeaders({
+            method: 'GET',
+            pathAndQuery: '/rpc',
+            targetHostId: liveHostId.hostId,
+            peerHostId: callerKp.hostId,
+            privateKeyPem: callerKp.privateKeyPem,
+            body: '',
+          }),
+        },
+      });
+      assert.equal(getRpcRes.status, 404, `Expected 404 on authenticated GET /rpc, got ${getRpcRes.status}: ${getRpcRes.text}`);
+
+      // (b) Legacy non-A2A rpc_req (host/card) over E2EE relay MUST return -32601 on HostRelayConnector
+      liveConnector = new HostRelayConnector({
+        daemon: liveDaemon,
+        enabled: true,
+        brokerUrl: broker.origin,
+      });
+      await liveConnector.start();
+
+      liveRelayAdapter = new RelayWssTransportAdapter({
+        hostId: liveHostId.hostId,
+        publicKeyPem: liveHostId.publicKeyPem,
+        kind: 'relay-wss-e2ee',
+        endpoint: `${broker.wsOrigin}/v1/relay/ws?hostId=${liveHostId.hostId}`,
+        brokerUrl: broker.origin,
+        localIdentity: callerKp,
+        identityAttestation: callerAtt,
+        trustedBrokers: broker.trustedBrokerKeys(),
+      });
+      await liveRelayAdapter.connect();
+      assert.equal(liveRelayAdapter.isUsingA2a(), true);
+      await assert.rejects(
+        () => liveRelayAdapter.sendA2aRequest('host/card', {}),
+        (err) => err?.code === -32601 && /Method not found/i.test(String(err?.message ?? '')),
+      );
+    } finally {
+      if (liveRelayAdapter) await liveRelayAdapter.disconnect();
+      if (liveConnector) await liveConnector.stop();
+      liveDaemon.attachA2aServer(null);
+      if (liveHttps) await liveHttps.stop();
+      await liveDaemon.stop();
+    }
+
+    // (c) HttpsMtlsTransportAdapter.connect() fails closed when mock peer returns 404 on POST /a2a (and NEVER calls POST /rpc)
+    const peerKp = generateEd25519KeyPair();
     const selfCert = generateSelfSignedTlsCert({ commonName: '127.0.0.1', ipAddresses: ['127.0.0.1'] });
+    let a2aCalls = 0;
     const legacyCalls = [];
     let legacyUrl = '';
 
@@ -2067,6 +2192,7 @@ describe('Plan 3 M6 E2E: A2A v1.0 Bindings (JSON-RPC / REST / gRPC), Per-Route m
         req.on('end', () => {
           const url = new URL(req.url || '/', legacyUrl);
           if (req.method === 'POST' && url.pathname === '/a2a') {
+            a2aCalls += 1;
             res.writeHead(404, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Not Found: /a2a' }));
             return;
@@ -2074,23 +2200,10 @@ describe('Plan 3 M6 E2E: A2A v1.0 Bindings (JSON-RPC / REST / gRPC), Per-Route m
           if (req.method === 'POST' && url.pathname === '/rpc') {
             const rpc = JSON.parse(Buffer.concat(chunks).toString('utf8'));
             legacyCalls.push(rpc.method);
-            if (rpc.method === 'host/card') {
-              const card = makeSampleSignedHostCard(peerKp, 'legacy-v5-host', '5.1.0', legacyUrl);
-              res.writeHead(200, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: card }));
-              return;
-            }
-            if (rpc.method === 'host/applyUpdate') {
-              res.writeHead(200, { 'Content-Type': 'application/json' });
-              res.end(
-                JSON.stringify({
-                  jsonrpc: '2.0',
-                  id: rpc.id,
-                  result: { ok: true, status: 'updated', version: rpc.params?.targetVersion ?? '6.0.0' },
-                }),
-              );
-              return;
-            }
+            const card = makeSampleSignedHostCard(peerKp, 'legacy-v5-host', '5.1.0', legacyUrl);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: card }));
+            return;
           }
           res.writeHead(404, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Not Found' }));
@@ -2110,35 +2223,18 @@ describe('Plan 3 M6 E2E: A2A v1.0 Bindings (JSON-RPC / REST / gRPC), Per-Route m
       localIdentity: callerKp,
     });
     try {
-      const card = await httpsAdapter.connect();
-      assert.equal(httpsAdapter.isUsingA2a(), false, 'Expected legacy HTTPS fallback (isUsingA2a === false)');
-      assert.equal(card.daemonVersion, '5.1.0');
-      const upd = await httpsAdapter.invoke({
-        method: 'host/applyUpdate',
-        params: { targetVersion: '6.0.0' },
-        requestId: randomUUID(),
-      });
-      assert.equal(upd.ok, true);
-      assert.ok(legacyCalls.includes('host/card'));
-      assert.ok(legacyCalls.includes('host/applyUpdate'));
+      await assert.rejects(() => httpsAdapter.connect(), /404|Not Found|A2A|AgentCard/i);
+      assert.ok(a2aCalls >= 1, 'Expected connect() to probe POST /a2a');
+      assert.deepEqual(legacyCalls, [], 'Phase 2 connect() MUST NOT fall back to POST /rpc');
     } finally {
       await httpsAdapter.disconnect();
       legacyHttps.closeAllConnections?.();
       await new Promise((r) => legacyHttps.close(r));
     }
 
-    // 2. Relay v5.1.0 mock peer returning code: -32000, message: "Method not found: GetExtendedAgentCard"
-    const broker = await createMockRelayBroker();
+    // (d) RelayWssTransportAdapter.connect() fails closed when mock relay peer returns -32601 on GetExtendedAgentCard
     const relayHostKp = generateEd25519KeyPair();
-    const ownerPrincipal = {
-      iss: GOOGLE_OIDC_ISSUER,
-      sub: 'sub-m6-legacy',
-      email: 'legacy@radux.example',
-      emailVerified: true,
-    };
     const hostAtt = broker.mintAttestation(relayHostKp, ownerPrincipal);
-    const callerAtt = broker.mintAttestation(callerKp, ownerPrincipal);
-
     const ticketBody = JSON.stringify({
       attestation: hostAtt,
       targetHostId: relayHostKp.hostId,
@@ -2203,25 +2299,13 @@ describe('Plan 3 M6 E2E: A2A v1.0 Bindings (JSON-RPC / REST / gRPC), Per-Route m
         }
         if (msg.t === 'rpc_req') {
           relayLegacyMethods.push(msg.method);
-          if (msg.method === 'GetExtendedAgentCard') {
-            hostWs.send(
-              sess.cipher.encryptJson({
-                t: 'rpc_res',
-                id: msg.id,
-                error: { code: -32000, message: 'Method not found: GetExtendedAgentCard' },
-              }),
-            );
-            return;
-          }
-          if (msg.method === 'host/applyUpdate') {
-            hostWs.send(
-              sess.cipher.encryptJson({
-                t: 'rpc_res',
-                id: msg.id,
-                result: { ok: true, status: 'updated', version: '6.0.0' },
-              }),
-            );
-          }
+          hostWs.send(
+            sess.cipher.encryptJson({
+              t: 'rpc_res',
+              id: msg.id,
+              error: { code: -32601, message: `Method not found: ${msg.method}` },
+            }),
+          );
         }
       }
     });
@@ -2237,17 +2321,8 @@ describe('Plan 3 M6 E2E: A2A v1.0 Bindings (JSON-RPC / REST / gRPC), Per-Route m
       trustedBrokers: broker.trustedBrokerKeys(),
     });
     try {
-      const card = await relayAdapter.connect();
-      assert.equal(relayAdapter.isUsingA2a(), false, 'Expected legacy relay fallback (isUsingA2a === false)');
-      assert.equal(card.daemonVersion, '5.1.0');
-      const upd = await relayAdapter.invoke({
-        method: 'host/applyUpdate',
-        params: { targetVersion: '6.0.0' },
-        requestId: randomUUID(),
-      });
-      assert.equal(upd.ok, true);
-      assert.ok(relayLegacyMethods.includes('GetExtendedAgentCard'));
-      assert.ok(relayLegacyMethods.includes('host/applyUpdate'));
+      await assert.rejects(() => relayAdapter.connect(), /Method not found|-32601|A2A|AgentCard/i);
+      assert.deepEqual(relayLegacyMethods, ['GetExtendedAgentCard']);
     } finally {
       await relayAdapter.disconnect();
       hostWs.close(1000, 'Done');

@@ -22,7 +22,6 @@ import { userInfo } from 'node:os';
 import { dirname } from 'node:path';
 import {
   CapabilityLeaseSchema,
-  HostCardSchema,
   PairingTokenSchema,
   ApprovalDecisionSchema,
   SignedDelegationTokenSchema,
@@ -37,7 +36,6 @@ import {
   type ApprovalDecision,
   type CapabilityLease,
   type DelegationHop,
-  type HostCard,
   type HostTransportDescriptor,
   type IsolationMode,
   type PairingToken,
@@ -179,65 +177,6 @@ export function verifyCanonicalPayload(
 function stripSignature<T extends { signature: string }>(obj: T): Omit<T, 'signature'> {
   const { signature: _sig, ...rest } = obj;
   return rest;
-}
-
-// ---------------------------------------------------------------------------
-// HostCard Signing & Verification
-// ---------------------------------------------------------------------------
-
-export function signHostCard(
-  unsignedCard: Omit<HostCard, 'signature'>,
-  privateKeyPem: string,
-): HostCard {
-  const signature = signCanonicalPayload(unsignedCard, privateKeyPem);
-  return { ...unsignedCard, signature };
-}
-
-function verifyHostCardSignature(
-  rawCard: Record<string, unknown>,
-  meta: { readonly publicKeyPem: string; readonly hostId: string; readonly signature: string },
-  expectedPublicKeyPem?: string,
-): { valid: boolean; reason?: string } {
-  const pubKey = expectedPublicKeyPem ?? meta.publicKeyPem;
-  let derivedCardHostId: string;
-  let derivedPubKeyHostId: string;
-  try {
-    derivedCardHostId = deriveHostId(meta.publicKeyPem);
-    derivedPubKeyHostId = expectedPublicKeyPem
-      ? deriveHostId(expectedPublicKeyPem)
-      : derivedCardHostId;
-  } catch {
-    return { valid: false, reason: 'HostCard publicKeyPem is invalid.' };
-  }
-  if (expectedPublicKeyPem && derivedPubKeyHostId !== derivedCardHostId) {
-    return { valid: false, reason: 'HostCard publicKeyPem does not match pinned host key.' };
-  }
-  if (derivedPubKeyHostId !== meta.hostId) {
-    return { valid: false, reason: 'HostCard hostId does not match derived public key hash.' };
-  }
-  const ok = verifyCanonicalPayload(
-    stripSignature(rawCard as Record<string, unknown> & { signature: string }),
-    meta.signature,
-    pubKey,
-  );
-  return ok ? { valid: true } : { valid: false, reason: 'HostCard Ed25519 signature invalid.' };
-}
-
-export function verifyHostCard(
-  card: HostCard | unknown,
-  expectedPublicKeyPem?: string,
-): { valid: boolean; reason?: string; card?: HostCard } {
-  const parsed = HostCardSchema.safeParse(card);
-  if (!parsed.success) {
-    return { valid: false, reason: `Invalid HostCard schema: ${parsed.error.message}` };
-  }
-  const sigCheck = verifyHostCardSignature(
-    card as Record<string, unknown>,
-    parsed.data,
-    expectedPublicKeyPem,
-  );
-  if (!sigCheck.valid) return sigCheck;
-  return { valid: true, card: parsed.data as HostCard };
 }
 
 // ---------------------------------------------------------------------------

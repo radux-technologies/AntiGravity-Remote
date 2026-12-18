@@ -297,7 +297,7 @@ describe('Inbound A2A v1.0 Server (A2aServer + A2aExecutor + SQLite TaskStore)',
 
     try {
       assert.equal(typeof A2aExecutor, 'function');
-      assert.equal(daemon.getSignedHostCard().inboundA2a, undefined);
+      assert.equal(daemon.getHostCard().inboundA2a, undefined);
       const cardRes = await rawHttpsRequest(`${baseUrl}/.well-known/agent-card.json`);
       assert.equal(cardRes.status, 404);
       const rpcRes = await rawHttpsRequest(`${baseUrl}/a2a`, {
@@ -409,8 +409,8 @@ describe('Inbound A2A v1.0 Server (A2aServer + A2aExecutor + SQLite TaskStore)',
     const baseUrl = `https://127.0.0.1:${addr.port}`;
 
     try {
-      // 1. Signed HostCard advertises sanitized inboundA2a summary (no secrets/env var names)
-      const hostCard = daemon.getSignedHostCard();
+      // 1. HostCard projection advertises sanitized inboundA2a summary (no secrets/env var names)
+      const hostCard = daemon.getHostCard();
       assert.deepEqual(hostCard.inboundA2a, {
         enabled: true,
         skillCount: 1,
@@ -1184,7 +1184,7 @@ describe('Inbound A2A v1.0 Server (A2aServer + A2aExecutor + SQLite TaskStore)',
       }
       await waitFor(() => fake.disposedSessions.length === 6);
       assert.equal(fake.disposedSessions.length, 6);
-      assert.equal(daemon.getSignedHostCard().activeSessions, 0);
+      assert.equal(daemon.getHostCard().activeSessions, 0);
 
       // 2. Broken skill error MUST NOT leak internal workspaceId or filesystem paths
       const errRes = await rawHttpsRequest(`${baseUrl}/a2a`, {
@@ -1262,7 +1262,7 @@ describe('Inbound A2A v1.0 Server (A2aServer + A2aExecutor + SQLite TaskStore)',
         assert.equal(cancelRes.status, 200);
         assert.equal(cancelRes.json.result.status.state, 'TASK_STATE_CANCELED');
         reqHandle.destroy();
-        await waitFor(() => daemon.getSignedHostCard().activeSessions === 0);
+        await waitFor(() => daemon.getHostCard().activeSessions === 0);
       }
 
       // Subsequent normal task succeeds (zero leaked concurrency slots)

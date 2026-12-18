@@ -21094,7 +21094,7 @@ var HostCardSchema = external_exports.object({
   autoUpdateEnabled: external_exports.boolean().optional(),
   transportDiagnostics: external_exports.array(HostTransportDiagnosticSchema).optional(),
   issuedAt: IsoTimestamp,
-  signature: external_exports.string().min(16).max(512)
+  signature: external_exports.string().min(1).max(512).optional()
 }).strict();
 var DelegationHopSchema = external_exports.object({
   hostId: NonEmptyId,

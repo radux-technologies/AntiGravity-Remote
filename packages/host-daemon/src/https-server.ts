@@ -44,7 +44,7 @@ import {
   type A2aFleetPeerAuth,
 } from './a2a-server.js';
 import type { HostDaemon } from './daemon.js';
-import { isHttpForbiddenAdminError, isSameOwnerPeer } from './policy-engine.js';
+import { isSameOwnerPeer } from './policy-engine.js';
 import {
   isTailnetIp,
   normalizeOverlayRemoteIp,
@@ -254,7 +254,7 @@ export class HostHttpsServer {
       throw new Error('HostHttpsServer in tlsMode="mtls" requires a CA certificate (opts.ca).');
     }
     this.#hasCa = this.#tlsMode === 'mtls' && rawHasCa;
-    // Do NOT couple !hasCa to X-AG-Lease; non-mTLS uses Ed25519 Request PoP on /rpc and /events!
+    // Do NOT couple !hasCa to X-AG-Lease; non-mTLS uses Ed25519 Request PoP on A2A, /swarm/*, and /events!
     this.#requireLeaseHeader = opts.requireLeaseHeader === true;
     this.#requirePopOnMtlsOverride = opts.requirePopOnMtls;
     this.#popClockSkewMs = opts.popClockSkewMs ?? DEFAULT_POP_CLOCK_SKEW_MS;
@@ -759,12 +759,13 @@ export class HostHttpsServer {
    * - Verifies mTLS client cert & fingerprint allowlist when `hasCa`.
    * - Validates Ed25519 PoP header structure, timestamp skew (`<= 60 s`), peer revocation,
    *   replay nonce cache, and unknown-peer fail-closed gating (permitting unseen peers ONLY
-   *   on `POST /rpc` when `enrollment.enabled === true` so Phase 2 can gate strictly on `peer/enroll`).
+   *   on `POST /a2a` or `POST /v1/extensions/ag/peer/enroll` when `enrollment.enabled === true`
+   *   so Phase 2 can gate strictly on `ag.peer/enroll`).
    * - Validates optional `X-AG-Lease` header and binds `lease.issuerHostId === authedPeerHostId`.
    */
   /**
    * Shared mTLS client certificate + `allowedClientCertFingerprints` verification gate,
-   * enforced unconditionally on `/rpc`, `/events`, `/swarm/*`, AND Inbound A2A routes
+   * enforced unconditionally on `/events`, `/swarm/*`, AND Inbound A2A routes
    * whenever `tlsMode === 'mtls'`.
    */
   #verifyMtlsClientCert(
@@ -857,8 +858,7 @@ export class HostHttpsServer {
         const canAttemptEnroll =
           enrollmentEnabled &&
           req.method === 'POST' &&
-          (parsedUrl.pathname === '/rpc' ||
-            parsedUrl.pathname === '/a2a' ||
+          (parsedUrl.pathname === '/a2a' ||
             parsedUrl.pathname === '/v1/extensions/ag/peer/enroll');
         if (!canAttemptEnroll) {
           this.#auditPopRejection(pop.peerHostId, 'untrusted_peer', parsedUrl.pathname);
@@ -971,7 +971,7 @@ export class HostHttpsServer {
       return;
     }
 
-    if (parsedUrl.pathname !== '/rpc' && parsedUrl.pathname !== '/events') {
+    if (parsedUrl.pathname !== '/events') {
       const auth = this.#authenticatePhase1(req, parsedUrl);
       if (!auth.ok) {
         sendJson(res, auth.status, { error: auth.error });
@@ -981,11 +981,7 @@ export class HostHttpsServer {
       return;
     }
 
-    if (parsedUrl.pathname === '/rpc' && req.method !== 'POST') {
-      sendJson(res, 405, { error: 'Method Not Allowed; use POST /rpc.' });
-      return;
-    }
-    if (parsedUrl.pathname === '/events' && req.method !== 'GET') {
+    if (req.method !== 'GET') {
       sendJson(res, 405, { error: 'Method Not Allowed; use GET /events.' });
       return;
     }
@@ -996,238 +992,7 @@ export class HostHttpsServer {
       return;
     }
 
-    if (parsedUrl.pathname === '/rpc') {
-      await this.#handleRpc(req, res, parsedUrl, auth);
-      return;
-    }
-
     await this.#handleSseEvents(req, res, parsedUrl, auth);
-  }
-
-  async #handleRpc(
-    req: IncomingMessage,
-    res: ServerResponse,
-    parsedUrl: URL,
-    auth: Phase1AuthOk,
-  ): Promise<void> {
-    const contentType = req.headers['content-type'] ?? '';
-    if (!contentType.toLowerCase().includes('application/json')) {
-      sendJson(res, 415, { error: 'Unsupported Media Type: expected application/json.' });
-      return;
-    }
-
-    let rawBody: string;
-    try {
-      rawBody = await readJsonBody(req, this.#maxBodyBytes);
-    } catch (err) {
-      sendJson(res, 413, { error: err instanceof Error ? err.message : 'Payload too large.' });
-      return;
-    }
-
-    let payload: unknown;
-    try {
-      payload = JSON.parse(rawBody);
-    } catch (err) {
-      sendJson(res, 400, {
-        jsonrpc: '2.0',
-        id: null,
-        error: {
-          code: -32700,
-          message: `Parse error: ${err instanceof Error ? err.message : String(err)}`,
-        },
-      });
-      return;
-    }
-
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-      sendJson(res, 400, {
-        jsonrpc: '2.0',
-        id: null,
-        error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request object.' },
-      });
-      return;
-    }
-
-    const msg = payload as Record<string, unknown>;
-    const id = typeof msg['id'] === 'string' || typeof msg['id'] === 'number' ? msg['id'] : null;
-    const method = typeof msg['method'] === 'string' ? msg['method'] : '';
-    const params: Record<string, unknown> =
-      msg['params'] && typeof msg['params'] === 'object' && !Array.isArray(msg['params'])
-        ? { ...(msg['params'] as Record<string, unknown>) }
-        : {};
-
-    if (!method) {
-      sendJson(res, 400, {
-        jsonrpc: '2.0',
-        id,
-        error: { code: -32600, message: 'Missing JSON-RPC method.' },
-      });
-      return;
-    }
-
-    // Phase 2 PoP verification over full request body SHA-256
-    let serverVerifiedOverlayWhois = false;
-    if (auth.pop) {
-      let verifyPubKeyPem: string | undefined;
-
-      if (auth.knownPeer) {
-        verifyPubKeyPem = auth.knownPeer.publicKeyPem;
-      } else if (auth.pendingEnrollCandidate) {
-        // Strict Q1.3 Option A: unseen peers may ONLY invoke `peer/enroll`; every other route fails closed.
-        if (method !== 'peer/enroll') {
-          this.#auditPopRejection(auth.pop.peerHostId, 'untrusted_peer_non_enroll_route', parsedUrl.pathname);
-          sendJson(res, 403, {
-            error: `UNTRUSTED_PEER: unseen peer "${auth.pop.peerHostId}" may only invoke peer/enroll.`,
-          });
-          return;
-        }
-        const att = params['attestation'];
-        const attObj =
-          att && typeof att === 'object' && !Array.isArray(att)
-            ? (att as Record<string, unknown>)
-            : null;
-        const candidatePem =
-          typeof attObj?.['devicePublicKeyPem'] === 'string'
-            ? attObj['devicePublicKeyPem']
-            : typeof params['devicePublicKeyPem'] === 'string'
-              ? params['devicePublicKeyPem']
-              : undefined;
-        if (!candidatePem) {
-          this.#auditPopRejection(auth.pop.peerHostId, 'missing_enroll_pubkey', parsedUrl.pathname);
-          sendJson(res, 403, { error: 'UNTRUSTED_PEER: peer/enroll requires devicePublicKeyPem.' });
-          return;
-        }
-        let derivedId: string;
-        try {
-          derivedId = deriveHostId(candidatePem);
-        } catch {
-          this.#auditPopRejection(auth.pop.peerHostId, 'invalid_enroll_pubkey', parsedUrl.pathname);
-          sendJson(res, 403, { error: 'Invalid devicePublicKeyPem in peer/enroll.' });
-          return;
-        }
-        if (derivedId !== auth.pop.peerHostId) {
-          this.#auditPopRejection(auth.pop.peerHostId, 'enroll_peer_id_mismatch', parsedUrl.pathname);
-          sendJson(res, 403, {
-            error: 'PoP X-AG-Peer-Id does not match attestation devicePublicKeyPem.',
-          });
-          return;
-        }
-        verifyPubKeyPem = candidatePem;
-      }
-
-      if (!verifyPubKeyPem) {
-        this.#auditPopRejection(auth.pop.peerHostId, 'missing_peer_key', parsedUrl.pathname);
-        sendJson(res, 403, { error: 'UNTRUSTED_PEER: unable to resolve peer public key.' });
-        return;
-      }
-
-      const pathAndQuery = `${parsedUrl.pathname}${parsedUrl.search}`;
-      const bodySha256Hex = computePopBodySha256Hex(rawBody);
-      const sigOk = verifyPopSignature(
-        {
-          method: 'POST',
-          pathAndQuery,
-          targetHostId: this.#daemon.identity.hostId,
-          peerHostId: auth.pop.peerHostId,
-          timestampMs: auth.pop.timestampMs,
-          nonce: auth.pop.nonce,
-          bodySha256Hex,
-        },
-        auth.pop.signature,
-        verifyPubKeyPem,
-      );
-      if (!sigOk) {
-        this.#auditPopRejection(auth.pop.peerHostId, 'invalid_pop_signature', parsedUrl.pathname);
-        sendJson(res, 403, { error: 'Invalid Ed25519 PoP signature.' });
-        return;
-      }
-
-      // Record nonce ONLY after Ed25519 signature verification succeeds so unauthenticated traffic
-      // cannot flood or evict legitimate entries from the replay cache.
-      if (!this.#popReplayCache.checkAndRemember(auth.pop.peerHostId, auth.pop.nonce, Date.now())) {
-        this.#auditPopRejection(auth.pop.peerHostId, 'nonce_replay', parsedUrl.pathname);
-        sendJson(res, 401, { error: 'PoP nonce replay detected.' });
-        return;
-      }
-
-      // Bind body `params.lease` strictly to the PoP-authenticated peer so leases cannot be replayed cross-peer
-      const bodyLease = params['lease'];
-      if (bodyLease && typeof bodyLease === 'object' && !Array.isArray(bodyLease)) {
-        const leaseIssuer = (bodyLease as Record<string, unknown>)['issuerHostId'];
-        if (typeof leaseIssuer === 'string' && leaseIssuer !== auth.pop.peerHostId) {
-          this.#auditPopRejection(auth.pop.peerHostId, 'body_lease_peer_mismatch', parsedUrl.pathname);
-          sendJson(res, 403, {
-            error: `Lease issuerHostId "${leaseIssuer}" does not match PoP peer "${auth.pop.peerHostId}".`,
-          });
-          return;
-        }
-      }
-
-      // Enforce pinned overlayNodeStableId anti-spoofing for EVERY known peer BEFORE dispatching
-      // ANY method (including `peer/enroll`) so a stolen peer key on another Tailnet node cannot
-      // overwrite `peer.overlayNodeStableId` or bypass anti-spoofing checks.
-      if (auth.knownPeer) {
-        const pinCheck = await this.#verifyPinnedOverlayPeer(req, auth.knownPeer, parsedUrl.pathname);
-        if (!pinCheck.ok) {
-          sendJson(res, pinCheck.status, { error: pinCheck.error });
-          return;
-        }
-      }
-
-      // Server-side Plan 3 overlay /whois attestation resolution (NEVER accept unverified client overlay-whois claims!)
-      if (method === 'peer/enroll') {
-        const att = params['attestation'];
-        const attObj =
-          att && typeof att === 'object' && !Array.isArray(att)
-            ? (att as Record<string, unknown>)
-            : null;
-        const isOverlayEnroll = !attObj || attObj['provider'] === 'overlay-whois';
-        if (isOverlayEnroll) {
-          const resolved = await this.#resolveEnrollOverlayAttestation(
-            req,
-            auth.pop.peerHostId,
-            verifyPubKeyPem,
-            parsedUrl.pathname,
-          );
-          if (!resolved.ok) {
-            sendJson(res, resolved.status, { error: resolved.error });
-            return;
-          }
-          params['attestation'] = resolved.attestation;
-          serverVerifiedOverlayWhois = true;
-        }
-      }
-    }
-
-    try {
-      const result = await this.#daemon.handleRpc(method, params, {
-        ...(auth.authedPeerHostId ? { authenticatedPeerHostId: auth.authedPeerHostId } : {}),
-        serverVerifiedOverlayWhois,
-        isRemote: true,
-      });
-      sendJson(res, 200, { jsonrpc: '2.0', id, result });
-    } catch (err) {
-      if (isHttpForbiddenAdminError(err)) {
-        sendJson(res, 403, {
-          jsonrpc: '2.0',
-          id,
-          error: {
-            code: 403,
-            message: err.message,
-            data: { code: err.code, statusCode: 403 },
-          },
-        });
-        return;
-      }
-      sendJson(res, 200, {
-        jsonrpc: '2.0',
-        id,
-        error: {
-          code: -32000,
-          message: err instanceof Error ? err.message : String(err),
-        },
-      });
-    }
   }
 
   async #handleSseEvents(
@@ -1864,7 +1629,9 @@ export class HostHttpsServer {
           const candidatePem =
             typeof attObj?.['devicePublicKeyPem'] === 'string'
               ? attObj['devicePublicKeyPem']
-              : undefined;
+              : typeof enrollParamsObj['devicePublicKeyPem'] === 'string'
+                ? enrollParamsObj['devicePublicKeyPem']
+                : undefined;
           if (!candidatePem) {
             this.#auditPopRejection(auth.pop.peerHostId, 'missing_enroll_pubkey_a2a', pathname);
             sendRouteError(
@@ -1970,6 +1737,7 @@ export class HostHttpsServer {
               return;
             }
             enrollParamsObj['attestation'] = resolved.attestation;
+            delete enrollParamsObj['devicePublicKeyPem'];
             if (isJsonRpc && parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody)) {
               parsedBody = {
                 ...(parsedBody as Record<string, unknown>),

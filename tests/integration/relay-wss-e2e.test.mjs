@@ -46,6 +46,7 @@ import {
 } from '../../packages/protocol/dist/index.js';
 import { AgyAcpDriver } from '../../packages/drivers/dist/index.js';
 import {
+  A2aServer,
   computeCertFingerprintSha256,
   createHostHttpsServer,
   createUnrestrictedTurboHostPolicy,
@@ -1150,7 +1151,7 @@ describe('Plan 2 End-to-End: E2EE WSS Relay, Ciphertext Opacity, Auto-Enroll Cla
       const c3 = new HostRelayConnector({ daemon, enabled: true, brokerUrl: broker.origin });
       await assert.rejects(() => c3.start(), /RELAY_FAIL_CLOSED.*host-attestation\.json/);
       assert.equal(
-        daemon.getSignedHostCard().transports.some((t) => t.kind === 'relay-wss-e2ee'),
+        daemon.getHostCard().transports.some((t) => t.kind === 'relay-wss-e2ee'),
         false,
         'Un-enrolled host MUST NOT advertise relay-wss-e2ee descriptor',
       );
@@ -1168,7 +1169,7 @@ describe('Plan 2 End-to-End: E2EE WSS Relay, Ciphertext Opacity, Auto-Enroll Cla
       await c4.start();
       assert.equal(c4.isConnected, true);
       assert.ok(
-        daemon.getSignedHostCard().transports.some((t) => t.kind === 'relay-wss-e2ee'),
+        daemon.getHostCard().transports.some((t) => t.kind === 'relay-wss-e2ee'),
         'Started HostRelayConnector must advertise relay-wss-e2ee descriptor',
       );
       await c4.stop();
@@ -1234,6 +1235,8 @@ describe('Plan 2 End-to-End: E2EE WSS Relay, Ciphertext Opacity, Auto-Enroll Cla
       enableLocalAttachIpc: false,
     });
     await daemon.start();
+    const a2aServer = new A2aServer({ daemon });
+    daemon.attachA2aServer(a2aServer);
 
     const connector = new HostRelayConnector({
       daemon,
@@ -1481,6 +1484,8 @@ describe('Plan 2 End-to-End: E2EE WSS Relay, Ciphertext Opacity, Auto-Enroll Cla
     } finally {
       await hub.stop();
       await connector.stop();
+      daemon.attachA2aServer(null);
+      await a2aServer.close();
       await daemon.stop();
       await broker.close();
     }
@@ -1549,6 +1554,7 @@ describe('Plan 2 End-to-End: E2EE WSS Relay, Ciphertext Opacity, Auto-Enroll Cla
       key: keyPem,
     });
     await httpsServer.start();
+    daemon.attachA2aServer(httpsServer.a2aServer);
     daemon.addTransportDescriptor({
       kind: 'https-mtls',
       endpoint: httpsServer.url,
@@ -1709,6 +1715,7 @@ describe('Plan 2 End-to-End: E2EE WSS Relay, Ciphertext Opacity, Auto-Enroll Cla
     } finally {
       await hub.stop();
       await connector.stop();
+      daemon.attachA2aServer(null);
       await httpsServer.stop();
       await daemon.stop();
       await broker.close();
@@ -1755,6 +1762,8 @@ describe('Plan 2 End-to-End: E2EE WSS Relay, Ciphertext Opacity, Auto-Enroll Cla
       enableLocalAttachIpc: false,
     });
     await daemon.start();
+    const a2aServer = new A2aServer({ daemon });
+    daemon.attachA2aServer(a2aServer);
 
     const connector = new HostRelayConnector({
       daemon,
@@ -1856,6 +1865,8 @@ describe('Plan 2 End-to-End: E2EE WSS Relay, Ciphertext Opacity, Auto-Enroll Cla
       await adapterB.disconnect();
       await hub.stop();
       await connector.stop();
+      daemon.attachA2aServer(null);
+      await a2aServer.close();
       await daemon.stop();
       await broker.close();
     }
@@ -1900,6 +1911,8 @@ describe('Plan 2 End-to-End: E2EE WSS Relay, Ciphertext Opacity, Auto-Enroll Cla
       enableLocalAttachIpc: false,
     });
     await daemon.start();
+    const a2aServer = new A2aServer({ daemon });
+    daemon.attachA2aServer(a2aServer);
 
     const connector = new HostRelayConnector({
       daemon,
@@ -2011,6 +2024,8 @@ describe('Plan 2 End-to-End: E2EE WSS Relay, Ciphertext Opacity, Auto-Enroll Cla
       }
       await victimAdapter.disconnect();
       await connector.stop();
+      daemon.attachA2aServer(null);
+      await a2aServer.close();
       await daemon.stop();
       await broker.close();
     }
@@ -2072,6 +2087,8 @@ describe('Plan 2 End-to-End: E2EE WSS Relay, Ciphertext Opacity, Auto-Enroll Cla
       enableLocalAttachIpc: false,
     });
     await daemon.start();
+    const a2aServer = new A2aServer({ daemon });
+    daemon.attachA2aServer(a2aServer);
 
     const connector = new HostRelayConnector({
       daemon,
@@ -2240,6 +2257,8 @@ describe('Plan 2 End-to-End: E2EE WSS Relay, Ciphertext Opacity, Auto-Enroll Cla
         }
       }
       await connector.stop();
+      daemon.attachA2aServer(null);
+      await a2aServer.close();
       await daemon.stop();
       await broker.close();
     }
@@ -2306,6 +2325,7 @@ describe('Plan 2 End-to-End: E2EE WSS Relay, Ciphertext Opacity, Auto-Enroll Cla
     );
 
     let daemon = null;
+    let a2aServer = null;
     let connector = null;
     let hub = null;
     try {
@@ -2449,6 +2469,8 @@ describe('Plan 2 End-to-End: E2EE WSS Relay, Ciphertext Opacity, Auto-Enroll Cla
         enableLocalAttachIpc: false,
       });
       await daemon.start();
+      a2aServer = new A2aServer({ daemon });
+      daemon.attachA2aServer(a2aServer);
 
       connector = new HostRelayConnector({
         daemon,
@@ -2510,6 +2532,8 @@ describe('Plan 2 End-to-End: E2EE WSS Relay, Ciphertext Opacity, Auto-Enroll Cla
     } finally {
       if (hub) await hub.stop();
       if (connector) await connector.stop();
+      if (daemon) daemon.attachA2aServer(null);
+      if (a2aServer) await a2aServer.close();
       if (daemon) await daemon.stop();
       await broker.close();
     }

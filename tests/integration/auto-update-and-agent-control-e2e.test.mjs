@@ -125,7 +125,7 @@ describe('E2E HostDaemon Self-Update RPC & Rollback Snapshots', () => {
       assert.equal(updatedCfg.config.checkIntervalMinutes, 15);
       assert.equal('canaryHostId' in updatedCfg.config, false);
 
-      const card = daemon.getSignedHostCard();
+      const card = daemon.getHostCard();
       assert.equal(card.updateChannel, 'stable');
       assert.equal(card.autoUpdateEnabled, true);
 

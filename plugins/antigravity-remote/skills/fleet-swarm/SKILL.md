@@ -128,11 +128,11 @@ antigravity-remote sessions list [--host <id>] [--local] [--history] [--json]
 
 ### Rolling Fleet Upgrade CLI & `agentControlPolicy`
 
-Fleet-wide daemon and CLI rolling upgrades execute **Remote -> Local** natively over `ag.host/applyUpdate` (with Phase 1 legacy `host/applyUpdate` `/rpc` fallback for `v5.1.0` peers) across all 3 transports (`ag.*` Method Extensions stay strictly on `:8443` JSON-RPC `POST /a2a`, `/v1/extensions/ag/...` REST, `relay-wss-e2ee`, and the local attach pipe; `:8444` is pure `lf.a2a.v1.A2AService`):
+Fleet-wide daemon and CLI rolling upgrades execute **Remote -> Local** natively over `ag.host/applyUpdate` across all 3 transports (`ag.*` Method Extensions stay strictly on `:8443` JSON-RPC `POST /a2a`, `/v1/extensions/ag/...` REST, `relay-wss-e2ee`, and the local attach pipe; `:8444` is pure `lf.a2a.v1.A2AService`; legacy `POST /rpc` was removed in `v7.0.0` and returns `404`):
 
 ```text
 antigravity-remote hosts upgrade [--hosts <h1,h2|all>] [--version <ver>] [--dry-run] [--skip-local] [--json]
 ```
 
-- Verifies `SHA256SUMS.txt` before stopping services, preserves host policy/certificates, probes post-upgrade `GetExtendedAgentCard` (or Phase 1 legacy `host/card`) health, and rolls back automatically on failure.
+- Verifies `SHA256SUMS.txt` before stopping services, preserves host policy/certificates, probes post-upgrade `GetExtendedAgentCard` health (RFC 8785 JCS + JWS `EdDSA`-signed `AgentCard`; `signHostCard`/`verifyHostCard` were removed in `v7.0.0`, while `GET /events` SSE, relay `ev_sub`, and local attach `events/push` remain active alongside `ag.events/subscribe`), and rolls back automatically on failure.
 - **Privilege Gate:** In default `agentControlPolicy: "standard"` mode, `hosts upgrade` fails closed in agent shells and non-TTY sessions; when the fleet owner explicitly sets `agentControlPolicy` to `"updates"`, `"admin"`, or `"unrestricted"`, agents may also trigger upgrades via CLI or `manage_fleet({ action: "run_fleet_upgrade", ... })` with truthful `actor: "mcp_agent"` audit attribution.

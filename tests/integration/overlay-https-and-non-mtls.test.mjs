@@ -14,6 +14,7 @@ import {
   encodePairingToken,
   generateEd25519KeyPair,
   GOOGLE_OIDC_ISSUER,
+  signFleetAgentCardJson,
   signHttpPopHeaders,
 } from '../../packages/protocol/dist/index.js';
 import { AgyAcpDriver } from '../../packages/drivers/dist/index.js';
@@ -561,7 +562,7 @@ describe('Plan 3 Integration: overlay-https, Non-mTLS TLS Modes, Brokerless /who
         (req, res) => {
           unpinnedReceived.push({ method: req.method, url: req.url, headers: req.headers });
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ jsonrpc: '2.0', id: '1', result: daemon.getSignedHostCard() }));
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: '1', result: daemon.getHostCard() }));
         },
       );
       await new Promise((r) => spyHttpsServer.listen(0, '127.0.0.1', r));
@@ -1243,7 +1244,7 @@ describe('Plan 3 Integration: overlay-https, Non-mTLS TLS Modes, Brokerless /who
         (err) => err instanceof OverlayUnavailableError && err.fastSkip === true,
       );
 
-      const signedCard = daemon.getSignedHostCard();
+      const signedCard = daemon.getHostCard();
       let mockRelayConnected = false;
       const mockRelay = {
         kind: 'relay-wss-e2ee',
@@ -1457,20 +1458,42 @@ describe('Plan 3 Integration: overlay-https, Non-mTLS TLS Modes, Brokerless /who
           const mitmCert = ensureOverlaySelfSignedCert(mitmCertDir, { commonName: 'localhost' });
           assert.notEqual(mitmCert.certFingerprintSha256, selfCert.certFingerprintSha256);
 
+          const mitmSignedAgentCard = await signFleetAgentCardJson(
+            lanBackupServer.a2aServer.buildExtendedAgentCard(lanEndpoint),
+            hostIdentity.privateKeyPem,
+            hostIdentity.hostId,
+          );
           const mitmServer = createHttpsServer(
             {
               cert: mitmCert.certPem,
               key: mitmCert.keyPem,
               minVersion: 'TLSv1.3',
             },
-            (_req, res) => {
-              const payload = JSON.stringify({
-                jsonrpc: '2.0',
-                id: 'mitm',
-                result: daemon.getSignedHostCard(),
+            (req, res) => {
+              const chunks = [];
+              req.on('data', (c) => chunks.push(c));
+              req.on('end', () => {
+                const reqPath = new URL(req.url || '/', 'https://localhost').pathname;
+                if (req.method === 'POST' && reqPath === '/a2a') {
+                  let reqId = 'mitm';
+                  try {
+                    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                    if (parsed?.id !== undefined) reqId = parsed.id;
+                  } catch {
+                    // keep fallback id
+                  }
+                  const payload = JSON.stringify({
+                    jsonrpc: '2.0',
+                    id: reqId,
+                    result: mitmSignedAgentCard,
+                  });
+                  res.writeHead(200, { 'Content-Type': 'application/json' });
+                  res.end(payload);
+                  return;
+                }
+                res.writeHead(404, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'Not Found' }));
               });
-              res.writeHead(200, { 'Content-Type': 'application/json' });
-              res.end(payload);
             },
           );
           await new Promise((r) => mitmServer.listen(0, '127.0.0.1', r));

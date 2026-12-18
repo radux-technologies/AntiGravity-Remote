@@ -37,7 +37,6 @@ export class LocalHostAttachClient implements RelayA2aChannel {
   readonly #onGap?: (() => void) | undefined;
   readonly #defaultTimeoutMs: number;
   readonly #expectedPublicKeyPem?: string | undefined;
-  readonly #probeA2aOnConnect: boolean;
 
   #socket: Socket | null = null;
   #connected = false;
@@ -58,6 +57,7 @@ export class LocalHostAttachClient implements RelayA2aChannel {
       readonly onGap?: (() => void) | undefined;
       readonly timeoutMs?: number | undefined;
       readonly expectedPublicKeyPem?: string | undefined;
+      /** @deprecated Ignored in v7.0.0; A2A v1.0 `GetExtendedAgentCard` verification is always required on connect. */
       readonly probeA2aOnConnect?: boolean | undefined;
     },
   ) {
@@ -66,7 +66,6 @@ export class LocalHostAttachClient implements RelayA2aChannel {
     this.#onGap = opts?.onGap;
     this.#defaultTimeoutMs = opts?.timeoutMs ?? 15_000;
     this.#expectedPublicKeyPem = opts?.expectedPublicKeyPem;
-    this.#probeA2aOnConnect = opts?.probeA2aOnConnect ?? true;
   }
 
   isConnected(): boolean {
@@ -104,13 +103,11 @@ export class LocalHostAttachClient implements RelayA2aChannel {
     this.#connectPromise = (async () => {
       const ok = await this.#doConnect();
       if (!ok) return false;
-      if (this.#probeA2aOnConnect) {
-        const probeOk = await this.#probeA2aAfterConnect();
-        if (!probeOk) {
-          this.close();
-          this.#closed = false;
-          return false;
-        }
+      const probeOk = await this.#probeA2aAfterConnect();
+      if (!probeOk) {
+        this.close();
+        this.#closed = false;
+        return false;
       }
       return true;
     })().finally(() => {
@@ -156,13 +153,9 @@ export class LocalHostAttachClient implements RelayA2aChannel {
       this.#agentCardJson = res.agentCardJson;
       this.#activeA2aBinding = 'JSONRPC';
       return true;
-    } catch (err) {
+    } catch {
       this.#resetA2aState();
-      if (isAgentCardVerificationError(err)) {
-        return false;
-      }
-      // Phase 1 fallback: older v5.1.0 local daemon does not implement GetExtendedAgentCard over attach IPC.
-      return this.isConnected();
+      return false;
     }
   }
 
@@ -471,41 +464,30 @@ export class LocalHostAttachClient implements RelayA2aChannel {
     timeoutMs: number = this.#defaultTimeoutMs,
   ): Promise<RemoteRpcMethods[M]['result']> {
     const ok = await this.connect();
-    if (!ok || !this.#socket || this.#socket.destroyed) {
+    if (!ok || !this.#socket || this.#socket.destroyed || !this.#a2aClient) {
       const err = new Error('Local Host Daemon attach pipe is not available.');
       (err as { code?: string }).code = 'LOCAL_HOST_UNAVAILABLE';
       throw err;
     }
 
     const paramsRecord = (params ?? {}) as Record<string, unknown>;
-    if (this.#useA2a && this.#a2aClient) {
-      try {
-        const result = (await this.#a2aClient.invokeLegacyMapped(String(method), paramsRecord, {
-          timeoutMs,
-        })) as RemoteRpcMethods[M]['result'];
-        if (method === 'host/card' && this.#a2aClient.verifiedAgentCardJson) {
-          this.#agentCardJson = this.#a2aClient.verifiedAgentCardJson;
-          this.#activeA2aBinding = 'JSONRPC';
-        }
-        return result;
-      } catch (err) {
-        if (isA2aUnsupportedError(err)) {
-          return this.#sendRawRpc<RemoteRpcMethods[M]['result']>(String(method), paramsRecord, {
-            timeoutMs,
-          });
-        }
-        if (isAgentCardVerificationError(err)) {
-          throw err;
-        }
-        const rpcErr = toRemoteRpcError(err);
-        if (rpcErr) throw rpcErr;
+    try {
+      const result = (await this.#a2aClient.invokeLegacyMapped(String(method), paramsRecord, {
+        timeoutMs,
+      })) as RemoteRpcMethods[M]['result'];
+      if (method === 'host/card' && this.#a2aClient.verifiedAgentCardJson) {
+        this.#agentCardJson = this.#a2aClient.verifiedAgentCardJson;
+        this.#activeA2aBinding = 'JSONRPC';
+      }
+      return result;
+    } catch (err) {
+      if (isAgentCardVerificationError(err)) {
         throw err;
       }
+      const rpcErr = toRemoteRpcError(err);
+      if (rpcErr) throw rpcErr;
+      throw err;
     }
-
-    return this.#sendRawRpc<RemoteRpcMethods[M]['result']>(String(method), paramsRecord, {
-      timeoutMs,
-    });
   }
 
   close(): void {
