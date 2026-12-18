@@ -77380,7 +77380,7 @@ var LocalHostAttachClient = class {
   async #probeA2aAfterConnect() {
     if (!this.isConnected()) return false;
     const client = this.#createA2aClient();
-    const probeTimeoutMs = Math.min(this.#defaultTimeoutMs, 1500);
+    const probeTimeoutMs = Math.min(this.#defaultTimeoutMs, 5e3);
     try {
       const res = await client.connectAndVerifyCard({
         ...this.#expectedPublicKeyPem ? { expectedPublicKeyPem: this.#expectedPublicKeyPem } : {},
@@ -81624,7 +81624,12 @@ function generateDetachedRestartWorkerScript() {
     "        const parsed = JSON.parse(readFileSync(ep, 'utf8'));",
     "        if (Number.isInteger(parsed?.pid) && parsed.pid > 0) {",
     "          try { process.kill(parsed.pid, 'SIGTERM'); } catch {}",
-    "          await sleep(600);",
+    "          const isPidAlive = (p) => { try { process.kill(p, 0); return true; } catch { return false; } };",
+    "          for (let i = 0; i < 40; i += 1) {",
+    "            if (!isPidAlive(parsed.pid)) break;",
+    "            await sleep(250);",
+    "          }",
+    "          await sleep(300);",
     "          if (tryRestartRegisteredService()) return;",
     "          const child = spawn(process.execPath, [hostScript, 'serve', `--data-dir=${configDir}`], { detached: true, stdio: 'ignore', windowsHide: true, shell: false });",
     "          child.unref();",
@@ -84864,7 +84869,7 @@ var LocalHubService = class {
     this.store = opts.store ?? new LocalHubStore();
     this.identity = this.store.loadOrCreateIdentity();
     this.x25519Identity = this.store.loadOrCreateX25519KeyPair();
-    this.hubVersion = opts.hubVersion ?? "9.0.0";
+    this.hubVersion = opts.hubVersion ?? "9.0.1";
     this.#transportFactory = opts.transportFactory ?? createTransportAdapter;
     this.#fetchImpl = opts.fetchImpl;
     this.#trustedDelegationSignerPublicKeys = [...opts.trustedDelegationSignerPublicKeys ?? []];

@@ -24471,7 +24471,7 @@ function redactHubLogText(raw) {
 }
 
 // packages/local-hub/src/launcher.ts
-var DEFAULT_LOCAL_HUB_VERSION = "9.0.0";
+var DEFAULT_LOCAL_HUB_VERSION = "9.0.1";
 var LOCAL_HUB_LOG_FILENAME = "local-hub.log";
 var LOCAL_HUB_PREV_LOG_FILENAME = "local-hub.prev.log";
 var MAX_LOCAL_HUB_LOG_BYTES = 256 * 1024;
