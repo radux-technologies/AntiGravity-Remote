@@ -617,9 +617,10 @@ if [ -z "$ACCESS_TOKEN" ]; then
 fi
 
 TMP_JSON="$(mktemp)"
-trap 'rm -f "$TMP_JSON"; unset NEW_KEY AG_HS_KEY ACCESS_TOKEN' EXIT
+trap 'rm -f "$TMP_JSON"; unset NEW_KEY ACCESS_TOKEN' EXIT
 
-HTTP_CODE="$(curl -sS -o "$TMP_JSON" -w '%{http_code}' -H "Authorization: Bearer \${ACCESS_TOKEN}" "https://secretmanager.googleapis.com/v1/\${SECRET_NAME}/versions/latest" || echo "000")"
+HTTP_CODE="$(curl -sS -o "$TMP_JSON" -w '%{http_code}' -H "Authorization: Bearer \${ACCESS_TOKEN}" "https://secretmanager.googleapis.com/v1/\${SECRET_NAME}/versions/latest" || true)"
+HTTP_CODE="\${HTTP_CODE:-000}"
 LATEST_STATE=""
 if [ "$HTTP_CODE" = "200" ]; then
   LATEST_STATE="$(jq -r '.state // ""' "$TMP_JSON" 2>/dev/null || true)"
@@ -632,7 +633,12 @@ if [ -f "$ROTATE_FILE" ]; then
 fi
 
 SHOULD_MINT=0
-if [ "$HTTP_CODE" != "200" ] || [ "$LATEST_STATE" != "ENABLED" ]; then
+if [ "$HTTP_CODE" = "404" ]; then
+  SHOULD_MINT=1
+elif [ "$HTTP_CODE" != "200" ]; then
+  log "ERROR: Secret Manager versions/latest check returned HTTP \${HTTP_CODE}; refusing to mint duplicate key."
+  exit 1
+elif [ "$LATEST_STATE" != "ENABLED" ]; then
   SHOULD_MINT=1
 elif [ -n "$ROTATE_NONCE" ] && [ "$ROTATE_NONCE" != "$PREV_NONCE" ]; then
   SHOULD_MINT=1
@@ -649,18 +655,18 @@ if [ "$SHOULD_MINT" -eq 0 ]; then
   exit 0
 fi
 
-# Never echo, log, or write plaintext key to disk; pass via env into JSON stdin for curl
+# Never echo, log, or write plaintext key to disk; stream directly into jq + curl stdin
 NEW_KEY="$(headscale apikeys create --expiration 365d | tail -n 1 | tr -d '\r\n')"
 if [ -z "$NEW_KEY" ]; then
   log "ERROR: headscale apikeys create returned an empty key."
   exit 1
 fi
 
-export AG_HS_KEY="$NEW_KEY"
-ADD_CODE="$(python3 -c 'import base64, json, os; print(json.dumps({"payload": {"data": base64.b64encode(os.environ["AG_HS_KEY"].encode("utf-8")).decode("ascii")}}))' | curl -sS -o "$TMP_JSON" -w '%{http_code}' -X POST -H "Authorization: Bearer \${ACCESS_TOKEN}" -H "Content-Type: application/json" --data-binary @- "https://secretmanager.googleapis.com/v1/\${SECRET_NAME}:addVersion")"
-unset NEW_KEY AG_HS_KEY
+ADD_CODE="$(printf '%s' "$NEW_KEY" | base64 | tr -d '\r\n' | jq -Rs '{payload:{data:.}}' | curl -sS -o "$TMP_JSON" -w '%{http_code}' -X POST -H "Authorization: Bearer \${ACCESS_TOKEN}" -H "Content-Type: application/json" --data-binary @- "https://secretmanager.googleapis.com/v1/\${SECRET_NAME}:addVersion" || true)"
+unset NEW_KEY
+ADD_CODE="\${ADD_CODE:-000}"
 
-if [ "$ADD_CODE" -lt 200 ] || [ "$ADD_CODE" -ge 300 ]; then
+if ! [[ "$ADD_CODE" =~ ^[0-9]{3}$ ]] || [ "$ADD_CODE" -lt 200 ] || [ "$ADD_CODE" -ge 300 ]; then
   log "ERROR: Secret Manager :addVersion failed (HTTP \${ADD_CODE})."
   exit 1
 fi
