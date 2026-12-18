@@ -487,17 +487,29 @@ function renderHostAdminPanel(opts: {
     warn.style.padding = '10px';
     warn.style.borderRadius = '10px';
     warn.appendChild(domEl(doc, 'strong', undefined, 'Tier-2 / Local-Only Escalation Lock'));
-    warn.appendChild(domEl(doc, 'div', 'agr-muted', 'Run this command locally on the target host to unlock or apply this change:'));
+    const isCliCommand = cliHint.startsWith('antigravity-remote ');
+    warn.appendChild(
+      domEl(
+        doc,
+        'div',
+        'agr-muted',
+        isCliCommand
+          ? 'Run this command locally on the target host to unlock or apply this change:'
+          : 'Apply this change locally on the target host:',
+      ),
+    );
     const cmdPre = domEl(doc, 'pre', 'agr-log-stream', cliHint);
     warn.appendChild(cmdPre);
-    const copyBtn = domEl(doc, 'button', 'agr-btn agr-btn-sm', 'Copy CLI Command');
-    copyBtn.type = 'button';
-    copyBtn.addEventListener('click', () => {
-      void safeCopyText(doc, cliHint).then((ok) =>
-        ctx.controller.showToast(ok ? 'Copied CLI command.' : 'Copy command manually.', ok ? 'ok' : 'warn'),
-      );
-    });
-    warn.appendChild(copyBtn);
+    if (isCliCommand) {
+      const copyBtn = domEl(doc, 'button', 'agr-btn agr-btn-sm', 'Copy CLI Command');
+      copyBtn.type = 'button';
+      copyBtn.addEventListener('click', () => {
+        void safeCopyText(doc, cliHint).then((ok) =>
+          ctx.controller.showToast(ok ? 'Copied CLI command.' : 'Copy command manually.', ok ? 'ok' : 'warn'),
+        );
+      });
+      warn.appendChild(copyBtn);
+    }
     card.appendChild(warn);
   }
 
@@ -816,7 +828,7 @@ function renderHostAdminPanel(opts: {
             .catch((err) => {
               if (isCockpitErrorCode(err, ['LOCAL_ONLY_ESCALATION'])) {
                 store.adminEscalationCliHintByHostId[hostId] =
-                  'antigravity-remote host config set --allow-remote-security-escalation';
+                  'Edit daemon-config.json locally on the host and restart.';
                 ctx.controller.render();
               }
               ctx.controller.showToast(
@@ -950,7 +962,7 @@ function renderHostAdminPanel(opts: {
       .catch((err) => {
         if (isCockpitErrorCode(err, ['LOCAL_ONLY_ESCALATION'])) {
           store.adminEscalationCliHintByHostId[hostId] =
-            'antigravity-remote host config set --allow-remote-security-escalation';
+            'Edit daemon-config.json locally on the host and restart.';
           ctx.controller.render();
         }
         ctx.controller.showToast(
