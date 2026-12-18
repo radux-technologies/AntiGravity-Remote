@@ -341,19 +341,21 @@ async function tryInvokeLocalHostAttachRpc<M extends keyof RemoteRpcMethods>(
   method: M,
   params: RemoteRpcMethods[M]['params'],
   expectedPublicKeyPem?: string,
+  timeoutMs?: number,
 ): Promise<
   | { readonly handled: true; readonly result: RemoteRpcMethods[M]['result'] }
   | { readonly handled: false }
 > {
   const client = new LocalHostAttachClient(configDir, () => {}, {
     expectedPublicKeyPem: expectedPublicKeyPem ?? readLocalHostDaemonPublicKeyPem(configDir),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
   });
   try {
     const connected = await client.connect();
     if (!connected) {
       return { handled: false };
     }
-    const result = await client.invoke(method, params);
+    const result = await client.invoke(method, params, timeoutMs);
     return { handled: true, result };
   } catch (err) {
     if ((err as { code?: unknown } | null)?.code === 'LOCAL_HOST_UNAVAILABLE') {
@@ -6766,13 +6768,14 @@ export class LocalHubService {
     hostId: string,
     method: M,
     params: RemoteRpcMethods[M]['params'],
+    opts?: { readonly timeoutMs?: number | undefined },
   ): Promise<
     | { readonly handled: true; readonly result: RemoteRpcMethods[M]['result'] }
     | { readonly handled: false }
   > {
     if (this.#isLocalHostId(hostId)) {
       if (this.#localAttachClient?.isConnected()) {
-        const result = await this.#localAttachClient.invoke(method, params);
+        const result = await this.#localAttachClient.invoke(method, params, opts?.timeoutMs);
         return { handled: true, result };
       }
       const localAttach = await tryInvokeLocalHostAttachRpc(
@@ -6780,6 +6783,7 @@ export class LocalHubService {
         method,
         params,
         readLocalHostDaemonPublicKeyPem(this.store.configDir) ?? this.identity.publicKeyPem,
+        opts?.timeoutMs,
       );
       if (localAttach.handled) {
         return localAttach;
@@ -6798,6 +6802,7 @@ export class LocalHubService {
         method,
         requestId: randomUUID(),
         params: params as Record<string, unknown>,
+        ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
       });
       this.#recordTransportOutcome(
         hostId,
@@ -7275,7 +7280,7 @@ export class LocalHubService {
       return [...merged.values()];
     };
 
-    const rpc = await this.#invokeHostAdminRpc(params.hostId, 'host/diagnostics', {});
+    const rpc = await this.#invokeHostAdminRpc(params.hostId, 'host/diagnostics', {}, { timeoutMs: 45_000 });
     if (rpc.handled) {
       const mergedDiag: HostDiagnosticsSnapshot = {
         ...rpc.result,
@@ -8356,7 +8361,7 @@ export class LocalHubService {
         : {}),
     };
     let res: ReconcileFirewallResponse;
-    const rpc = await this.#invokeHostAdminRpc(targetHostId, 'host/reconcileFirewall', rpcParams);
+    const rpc = await this.#invokeHostAdminRpc(targetHostId, 'host/reconcileFirewall', rpcParams, { timeoutMs: 90_000 });
     if (rpc.handled) {
       res = rpc.result;
       const existingDiag = this.#cachedHostDiagnostics.get(targetHostId);

@@ -5145,7 +5145,10 @@ export class HostDaemon {
           return cached ? { firewallStatus: cached } : {};
         }
         try {
-          const firewallStatus = await this.firewallManager.getStatus();
+          const firewallStatus = await this.firewallManager.getStatus({
+            maxAgeMs: 60_000,
+            backgroundRefreshIfStale: true,
+          });
           return { firewallStatus };
         } catch {
           const cached = this.firewallManager.getCachedStatus();

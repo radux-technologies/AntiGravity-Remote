@@ -354,6 +354,8 @@ export class FirewallManager {
   readonly #now: () => number;
 
   #lastStatus: FirewallStatus | null = null;
+  #lastStatusAtMs: number | null = null;
+  #inFlightReconcile: Promise<ReconcileFirewallResponse> | null = null;
 
   constructor(opts: FirewallManagerOptions) {
     this.#platform = opts.platform ?? normalizePlatform();
@@ -371,7 +373,28 @@ export class FirewallManager {
     return this.#lastStatus;
   }
 
-  async getStatus(opts?: { readonly includeWireGuard?: boolean | undefined }): Promise<FirewallStatus> {
+  async getStatus(opts?: {
+    readonly includeWireGuard?: boolean | undefined;
+    readonly maxAgeMs?: number | undefined;
+    readonly backgroundRefreshIfStale?: boolean | undefined;
+  }): Promise<FirewallStatus> {
+    const maxAgeMs = opts?.maxAgeMs;
+    const hasCached = this.#lastStatus !== null;
+    if (
+      maxAgeMs !== undefined &&
+      hasCached &&
+      this.#lastStatusAtMs !== null &&
+      this.#now() - this.#lastStatusAtMs <= maxAgeMs
+    ) {
+      return this.#lastStatus!;
+    }
+    if (hasCached && opts?.backgroundRefreshIfStale === true) {
+      void this.reconcile({
+        dryRun: true,
+        ...(opts?.includeWireGuard !== undefined ? { includeWireGuard: opts.includeWireGuard } : {}),
+      }).catch(() => {});
+      return this.#lastStatus!;
+    }
     const res = await this.reconcile({
       dryRun: true,
       ...(opts?.includeWireGuard !== undefined ? { includeWireGuard: opts.includeWireGuard } : {}),
@@ -385,47 +408,72 @@ export class FirewallManager {
     readonly force?: boolean | undefined;
   }): Promise<ReconcileFirewallResponse> {
     const dryRun = opts?.dryRun === true;
-    const cfg = this.#getConfig() ?? {};
-    const autoManage = cfg.autoManageFirewall !== false;
-    const allowApply = autoManage || opts?.force === true;
-    const desired = deriveDesiredFirewallRules(cfg, {
-      platform: this.#platform,
-      includeWireGuard: opts?.includeWireGuard,
+    const isDefaultScope = opts?.includeWireGuard === undefined;
+    if (dryRun && isDefaultScope && this.#inFlightReconcile) {
+      return this.#inFlightReconcile;
+    }
+
+    const run = async (): Promise<ReconcileFirewallResponse> => {
+      const cfg = this.#getConfig() ?? {};
+      const autoManage = cfg.autoManageFirewall !== false;
+      const allowApply = autoManage || opts?.force === true;
+      const desired = deriveDesiredFirewallRules(cfg, {
+        platform: this.#platform,
+        includeWireGuard: opts?.includeWireGuard,
+      });
+
+      const recordStatus = (status: FirewallStatus): void => {
+        this.#lastStatus = status;
+        // Never mark transient query/apply errors as fresh cache entries
+        this.#lastStatusAtMs = status.status === 'error' ? null : this.#now();
+      };
+
+      if (this.#platform === 'win32') {
+        const res = await this.#reconcileWindows(desired, allowApply, dryRun);
+        recordStatus(res.status);
+        return res;
+      }
+      if (this.#platform === 'linux') {
+        const res = await this.#reconcileLinux(desired, allowApply, dryRun);
+        recordStatus(res.status);
+        return res;
+      }
+      if (this.#platform === 'darwin') {
+        const res = await this.#reconcileMacos(desired, allowApply, dryRun);
+        recordStatus(res.status);
+        return res;
+      }
+
+      const unsupported: FirewallStatus = {
+        platform: this.#platform,
+        backend: 'unsupported',
+        status: 'not_required',
+        autoManageFirewall: autoManage,
+        elevated: false,
+        rules: [],
+      };
+      recordStatus(unsupported);
+      return {
+        ok: true,
+        changed: false,
+        dryRun,
+        addedRules: [],
+        removedRules: [],
+        status: unsupported,
+      };
+    };
+
+    if (!isDefaultScope) {
+      return run();
+    }
+
+    const promise = run().finally(() => {
+      if (this.#inFlightReconcile === promise) {
+        this.#inFlightReconcile = null;
+      }
     });
-
-    if (this.#platform === 'win32') {
-      const res = await this.#reconcileWindows(desired, allowApply, dryRun);
-      this.#lastStatus = res.status;
-      return res;
-    }
-    if (this.#platform === 'linux') {
-      const res = await this.#reconcileLinux(desired, allowApply, dryRun);
-      this.#lastStatus = res.status;
-      return res;
-    }
-    if (this.#platform === 'darwin') {
-      const res = await this.#reconcileMacos(desired, allowApply, dryRun);
-      this.#lastStatus = res.status;
-      return res;
-    }
-
-    const unsupported: FirewallStatus = {
-      platform: this.#platform,
-      backend: 'unsupported',
-      status: 'not_required',
-      autoManageFirewall: autoManage,
-      elevated: false,
-      rules: [],
-    };
-    this.#lastStatus = unsupported;
-    return {
-      ok: true,
-      changed: false,
-      dryRun,
-      addedRules: [],
-      removedRules: [],
-      status: unsupported,
-    };
+    this.#inFlightReconcile = promise;
+    return promise;
   }
 
   async #reconcileWindows(

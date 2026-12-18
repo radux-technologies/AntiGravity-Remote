@@ -684,7 +684,9 @@ export async function handleAgentToolCall(
           args.action === 'run_fleet_upgrade' ||
           args.action === 'apply_setup'
             ? 120_000
-            : 30_000;
+            : args.action === 'get_host_diagnostics'
+              ? 50_000
+              : 30_000;
         const res = await hub.request<Record<string, unknown>>(ipcMethod, mergedParams, timeoutMs);
         return {
           content: [

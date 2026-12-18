@@ -999,13 +999,13 @@ export function createLocalIpcHubBridge(opts: LocalIpcHubBridgeOptions = {}): Si
       return callHub('hub/reloadOrRestartHost', { ...input, actor: 'human_sidecar' }, 30_000);
     },
     getHostDiagnostics(input) {
-      return callHub('hub/getHostDiagnostics', { ...input }, 30_000);
+      return callHub('hub/getHostDiagnostics', { ...input }, 50_000);
     },
     getHostDaemonLogs(input) {
       return callHub('hub/getHostDaemonLogs', { ...input }, 30_000);
     },
     reconcileHostFirewall(input) {
-      return callHub('hub/reconcileHostFirewall', { ...input }, 60_000);
+      return callHub('hub/reconcileHostFirewall', { ...input }, 95_000);
     },
     getMcpRuntimeStatus() {
       return callHub('hub/getMcpRuntimeStatus', {}, 15_000);

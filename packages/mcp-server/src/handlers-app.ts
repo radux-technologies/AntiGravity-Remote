@@ -808,7 +808,7 @@ export async function handleAppToolCall(
         const res = await hub.request<LocalHubIpcMessages['hub/getHostDiagnostics']['result']>(
           'hub/getHostDiagnostics',
           { hostId: args.hostId },
-          20_000,
+          50_000,
         );
         return {
           content: [{ type: 'text', text: `Loaded diagnostics for ${args.hostId}.` }],
@@ -1466,7 +1466,7 @@ export async function handleAppToolCall(
         const res = await hub.request<LocalHubIpcMessages['hub/reconcileHostFirewall']['result']>(
           'hub/reconcileHostFirewall',
           parsed as Record<string, unknown>,
-          60_000,
+          95_000,
         );
         return {
           content: [

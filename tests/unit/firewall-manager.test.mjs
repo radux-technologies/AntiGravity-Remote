@@ -327,4 +327,112 @@ describe('FirewallManager & Host Restart Script (v9.0.0)', () => {
     assert.ok(script.includes("execFileSync('schtasks.exe', ['/Run', '/TN', 'AntiGravityRemoteHost']"));
     assert.ok(script.includes('shell: false'));
   });
+
+  it('caches getStatus within maxAgeMs, refreshes in background if stale, and ignores error cache entries', async () => {
+    let clockMs = 1_000;
+    let execCount = 0;
+    let returnError = false;
+    const desired = deriveDesiredFirewallRules({ httpsPort: 8443 }, { platform: 'win32' });
+    const okRules = desired.map((d) => ({
+      Name: d.name,
+      DisplayName: d.name,
+      Enabled: 'True',
+      Action: 'Allow',
+      Direction: 'Inbound',
+      Profile: d.scope === 'lan' ? 'Private, Domain' : 'Public',
+      Group: FIREWALL_RULE_GROUP,
+      Protocol: d.protocol,
+      LocalPort: String(d.port),
+      RemoteAddress: d.scope === 'tailnet' ? [TAILNET_V4_MASKED, TAILNET_V6_CIDR] : ['Any'],
+    }));
+
+    const manager = new FirewallManager({
+      platform: 'win32',
+      now: () => clockMs,
+      getConfig: () => ({ httpsPort: 8443 }),
+      execFileImpl: async () => {
+        execCount += 1;
+        if (returnError) {
+          return { ok: false, exitCode: 1, stdout: '', stderr: 'NetSecurity transient failure' };
+        }
+        return { ok: true, exitCode: 0, stdout: JSON.stringify({ available: true, rules: okRules }), stderr: '' };
+      },
+    });
+
+    // Initial live probe primes cache
+    const s1 = await manager.getStatus({ maxAgeMs: 60_000 });
+    assert.equal(s1.status, 'ok');
+    assert.equal(execCount, 1);
+
+    // Within TTL -> returns cached without spawning process
+    clockMs += 30_000;
+    const s2 = await manager.getStatus({ maxAgeMs: 60_000 });
+    assert.equal(s2.status, 'ok');
+    assert.equal(execCount, 1);
+
+    // Without maxAgeMs -> executes live query
+    const sLive = await manager.getStatus();
+    assert.equal(sLive.status, 'ok');
+    assert.equal(execCount, 2);
+
+    // Past TTL with backgroundRefreshIfStale -> returns stale cache immediately and refreshes in background
+    clockMs += 65_000;
+    const sStale = await manager.getStatus({ maxAgeMs: 60_000, backgroundRefreshIfStale: true });
+    assert.equal(sStale.status, 'ok');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(execCount, 3);
+
+    // Error status must NOT be marked fresh for maxAgeMs hits
+    returnError = true;
+    clockMs += 10_000;
+    const sErr = await manager.getStatus();
+    assert.equal(sErr.status, 'error');
+    assert.equal(execCount, 4);
+
+    returnError = false;
+    const sAfterErr = await manager.getStatus({ maxAgeMs: 60_000 });
+    assert.equal(sAfterErr.status, 'ok');
+    assert.equal(execCount, 5);
+  });
+
+  it('coalesces concurrent default-scope dryRun getStatus/reconcile calls into one execution', async () => {
+    let execCount = 0;
+    let releaseQuery;
+    const desired = deriveDesiredFirewallRules({ httpsPort: 8443 }, { platform: 'win32' });
+    const okRules = desired.map((d) => ({
+      Name: d.name,
+      DisplayName: d.name,
+      Enabled: 'True',
+      Action: 'Allow',
+      Direction: 'Inbound',
+      Profile: d.scope === 'lan' ? 'Private, Domain' : 'Public',
+      Group: FIREWALL_RULE_GROUP,
+      Protocol: d.protocol,
+      LocalPort: String(d.port),
+      RemoteAddress: d.scope === 'tailnet' ? [TAILNET_V4_MASKED, TAILNET_V6_CIDR] : ['Any'],
+    }));
+
+    const manager = new FirewallManager({
+      platform: 'win32',
+      getConfig: () => ({ httpsPort: 8443 }),
+      execFileImpl: async () => {
+        execCount += 1;
+        await new Promise((r) => {
+          releaseQuery = r;
+        });
+        return { ok: true, exitCode: 0, stdout: JSON.stringify({ available: true, rules: okRules }), stderr: '' };
+      },
+    });
+
+    const p1 = manager.reconcile({ dryRun: true });
+    const p2 = manager.getStatus();
+    const p3 = manager.getStatus({ maxAgeMs: 60_000 });
+    assert.equal(execCount, 1);
+    releaseQuery();
+    const [r1, s2, s3] = await Promise.all([p1, p2, p3]);
+    assert.equal(r1.status.status, 'ok');
+    assert.equal(s2.status, 'ok');
+    assert.equal(s3.status, 'ok');
+    assert.equal(execCount, 1);
+  });
 });
