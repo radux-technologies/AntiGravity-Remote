@@ -45617,7 +45617,8 @@ var AuthHealthWarningKindSchema = external_exports.enum([
   "legacy_peer_missing_owner_identity",
   "low_disk_space",
   "competing_auto_rollout_hubs",
-  "hub_sync_conflict"
+  "hub_sync_conflict",
+  "firewall_rule_missing"
 ]);
 var SessionStreamEntryTypeSchema = external_exports.enum([
   "turn.delta",
@@ -45686,12 +45687,13 @@ var EventTypeSchema = external_exports.enum([
   "swarm.local_updated",
   "upgrade.progress",
   "host.config_updated",
-  "session.queue_updated"
+  "session.queue_updated",
+  "plugin.updated"
 ]);
 var SetupCardModeSchema = external_exports.enum(["core", "relay", "lan_mtls", "overlay"]);
 var SetupModeSchema = external_exports.enum(["core", "relay", "lan_mtls", "overlay", "all"]);
 var AgentControlPolicySchema = external_exports.enum(["standard", "updates", "admin", "unrestricted"]);
-var UpdateChannelSchema = external_exports.enum(["stable", "canary", "prerelease"]).transform((v) => normalizeUpdateChannel(v));
+var UpdateChannelSchema = external_exports.literal("stable");
 var SetupPlanOptionsSchema = external_exports.object({
   brokerUrl: external_exports.string().min(1).max(512).optional(),
   headscaleUrl: external_exports.string().min(1).max(512).optional(),
@@ -45711,9 +45713,10 @@ var UpdateConfigPatchSchema = external_exports.object({
   channel: UpdateChannelSchema.optional(),
   autoCheck: external_exports.boolean().optional(),
   autoApply: external_exports.boolean().optional(),
-  checkIntervalHours: external_exports.number().int().min(1).max(168).optional(),
   checkIntervalMinutes: external_exports.number().int().min(5).max(10080).optional(),
   autoRolloutFleet: external_exports.boolean().optional(),
+  autoRefreshMcp: external_exports.boolean().optional(),
+  autoRestartOnStalePlugin: external_exports.boolean().optional(),
   updatePlugin: external_exports.boolean().optional(),
   updateHostDaemon: external_exports.boolean().optional(),
   updateCli: external_exports.boolean().optional(),
@@ -46665,7 +46668,9 @@ var HubConfigSchema = external_exports.object({
   mirrorToDesktopConversations: DesktopBookmarkMirrorModeSchema.optional(),
   syncEnabled: external_exports.boolean().optional(),
   autoRolloutHubId: external_exports.string().min(1).max(128).optional(),
-  preferredA2aBindings: external_exports.array(A2aProtocolBindingSchema).min(1).max(3).optional()
+  preferredA2aBindings: external_exports.array(A2aProtocolBindingSchema).min(1).max(3).optional(),
+  autoRefreshMcp: external_exports.boolean().optional(),
+  autoRestartOnStalePlugin: external_exports.boolean().optional()
 }).strict();
 var HubConfigPatchSchema = HubConfigSchema;
 var KnownHostPatchSchema = external_exports.object({
@@ -46740,6 +46745,8 @@ var DaemonConfigPatchSchema = external_exports.object({
   overlayWhoisAuth: external_exports.boolean().optional(),
   overlayAutoSelfSignedCert: external_exports.boolean().optional(),
   overlaySocketPath: external_exports.string().min(1).max(1024).optional(),
+  autoManageFirewall: external_exports.boolean().optional(),
+  firewallIncludeWireGuard: external_exports.boolean().optional(),
   relay: external_exports.object({
     enabled: external_exports.boolean().optional(),
     brokerUrl: external_exports.string().min(1).max(512).optional()
@@ -47123,8 +47130,89 @@ var UiToolInputSchemas = {
     hostId: NonEmptyId.optional(),
     sessionId: NonEmptyId.optional(),
     swarmId: SwarmIdSchema.optional()
-  }).strict()
+  }).strict(),
+  app_reconcile_host_firewall: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    dryRun: external_exports.boolean().optional(),
+    includeWireGuard: external_exports.boolean().optional()
+  }).strict(),
+  app_get_mcp_runtime_status: external_exports.object({}).strict()
 };
+var FirewallServiceKindSchema = external_exports.enum(["https", "grpc", "wireguard"]);
+var FirewallRuleScopeSchema = external_exports.enum(["lan", "tailnet", "global"]);
+var FirewallBackendKindSchema = external_exports.enum([
+  "windows_netsecurity",
+  "ufw",
+  "firewalld",
+  "macos_alf",
+  "unsupported"
+]);
+var FirewallOverallStateSchema = external_exports.enum([
+  "ok",
+  "missing",
+  "elevation_required",
+  "not_required",
+  "disabled",
+  "error"
+]);
+var FirewallRuleStatusSchema = external_exports.object({
+  name: external_exports.string().min(1).max(256),
+  service: FirewallServiceKindSchema,
+  protocol: external_exports.enum(["TCP", "UDP"]),
+  port: external_exports.number().int().min(1).max(65535),
+  scope: FirewallRuleScopeSchema,
+  present: external_exports.boolean(),
+  profiles: external_exports.array(external_exports.string().min(1).max(64)).max(8).optional(),
+  remoteAddresses: external_exports.string().max(256).optional()
+}).strict();
+var FirewallStatusSchema = external_exports.object({
+  platform: HostPlatformSchema,
+  backend: FirewallBackendKindSchema,
+  status: FirewallOverallStateSchema,
+  autoManageFirewall: external_exports.boolean(),
+  elevated: external_exports.boolean(),
+  rules: external_exports.array(FirewallRuleStatusSchema),
+  staleRules: external_exports.array(external_exports.string().min(1).max(256)).optional(),
+  commandHint: external_exports.string().max(2048).optional(),
+  lastReconciledAt: IsoTimestamp.optional(),
+  error: external_exports.string().max(1024).optional()
+}).strict();
+var ReconcileFirewallResponseSchema = external_exports.object({
+  ok: external_exports.boolean(),
+  changed: external_exports.boolean(),
+  dryRun: external_exports.boolean(),
+  addedRules: external_exports.array(external_exports.string().min(1).max(256)),
+  removedRules: external_exports.array(external_exports.string().min(1).max(256)),
+  status: FirewallStatusSchema,
+  error: external_exports.string().max(1024).optional()
+}).strict();
+var LocalIpcClientKindSchema = external_exports.enum([
+  "mcp_agent",
+  "mcp_app_ui",
+  "sidecar_ui",
+  "human_cli"
+]);
+var McpConnectedClientInfoSchema = external_exports.object({
+  clientId: NonEmptyId,
+  kind: LocalIpcClientKindSchema,
+  clientVersion: external_exports.string().min(1).max(64).optional(),
+  hasLsBridge: external_exports.boolean(),
+  connectedAt: IsoTimestamp
+}).strict();
+var McpRuntimeStatusSchema = external_exports.object({
+  currentVersion: external_exports.string().min(1).max(64),
+  installedPluginVersion: external_exports.string().min(1).max(64).optional(),
+  latestVersion: external_exports.string().min(1).max(64).optional(),
+  staleClientCount: external_exports.number().int().nonnegative(),
+  reloadRequired: external_exports.boolean(),
+  autoRefreshMcp: external_exports.boolean(),
+  autoRestartOnStalePlugin: external_exports.boolean(),
+  lsBridgeCount: external_exports.number().int().nonnegative(),
+  lastRefreshAt: IsoTimestamp.optional(),
+  lastRefreshOk: external_exports.boolean().optional(),
+  lastRefreshMessage: external_exports.string().max(1024).optional(),
+  connectedClients: external_exports.array(McpConnectedClientInfoSchema)
+}).strict();
 
 // packages/protocol/src/permissions.ts
 import { existsSync as existsSync2, lstatSync, readlinkSync, realpathSync } from "node:fs";
@@ -47442,13 +47530,30 @@ async function createLocalIpcServer(opts) {
             return;
           }
           clearTimeout(authTimer);
+          const hasControlChars = (val) => /[\r\n\0]/.test(val);
+          const rawVer = typeof params["clientVersion"] === "string" ? params["clientVersion"].trim() : "";
+          const clientVersion = rawVer.length > 0 && rawVer.length <= 64 && !hasControlChars(rawVer) ? rawVer : void 0;
+          const allowLsBridge = clientKind === "mcp_agent" || clientKind === "mcp_app_ui" || clientKind === "sidecar_ui";
+          const rawLsAddr = allowLsBridge && typeof params["lsAddress"] === "string" ? params["lsAddress"].trim() : "";
+          const lsAddress = rawLsAddr.length > 0 && rawLsAddr.length <= 256 && !hasControlChars(rawLsAddr) ? rawLsAddr : void 0;
+          const rawCsrf = allowLsBridge && typeof params["csrfToken"] === "string" ? params["csrfToken"].trim() : "";
+          const csrfToken = rawCsrf.length > 0 && rawCsrf.length <= 512 && !hasControlChars(rawCsrf) ? rawCsrf : void 0;
           authedCtx = {
             socketId,
             clientKind,
             clientPid,
+            ...clientVersion !== void 0 ? { clientVersion } : {},
             pushNotification,
             signal: disconnectController.signal
           };
+          try {
+            opts.onHello?.(authedCtx, {
+              ...clientVersion !== void 0 ? { clientVersion } : {},
+              ...lsAddress !== void 0 ? { lsAddress } : {},
+              ...csrfToken !== void 0 ? { csrfToken } : {}
+            });
+          } catch {
+          }
           sendResponse({
             jsonrpc: "2.0",
             id,
@@ -51784,6 +51889,11 @@ var AG_A2A_METHOD_EXTENSION_MAP = {
     legacyRpcMethod: "host/applyUpdate",
     restPath: "/v1/extensions/ag/host/applyUpdate"
   },
+  "ag.host/reconcileFirewall": {
+    extensionUri: AG_A2A_EXT.FLEET_ADMIN,
+    legacyRpcMethod: "host/reconcileFirewall",
+    restPath: "/v1/extensions/ag/host/reconcileFirewall"
+  },
   // Swarm, events & audit
   "ag.swarm/list": {
     extensionUri: AG_A2A_EXT.SWARM,
@@ -52016,6 +52126,10 @@ var AG_A2A_METHOD_PARAM_SCHEMAS = {
   "ag.host/getUpdateStatus": EmptyParamsSchema,
   "ag.host/setUpdateConfig": HostSetUpdateConfigParamsSchema,
   "ag.host/applyUpdate": HostApplyUpdateParamsSchema,
+  "ag.host/reconcileFirewall": external_exports.object({
+    dryRun: external_exports.boolean().optional(),
+    includeWireGuard: external_exports.boolean().optional()
+  }).strict(),
   "ag.swarm/list": external_exports.object({
     includeArchived: external_exports.boolean().optional()
   }).strict(),
@@ -52206,6 +52320,11 @@ function normalizeHostForCompare(hostname6) {
   const unbracketed = lower.startsWith("[") && lower.endsWith("]") ? lower.slice(1, -1) : lower;
   return unbracketed.replace(/\.+$/, "");
 }
+function formatHostForUrl(rawHost) {
+  const trimmed = rawHost.trim();
+  if (!trimmed) return "localhost";
+  return trimmed.includes(":") && !trimmed.startsWith("[") ? `[${trimmed}]` : trimmed;
+}
 function normalizeCertFingerprintSha256(fingerprint) {
   const normalized = fingerprint.trim().replace(/:/g, "").toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(normalized)) {
@@ -52236,12 +52355,18 @@ function validateRemoteA2aUrl(rawUrl, opts = {}) {
   }
   return parsed;
 }
-function assertSameOriginAgentCardInterfaces(baseUrl, card, opts = {}) {
+function filterSafeAgentCardInterfaces(baseUrl, card, opts = {}) {
   const allowHttp = opts.allowInsecureLoopbackHttp ?? baseUrl.protocol === "http:";
   const rawIfaces = isPlainRecord2(card) ? card["supportedInterfaces"] : card.supportedInterfaces;
-  if (!Array.isArray(rawIfaces)) return;
+  if (!Array.isArray(rawIfaces)) {
+    return { card, skippedCrossHostGrpcUrls: [] };
+  }
   const baseHost = normalizeHostForCompare(baseUrl.hostname);
-  for (const item of rawIfaces) {
+  const crossHostGrpcEntries = [];
+  const sameOriginNonGrpcBindings = /* @__PURE__ */ new Set();
+  const sameHostGrpcAvailable = [];
+  for (let i = 0; i < rawIfaces.length; i += 1) {
+    const item = rawIfaces[i];
     if (!isPlainRecord2(item) && (typeof item !== "object" || item === null)) {
       throw new Error("Invalid AgentCard supportedInterfaces entry.");
     }
@@ -52251,12 +52376,20 @@ function assertSameOriginAgentCardInterfaces(baseUrl, card, opts = {}) {
     }
     const parsed = validateRemoteA2aUrl(iface.url, { allowInsecureLoopbackHttp: allowHttp });
     const binding = typeof iface.protocolBinding === "string" ? iface.protocolBinding.trim().toUpperCase() : "";
+    const version2 = typeof iface.protocolVersion === "string" ? iface.protocolVersion.trim() : "";
+    const isLegacyV0 = version2.startsWith("0.");
     if (opts.allowGrpcSameHost && binding === "GRPC") {
       const ifaceHost = normalizeHostForCompare(parsed.hostname);
       if (parsed.protocol !== baseUrl.protocol || ifaceHost !== baseHost) {
-        throw new Error(
-          `SSRF protection rejected cross-host AgentCard GRPC interface URL (expected ${baseUrl.protocol}//${baseUrl.hostname}, got "${parsed.origin}").`
-        );
+        crossHostGrpcEntries.push({
+          index: i,
+          url: parsed.origin,
+          error: new Error(
+            `SSRF protection rejected cross-host AgentCard GRPC interface URL (expected ${baseUrl.protocol}//${baseUrl.hostname}, got "${parsed.origin}").`
+          )
+        });
+      } else if (!isLegacyV0) {
+        sameHostGrpcAvailable.push(true);
       }
       continue;
     }
@@ -52265,7 +52398,36 @@ function assertSameOriginAgentCardInterfaces(baseUrl, card, opts = {}) {
         `SSRF protection rejected cross-origin AgentCard interface URL (expected origin "${baseUrl.origin}", got "${parsed.origin}").`
       );
     }
+    if (!isLegacyV0 && binding) {
+      sameOriginNonGrpcBindings.add(binding);
+    }
   }
+  if (crossHostGrpcEntries.length === 0) {
+    return { card, skippedCrossHostGrpcUrls: [] };
+  }
+  const preferredOrder = (opts.preferredBindings ?? []).map((b) => b.trim().toUpperCase()).filter((b) => b.length > 0);
+  let grpcPreferredAheadOfNonGrpc = false;
+  if (preferredOrder.length > 0 && sameHostGrpcAvailable.length === 0) {
+    const grpcIdx = preferredOrder.indexOf("GRPC");
+    if (grpcIdx !== -1) {
+      const earliestNonGrpcIdx = preferredOrder.findIndex(
+        (b) => b !== "GRPC" && sameOriginNonGrpcBindings.has(b)
+      );
+      grpcPreferredAheadOfNonGrpc = earliestNonGrpcIdx === -1 || grpcIdx < earliestNonGrpcIdx;
+    }
+  }
+  if (!opts.ignoreUnselectedCrossHostGrpc || sameOriginNonGrpcBindings.size === 0 || grpcPreferredAheadOfNonGrpc) {
+    throw crossHostGrpcEntries[0].error;
+  }
+  const skipIdxSet = new Set(crossHostGrpcEntries.map((e) => e.index));
+  const skippedUrls = [];
+  for (const entry of crossHostGrpcEntries) {
+    skippedUrls.push(entry.url);
+    opts.onSkippedCrossHostGrpc?.(entry.url);
+  }
+  const filteredIfaces = rawIfaces.filter((_, idx) => !skipIdxSet.has(idx));
+  const cloned = { ...card, supportedInterfaces: filteredIfaces };
+  return { card: cloned, skippedCrossHostGrpcUrls: skippedUrls };
 }
 function createUtf8ByteCappedStream(source, maxBytes, mode, label) {
   if (!Number.isInteger(maxBytes) || maxBytes < 1) {
@@ -54195,9 +54357,11 @@ var HubSyncEnvelopeSchema = external_exports.object({
 var HubStateUpdateConfigSchema = external_exports.object({
   channel: UpdateChannelSchema.optional(),
   autoCheck: external_exports.boolean().optional(),
-  checkIntervalHours: external_exports.number().min(1).max(720).optional(),
+  checkIntervalMinutes: external_exports.number().int().min(5).max(10080).optional(),
   autoApply: external_exports.boolean().optional(),
-  autoRolloutFleet: external_exports.boolean().optional()
+  autoRolloutFleet: external_exports.boolean().optional(),
+  autoRefreshMcp: external_exports.boolean().optional(),
+  autoRestartOnStalePlugin: external_exports.boolean().optional()
 }).loose();
 var HubStateSharedConfigSchema = external_exports.object({
   defaultBrokerUrl: external_exports.string().min(1).max(512).optional(),
@@ -54440,8 +54604,7 @@ import { closeSync as closeSync4, existsSync as existsSync18 } from "node:fs";
 
 // packages/local-hub/src/hub-service.ts
 import { randomUUID as randomUUID9 } from "node:crypto";
-import { existsSync as existsSync16, mkdirSync as mkdirSync7, readFileSync as readFileSync10, statSync as statSync3 } from "node:fs";
-import { createConnection as createConnection4 } from "node:net";
+import { existsSync as existsSync16, mkdirSync as mkdirSync7, readFileSync as readFileSync10, statSync as statSync3, watch as watch2 } from "node:fs";
 import { arch as osArch2, cpus as osCpus, freemem as osFreemem, platform as osPlatform, totalmem as osTotalmem } from "node:os";
 import { dirname as dirname8, join as join15 } from "node:path";
 
@@ -54456,6 +54619,7 @@ var STRICT_NO_ENVELOPE_PARAM_METHODS = /* @__PURE__ */ new Set([
   "host/reloadOrRestart",
   "host/setUpdateConfig",
   "host/applyUpdate",
+  "host/reconcileFirewall",
   "session/updateControl"
 ]);
 function buildTransportRpcParams(req, requestId, opts) {
@@ -72889,13 +73053,17 @@ var A2aFleetClient = class {
         verifyRes.reason ?? "JWS signature verification failed."
       );
     }
+    let safeCardJson = rawCard;
     if (this.#baseUrl && !opts.skipSameOriginCheck) {
-      assertSameOriginAgentCardInterfaces(this.#baseUrl, rawCard, {
+      const filtered = filterSafeAgentCardInterfaces(this.#baseUrl, rawCard, {
         allowGrpcSameHost: true,
+        ignoreUnselectedCrossHostGrpc: true,
+        preferredBindings: this.#opts.preferredBindings,
         allowInsecureLoopbackHttp: this.#opts.allowInsecureLoopbackHttp ?? this.#baseUrl.protocol === "http:"
       });
+      safeCardJson = filtered.card;
     }
-    const agentCard = parseAgentCardJson(rawCard);
+    const agentCard = parseAgentCardJson(safeCardJson);
     let binding;
     let client;
     if (this.#relayTransport) {
@@ -74246,7 +74414,8 @@ var MultiTransportAdapter = class {
           if (candidate.kind === "relay-wss-e2ee") {
             this.#relayQuotaExhausted = false;
           }
-          await this.#activateAdapter(candidateIdx, card, reason, false);
+          const combinedReason = errors.length > 0 ? `${reason}; ${errors.join("; ")}` : reason;
+          await this.#activateAdapter(candidateIdx, card, combinedReason, false);
           return card;
         } catch (err) {
           if (isQuotaExhaustedTransportError(err)) {
@@ -74358,7 +74527,7 @@ import { createHash as createHash6, randomUUID as randomUUID5 } from "node:crypt
 import { existsSync as existsSync6, readFileSync as readFileSync2 } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { isIP as isIP2, isIPv4 as isIPv42, isIPv6 as isIPv62 } from "node:net";
+import { isIPv4 as isIPv42, isIPv6 as isIPv62 } from "node:net";
 import { join as join6 } from "node:path";
 var WINDOWS_TAILSCALED_PIPE = "\\\\.\\pipe\\ProtectedPrefix\\Administrators\\Tailscale\\tailscaled";
 var UNIX_TAILSCALED_SOCKETS = [
@@ -74755,9 +74924,6 @@ function choosePeerAddress(peer) {
   const v4 = peer.tailscaleIps.find((ip) => isIPv42(ip));
   if (v4) return v4;
   return peer.tailscaleIps[0] ?? null;
-}
-function formatHostForUrl(host) {
-  return isIP2(host) === 6 && !host.startsWith("[") ? `[${host}]` : host;
 }
 function verifyOverlayCardFingerprint(verifiedCard, presentedFingerprint, tlsMode) {
   const advertisedFingerprints = verifiedCard.transports.filter(
@@ -76337,7 +76503,8 @@ function createTransportAdapter(config2) {
     transportOrder: order,
     preserveOrder: true,
     failbackProbeIntervalMs: config2.failbackProbeIntervalMs,
-    fastSkipProbeMs: config2.fastSkipProbeMs
+    fastSkipProbeMs: config2.fastSkipProbeMs,
+    onFailover: config2.onFailover
   });
   return wrapper;
 }
@@ -78269,12 +78436,92 @@ function pruneTombstones(raw, nowMs) {
 function hostEntryTimestampMs(entry) {
   return Math.max(parseTimestampMs(entry.lastSeenAt), parseTimestampMs(entry.pairedAt));
 }
-function stripEphemeralHostFields(entry) {
-  const { cachedCard: _cachedCard, agentCard: _agentCard, fallbackTransports, ...rest } = entry;
+function stripLocalTransportFields(t) {
+  const {
+    clientCertPath: _clientCertPath,
+    clientKeyPath: _clientKeyPath,
+    caCertPath: _caCertPath,
+    ...rest
+  } = t;
+  return rest;
+}
+function tryUrlOrigin(rawUrl) {
+  try {
+    return new URL(rawUrl).origin;
+  } catch {
+    return void 0;
+  }
+}
+function sanitizeSyncedKnownHost(entry, canonicalRelayOrigin) {
+  const allRaw = [
+    entry.transport,
+    ...entry.transports ?? [],
+    ...entry.fallbackTransports ?? []
+  ];
+  const hasCanonicalRelay = Boolean(canonicalRelayOrigin) && allRaw.some(
+    (t) => t.kind === "relay-wss-e2ee" && tryUrlOrigin(t.endpoint) === canonicalRelayOrigin
+  );
+  const seen = /* @__PURE__ */ new Set();
+  const cleanTransports = [];
+  for (const raw of allRaw) {
+    if (hasCanonicalRelay && raw.kind === "relay-wss-e2ee" && tryUrlOrigin(raw.endpoint) !== canonicalRelayOrigin) {
+      continue;
+    }
+    const cleaned = stripLocalTransportFields(raw);
+    const key = `${cleaned.kind}\0${cleaned.endpoint}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cleanTransports.push(cleaned);
+  }
+  const primary = cleanTransports[0] ?? stripLocalTransportFields(entry.transport);
+  const fallbacks = cleanTransports.slice(1);
+  const {
+    fallbackTransports: _dropFallbacks,
+    transports: _dropTransports,
+    ...rest
+  } = entry;
   return {
     ...rest,
-    ...fallbackTransports !== void 0 ? { fallbackTransports: [...fallbackTransports] } : {}
+    transport: primary,
+    ...entry.transports !== void 0 || cleanTransports.length > 0 ? { transports: cleanTransports } : {},
+    ...fallbacks.length > 0 ? { fallbackTransports: fallbacks } : {}
   };
+}
+function restoreLocalHostTransports(entry, existing) {
+  if (!existing) return entry;
+  const localPool = [
+    existing.transport,
+    ...existing.transports ?? [],
+    ...existing.fallbackTransports ?? []
+  ];
+  const restoreOne = (t) => {
+    const match = localPool.find((x) => x.kind === t.kind && x.endpoint === t.endpoint);
+    if (!match) return t;
+    return {
+      ...t,
+      ...t.clientCertPath === void 0 && match.clientCertPath !== void 0 ? { clientCertPath: match.clientCertPath } : {},
+      ...t.clientKeyPath === void 0 && match.clientKeyPath !== void 0 ? { clientKeyPath: match.clientKeyPath } : {},
+      ...t.caCertPath === void 0 && match.caCertPath !== void 0 ? { caCertPath: match.caCertPath } : {}
+    };
+  };
+  const nextTransports = entry.transports?.map(restoreOne);
+  const nextFallbacks = entry.fallbackTransports?.map(restoreOne);
+  return {
+    ...entry,
+    transport: restoreOne(entry.transport),
+    ...nextTransports !== void 0 ? { transports: nextTransports } : {},
+    ...nextFallbacks !== void 0 ? { fallbackTransports: nextFallbacks } : {}
+  };
+}
+function stripEphemeralHostFields(entry, canonicalRelayOrigin) {
+  const { cachedCard: _cachedCard, agentCard: _agentCard, fallbackTransports, ...rest } = entry;
+  return sanitizeSyncedKnownHost(
+    {
+      ...rest,
+      ...fallbackTransports !== void 0 ? { fallbackTransports: [...fallbackTransports] } : {}
+    },
+    canonicalRelayOrigin
+  );
 }
 function mergeHubStatePayloads(opts) {
   const { local, remote, selfHostId, nowMs } = opts;
@@ -78427,6 +78674,7 @@ var HubSyncManager = class {
   #debounceTimer;
   #inFlight = null;
   #stopped = false;
+  #applyingRemote = false;
   constructor(deps) {
     this.#deps = deps;
     this.stateFilePath = join10(deps.store.configDir, HUB_SYNC_STATE_FILENAME);
@@ -78539,6 +78787,7 @@ var HubSyncManager = class {
     };
   }
   markLocalChange(opts = {}) {
+    if (this.#applyingRemote) return;
     const prev = this.loadState();
     const tombstones = { ...prev.tombstones ?? {} };
     let now = this.#nowMs();
@@ -78585,7 +78834,7 @@ var HubSyncManager = class {
   }
   #buildLocalPayload(state, nowMs, forPush) {
     const cfg = this.#deps.store.loadHubConfig();
-    const knownHosts = this.#deps.store.loadKnownHosts().map(stripEphemeralHostFields);
+    const knownHosts = this.#deps.store.loadKnownHosts().map((h) => stripEphemeralHostFields(h, this.#deps.getCanonicalRelayOrigin?.(h.hostId)));
     const desktopBookmarks = Object.values(this.#deps.store.loadDesktopBookmarks());
     const updateConfig = this.#deps.getSharedUpdateConfig();
     let agentControlPolicy = cfg.agentControlPolicy;
@@ -78610,60 +78859,93 @@ var HubSyncManager = class {
     };
   }
   #applyPayloadLocally(payload, revision, updatedByHostId, appliedRemotePolicy) {
-    const existingHostsById = new Map(
-      this.#deps.store.loadKnownHosts().map((h) => [h.hostId, h])
-    );
-    const nextHosts = payload.knownHosts.map((h) => {
-      const existing = existingHostsById.get(h.hostId);
-      return {
-        ...h,
-        ...existing?.cachedCard !== void 0 ? { cachedCard: existing.cachedCard } : {},
-        ...existing?.agentCard !== void 0 ? { agentCard: existing.agentCard } : {},
-        ...existing?.a2aBinding !== void 0 ? { a2aBinding: existing.a2aBinding } : {}
-      };
-    });
-    this.#deps.store.saveKnownHosts(nextHosts);
-    const nextBookmarks = {};
-    for (const b of payload.desktopBookmarks) {
-      if (b.key === "__proto__" || b.key === "constructor" || b.key === "prototype") continue;
-      nextBookmarks[b.key] = b;
-    }
-    this.#deps.store.ensureDirs();
-    writeFileAtomic(
-      this.#deps.store.desktopBookmarksPath,
-      JSON.stringify({ schemaVersion: 1, bookmarks: nextBookmarks }, null, 2) + "\n",
-      { ownerOnly: true }
-    );
-    const currentCfg = this.#deps.store.loadHubConfig();
-    const sc = payload.sharedConfig;
-    const nextCfgRec = {
-      ...currentCfg,
-      ...sc.defaultBrokerUrl !== void 0 ? { defaultBrokerUrl: sc.defaultBrokerUrl } : {},
-      ...sc.defaultTransportOrder !== void 0 ? { defaultTransportOrder: [...sc.defaultTransportOrder] } : {},
-      ...sc.autoRolloutHubId !== void 0 ? { autoRolloutHubId: sc.autoRolloutHubId } : {},
-      ...sc.agentControlPolicy !== void 0 ? { agentControlPolicy: sc.agentControlPolicy } : {},
-      // Explicitly keep local-only syncEnabled untouched!
-      ...currentCfg.syncEnabled !== void 0 ? { syncEnabled: currentCfg.syncEnabled } : {}
-    };
-    for (const clearable of ["defaultBrokerUrl", "autoRolloutHubId"]) {
-      if (sc[clearable] === void 0 && Object.prototype.hasOwnProperty.call(payload.tombstones, `config:${clearable}`)) {
-        delete nextCfgRec[clearable];
-      }
-    }
-    const nextCfg = nextCfgRec;
-    this.#deps.store.saveHubConfig(nextCfg);
-    if (sc.updateConfig && Object.keys(sc.updateConfig).length > 0) {
-      this.#deps.applySharedUpdateConfig(sc.updateConfig);
-    }
-    if (appliedRemotePolicy) {
-      this.#deps.onAppliedRemotePolicy({
-        previousPolicy: appliedRemotePolicy.previousPolicy,
-        nextPolicy: appliedRemotePolicy.nextPolicy,
-        updatedByHostId,
-        revision
+    this.#applyingRemote = true;
+    try {
+      const existingHosts = this.#deps.store.loadKnownHosts();
+      const existingHostsById = new Map(existingHosts.map((h) => [h.hostId, h]));
+      const nextHosts = payload.knownHosts.map((h) => {
+        const existing = existingHostsById.get(h.hostId);
+        const sanitized = sanitizeSyncedKnownHost(
+          h,
+          this.#deps.getCanonicalRelayOrigin?.(h.hostId)
+        );
+        const withCerts = restoreLocalHostTransports(sanitized, existing);
+        return {
+          ...withCerts,
+          ...existing?.cachedCard !== void 0 ? { cachedCard: existing.cachedCard } : {},
+          ...existing?.agentCard !== void 0 ? { agentCard: existing.agentCard } : {},
+          ...existing?.a2aBinding !== void 0 ? { a2aBinding: existing.a2aBinding } : {}
+        };
       });
+      const sortHosts = (list) => [...list].sort((a, b) => a.hostId.localeCompare(b.hostId));
+      const hostsChanged = canonicalJson(sortHosts(existingHosts)) !== canonicalJson(sortHosts(nextHosts));
+      if (hostsChanged) {
+        this.#deps.store.saveKnownHosts(nextHosts);
+      }
+      const currentBookmarks = this.#deps.store.loadDesktopBookmarks();
+      const nextBookmarks = {};
+      for (const b of payload.desktopBookmarks) {
+        if (b.key === "__proto__" || b.key === "constructor" || b.key === "prototype") continue;
+        nextBookmarks[b.key] = b;
+      }
+      const bookmarksChanged = canonicalJson(currentBookmarks) !== canonicalJson(nextBookmarks);
+      if (bookmarksChanged) {
+        this.#deps.store.ensureDirs();
+        writeFileAtomic(
+          this.#deps.store.desktopBookmarksPath,
+          JSON.stringify({ schemaVersion: 1, bookmarks: nextBookmarks }, null, 2) + "\n",
+          { ownerOnly: true }
+        );
+      }
+      const currentCfg = this.#deps.store.loadHubConfig();
+      const sc = payload.sharedConfig;
+      const nextCfgRec = {
+        ...currentCfg,
+        ...sc.defaultBrokerUrl !== void 0 ? { defaultBrokerUrl: sc.defaultBrokerUrl } : {},
+        ...sc.defaultTransportOrder !== void 0 ? { defaultTransportOrder: [...sc.defaultTransportOrder] } : {},
+        ...sc.autoRolloutHubId !== void 0 ? { autoRolloutHubId: sc.autoRolloutHubId } : {},
+        ...sc.agentControlPolicy !== void 0 ? { agentControlPolicy: sc.agentControlPolicy } : {},
+        // Explicitly keep local-only syncEnabled untouched!
+        ...currentCfg.syncEnabled !== void 0 ? { syncEnabled: currentCfg.syncEnabled } : {}
+      };
+      for (const clearable of ["defaultBrokerUrl", "autoRolloutHubId"]) {
+        if (sc[clearable] === void 0 && Object.prototype.hasOwnProperty.call(payload.tombstones, `config:${clearable}`)) {
+          delete nextCfgRec[clearable];
+        }
+      }
+      const nextCfg = nextCfgRec;
+      const cfgChanged = canonicalJson(currentCfg) !== canonicalJson(nextCfg);
+      if (cfgChanged) {
+        this.#deps.store.saveHubConfig(nextCfg);
+      }
+      let updateChanged = false;
+      if (sc.updateConfig && Object.keys(sc.updateConfig).length > 0) {
+        const currentSharedUpdate = this.#deps.getSharedUpdateConfig();
+        updateChanged = Object.entries(sc.updateConfig).some(([k, v]) => {
+          if (v === void 0) return false;
+          const cur = currentSharedUpdate[k];
+          if (cur === v) return false;
+          if (cur === void 0) return true;
+          return canonicalJson(cur) !== canonicalJson(v);
+        });
+        if (updateChanged) {
+          this.#deps.applySharedUpdateConfig(sc.updateConfig);
+        }
+      }
+      if (appliedRemotePolicy) {
+        this.#deps.onAppliedRemotePolicy({
+          previousPolicy: appliedRemotePolicy.previousPolicy,
+          nextPolicy: appliedRemotePolicy.nextPolicy,
+          updatedByHostId,
+          revision
+        });
+      }
+      if (hostsChanged || bookmarksChanged || cfgChanged || updateChanged || appliedRemotePolicy) {
+        this.#deps.onStateApplied?.({ revision });
+      }
+    } finally {
+      this.#applyingRemote = false;
     }
-    this.#deps.onStateApplied?.({ revision });
   }
   async syncNow(opts = {}) {
     if (this.#inFlight) return this.#inFlight;
@@ -78710,12 +78992,18 @@ var HubSyncManager = class {
       let remoteUpdatedBy = this.#deps.identity.hostId;
       let remoteUpdatedAtMs = 0;
       if (remoteGet.exists) {
-        remotePayload = decryptHubStatePayload({
+        const decrypted = decryptHubStatePayload({
           envelope: remoteGet.envelope,
           selfHostIds,
           x25519PrivateKeyPem: this.#deps.x25519Identity.privateKeyPem,
           ...remoteGet.updatedByHostId ? { expectedUpdatedByHostId: remoteGet.updatedByHostId } : {}
         });
+        remotePayload = {
+          ...decrypted,
+          knownHosts: decrypted.knownHosts.map(
+            (h) => sanitizeSyncedKnownHost(h, this.#deps.getCanonicalRelayOrigin?.(h.hostId))
+          )
+        };
         remoteUpdatedBy = remoteGet.updatedByHostId;
         remoteUpdatedAtMs = remoteGet.updatedAtMs;
       }
@@ -78740,7 +79028,7 @@ var HubSyncManager = class {
           nowMs: now,
           preferRemoteSharedConfig: true
         });
-        if (mergeRes.localChanged || currentRevision !== state.revision) {
+        if (mergeRes.localChanged) {
           this.#applyPayloadLocally(
             mergeRes.merged,
             currentRevision,
@@ -79470,12 +79758,10 @@ var SetupEngine = class {
     }
     return typeof process.getuid === "function" ? process.getuid() === 0 : false;
   }
-  async #probeFirewallPort(port, ruleNameHint) {
+  async #probeFirewallPort(port, _ruleNameHint) {
     const safePort = Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 8443;
-    const safeHint = ruleNameHint.replace(/[^a-zA-Z0-9._ -]/g, "").trim();
     if (this.#platform === "win32") {
-      const hintLine = safeHint ? `$r = Get-NetFirewallRule -DisplayName '*${safeHint}*' -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' -and $_.Enabled -eq 'True' -and $_.Action -eq 'Allow' } | Select-Object -First 1 -ExpandProperty DisplayName; ` : "$r = $null; ";
-      const psScript = `${hintLine}if (-not $r) { $r = Get-NetFirewallPortFilter -Protocol TCP -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq '${safePort}' -or $_.LocalPort -contains '${safePort}' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' -and $_.Enabled -eq 'True' -and $_.Action -eq 'Allow' } | Select-Object -First 1 -ExpandProperty DisplayName }; if ($r) { $r }`;
+      const psScript = `$r = Get-NetFirewallPortFilter -Protocol TCP -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq '${safePort}' -or $_.LocalPort -contains '${safePort}' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' -and $_.Enabled -eq 'True' -and $_.Action -eq 'Allow' } | Select-Object -First 1 -ExpandProperty DisplayName; if ($r) { $r }`;
       const res = await this.#execPowerShell(
         ["-NoProfile", "-Command", psScript],
         { timeoutMs: 8e3 }
@@ -80183,10 +80469,12 @@ var SetupEngine = class {
     let grpcFirewallPortAdded = false;
     const addFirewallRuleCmd = (port, ruleName) => {
       if (this.#platform === "win32") {
-        return `if (-not (Get-NetFirewallRule -DisplayName ${sanitizeSingleQuotedPwsh(ruleName)} -ErrorAction SilentlyContinue)) { New-NetFirewallRule -DisplayName ${sanitizeSingleQuotedPwsh(ruleName)} -Direction Inbound -Action Allow -Protocol TCP -LocalPort ${port} | Out-Null }`;
+        const lanName = `${ruleName} - LAN`;
+        const tailnetName = `${ruleName} - Tailnet`;
+        return `if (-not (Get-NetFirewallRule -DisplayName ${sanitizeSingleQuotedPwsh(lanName)} -ErrorAction SilentlyContinue)) { New-NetFirewallRule -DisplayName ${sanitizeSingleQuotedPwsh(lanName)} -Group 'AntiGravity-Remote' -Direction Inbound -Action Allow -Protocol TCP -LocalPort ${port} -Profile Private,Domain | Out-Null }; if (-not (Get-NetFirewallRule -DisplayName ${sanitizeSingleQuotedPwsh(tailnetName)} -ErrorAction SilentlyContinue)) { New-NetFirewallRule -DisplayName ${sanitizeSingleQuotedPwsh(tailnetName)} -Group 'AntiGravity-Remote' -Direction Inbound -Action Allow -Protocol TCP -LocalPort ${port} -Profile Public -RemoteAddress '100.64.0.0/10','fd7a:115c:a1e0::/48' | Out-Null }`;
       }
       if (this.#platform === "linux") {
-        return `if command -v ufw >/dev/null 2>&1; then ufw allow ${port}/tcp; elif command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port=${port}/tcp && firewall-cmd --reload; fi`;
+        return `if command -v ufw >/dev/null 2>&1; then ufw allow in proto tcp to any port ${port} comment 'antigravity-remote'; elif command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port=${port}/tcp && firewall-cmd --reload; fi`;
       }
       return `echo "Ensure macOS Application Firewall allows incoming TCP ${port}"`;
     };
@@ -81294,12 +81582,29 @@ async function performAtomicPluginSwap(opts) {
 function generateDetachedRestartWorkerScript() {
   return [
     "import { existsSync, lstatSync, readFileSync } from 'node:fs';",
-    "import { spawn } from 'node:child_process';",
+    "import { execFileSync, spawn } from 'node:child_process';",
     "const args = process.argv.slice(2);",
     "const pidArg = args.find((a) => a.startsWith('--restart-pid='))?.slice('--restart-pid='.length);",
     "const hostScript = args.find((a) => a.startsWith('--host-script='))?.slice('--host-script='.length);",
     "const configDir = args.find((a) => a.startsWith('--config-dir='))?.slice('--config-dir='.length);",
     "const sleep = (ms) => new Promise((r) => setTimeout(r, ms));",
+    "function tryRestartRegisteredService() {",
+    "  if (process.platform === 'win32') {",
+    "    try {",
+    "      execFileSync('schtasks.exe', ['/Query', '/TN', 'AntiGravityRemoteHost'], { stdio: 'ignore', windowsHide: true, timeout: 4000 });",
+    "      execFileSync('schtasks.exe', ['/Run', '/TN', 'AntiGravityRemoteHost'], { stdio: 'ignore', windowsHide: true, timeout: 5000 });",
+    "      return true;",
+    "    } catch { return false; }",
+    "  }",
+    "  if (process.platform === 'linux') {",
+    "    try {",
+    "      execFileSync('systemctl', ['--user', 'is-enabled', 'antigravity-remote-host.service'], { stdio: 'ignore', windowsHide: true, timeout: 4000 });",
+    "      execFileSync('systemctl', ['--user', 'restart', 'antigravity-remote-host.service'], { stdio: 'ignore', windowsHide: true, timeout: 8000 });",
+    "      return true;",
+    "    } catch { return false; }",
+    "  }",
+    "  return false;",
+    "}",
     "async function main() {",
     "  const pid = pidArg ? Number.parseInt(pidArg, 10) : 0;",
     "  if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {",
@@ -81320,6 +81625,7 @@ function generateDetachedRestartWorkerScript() {
     "        if (Number.isInteger(parsed?.pid) && parsed.pid > 0) {",
     "          try { process.kill(parsed.pid, 'SIGTERM'); } catch {}",
     "          await sleep(600);",
+    "          if (tryRestartRegisteredService()) return;",
     "          const child = spawn(process.execPath, [hostScript, 'serve', `--data-dir=${configDir}`], { detached: true, stdio: 'ignore', windowsHide: true, shell: false });",
     "          child.unref();",
     "        }",
@@ -81537,6 +81843,8 @@ var UpdateEngine = class {
   #extractArchiveImpl;
   #spawnRestartWorker;
   #onAutoRolloutFleet;
+  #getLsTargets;
+  #hasStaleMcpClient;
   #configPath;
   #checkCachePath;
   #statePath;
@@ -81547,6 +81855,9 @@ var UpdateEngine = class {
   #inProgressState = null;
   #lastAuthSource = "none";
   #lastError;
+  #lastRefreshAt;
+  #lastRefreshOk;
+  #lastRefreshMessage;
   #applyLock = null;
   constructor(deps) {
     this.#store = deps.store;
@@ -81564,6 +81875,8 @@ var UpdateEngine = class {
     this.#extractArchiveImpl = deps.extractArchiveImpl;
     this.#spawnRestartWorker = deps.spawnRestartWorker ?? true;
     this.#onAutoRolloutFleet = deps.onAutoRolloutFleet;
+    this.#getLsTargets = deps.getLsTargets;
+    this.#hasStaleMcpClient = deps.hasStaleMcpClient;
     this.#configPath = join13(this.#store.configDir, "update-config.json");
     this.#checkCachePath = join13(this.#store.configDir, "update-check.json");
     this.#statePath = join13(this.#store.configDir, "update-state.json");
@@ -81577,43 +81890,46 @@ var UpdateEngine = class {
   // -------------------------------------------------------------------------
   #loadStoredConfig() {
     const raw = safeReadJson2(this.#configPath);
-    const repo = typeof raw?.repo === "string" && isValidGitHubRepoSlug(raw.repo) ? raw.repo : DEFAULT_UPDATE_REPO;
-    const channel = normalizeUpdateChannel(raw?.channel);
+    const repo = typeof raw?.["repo"] === "string" && isValidGitHubRepoSlug(raw["repo"]) ? raw["repo"] : DEFAULT_UPDATE_REPO;
+    const channel = normalizeUpdateChannel(raw?.["channel"]);
     let checkIntervalMinutes = DEFAULT_CHECK_INTERVAL_MINUTES;
-    if (typeof raw?.checkIntervalMinutes === "number" && Number.isInteger(raw.checkIntervalMinutes) && raw.checkIntervalMinutes >= MIN_CHECK_INTERVAL_MINUTES && raw.checkIntervalMinutes <= MAX_CHECK_INTERVAL_MINUTES) {
-      checkIntervalMinutes = raw.checkIntervalMinutes;
-    } else if (typeof raw?.checkIntervalHours === "number" && Number.isInteger(raw.checkIntervalHours) && raw.checkIntervalHours >= 1 && raw.checkIntervalHours <= 168) {
-      checkIntervalMinutes = raw.checkIntervalHours * 60;
+    const rawMins = raw?.["checkIntervalMinutes"];
+    const legacyHours = raw?.["checkIntervalHours"];
+    if (typeof rawMins === "number" && Number.isInteger(rawMins) && rawMins >= MIN_CHECK_INTERVAL_MINUTES && rawMins <= MAX_CHECK_INTERVAL_MINUTES) {
+      checkIntervalMinutes = rawMins;
+    } else if (typeof legacyHours === "number" && Number.isInteger(legacyHours) && legacyHours >= 1 && legacyHours <= 168) {
+      checkIntervalMinutes = legacyHours * 60;
     }
-    const checkIntervalHours = Math.max(1, Math.round(checkIntervalMinutes / 60));
-    const githubToken = typeof raw?.githubToken === "string" && raw.githubToken.trim().length > 0 ? raw.githubToken.trim() : void 0;
+    const rawToken = raw?.["githubToken"];
+    const githubToken = typeof rawToken === "string" && rawToken.trim().length > 0 ? rawToken.trim() : void 0;
     return {
       schemaVersion: 1,
       repo,
       channel,
-      autoCheck: raw?.autoCheck !== false,
-      autoApply: raw?.autoApply === true,
+      autoCheck: raw?.["autoCheck"] !== false,
+      autoApply: raw?.["autoApply"] === true,
       // Default OFF: fail-closed until operator opts in
-      checkIntervalHours,
       checkIntervalMinutes,
-      autoRolloutFleet: raw?.autoRolloutFleet === true,
-      updatePlugin: raw?.updatePlugin !== false,
-      updateHostDaemon: raw?.updateHostDaemon !== false,
-      updateCli: raw?.updateCli !== false,
+      autoRolloutFleet: raw?.["autoRolloutFleet"] === true,
+      autoRefreshMcp: raw?.["autoRefreshMcp"] !== false,
+      autoRestartOnStalePlugin: raw?.["autoRestartOnStalePlugin"] !== false,
+      updatePlugin: raw?.["updatePlugin"] !== false,
+      updateHostDaemon: raw?.["updateHostDaemon"] !== false,
+      updateCli: raw?.["updateCli"] !== false,
       ...githubToken !== void 0 ? { githubToken } : {}
     };
   }
   getPublicConfig() {
     const stored = this.#loadStoredConfig();
-    const minutes = stored.checkIntervalMinutes ?? stored.checkIntervalHours * 60;
     return {
       repo: stored.repo,
       channel: stored.channel,
       autoCheck: stored.autoCheck,
       autoApply: stored.autoApply,
-      checkIntervalHours: Math.max(1, Math.round(minutes / 60)),
-      checkIntervalMinutes: minutes,
+      checkIntervalMinutes: stored.checkIntervalMinutes,
       autoRolloutFleet: stored.autoRolloutFleet === true,
+      autoRefreshMcp: stored.autoRefreshMcp !== false,
+      autoRestartOnStalePlugin: stored.autoRestartOnStalePlugin !== false,
       updatePlugin: stored.updatePlugin,
       updateHostDaemon: stored.updateHostDaemon,
       updateCli: stored.updateCli,
@@ -81630,7 +81946,7 @@ var UpdateEngine = class {
       return patch.repo;
     })() : prev.repo;
     const nextChannel = patch.channel !== void 0 ? normalizeUpdateChannel(patch.channel) : prev.channel;
-    let nextIntervalMinutes = prev.checkIntervalMinutes ?? prev.checkIntervalHours * 60;
+    let nextIntervalMinutes = prev.checkIntervalMinutes;
     if (patch.checkIntervalMinutes !== void 0) {
       if (typeof patch.checkIntervalMinutes !== "number" || !Number.isInteger(patch.checkIntervalMinutes) || patch.checkIntervalMinutes < MIN_CHECK_INTERVAL_MINUTES || patch.checkIntervalMinutes > MAX_CHECK_INTERVAL_MINUTES) {
         throw new Error(
@@ -81638,15 +81954,7 @@ var UpdateEngine = class {
         );
       }
       nextIntervalMinutes = patch.checkIntervalMinutes;
-    } else if (patch.checkIntervalHours !== void 0) {
-      if (typeof patch.checkIntervalHours !== "number" || !Number.isInteger(patch.checkIntervalHours) || patch.checkIntervalHours < 1 || patch.checkIntervalHours > 168) {
-        throw new Error(
-          `Invalid checkIntervalHours: "${String(patch.checkIntervalHours)}". Expected an integer between 1 and 168.`
-        );
-      }
-      nextIntervalMinutes = patch.checkIntervalHours * 60;
     }
-    const nextIntervalHours = Math.max(1, Math.round(nextIntervalMinutes / 60));
     let nextToken = prev.githubToken;
     if (patch.githubToken === null) {
       nextToken = void 0;
@@ -81660,14 +81968,18 @@ var UpdateEngine = class {
       channel: nextChannel,
       autoCheck: patch.autoCheck ?? prev.autoCheck,
       autoApply: patch.autoApply ?? prev.autoApply,
-      checkIntervalHours: nextIntervalHours,
       checkIntervalMinutes: nextIntervalMinutes,
       autoRolloutFleet: patch.autoRolloutFleet ?? prev.autoRolloutFleet ?? false,
+      autoRefreshMcp: patch.autoRefreshMcp ?? prev.autoRefreshMcp,
+      autoRestartOnStalePlugin: patch.autoRestartOnStalePlugin ?? prev.autoRestartOnStalePlugin,
       updatePlugin: patch.updatePlugin ?? prev.updatePlugin,
       updateHostDaemon: patch.updateHostDaemon ?? prev.updateHostDaemon,
       updateCli: patch.updateCli ?? prev.updateCli,
       ...nextToken !== void 0 ? { githubToken: nextToken } : {}
     };
+    if (existsSync14(this.#configPath) && JSON.stringify(next) === JSON.stringify(prev)) {
+      return this.getUpdateStatus();
+    }
     writeFileAtomic(this.#configPath, JSON.stringify(next, null, 2) + "\n", { ownerOnly: true });
     this.#store.appendAudit({
       hostId: this.#store.loadOrCreateIdentity().hostId,
@@ -81677,13 +81989,49 @@ var UpdateEngine = class {
         channel: next.channel,
         autoCheck: next.autoCheck,
         autoApply: next.autoApply,
-        checkIntervalHours: next.checkIntervalHours,
         checkIntervalMinutes: next.checkIntervalMinutes,
         autoRolloutFleet: next.autoRolloutFleet,
+        autoRefreshMcp: next.autoRefreshMcp,
+        autoRestartOnStalePlugin: next.autoRestartOnStalePlugin,
         hasCustomToken: Boolean(next.githubToken)
       }
     });
     return this.getUpdateStatus();
+  }
+  getPluginInstallDir() {
+    return this.#pluginInstallDir;
+  }
+  getInstalledPluginVersion() {
+    const manifestPath = join13(this.#pluginInstallDir, "plugin.json");
+    const raw = safeReadJson2(manifestPath);
+    if (typeof raw?.version === "string" && raw.version.trim().length > 0) {
+      return raw.version.trim();
+    }
+    return void 0;
+  }
+  getLastRefreshInfo() {
+    return {
+      ...this.#lastRefreshAt !== void 0 ? { lastRefreshAt: this.#lastRefreshAt } : {},
+      ...this.#lastRefreshOk !== void 0 ? { lastRefreshOk: this.#lastRefreshOk } : {},
+      ...this.#lastRefreshMessage !== void 0 ? { lastRefreshMessage: this.#lastRefreshMessage } : {}
+    };
+  }
+  clearReloadRequiredIfUpToDate(opts = {}) {
+    const runtime = this.#loadRuntimeState();
+    if (!runtime.reloadRequired || !runtime.appliedVersion) return false;
+    if (this.#currentVersion !== runtime.appliedVersion) return false;
+    if (this.#hasStaleMcpClient?.(runtime.appliedVersion)) return false;
+    this.#saveRuntimeState({
+      appliedVersion: runtime.appliedVersion,
+      ...runtime.lastAppliedAt !== void 0 ? { lastAppliedAt: runtime.lastAppliedAt } : {},
+      ...runtime.rollbackVersion !== void 0 ? { rollbackVersion: runtime.rollbackVersion } : {},
+      reloadRequired: false,
+      reloadMessage: void 0
+    });
+    if (opts.emit !== false) {
+      this.#emitEvent?.("update.status", { snapshot: this.getUpdateStatus() });
+    }
+    return true;
   }
   // -------------------------------------------------------------------------
   // Auth Token Chain (`gh auth token` -> env -> config PAT -> public)
@@ -81738,6 +82086,7 @@ var UpdateEngine = class {
     writeFileAtomic(this.#statePath, JSON.stringify(next, null, 2) + "\n", { ownerOnly: true });
   }
   getUpdateStatus() {
+    this.clearReloadRequiredIfUpToDate({ emit: false });
     const config2 = this.getPublicConfig();
     const cache2 = safeReadJson2(this.#checkCachePath);
     const runtime = this.#loadRuntimeState();
@@ -81797,7 +82146,7 @@ var UpdateEngine = class {
     );
     const cacheReusable = Boolean(cache2) && cache2.repo === config2.repo && cacheChannel === config2.channel && !cachedIsPrerelease;
     const now = this.#nowMs();
-    const intervalMinutes = config2.checkIntervalMinutes ?? config2.checkIntervalHours * 60;
+    const intervalMinutes = config2.checkIntervalMinutes;
     const ttlMs = intervalMinutes * 6e4;
     if (!opts.force && cache2 && cacheReusable && Number.isFinite(Date.parse(cache2.checkedAt)) && now - Date.parse(cache2.checkedAt) < ttlMs) {
       return this.getUpdateStatus();
@@ -82458,43 +82807,78 @@ var UpdateEngine = class {
       throw new Error(`agy plugin validate --strict failed: ${agyRes.stderr || agyRes.stdout}`);
     }
   }
-  async #tryRefreshAntigravityMcpServer() {
-    const lsAddr = this.#env["ANTIGRAVITY_LS_ADDRESS"]?.trim();
-    const csrf = this.#env["ANTIGRAVITY_CSRF_TOKEN"]?.trim();
-    if (!lsAddr || !csrf) return false;
-    const rawBase = lsAddr.startsWith("http://") || lsAddr.startsWith("https://") ? lsAddr.replace(/\/+$/, "") : `http://${lsAddr}`;
-    let base;
-    try {
-      const parsed = new URL(rawBase);
-      const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:" || host !== "127.0.0.1" && host !== "::1" && host !== "localhost") {
-        return false;
-      }
-      base = parsed.origin;
-    } catch {
-      return false;
+  async refreshConnectedMcpServers() {
+    const storedCfg = this.#loadStoredConfig();
+    if (!storedCfg.autoRefreshMcp) {
+      const message3 = "Auto-refresh MCP is disabled.";
+      this.#lastRefreshAt = new Date(this.#nowMs()).toISOString();
+      this.#lastRefreshOk = false;
+      this.#lastRefreshMessage = message3;
+      return { ok: false, attempted: 0, succeeded: 0, message: message3 };
     }
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5e3);
-      timer.unref();
-      const res = await this.#fetchImpl(
-        `${base}/exa.language_server_pb.LanguageServerService/RefreshMcpServers`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-codeium-csrf-token": csrf
-          },
-          body: JSON.stringify({ serverName: "antigravity-remote_hub" }),
-          redirect: "error",
-          signal: controller.signal
+    const targetsByOrigin = /* @__PURE__ */ new Map();
+    const addTarget = (lsAddressRaw, csrfRaw) => {
+      const lsAddr = lsAddressRaw?.trim();
+      const csrf = csrfRaw?.trim();
+      if (!lsAddr || !csrf) return;
+      const rawBase = lsAddr.startsWith("http://") || lsAddr.startsWith("https://") ? lsAddr.replace(/\/+$/, "") : `http://${lsAddr}`;
+      try {
+        const parsed = new URL(rawBase);
+        const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:" || host !== "127.0.0.1" && host !== "::1" && host !== "localhost") {
+          return;
         }
-      ).finally(() => clearTimeout(timer));
-      return res.ok;
-    } catch {
-      return false;
+        targetsByOrigin.set(parsed.origin, csrf);
+      } catch {
+      }
+    };
+    for (const target of this.#getLsTargets?.() ?? []) {
+      addTarget(target.lsAddress, target.csrfToken);
     }
+    addTarget(this.#env["ANTIGRAVITY_LS_ADDRESS"], this.#env["ANTIGRAVITY_CSRF_TOKEN"]);
+    const entries = [...targetsByOrigin.entries()];
+    if (entries.length === 0) {
+      const message3 = "No active Antigravity Language Server bridge is registered.";
+      this.#lastRefreshAt = new Date(this.#nowMs()).toISOString();
+      this.#lastRefreshOk = false;
+      this.#lastRefreshMessage = message3;
+      return { ok: false, attempted: 0, succeeded: 0, message: message3 };
+    }
+    const results = await Promise.allSettled(
+      entries.map(async ([base, csrf]) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5e3);
+        timer.unref();
+        const res = await this.#fetchImpl(
+          `${base}/exa.language_server_pb.LanguageServerService/RefreshMcpServers`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-codeium-csrf-token": csrf
+            },
+            body: JSON.stringify({ serverName: "antigravity-remote_hub" }),
+            redirect: "error",
+            signal: controller.signal
+          }
+        ).finally(() => clearTimeout(timer));
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        return true;
+      })
+    );
+    const succeeded = results.filter((r) => r.status === "fulfilled").length;
+    const ok = succeeded > 0;
+    const message2 = ok ? `Refreshed antigravity-remote_hub on ${succeeded}/${entries.length} Language Server window(s).` : `Failed to refresh antigravity-remote_hub on ${entries.length} Language Server window(s).`;
+    this.#lastRefreshAt = new Date(this.#nowMs()).toISOString();
+    this.#lastRefreshOk = ok;
+    this.#lastRefreshMessage = message2;
+    return { ok, attempted: entries.length, succeeded, message: message2 };
+  }
+  async #tryRefreshAntigravityMcpServer() {
+    const res = await this.refreshConnectedMcpServers();
+    return res.ok;
   }
 };
 
@@ -84237,129 +84621,26 @@ function mergeNestedDaemonConfigPatch(base, patch, diffOut, prefix = "") {
   }
   return next;
 }
-async function tryInvokeLocalHostAttachRpc(configDir, method, params) {
-  const descPath = join15(configDir, "host-endpoint.json");
-  if (!existsSync16(descPath)) return { handled: false };
-  let rawJson;
-  try {
-    rawJson = JSON.parse(readFileSync10(descPath, "utf8"));
-  } catch {
-    return { handled: false };
-  }
-  const descRes = HubEndpointDescriptorSchema.safeParse(rawJson);
-  if (!descRes.success) return { handled: false };
-  const desc = descRes.data;
-  if (!isProcessAlive(desc.pid)) return { handled: false };
-  const targetEndpoint = desc.pipeOrSocket || deriveIpcEndpointPath("host", { configDir });
-  return new Promise((resolvePromise, rejectPromise) => {
-    const socket = createConnection4(targetEndpoint);
-    const framer = new NdjsonFramer();
-    let authenticated = false;
-    let settled = false;
-    const helloId = randomUUID9();
-    const rpcId = randomUUID9();
-    const cleanup = () => {
-      try {
-        socket.end();
-        socket.destroy();
-      } catch {
-      }
-    };
-    const failUnhandled = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      cleanup();
-      resolvePromise({ handled: false });
-    };
-    const failRpc = (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      cleanup();
-      rejectPromise(err);
-    };
-    const succeed = (result) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      cleanup();
-      resolvePromise({ handled: true, result });
-    };
-    const timer = setTimeout(() => {
-      if (!authenticated) {
-        failUnhandled();
-      } else {
-        failRpc(new Error(`Local Host attach RPC "${String(method)}" timed out.`));
-      }
-    }, 15e3);
-    timer.unref();
-    socket.on("error", () => {
-      if (!authenticated) {
-        failUnhandled();
-      } else {
-        failRpc(new Error(`Local Host attach IPC socket error during "${String(method)}".`));
-      }
-    });
-    socket.on("close", () => {
-      if (!settled) {
-        if (!authenticated) {
-          failUnhandled();
-        } else {
-          failRpc(new Error(`Local Host attach IPC connection closed during "${String(method)}".`));
-        }
-      }
-    });
-    socket.on("connect", () => {
-      socket.write(
-        encodeNdjsonLine({
-          jsonrpc: "2.0",
-          id: helloId,
-          method: "attach/hello",
-          params: { bootToken: desc.bootToken }
-        })
-      );
-    });
-    socket.on("data", (chunk) => {
-      let messages;
-      try {
-        messages = framer.push(chunk);
-      } catch (err) {
-        failRpc(err instanceof Error ? err : new Error("Attach IPC framing error"));
-        return;
-      }
-      for (const raw of messages) {
-        if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-        const msg = raw;
-        if (msg.id === helloId) {
-          if (msg.error) {
-            failUnhandled();
-            return;
-          }
-          authenticated = true;
-          socket.write(
-            encodeNdjsonLine({
-              jsonrpc: "2.0",
-              id: rpcId,
-              method,
-              params
-            })
-          );
-        } else if (msg.id === rpcId) {
-          if (msg.error) {
-            failRpc(
-              new Error(
-                typeof msg.error.message === "string" ? msg.error.message : `Local Host attach RPC "${String(method)}" failed.`
-              )
-            );
-          } else {
-            succeed(msg.result);
-          }
-          return;
-        }
-      }
-    });
+async function tryInvokeLocalHostAttachRpc(configDir, method, params, expectedPublicKeyPem) {
+  const client = new LocalHostAttachClient(configDir, () => {
+  }, {
+    expectedPublicKeyPem: expectedPublicKeyPem ?? readLocalHostDaemonPublicKeyPem(configDir)
   });
+  try {
+    const connected = await client.connect();
+    if (!connected) {
+      return { handled: false };
+    }
+    const result = await client.invoke(method, params);
+    return { handled: true, result };
+  } catch (err) {
+    if (err?.code === "LOCAL_HOST_UNAVAILABLE") {
+      return { handled: false };
+    }
+    throw err;
+  } finally {
+    client.close();
+  }
 }
 function parseIdentityRuleSpec(raw) {
   const trimmed = raw.trim();
@@ -84573,11 +84854,17 @@ var LocalHubService = class {
   #lastBrokerVersion;
   #lastRelayVersion;
   #ipcStatsProvider;
+  #getConnectedClientsProvider;
+  #getLsTargetsProvider;
+  #pluginDirWatcher = null;
+  #pluginPollTimer;
+  #pluginDebounceTimer;
+  #lastSeenDiskPluginVersion;
   constructor(opts = {}) {
     this.store = opts.store ?? new LocalHubStore();
     this.identity = this.store.loadOrCreateIdentity();
     this.x25519Identity = this.store.loadOrCreateX25519KeyPair();
-    this.hubVersion = opts.hubVersion ?? "8.0.0";
+    this.hubVersion = opts.hubVersion ?? "9.0.0";
     this.#transportFactory = opts.transportFactory ?? createTransportAdapter;
     this.#fetchImpl = opts.fetchImpl;
     this.#trustedDelegationSignerPublicKeys = [...opts.trustedDelegationSignerPublicKeys ?? []];
@@ -84605,6 +84892,10 @@ var LocalHubService = class {
       currentVersion: this.hubVersion,
       fetchImpl: this.#fetchImpl,
       emitEvent: emitLocal,
+      getLsTargets: () => this.#getLsTargetsProvider?.() ?? [],
+      hasStaleMcpClient: (expectedVersion) => (this.#getConnectedClientsProvider?.() ?? []).some(
+        (c) => (c.kind === "mcp_agent" || c.kind === "mcp_app_ui") && c.clientVersion !== void 0 && c.clientVersion !== expectedVersion
+      ),
       onAutoRolloutFleet: async (version2) => {
         const hubCfg = this.store.loadHubConfig();
         if (hubCfg.autoRolloutHubId && !this.#isLocalHostId(hubCfg.autoRolloutHubId)) {
@@ -84654,17 +84945,21 @@ var LocalHubService = class {
         return {
           channel: cfg.channel,
           autoCheck: cfg.autoCheck,
-          checkIntervalHours: cfg.checkIntervalHours,
+          checkIntervalMinutes: cfg.checkIntervalMinutes,
           autoApply: cfg.autoApply,
-          autoRolloutFleet: cfg.autoRolloutFleet
+          autoRolloutFleet: cfg.autoRolloutFleet,
+          autoRefreshMcp: cfg.autoRefreshMcp,
+          autoRestartOnStalePlugin: cfg.autoRestartOnStalePlugin
         };
       },
       applySharedUpdateConfig: (cfg) => {
         this.updateEngine.setConfig({
           ...cfg.autoCheck !== void 0 ? { autoCheck: cfg.autoCheck } : {},
-          ...cfg.checkIntervalHours !== void 0 ? { checkIntervalHours: Math.max(1, Math.min(168, Math.floor(cfg.checkIntervalHours))) } : {},
+          ...cfg.checkIntervalMinutes !== void 0 ? { checkIntervalMinutes: Math.max(5, Math.min(10080, Math.floor(cfg.checkIntervalMinutes))) } : {},
           ...cfg.autoApply !== void 0 ? { autoApply: cfg.autoApply } : {},
-          ...cfg.autoRolloutFleet !== void 0 ? { autoRolloutFleet: cfg.autoRolloutFleet } : {}
+          ...cfg.autoRolloutFleet !== void 0 ? { autoRolloutFleet: cfg.autoRolloutFleet } : {},
+          ...cfg.autoRefreshMcp !== void 0 ? { autoRefreshMcp: cfg.autoRefreshMcp } : {},
+          ...cfg.autoRestartOnStalePlugin !== void 0 ? { autoRestartOnStalePlugin: cfg.autoRestartOnStalePlugin } : {}
         });
         this.#scheduleAutoUpdateInterval();
       },
@@ -84686,6 +84981,15 @@ var LocalHubService = class {
           hostId: this.identity.hostId,
           revision
         });
+      },
+      getCanonicalRelayOrigin: (hostId) => {
+        const ep = this.#discoveredCache.get(hostId)?.relayEndpoint;
+        if (!ep) return void 0;
+        try {
+          return new URL(ep).origin;
+        } catch {
+          return void 0;
+        }
       },
       fetchImpl: this.#fetchImpl
     });
@@ -84716,6 +85020,7 @@ var LocalHubService = class {
       }, 15e3);
       this.#autoUpdateStartupTimer.unref();
       this.#scheduleAutoUpdateInterval();
+      this.#startPluginBundleWatcher();
     }
     if (opts.enableBackgroundSync !== false && this.#autoUpdateTimerEnabled) {
       this.syncManager.start();
@@ -84745,6 +85050,21 @@ var LocalHubService = class {
     if (this.#autoUpdateIntervalTimer) {
       clearInterval(this.#autoUpdateIntervalTimer);
       this.#autoUpdateIntervalTimer = void 0;
+    }
+    if (this.#pluginDebounceTimer) {
+      clearTimeout(this.#pluginDebounceTimer);
+      this.#pluginDebounceTimer = void 0;
+    }
+    if (this.#pluginPollTimer) {
+      clearInterval(this.#pluginPollTimer);
+      this.#pluginPollTimer = void 0;
+    }
+    if (this.#pluginDirWatcher) {
+      try {
+        this.#pluginDirWatcher.close();
+      } catch {
+      }
+      this.#pluginDirWatcher = null;
     }
     this.syncManager.stop();
     this.metrics.stop();
@@ -84837,7 +85157,16 @@ var LocalHubService = class {
           (r) => hubConfig.preferredA2aBindings !== void 0 && hubConfig.preferredA2aBindings.length > 0 ? { ...r, preferredBindings: [...hubConfig.preferredA2aBindings] } : r
         ),
         fallbackTransports: remaining
-      } : {}
+      } : {},
+      onFailover: (ev) => {
+        if (ev.isFailback) {
+          this.#degradedTransports.delete(ev.hostId);
+          this.#recordTransportOutcome(ev.hostId, ev.toKind, true);
+        } else {
+          this.recordTransportFailover(ev.hostId, ev.fromKind, ev.toKind, ev.reason);
+          this.#recordTransportOutcome(ev.hostId, ev.fromKind, false, void 0, ev.reason);
+        }
+      }
     };
   }
   #isLocalHostId(hostId) {
@@ -85365,11 +85694,15 @@ var LocalHubService = class {
         if (!this.#degradedTransports.has(hostId) || prevKind && prevKind !== activeKind) {
           this.metrics.recordTransportFailover();
         }
-        const reason = `active transport failed over from ${preferredKind} to ${activeKind}`;
+        const prevDegraded = this.#degradedTransports.get(hostId);
+        const prevDiagErr = byKind?.get(preferredKind)?.lastError;
+        const genericFallbackReason = `active transport failed over from ${preferredKind} to ${activeKind}`;
+        const preservedReason = (prevDegraded?.reason && !prevDegraded.reason.startsWith("active transport failed over") ? prevDegraded.reason : void 0) ?? (prevDiagErr && !prevDiagErr.startsWith("active transport failed over") ? prevDiagErr : void 0);
+        const reason = preservedReason ?? genericFallbackReason;
         this.#degradedTransports.set(hostId, {
           fromKind: prevKind && prevKind !== activeKind ? prevKind : preferredKind,
           toKind: activeKind,
-          reason: "active transport failed over from preferred transport",
+          reason,
           updatedAt: (/* @__PURE__ */ new Date()).toISOString()
         });
         this.#recordTransportOutcome(hostId, preferredKind, false, void 0, reason);
@@ -86205,6 +86538,18 @@ var LocalHubService = class {
         kind: "competing_auto_rollout_hubs",
         severity: "warn",
         message: `Multiple Hubs have autoRolloutFleet enabled without an assigned autoRolloutHubId: ${competingHubs.join(", ")}.`
+      });
+    }
+    for (const [diagHostId, diag] of this.#cachedHostDiagnostics.entries()) {
+      const fw = diag.firewallStatus;
+      if (!fw || fw.status !== "missing" && fw.status !== "elevation_required") continue;
+      const missingDesc = fw.rules.filter((r) => !r.present).map((r) => `${r.protocol} ${r.port}`).join(", ");
+      const hostLabel = diag.displayName || diagHostId;
+      alerts.push({
+        kind: "firewall_rule_missing",
+        severity: "warn",
+        hostId: diagHostId,
+        message: fw.status === "elevation_required" ? `Host ${hostLabel} needs administrator elevation to apply firewall rule(s): ${missingDesc || "configured ports"}.` : `Host ${hostLabel} is missing scoped firewall rule(s): ${missingDesc || "configured ports"}.`
       });
     }
     const syncStatus = this.syncManager.getStatus();
@@ -87849,8 +88194,22 @@ var LocalHubService = class {
           endpoint: item.relayEndpoint,
           brokerUrl: brokerOrigin
         };
+        let canonicalRelayOrigin;
+        try {
+          canonicalRelayOrigin = new URL(item.relayEndpoint).origin;
+        } catch {
+          canonicalRelayOrigin = void 0;
+        }
+        const existingNonStaleTransports = (existing ? existing.transports && existing.transports.length > 0 ? existing.transports : [existing.transport, ...existing.fallbackTransports ?? []] : []).filter((t) => {
+          if (!canonicalRelayOrigin || t.kind !== "relay-wss-e2ee") return true;
+          try {
+            return new URL(t.endpoint).origin === canonicalRelayOrigin;
+          } catch {
+            return false;
+          }
+        });
         const rawTransports = [
-          ...existing ? existing.transports && existing.transports.length > 0 ? existing.transports : [existing.transport, ...existing.fallbackTransports ?? []] : [],
+          ...existingNonStaleTransports,
           ...item.transports.map((t) => ({
             ...t,
             ...t.kind === "relay-wss-e2ee" && !t.brokerUrl ? { brokerUrl: brokerOrigin } : {}
@@ -88482,7 +88841,22 @@ var LocalHubService = class {
       });
     }
     if (existing) {
+      let discoveredRelayOrigin;
+      if (discovered?.relayEndpoint) {
+        try {
+          discoveredRelayOrigin = new URL(discovered.relayEndpoint).origin;
+        } catch {
+          discoveredRelayOrigin = void 0;
+        }
+      }
       for (const t of existing.transports ?? [existing.transport, ...existing.fallbackTransports ?? []]) {
+        if (discoveredRelayOrigin && t.kind === "relay-wss-e2ee") {
+          try {
+            if (new URL(t.endpoint).origin !== discoveredRelayOrigin) continue;
+          } catch {
+            continue;
+          }
+        }
         addTransport(t);
       }
     }
@@ -89135,10 +89509,15 @@ var LocalHubService = class {
   }
   async #invokeHostAdminRpc(hostId, method, params) {
     if (this.#isLocalHostId(hostId)) {
+      if (this.#localAttachClient?.isConnected()) {
+        const result = await this.#localAttachClient.invoke(method, params);
+        return { handled: true, result };
+      }
       const localAttach = await tryInvokeLocalHostAttachRpc(
         this.store.configDir,
         method,
-        params
+        params,
+        readLocalHostDaemonPublicKeyPem(this.store.configDir) ?? this.identity.publicKeyPem
       );
       if (localAttach.handled) {
         return localAttach;
@@ -89961,6 +90340,55 @@ var LocalHubService = class {
   setIpcStatsProvider(provider) {
     this.#ipcStatsProvider = provider;
   }
+  setMcpClientProviders(providers) {
+    this.#getConnectedClientsProvider = providers?.getConnectedClients;
+    this.#getLsTargetsProvider = providers?.getLsTargets;
+  }
+  notifyIpcClientsChanged() {
+    this.updateEngine.clearReloadRequiredIfUpToDate({ emit: true });
+  }
+  #startPluginBundleWatcher() {
+    const pluginDir = this.updateEngine.getPluginInstallDir();
+    this.#lastSeenDiskPluginVersion = this.hubVersion;
+    const checkDiskPlugin = () => {
+      const installedVersion = this.updateEngine.getInstalledPluginVersion();
+      if (!installedVersion) return;
+      if (installedVersion === this.#lastSeenDiskPluginVersion) return;
+      this.#lastSeenDiskPluginVersion = installedVersion;
+      if (installedVersion === this.hubVersion) return;
+      this.#emitLocalEvent("plugin.updated", {
+        installedVersion,
+        runningVersion: this.hubVersion
+      });
+      void this.updateEngine.refreshConnectedMcpServers().catch(() => {
+      });
+    };
+    const scheduleCheck = () => {
+      if (this.#pluginDebounceTimer) clearTimeout(this.#pluginDebounceTimer);
+      this.#pluginDebounceTimer = setTimeout(() => {
+        this.#pluginDebounceTimer = void 0;
+        checkDiskPlugin();
+      }, 2e3);
+      this.#pluginDebounceTimer.unref();
+    };
+    if (existsSync16(pluginDir)) {
+      try {
+        this.#pluginDirWatcher = watch2(pluginDir, (_ev, fname) => {
+          const name = typeof fname === "string" ? fname : "";
+          if (!name || name === "plugin.json" || name.endsWith(".mjs")) {
+            scheduleCheck();
+          }
+        });
+        this.#pluginDirWatcher.unref?.();
+      } catch {
+        this.#pluginDirWatcher = null;
+      }
+    }
+    this.#pluginPollTimer = setInterval(() => {
+      checkDiskPlugin();
+    }, 6e4);
+    this.#pluginPollTimer.unref();
+  }
   #resolveSignedBrokerAuth() {
     const authSession = this.#loadActiveAuthSession();
     if (!authSession) return void 0;
@@ -90340,6 +90768,95 @@ var LocalHubService = class {
     });
     return res;
   }
+  async reconcileHostFirewall(params = {}) {
+    const targetHostId = params.hostId?.trim() || this.identity.hostId;
+    const rpcParams = {
+      ...params.dryRun !== void 0 ? { dryRun: params.dryRun } : {},
+      ...params.includeWireGuard !== void 0 ? { includeWireGuard: params.includeWireGuard } : {}
+    };
+    let res;
+    const rpc = await this.#invokeHostAdminRpc(targetHostId, "host/reconcileFirewall", rpcParams);
+    if (rpc.handled) {
+      res = rpc.result;
+      const existingDiag = this.#cachedHostDiagnostics.get(targetHostId);
+      if (existingDiag) {
+        this.#cachedHostDiagnostics.set(targetHostId, {
+          ...existingDiag,
+          firewallStatus: res.status
+        });
+      }
+    } else {
+      const plat = osPlatform() === "win32" ? "win32" : osPlatform() === "darwin" ? "darwin" : "linux";
+      res = {
+        ok: false,
+        changed: false,
+        dryRun: Boolean(params.dryRun),
+        addedRules: [],
+        removedRules: [],
+        status: {
+          platform: plat,
+          backend: "unsupported",
+          status: "error",
+          autoManageFirewall: false,
+          elevated: false,
+          rules: [],
+          commandHint: "antigravity-remote host firewall sync"
+        },
+        error: "Co-located HostDaemon is not running; run `antigravity-remote host firewall sync` directly."
+      };
+    }
+    this.store.appendAudit({
+      hostId: targetHostId,
+      event: "host.firewall_reconciled",
+      details: {
+        dryRun: res.dryRun,
+        ok: res.ok,
+        status: res.status.status,
+        addedRules: res.addedRules,
+        removedRules: res.removedRules
+      }
+    });
+    return {
+      ...res,
+      hostId: targetHostId
+    };
+  }
+  getMcpRuntimeStatus() {
+    this.updateEngine.clearReloadRequiredIfUpToDate({ emit: false });
+    const updateStatus = this.updateEngine.getUpdateStatus();
+    const updateCfg = this.updateEngine.getPublicConfig();
+    const installedPluginVersion = this.updateEngine.getInstalledPluginVersion();
+    const targetVersion = installedPluginVersion ?? this.hubVersion;
+    const connectedClients = [...this.#getConnectedClientsProvider?.() ?? []];
+    const staleClientCount = connectedClients.filter(
+      (c) => (c.kind === "mcp_agent" || c.kind === "mcp_app_ui") && c.clientVersion !== void 0 && c.clientVersion !== targetVersion
+    ).length;
+    const lsOrigins = /* @__PURE__ */ new Set();
+    for (const target of this.#getLsTargetsProvider?.() ?? []) {
+      const addr = target.lsAddress.trim();
+      if (!addr || !target.csrfToken.trim()) continue;
+      try {
+        const u = new URL(addr.startsWith("http://") || addr.startsWith("https://") ? addr : `http://${addr}`);
+        lsOrigins.add(u.origin);
+      } catch {
+      }
+    }
+    const lastRefresh = this.updateEngine.getLastRefreshInfo();
+    return {
+      currentVersion: this.hubVersion,
+      ...installedPluginVersion !== void 0 ? { installedPluginVersion } : {},
+      ...updateStatus.latestVersion !== void 0 ? { latestVersion: updateStatus.latestVersion } : {},
+      staleClientCount,
+      reloadRequired: updateStatus.reloadRequired,
+      autoRefreshMcp: updateCfg.autoRefreshMcp !== false,
+      autoRestartOnStalePlugin: updateCfg.autoRestartOnStalePlugin !== false,
+      lsBridgeCount: lsOrigins.size,
+      ...lastRefresh.lastRefreshAt !== void 0 ? { lastRefreshAt: lastRefresh.lastRefreshAt } : {},
+      ...lastRefresh.lastRefreshOk !== void 0 ? { lastRefreshOk: lastRefresh.lastRefreshOk } : {},
+      ...lastRefresh.lastRefreshMessage !== void 0 ? { lastRefreshMessage: lastRefresh.lastRefreshMessage } : {},
+      connectedClients
+    };
+  }
 };
 var DEFAULT_SWARM_WORKSTREAMS_IPC_BUDGET_BYTES = 25e5;
 function trimPostText(text, maxChars) {
@@ -90466,7 +90983,9 @@ var AGENT_ADMIN_IPC_METHODS = /* @__PURE__ */ new Set([
   "hub/listHostDrivers",
   "hub/getAgentCard",
   "hub/pollEvents",
-  "hub/getTurboStepUpStatus"
+  "hub/getTurboStepUpStatus",
+  "hub/reconcileHostFirewall",
+  "hub/getMcpRuntimeStatus"
 ]);
 var HUMAN_ONLY_IPC_METHODS = /* @__PURE__ */ new Set([
   "hub/restart",
@@ -90497,6 +91016,18 @@ function verifiedSessionActor(clientKind) {
   if (clientKind === "mcp_agent") return "mcp_agent";
   return verifiedHumanActor(clientKind);
 }
+function isValidLoopbackLsAddress(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const normalized = trimmed.startsWith("http://") || trimmed.startsWith("https://") ? trimmed : `http://${trimmed}`;
+  try {
+    const u = new URL(normalized);
+    const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return (u.protocol === "http:" || u.protocol === "https:") && (host === "127.0.0.1" || host === "::1" || host === "localhost");
+  } catch {
+    return false;
+  }
+}
 var MAX_IPC_EVENT_SUBSCRIPTIONS = 64;
 async function startHubIpcServer(opts) {
   const { service } = opts;
@@ -90516,8 +91047,8 @@ async function startHubIpcServer(opts) {
   const eventSubscriptions = /* @__PURE__ */ new Map();
   service.setIpcStatsProvider(() => {
     const ipcClientsByKind = {};
-    for (const kind of connectedClients.values()) {
-      ipcClientsByKind[kind] = (ipcClientsByKind[kind] ?? 0) + 1;
+    for (const entry of connectedClients.values()) {
+      ipcClientsByKind[entry.kind] = (ipcClientsByKind[entry.kind] ?? 0) + 1;
     }
     return {
       pipePath: endpointPath,
@@ -90525,6 +91056,24 @@ async function startHubIpcServer(opts) {
       ipcClientsByKind,
       sseSubscribers: eventSubscriptions.size
     };
+  });
+  service.setMcpClientProviders({
+    getConnectedClients: () => [...connectedClients.values()].map((c) => ({
+      clientId: c.clientId,
+      kind: c.kind,
+      ...c.clientVersion !== void 0 ? { clientVersion: c.clientVersion } : {},
+      hasLsBridge: Boolean(c.lsAddress && c.csrfToken),
+      connectedAt: c.connectedAt
+    })),
+    getLsTargets: () => {
+      const out = [];
+      for (const c of connectedClients.values()) {
+        if (c.lsAddress && c.csrfToken) {
+          out.push({ lsAddress: c.lsAddress, csrfToken: c.csrfToken });
+        }
+      }
+      return out;
+    }
   });
   const unsubscribeHubEvents = service.subscribeEvents((seq, event) => {
     for (const [socketId, sub] of eventSubscriptions.entries()) {
@@ -90544,9 +91093,22 @@ async function startHubIpcServer(opts) {
       roleTokens: { mcp_agent: agentBootToken },
       hubHostId: service.identity.hostId,
       hubVersion: service.hubVersion,
+      onHello(ctx, meta3) {
+        const lsAddress = meta3.lsAddress && isValidLoopbackLsAddress(meta3.lsAddress) ? meta3.lsAddress.trim() : void 0;
+        const csrfToken = lsAddress && meta3.csrfToken ? meta3.csrfToken.trim() : void 0;
+        connectedClients.set(ctx.socketId, {
+          clientId: ctx.socketId,
+          kind: ctx.clientKind,
+          ...meta3.clientVersion !== void 0 ? { clientVersion: meta3.clientVersion } : {},
+          ...lsAddress !== void 0 && csrfToken !== void 0 ? { lsAddress, csrfToken } : {},
+          connectedAt: (/* @__PURE__ */ new Date()).toISOString()
+        });
+        service.notifyIpcClientsChanged();
+      },
       onSocketClosed(socketId) {
         connectedClients.delete(socketId);
         eventSubscriptions.delete(socketId);
+        service.notifyIpcClientsChanged();
       },
       onError(err) {
         try {
@@ -90556,7 +91118,14 @@ async function startHubIpcServer(opts) {
         }
       },
       async onRequest(method, params, ctx) {
-        connectedClients.set(ctx.socketId, ctx.clientKind);
+        if (!connectedClients.has(ctx.socketId)) {
+          connectedClients.set(ctx.socketId, {
+            clientId: ctx.socketId,
+            kind: ctx.clientKind,
+            ...ctx.clientVersion !== void 0 ? { clientVersion: ctx.clientVersion } : {},
+            connectedAt: (/* @__PURE__ */ new Date()).toISOString()
+          });
+        }
         const reqStartedAt = performance.now();
         let reqFailed = false;
         try {
@@ -90981,6 +91550,12 @@ async function startHubIpcServer(opts) {
             key: String(params["key"] ?? "")
           });
         }
+        case "hub/reconcileHostFirewall":
+          return service.reconcileHostFirewall(
+            params
+          );
+        case "hub/getMcpRuntimeStatus":
+          return service.getMcpRuntimeStatus();
         default:
           throw new Error(`Unknown Local Hub IPC method: ${method}`);
       }
@@ -90990,6 +91565,7 @@ async function startHubIpcServer(opts) {
     eventSubscriptions.clear();
     connectedClients.clear();
     service.setIpcStatsProvider(void 0);
+    service.setMcpClientProviders(void 0);
     throw err;
   }
   const descriptor = {
@@ -91011,6 +91587,7 @@ async function startHubIpcServer(opts) {
       eventSubscriptions.clear();
       connectedClients.clear();
       service.setIpcStatsProvider(void 0);
+      service.setMcpClientProviders(void 0);
       await handle.close();
       const current = service.store.readEndpointDescriptor();
       if (current && current.pid === process.pid) {

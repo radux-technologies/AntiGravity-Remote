@@ -19762,9 +19762,6 @@ var DEFAULT_MAX_MESSAGE_BYTES = 64 * 1024;
 var DEFAULT_MAX_PATCH_BYTES = 2 * 1024 * 1024;
 var DEFAULT_MAX_ARTIFACT_CHUNK_BYTES = 256 * 1024;
 var DEFAULT_MAX_STAGE_BYTES = 1024 * 1024;
-function normalizeUpdateChannel(_raw) {
-  return "stable";
-}
 
 // packages/protocol/src/ahp.ts
 var MAX_AHP_FRAME_BYTES = 2 * 1024 * 1024;
@@ -20505,7 +20502,8 @@ var AuthHealthWarningKindSchema = external_exports.enum([
   "legacy_peer_missing_owner_identity",
   "low_disk_space",
   "competing_auto_rollout_hubs",
-  "hub_sync_conflict"
+  "hub_sync_conflict",
+  "firewall_rule_missing"
 ]);
 var SessionStreamEntryTypeSchema = external_exports.enum([
   "turn.delta",
@@ -20574,12 +20572,13 @@ var EventTypeSchema = external_exports.enum([
   "swarm.local_updated",
   "upgrade.progress",
   "host.config_updated",
-  "session.queue_updated"
+  "session.queue_updated",
+  "plugin.updated"
 ]);
 var SetupCardModeSchema = external_exports.enum(["core", "relay", "lan_mtls", "overlay"]);
 var SetupModeSchema = external_exports.enum(["core", "relay", "lan_mtls", "overlay", "all"]);
 var AgentControlPolicySchema = external_exports.enum(["standard", "updates", "admin", "unrestricted"]);
-var UpdateChannelSchema = external_exports.enum(["stable", "canary", "prerelease"]).transform((v) => normalizeUpdateChannel(v));
+var UpdateChannelSchema = external_exports.literal("stable");
 var SetupPlanOptionsSchema = external_exports.object({
   brokerUrl: external_exports.string().min(1).max(512).optional(),
   headscaleUrl: external_exports.string().min(1).max(512).optional(),
@@ -20599,9 +20598,10 @@ var UpdateConfigPatchSchema = external_exports.object({
   channel: UpdateChannelSchema.optional(),
   autoCheck: external_exports.boolean().optional(),
   autoApply: external_exports.boolean().optional(),
-  checkIntervalHours: external_exports.number().int().min(1).max(168).optional(),
   checkIntervalMinutes: external_exports.number().int().min(5).max(10080).optional(),
   autoRolloutFleet: external_exports.boolean().optional(),
+  autoRefreshMcp: external_exports.boolean().optional(),
+  autoRestartOnStalePlugin: external_exports.boolean().optional(),
   updatePlugin: external_exports.boolean().optional(),
   updateHostDaemon: external_exports.boolean().optional(),
   updateCli: external_exports.boolean().optional(),
@@ -21553,7 +21553,9 @@ var HubConfigSchema = external_exports.object({
   mirrorToDesktopConversations: DesktopBookmarkMirrorModeSchema.optional(),
   syncEnabled: external_exports.boolean().optional(),
   autoRolloutHubId: external_exports.string().min(1).max(128).optional(),
-  preferredA2aBindings: external_exports.array(A2aProtocolBindingSchema).min(1).max(3).optional()
+  preferredA2aBindings: external_exports.array(A2aProtocolBindingSchema).min(1).max(3).optional(),
+  autoRefreshMcp: external_exports.boolean().optional(),
+  autoRestartOnStalePlugin: external_exports.boolean().optional()
 }).strict();
 var HubConfigPatchSchema = HubConfigSchema;
 var KnownHostPatchSchema = external_exports.object({
@@ -21628,6 +21630,8 @@ var DaemonConfigPatchSchema = external_exports.object({
   overlayWhoisAuth: external_exports.boolean().optional(),
   overlayAutoSelfSignedCert: external_exports.boolean().optional(),
   overlaySocketPath: external_exports.string().min(1).max(1024).optional(),
+  autoManageFirewall: external_exports.boolean().optional(),
+  firewallIncludeWireGuard: external_exports.boolean().optional(),
   relay: external_exports.object({
     enabled: external_exports.boolean().optional(),
     brokerUrl: external_exports.string().min(1).max(512).optional()
@@ -22011,8 +22015,89 @@ var UiToolInputSchemas = {
     hostId: NonEmptyId.optional(),
     sessionId: NonEmptyId.optional(),
     swarmId: SwarmIdSchema.optional()
-  }).strict()
+  }).strict(),
+  app_reconcile_host_firewall: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    dryRun: external_exports.boolean().optional(),
+    includeWireGuard: external_exports.boolean().optional()
+  }).strict(),
+  app_get_mcp_runtime_status: external_exports.object({}).strict()
 };
+var FirewallServiceKindSchema = external_exports.enum(["https", "grpc", "wireguard"]);
+var FirewallRuleScopeSchema = external_exports.enum(["lan", "tailnet", "global"]);
+var FirewallBackendKindSchema = external_exports.enum([
+  "windows_netsecurity",
+  "ufw",
+  "firewalld",
+  "macos_alf",
+  "unsupported"
+]);
+var FirewallOverallStateSchema = external_exports.enum([
+  "ok",
+  "missing",
+  "elevation_required",
+  "not_required",
+  "disabled",
+  "error"
+]);
+var FirewallRuleStatusSchema = external_exports.object({
+  name: external_exports.string().min(1).max(256),
+  service: FirewallServiceKindSchema,
+  protocol: external_exports.enum(["TCP", "UDP"]),
+  port: external_exports.number().int().min(1).max(65535),
+  scope: FirewallRuleScopeSchema,
+  present: external_exports.boolean(),
+  profiles: external_exports.array(external_exports.string().min(1).max(64)).max(8).optional(),
+  remoteAddresses: external_exports.string().max(256).optional()
+}).strict();
+var FirewallStatusSchema = external_exports.object({
+  platform: HostPlatformSchema,
+  backend: FirewallBackendKindSchema,
+  status: FirewallOverallStateSchema,
+  autoManageFirewall: external_exports.boolean(),
+  elevated: external_exports.boolean(),
+  rules: external_exports.array(FirewallRuleStatusSchema),
+  staleRules: external_exports.array(external_exports.string().min(1).max(256)).optional(),
+  commandHint: external_exports.string().max(2048).optional(),
+  lastReconciledAt: IsoTimestamp.optional(),
+  error: external_exports.string().max(1024).optional()
+}).strict();
+var ReconcileFirewallResponseSchema = external_exports.object({
+  ok: external_exports.boolean(),
+  changed: external_exports.boolean(),
+  dryRun: external_exports.boolean(),
+  addedRules: external_exports.array(external_exports.string().min(1).max(256)),
+  removedRules: external_exports.array(external_exports.string().min(1).max(256)),
+  status: FirewallStatusSchema,
+  error: external_exports.string().max(1024).optional()
+}).strict();
+var LocalIpcClientKindSchema = external_exports.enum([
+  "mcp_agent",
+  "mcp_app_ui",
+  "sidecar_ui",
+  "human_cli"
+]);
+var McpConnectedClientInfoSchema = external_exports.object({
+  clientId: NonEmptyId,
+  kind: LocalIpcClientKindSchema,
+  clientVersion: external_exports.string().min(1).max(64).optional(),
+  hasLsBridge: external_exports.boolean(),
+  connectedAt: IsoTimestamp
+}).strict();
+var McpRuntimeStatusSchema = external_exports.object({
+  currentVersion: external_exports.string().min(1).max(64),
+  installedPluginVersion: external_exports.string().min(1).max(64).optional(),
+  latestVersion: external_exports.string().min(1).max(64).optional(),
+  staleClientCount: external_exports.number().int().nonnegative(),
+  reloadRequired: external_exports.boolean(),
+  autoRefreshMcp: external_exports.boolean(),
+  autoRestartOnStalePlugin: external_exports.boolean(),
+  lsBridgeCount: external_exports.number().int().nonnegative(),
+  lastRefreshAt: IsoTimestamp.optional(),
+  lastRefreshOk: external_exports.boolean().optional(),
+  lastRefreshMessage: external_exports.string().max(1024).optional(),
+  connectedClients: external_exports.array(McpConnectedClientInfoSchema)
+}).strict();
 
 // packages/protocol/src/permissions.ts
 import { existsSync as existsSync2, lstatSync, readlinkSync, realpathSync } from "node:fs";
@@ -22270,7 +22355,10 @@ async function connectLocalIpcClient(opts) {
     helloRes = await sendRequest("ipc/hello", {
       bootToken: opts.bootToken,
       clientKind: opts.clientKind,
-      clientPid: process.pid
+      clientPid: process.pid,
+      ...opts.clientVersion !== void 0 ? { clientVersion: opts.clientVersion } : {},
+      ...opts.lsAddress !== void 0 ? { lsAddress: opts.lsAddress } : {},
+      ...opts.csrfToken !== void 0 ? { csrfToken: opts.csrfToken } : {}
     });
   } catch (err) {
     socket.destroy();
@@ -22589,6 +22677,11 @@ var AG_A2A_METHOD_EXTENSION_MAP = {
     legacyRpcMethod: "host/applyUpdate",
     restPath: "/v1/extensions/ag/host/applyUpdate"
   },
+  "ag.host/reconcileFirewall": {
+    extensionUri: AG_A2A_EXT.FLEET_ADMIN,
+    legacyRpcMethod: "host/reconcileFirewall",
+    restPath: "/v1/extensions/ag/host/reconcileFirewall"
+  },
   // Swarm, events & audit
   "ag.swarm/list": {
     extensionUri: AG_A2A_EXT.SWARM,
@@ -22821,6 +22914,10 @@ var AG_A2A_METHOD_PARAM_SCHEMAS = {
   "ag.host/getUpdateStatus": EmptyParamsSchema,
   "ag.host/setUpdateConfig": HostSetUpdateConfigParamsSchema,
   "ag.host/applyUpdate": HostApplyUpdateParamsSchema,
+  "ag.host/reconcileFirewall": external_exports.object({
+    dryRun: external_exports.boolean().optional(),
+    includeWireGuard: external_exports.boolean().optional()
+  }).strict(),
   "ag.swarm/list": external_exports.object({
     includeArchived: external_exports.boolean().optional()
   }).strict(),
@@ -23348,9 +23445,11 @@ var HubSyncEnvelopeSchema = external_exports.object({
 var HubStateUpdateConfigSchema = external_exports.object({
   channel: UpdateChannelSchema.optional(),
   autoCheck: external_exports.boolean().optional(),
-  checkIntervalHours: external_exports.number().min(1).max(720).optional(),
+  checkIntervalMinutes: external_exports.number().int().min(5).max(10080).optional(),
   autoApply: external_exports.boolean().optional(),
-  autoRolloutFleet: external_exports.boolean().optional()
+  autoRolloutFleet: external_exports.boolean().optional(),
+  autoRefreshMcp: external_exports.boolean().optional(),
+  autoRestartOnStalePlugin: external_exports.boolean().optional()
 }).loose();
 var HubStateSharedConfigSchema = external_exports.object({
   defaultBrokerUrl: external_exports.string().min(1).max(512).optional(),
@@ -24372,7 +24471,7 @@ function redactHubLogText(raw) {
 }
 
 // packages/local-hub/src/launcher.ts
-var DEFAULT_LOCAL_HUB_VERSION = "8.0.0";
+var DEFAULT_LOCAL_HUB_VERSION = "9.0.0";
 var LOCAL_HUB_LOG_FILENAME = "local-hub.log";
 var LOCAL_HUB_PREV_LOG_FILENAME = "local-hub.prev.log";
 var MAX_LOCAL_HUB_LOG_BYTES = 256 * 1024;
@@ -25357,6 +25456,19 @@ function createLocalIpcHubBridge(opts = {}) {
       return null;
     }
   };
+  const dialSidecarIpc = (endpointPath, bootToken) => {
+    const lsAddress = process.env["ANTIGRAVITY_LS_ADDRESS"]?.trim() || void 0;
+    const csrfToken = process.env["ANTIGRAVITY_CSRF_TOKEN"]?.trim() || void 0;
+    return connectLocalIpcClient({
+      endpointPath,
+      bootToken,
+      clientKind: "sidecar_ui",
+      clientVersion: DEFAULT_LOCAL_HUB_VERSION,
+      ...lsAddress !== void 0 ? { lsAddress } : {},
+      ...csrfToken !== void 0 ? { csrfToken } : {},
+      timeoutMs
+    });
+  };
   const resolveDescriptorAndDial = async () => {
     if (!autoStartHub) {
       if (!existsSync8(endpointFile)) {
@@ -25371,12 +25483,7 @@ function createLocalIpcHubBridge(opts = {}) {
           `Local Hub Daemon is not running (stale PID ${descriptor2.pid} for ${descriptor2.pipeOrSocket}).`
         );
       }
-      return connectLocalIpcClient({
-        endpointPath: descriptor2.pipeOrSocket,
-        bootToken: descriptor2.bootToken,
-        clientKind: "sidecar_ui",
-        timeoutMs
-      });
+      return dialSidecarIpc(descriptor2.pipeOrSocket, descriptor2.bootToken);
     }
     const ensureDescriptor = async () => {
       const existing = readEndpointDescriptor();
@@ -25404,21 +25511,11 @@ function createLocalIpcHubBridge(opts = {}) {
     };
     const descriptor = await ensureDescriptor();
     try {
-      return await connectLocalIpcClient({
-        endpointPath: descriptor.pipeOrSocket,
-        bootToken: descriptor.bootToken,
-        clientKind: "sidecar_ui",
-        timeoutMs
-      });
+      return await dialSidecarIpc(descriptor.pipeOrSocket, descriptor.bootToken);
     } catch (err) {
       if (isPreTransmissionIpcError(err) && !closedBridge) {
         const nextDescriptor = await ensureDescriptor();
-        return connectLocalIpcClient({
-          endpointPath: nextDescriptor.pipeOrSocket,
-          bootToken: nextDescriptor.bootToken,
-          clientKind: "sidecar_ui",
-          timeoutMs
-        });
+        return dialSidecarIpc(nextDescriptor.pipeOrSocket, nextDescriptor.bootToken);
       }
       throw err;
     }
@@ -25711,6 +25808,12 @@ function createLocalIpcHubBridge(opts = {}) {
     getHostDaemonLogs(input2) {
       return callHub("hub/getHostDaemonLogs", { ...input2 }, 3e4);
     },
+    reconcileHostFirewall(input2) {
+      return callHub("hub/reconcileHostFirewall", { ...input2 }, 6e4);
+    },
+    getMcpRuntimeStatus() {
+      return callHub("hub/getMcpRuntimeStatus", {}, 15e3);
+    },
     createSession(input2) {
       return callHub("hub/createSession", { ...input2, actor: "human_sidecar" }, 6e4);
     },
@@ -25873,7 +25976,8 @@ var VALID_HEALTH_KINDS = /* @__PURE__ */ new Set([
   "legacy_peer_missing_owner_identity",
   "low_disk_space",
   "competing_auto_rollout_hubs",
-  "hub_sync_conflict"
+  "hub_sync_conflict",
+  "firewall_rule_missing"
 ]);
 var VALID_STREAM_ENTRY_TYPES = /* @__PURE__ */ new Set([
   "turn.delta",
@@ -27637,7 +27741,6 @@ async function createStandaloneSidecarServer(opts) {
             }
             delete normalizedBody["components"];
           }
-          delete normalizedBody["canaryHostId"];
           const parsed = UiToolInputSchemas.app_update_config.safeParse(normalizedBody);
           if (!parsed.success) {
             sendJson(res, 400, { error: `Invalid update config payload: ${parsed.error.message}` });
@@ -27787,7 +27890,7 @@ async function createStandaloneSidecarServer(opts) {
           );
           return;
         }
-        const hostRouteMatch = /^\/api\/hosts\/([^/]+)\/(config|policy|daemon-config|reload-or-restart|diagnostics|logs|step-up-status|agent-card)$/.exec(pathname);
+        const hostRouteMatch = /^\/api\/hosts\/([^/]+)\/(config|policy|daemon-config|reload-or-restart|diagnostics|logs|step-up-status|agent-card|reconcile-firewall)$/.exec(pathname);
         if (hostRouteMatch) {
           const hostId = decodeRouteParam(hostRouteMatch[1]);
           const subroute = hostRouteMatch[2];
@@ -27980,6 +28083,22 @@ async function createStandaloneSidecarServer(opts) {
                 actor: "human_sidecar"
               })
             );
+            return;
+          }
+          if (subroute === "reconcile-firewall") {
+            if (!opts.bridge.reconcileHostFirewall) {
+              sendJson(res, 501, { error: "Host firewall reconciliation is not supported by this hub bridge." });
+              return;
+            }
+            const parsed = UiToolInputSchemas.app_reconcile_host_firewall.safeParse({
+              ...body,
+              hostId
+            });
+            if (!parsed.success) {
+              sendJson(res, 400, { error: `Invalid reconcile-firewall payload: ${parsed.error.message}` });
+              return;
+            }
+            sendJson(res, 200, await opts.bridge.reconcileHostFirewall(parsed.data));
             return;
           }
         }
@@ -28461,6 +28580,18 @@ async function createStandaloneSidecarServer(opts) {
             return;
           }
           sendJson(res, 200, await opts.bridge.getHubDiagnostics());
+          return;
+        }
+        if (pathname === "/api/hub/mcp-runtime") {
+          if (method !== "GET") {
+            sendJson(res, 405, { error: "Method Not Allowed" });
+            return;
+          }
+          if (!opts.bridge.getMcpRuntimeStatus) {
+            sendJson(res, 501, { error: "MCP runtime status is not supported by this hub bridge." });
+            return;
+          }
+          sendJson(res, 200, await opts.bridge.getMcpRuntimeStatus());
           return;
         }
         if (pathname === "/api/hub/logs") {

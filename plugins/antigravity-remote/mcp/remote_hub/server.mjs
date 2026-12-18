@@ -24603,7 +24603,8 @@ var require_src3 = __commonJS({
 
 // packages/mcp-server/src/index.ts
 import { randomBytes as randomBytes8 } from "node:crypto";
-import { existsSync as existsSync19, lstatSync as lstatSync6, readFileSync as readFileSync11 } from "node:fs";
+import { existsSync as existsSync19, lstatSync as lstatSync6, readFileSync as readFileSync11, watch as watch3 } from "node:fs";
+import { homedir as homedir6 } from "node:os";
 import { dirname as dirname10, join as join17, resolve as resolve11 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
@@ -24685,9 +24686,6 @@ var MANAGE_FLEET_ACTION_REQUIRED_POLICY = {
   apply_setup: "unrestricted",
   get_setup_job: "unrestricted"
 };
-function normalizeUpdateChannel(_raw) {
-  return "stable";
-}
 
 // node_modules/zod/v4/classic/external.js
 var external_exports = {};
@@ -45163,7 +45161,8 @@ var AuthHealthWarningKindSchema = external_exports.enum([
   "legacy_peer_missing_owner_identity",
   "low_disk_space",
   "competing_auto_rollout_hubs",
-  "hub_sync_conflict"
+  "hub_sync_conflict",
+  "firewall_rule_missing"
 ]);
 var SessionStreamEntryTypeSchema = external_exports.enum([
   "turn.delta",
@@ -45232,12 +45231,13 @@ var EventTypeSchema = external_exports.enum([
   "swarm.local_updated",
   "upgrade.progress",
   "host.config_updated",
-  "session.queue_updated"
+  "session.queue_updated",
+  "plugin.updated"
 ]);
 var SetupCardModeSchema = external_exports.enum(["core", "relay", "lan_mtls", "overlay"]);
 var SetupModeSchema = external_exports.enum(["core", "relay", "lan_mtls", "overlay", "all"]);
 var AgentControlPolicySchema = external_exports.enum(["standard", "updates", "admin", "unrestricted"]);
-var UpdateChannelSchema = external_exports.enum(["stable", "canary", "prerelease"]).transform((v) => normalizeUpdateChannel(v));
+var UpdateChannelSchema = external_exports.literal("stable");
 var SetupPlanOptionsSchema = external_exports.object({
   brokerUrl: external_exports.string().min(1).max(512).optional(),
   headscaleUrl: external_exports.string().min(1).max(512).optional(),
@@ -45257,9 +45257,10 @@ var UpdateConfigPatchSchema = external_exports.object({
   channel: UpdateChannelSchema.optional(),
   autoCheck: external_exports.boolean().optional(),
   autoApply: external_exports.boolean().optional(),
-  checkIntervalHours: external_exports.number().int().min(1).max(168).optional(),
   checkIntervalMinutes: external_exports.number().int().min(5).max(10080).optional(),
   autoRolloutFleet: external_exports.boolean().optional(),
+  autoRefreshMcp: external_exports.boolean().optional(),
+  autoRestartOnStalePlugin: external_exports.boolean().optional(),
   updatePlugin: external_exports.boolean().optional(),
   updateHostDaemon: external_exports.boolean().optional(),
   updateCli: external_exports.boolean().optional(),
@@ -46211,7 +46212,9 @@ var HubConfigSchema = external_exports.object({
   mirrorToDesktopConversations: DesktopBookmarkMirrorModeSchema.optional(),
   syncEnabled: external_exports.boolean().optional(),
   autoRolloutHubId: external_exports.string().min(1).max(128).optional(),
-  preferredA2aBindings: external_exports.array(A2aProtocolBindingSchema).min(1).max(3).optional()
+  preferredA2aBindings: external_exports.array(A2aProtocolBindingSchema).min(1).max(3).optional(),
+  autoRefreshMcp: external_exports.boolean().optional(),
+  autoRestartOnStalePlugin: external_exports.boolean().optional()
 }).strict();
 var HubConfigPatchSchema = HubConfigSchema;
 var KnownHostPatchSchema = external_exports.object({
@@ -46286,6 +46289,8 @@ var DaemonConfigPatchSchema = external_exports.object({
   overlayWhoisAuth: external_exports.boolean().optional(),
   overlayAutoSelfSignedCert: external_exports.boolean().optional(),
   overlaySocketPath: external_exports.string().min(1).max(1024).optional(),
+  autoManageFirewall: external_exports.boolean().optional(),
+  firewallIncludeWireGuard: external_exports.boolean().optional(),
   relay: external_exports.object({
     enabled: external_exports.boolean().optional(),
     brokerUrl: external_exports.string().min(1).max(512).optional()
@@ -46669,8 +46674,89 @@ var UiToolInputSchemas = {
     hostId: NonEmptyId.optional(),
     sessionId: NonEmptyId.optional(),
     swarmId: SwarmIdSchema.optional()
-  }).strict()
+  }).strict(),
+  app_reconcile_host_firewall: external_exports.object({
+    hostId: NonEmptyId.optional(),
+    dryRun: external_exports.boolean().optional(),
+    includeWireGuard: external_exports.boolean().optional()
+  }).strict(),
+  app_get_mcp_runtime_status: external_exports.object({}).strict()
 };
+var FirewallServiceKindSchema = external_exports.enum(["https", "grpc", "wireguard"]);
+var FirewallRuleScopeSchema = external_exports.enum(["lan", "tailnet", "global"]);
+var FirewallBackendKindSchema = external_exports.enum([
+  "windows_netsecurity",
+  "ufw",
+  "firewalld",
+  "macos_alf",
+  "unsupported"
+]);
+var FirewallOverallStateSchema = external_exports.enum([
+  "ok",
+  "missing",
+  "elevation_required",
+  "not_required",
+  "disabled",
+  "error"
+]);
+var FirewallRuleStatusSchema = external_exports.object({
+  name: external_exports.string().min(1).max(256),
+  service: FirewallServiceKindSchema,
+  protocol: external_exports.enum(["TCP", "UDP"]),
+  port: external_exports.number().int().min(1).max(65535),
+  scope: FirewallRuleScopeSchema,
+  present: external_exports.boolean(),
+  profiles: external_exports.array(external_exports.string().min(1).max(64)).max(8).optional(),
+  remoteAddresses: external_exports.string().max(256).optional()
+}).strict();
+var FirewallStatusSchema = external_exports.object({
+  platform: HostPlatformSchema,
+  backend: FirewallBackendKindSchema,
+  status: FirewallOverallStateSchema,
+  autoManageFirewall: external_exports.boolean(),
+  elevated: external_exports.boolean(),
+  rules: external_exports.array(FirewallRuleStatusSchema),
+  staleRules: external_exports.array(external_exports.string().min(1).max(256)).optional(),
+  commandHint: external_exports.string().max(2048).optional(),
+  lastReconciledAt: IsoTimestamp.optional(),
+  error: external_exports.string().max(1024).optional()
+}).strict();
+var ReconcileFirewallResponseSchema = external_exports.object({
+  ok: external_exports.boolean(),
+  changed: external_exports.boolean(),
+  dryRun: external_exports.boolean(),
+  addedRules: external_exports.array(external_exports.string().min(1).max(256)),
+  removedRules: external_exports.array(external_exports.string().min(1).max(256)),
+  status: FirewallStatusSchema,
+  error: external_exports.string().max(1024).optional()
+}).strict();
+var LocalIpcClientKindSchema = external_exports.enum([
+  "mcp_agent",
+  "mcp_app_ui",
+  "sidecar_ui",
+  "human_cli"
+]);
+var McpConnectedClientInfoSchema = external_exports.object({
+  clientId: NonEmptyId,
+  kind: LocalIpcClientKindSchema,
+  clientVersion: external_exports.string().min(1).max(64).optional(),
+  hasLsBridge: external_exports.boolean(),
+  connectedAt: IsoTimestamp
+}).strict();
+var McpRuntimeStatusSchema = external_exports.object({
+  currentVersion: external_exports.string().min(1).max(64),
+  installedPluginVersion: external_exports.string().min(1).max(64).optional(),
+  latestVersion: external_exports.string().min(1).max(64).optional(),
+  staleClientCount: external_exports.number().int().nonnegative(),
+  reloadRequired: external_exports.boolean(),
+  autoRefreshMcp: external_exports.boolean(),
+  autoRestartOnStalePlugin: external_exports.boolean(),
+  lsBridgeCount: external_exports.number().int().nonnegative(),
+  lastRefreshAt: IsoTimestamp.optional(),
+  lastRefreshOk: external_exports.boolean().optional(),
+  lastRefreshMessage: external_exports.string().max(1024).optional(),
+  connectedClients: external_exports.array(McpConnectedClientInfoSchema)
+}).strict();
 
 // packages/protocol/src/permissions.ts
 import { existsSync as existsSync2, lstatSync, readlinkSync, realpathSync } from "node:fs";
@@ -46990,7 +47076,10 @@ async function connectLocalIpcClient(opts) {
     helloRes = await sendRequest("ipc/hello", {
       bootToken: opts.bootToken,
       clientKind: opts.clientKind,
-      clientPid: process.pid
+      clientPid: process.pid,
+      ...opts.clientVersion !== void 0 ? { clientVersion: opts.clientVersion } : {},
+      ...opts.lsAddress !== void 0 ? { lsAddress: opts.lsAddress } : {},
+      ...opts.csrfToken !== void 0 ? { csrfToken: opts.csrfToken } : {}
     });
   } catch (err) {
     socket.destroy();
@@ -50643,6 +50732,11 @@ var AG_A2A_METHOD_EXTENSION_MAP = {
     legacyRpcMethod: "host/applyUpdate",
     restPath: "/v1/extensions/ag/host/applyUpdate"
   },
+  "ag.host/reconcileFirewall": {
+    extensionUri: AG_A2A_EXT.FLEET_ADMIN,
+    legacyRpcMethod: "host/reconcileFirewall",
+    restPath: "/v1/extensions/ag/host/reconcileFirewall"
+  },
   // Swarm, events & audit
   "ag.swarm/list": {
     extensionUri: AG_A2A_EXT.SWARM,
@@ -50875,6 +50969,10 @@ var AG_A2A_METHOD_PARAM_SCHEMAS = {
   "ag.host/getUpdateStatus": EmptyParamsSchema,
   "ag.host/setUpdateConfig": HostSetUpdateConfigParamsSchema,
   "ag.host/applyUpdate": HostApplyUpdateParamsSchema,
+  "ag.host/reconcileFirewall": external_exports.object({
+    dryRun: external_exports.boolean().optional(),
+    includeWireGuard: external_exports.boolean().optional()
+  }).strict(),
   "ag.swarm/list": external_exports.object({
     includeArchived: external_exports.boolean().optional()
   }).strict(),
@@ -51095,12 +51193,18 @@ function validateRemoteA2aUrl(rawUrl, opts = {}) {
   }
   return parsed;
 }
-function assertSameOriginAgentCardInterfaces(baseUrl, card, opts = {}) {
+function filterSafeAgentCardInterfaces(baseUrl, card, opts = {}) {
   const allowHttp = opts.allowInsecureLoopbackHttp ?? baseUrl.protocol === "http:";
   const rawIfaces = isPlainRecord2(card) ? card["supportedInterfaces"] : card.supportedInterfaces;
-  if (!Array.isArray(rawIfaces)) return;
+  if (!Array.isArray(rawIfaces)) {
+    return { card, skippedCrossHostGrpcUrls: [] };
+  }
   const baseHost = normalizeHostForCompare(baseUrl.hostname);
-  for (const item of rawIfaces) {
+  const crossHostGrpcEntries = [];
+  const sameOriginNonGrpcBindings = /* @__PURE__ */ new Set();
+  const sameHostGrpcAvailable = [];
+  for (let i = 0; i < rawIfaces.length; i += 1) {
+    const item = rawIfaces[i];
     if (!isPlainRecord2(item) && (typeof item !== "object" || item === null)) {
       throw new Error("Invalid AgentCard supportedInterfaces entry.");
     }
@@ -51110,12 +51214,20 @@ function assertSameOriginAgentCardInterfaces(baseUrl, card, opts = {}) {
     }
     const parsed = validateRemoteA2aUrl(iface.url, { allowInsecureLoopbackHttp: allowHttp });
     const binding = typeof iface.protocolBinding === "string" ? iface.protocolBinding.trim().toUpperCase() : "";
+    const version2 = typeof iface.protocolVersion === "string" ? iface.protocolVersion.trim() : "";
+    const isLegacyV0 = version2.startsWith("0.");
     if (opts.allowGrpcSameHost && binding === "GRPC") {
       const ifaceHost = normalizeHostForCompare(parsed.hostname);
       if (parsed.protocol !== baseUrl.protocol || ifaceHost !== baseHost) {
-        throw new Error(
-          `SSRF protection rejected cross-host AgentCard GRPC interface URL (expected ${baseUrl.protocol}//${baseUrl.hostname}, got "${parsed.origin}").`
-        );
+        crossHostGrpcEntries.push({
+          index: i,
+          url: parsed.origin,
+          error: new Error(
+            `SSRF protection rejected cross-host AgentCard GRPC interface URL (expected ${baseUrl.protocol}//${baseUrl.hostname}, got "${parsed.origin}").`
+          )
+        });
+      } else if (!isLegacyV0) {
+        sameHostGrpcAvailable.push(true);
       }
       continue;
     }
@@ -51124,7 +51236,36 @@ function assertSameOriginAgentCardInterfaces(baseUrl, card, opts = {}) {
         `SSRF protection rejected cross-origin AgentCard interface URL (expected origin "${baseUrl.origin}", got "${parsed.origin}").`
       );
     }
+    if (!isLegacyV0 && binding) {
+      sameOriginNonGrpcBindings.add(binding);
+    }
   }
+  if (crossHostGrpcEntries.length === 0) {
+    return { card, skippedCrossHostGrpcUrls: [] };
+  }
+  const preferredOrder = (opts.preferredBindings ?? []).map((b) => b.trim().toUpperCase()).filter((b) => b.length > 0);
+  let grpcPreferredAheadOfNonGrpc = false;
+  if (preferredOrder.length > 0 && sameHostGrpcAvailable.length === 0) {
+    const grpcIdx = preferredOrder.indexOf("GRPC");
+    if (grpcIdx !== -1) {
+      const earliestNonGrpcIdx = preferredOrder.findIndex(
+        (b) => b !== "GRPC" && sameOriginNonGrpcBindings.has(b)
+      );
+      grpcPreferredAheadOfNonGrpc = earliestNonGrpcIdx === -1 || grpcIdx < earliestNonGrpcIdx;
+    }
+  }
+  if (!opts.ignoreUnselectedCrossHostGrpc || sameOriginNonGrpcBindings.size === 0 || grpcPreferredAheadOfNonGrpc) {
+    throw crossHostGrpcEntries[0].error;
+  }
+  const skipIdxSet = new Set(crossHostGrpcEntries.map((e) => e.index));
+  const skippedUrls = [];
+  for (const entry of crossHostGrpcEntries) {
+    skippedUrls.push(entry.url);
+    opts.onSkippedCrossHostGrpc?.(entry.url);
+  }
+  const filteredIfaces = rawIfaces.filter((_, idx) => !skipIdxSet.has(idx));
+  const cloned = { ...card, supportedInterfaces: filteredIfaces };
+  return { card: cloned, skippedCrossHostGrpcUrls: skippedUrls };
 }
 function createUtf8ByteCappedStream(source, maxBytes, mode, label) {
   if (!Number.isInteger(maxBytes) || maxBytes < 1) {
@@ -52025,9 +52166,11 @@ var HubSyncEnvelopeSchema = external_exports.object({
 var HubStateUpdateConfigSchema = external_exports.object({
   channel: UpdateChannelSchema.optional(),
   autoCheck: external_exports.boolean().optional(),
-  checkIntervalHours: external_exports.number().min(1).max(720).optional(),
+  checkIntervalMinutes: external_exports.number().int().min(5).max(10080).optional(),
   autoApply: external_exports.boolean().optional(),
-  autoRolloutFleet: external_exports.boolean().optional()
+  autoRolloutFleet: external_exports.boolean().optional(),
+  autoRefreshMcp: external_exports.boolean().optional(),
+  autoRestartOnStalePlugin: external_exports.boolean().optional()
 }).loose();
 var HubStateSharedConfigSchema = external_exports.object({
   defaultBrokerUrl: external_exports.string().min(1).max(512).optional(),
@@ -52266,8 +52409,7 @@ var LocalHubStatusSchema = external_exports.object({
 
 // packages/local-hub/src/hub-service.ts
 import { randomUUID as randomUUID9 } from "node:crypto";
-import { existsSync as existsSync16, mkdirSync as mkdirSync7, readFileSync as readFileSync10, statSync as statSync3 } from "node:fs";
-import { createConnection as createConnection4 } from "node:net";
+import { existsSync as existsSync16, mkdirSync as mkdirSync7, readFileSync as readFileSync10, statSync as statSync3, watch as watch2 } from "node:fs";
 import { arch as osArch2, cpus as osCpus, freemem as osFreemem, platform as osPlatform, totalmem as osTotalmem } from "node:os";
 import { dirname as dirname8, join as join15 } from "node:path";
 
@@ -70631,13 +70773,17 @@ var A2aFleetClient = class {
         verifyRes.reason ?? "JWS signature verification failed."
       );
     }
+    let safeCardJson = rawCard;
     if (this.#baseUrl && !opts.skipSameOriginCheck) {
-      assertSameOriginAgentCardInterfaces(this.#baseUrl, rawCard, {
+      const filtered = filterSafeAgentCardInterfaces(this.#baseUrl, rawCard, {
         allowGrpcSameHost: true,
+        ignoreUnselectedCrossHostGrpc: true,
+        preferredBindings: this.#opts.preferredBindings,
         allowInsecureLoopbackHttp: this.#opts.allowInsecureLoopbackHttp ?? this.#baseUrl.protocol === "http:"
       });
+      safeCardJson = filtered.card;
     }
-    const agentCard = parseAgentCardJson(rawCard);
+    const agentCard = parseAgentCardJson(safeCardJson);
     let binding;
     let client;
     if (this.#relayTransport) {
@@ -71606,7 +71752,7 @@ import { createHash as createHash6, randomUUID as randomUUID5 } from "node:crypt
 import { existsSync as existsSync6, readFileSync as readFileSync2 } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { isIP as isIP2, isIPv4 as isIPv42, isIPv6 as isIPv62 } from "node:net";
+import { isIPv4 as isIPv42, isIPv6 as isIPv62 } from "node:net";
 import { join as join6 } from "node:path";
 var WINDOWS_TAILSCALED_PIPE = "\\\\.\\pipe\\ProtectedPrefix\\Administrators\\Tailscale\\tailscaled";
 var UNIX_TAILSCALED_SOCKETS = [
@@ -74042,6 +74188,14 @@ import { basename as basename3, dirname as dirname6, join as join12, relative, r
 var SHARED_UPDATE_LOCK_STALE_MS = 10 * 60 * 1e3;
 var MAX_RELEASE_API_BYTES = 4 * 1024 * 1024;
 var MAX_ASSET_DOWNLOAD_BYTES = 64 * 1024 * 1024;
+function isAutoUpdateDisabledByEnv(env = process.env, execArgv = process.execArgv) {
+  const flag = (env["ANTIGRAVITY_REMOTE_DISABLE_AUTO_UPDATE"] ?? "").trim().toLowerCase();
+  if (flag === "1" || flag === "true" || flag === "yes") return true;
+  if ((env["NODE_ENV"] ?? "").trim().toLowerCase() === "test") return true;
+  if (env["NODE_TEST_CONTEXT"]) return true;
+  if (execArgv.includes("--test")) return true;
+  return false;
+}
 
 // packages/local-hub/src/swarm-correlator.ts
 import {
@@ -74086,7 +74240,7 @@ import {
 import { homedir as homedir5 } from "node:os";
 import { dirname as dirname9, join as join16, posix, resolve as resolve10, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-var DEFAULT_LOCAL_HUB_VERSION = "8.0.0";
+var DEFAULT_LOCAL_HUB_VERSION = "9.0.0";
 var LOCAL_HUB_LOG_FILENAME = "local-hub.log";
 var LOCAL_HUB_PREV_LOG_FILENAME = "local-hub.prev.log";
 var MAX_LOCAL_HUB_LOG_BYTES = 256 * 1024;
@@ -74297,7 +74451,10 @@ async function connectToLocalHub(clientKind, opts = {}) {
     return connectLocalIpcClient({
       endpointPath: desc.pipeOrSocket,
       bootToken: selectedToken,
-      clientKind
+      clientKind,
+      ...opts.clientVersion !== void 0 ? { clientVersion: opts.clientVersion } : {},
+      ...opts.lsAddress !== void 0 ? { lsAddress: opts.lsAddress } : {},
+      ...opts.csrfToken !== void 0 ? { csrfToken: opts.csrfToken } : {}
     });
   };
   try {
@@ -74840,16 +74997,12 @@ ${preview.text}`
         };
         if (args.action === "update_config") {
           delete mergedParams["channel"];
-          delete mergedParams["canaryHostId"];
         } else if (args.action === "host_update_config" && mergedParams["patch"] && typeof mergedParams["patch"] === "object" && !Array.isArray(mergedParams["patch"])) {
           const {
             channel: _ignoredChannel,
-            canaryHostId: _ignoredCanaryHostId,
             ...cleanPatch
           } = mergedParams["patch"];
           mergedParams["patch"] = cleanPatch;
-        } else if (args.action === "run_fleet_upgrade") {
-          delete mergedParams["canaryHost"];
         }
         const timeoutMs = args.action === "apply_update" || args.action === "host_apply_update" || args.action === "run_fleet_upgrade" || args.action === "apply_setup" ? 12e4 : 3e4;
         const res = await hub.request(ipcMethod, mergedParams, timeoutMs);
@@ -76161,6 +76314,40 @@ async function handleAppToolCall(name, rawArgs, hub) {
           structuredContent: res
         };
       }
+      case "app_reconcile_host_firewall": {
+        const parsed = UiToolInputSchemas.app_reconcile_host_firewall.parse(obj);
+        const res = await hub.request(
+          "hub/reconcileHostFirewall",
+          parsed,
+          6e4
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: res.ok ? `Firewall reconciled on ${res.hostId} (${res.status.status}, +${res.addedRules.length}/-${res.removedRules.length}).` : `Firewall status on ${res.hostId}: ${res.status.status}${res.error ? ` \u2014 ${res.error}` : ""}`
+            }
+          ],
+          structuredContent: res
+        };
+      }
+      case "app_get_mcp_runtime_status": {
+        UiToolInputSchemas.app_get_mcp_runtime_status.parse(obj);
+        const res = await hub.request(
+          "hub/getMcpRuntimeStatus",
+          {},
+          15e3
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `MCP runtime v${res.currentVersion} (clients=${res.connectedClients.length}, stale=${res.staleClientCount}, lsBridges=${res.lsBridgeCount}).`
+            }
+          ],
+          structuredContent: res
+        };
+      }
       default:
         return makeToolError(`Unknown UI tool: ${name}`);
     }
@@ -76172,7 +76359,7 @@ async function handleAppToolCall(name, rawArgs, hub) {
 // packages/mcp-server/src/tool-registry.ts
 var MCP_SERVER_INFO = {
   name: "antigravity-remote-hub",
-  version: "8.0.0"
+  version: "9.0.0"
 };
 var DEFAULT_MCP_PROTOCOL_VERSION = "2025-03-26";
 var UI_EXTENSION_ID = "io.modelcontextprotocol/ui";
@@ -76501,7 +76688,7 @@ var AGENT_TOOL_DEFINITIONS = [
     }
   }
 ];
-var UI_TOOL_DEFINITIONS = [
+var RAW_UI_TOOL_DEFINITIONS = [
   {
     name: "open_remote_fleet",
     title: "Remote Fleet",
@@ -77023,9 +77210,10 @@ var UI_TOOL_DEFINITIONS = [
         repo: { type: "string" },
         autoCheck: { type: "boolean" },
         autoApply: { type: "boolean" },
-        checkIntervalHours: { type: "integer", minimum: 1, maximum: 168 },
         checkIntervalMinutes: { type: "integer", minimum: 5, maximum: 10080 },
         autoRolloutFleet: { type: "boolean" },
+        autoRefreshMcp: { type: "boolean" },
+        autoRestartOnStalePlugin: { type: "boolean" },
         updatePlugin: { type: "boolean" },
         updateHostDaemon: { type: "boolean" },
         updateCli: { type: "boolean" },
@@ -77712,8 +77900,54 @@ var UI_TOOL_DEFINITIONS = [
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_reconcile_host_firewall",
+    title: "Reconcile Host OS Firewall (Human UI Only)",
+    description: "App-only human action checking or applying scoped OS firewall rules for AntiGravity Remote HTTPS, gRPC, and WireGuard.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", minLength: 1 },
+        dryRun: { type: "boolean" },
+        includeWireGuard: { type: "boolean" }
+      },
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  {
+    name: "app_get_mcp_runtime_status",
+    title: "Get MCP Runtime & Auto-Refresh Status",
+    description: "App-only helper returning connected MCP clients, disk plugin version, reloadRequired state, and Antigravity Language Server bridge count.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } }
   }
 ];
+var UI_SESSION_NONCE_PROPERTY = {
+  type: "string",
+  description: "Internal MCP App UI session nonce."
+};
+var UI_TOOL_DEFINITIONS = RAW_UI_TOOL_DEFINITIONS.map((tool) => {
+  if (!tool.name.startsWith("app_")) return tool;
+  const schemaProps = tool.inputSchema["properties"] && typeof tool.inputSchema["properties"] === "object" && !Array.isArray(tool.inputSchema["properties"]) ? tool.inputSchema["properties"] : {};
+  return {
+    ...tool,
+    inputSchema: {
+      ...tool.inputSchema,
+      properties: {
+        ...schemaProps,
+        _uiSessionNonce: UI_SESSION_NONCE_PROPERTY
+      }
+    }
+  };
+});
 var MANAGE_FLEET_TOOL_DEFINITION = {
   name: "manage_fleet",
   title: "Manage Fleet Control Plane (Policy-Gated)",
@@ -77849,19 +78083,59 @@ function resolveUiHtmlPath(override) {
 function createMcpSession(opts = {}) {
   let supportsUiExtension = false;
   const uiSessionNonce = opts.uiSessionNonce ?? randomBytes8(32).toString("base64url");
-  const agentSlot = { promise: null, client: null, unsubClose: null };
-  const appSlot = { promise: null, client: null, unsubClose: null };
+  const agentSlot = {
+    promise: null,
+    client: null,
+    unsubClose: null,
+    unsubNotification: null,
+    reconnectTimer: null
+  };
+  const appSlot = {
+    promise: null,
+    client: null,
+    unsubClose: null,
+    unsubNotification: null,
+    reconnectTimer: null
+  };
   let sessionClosed = false;
+  let pluginWatchers = [];
+  let pluginPollTimer = null;
+  let pluginDebounceTimer = null;
+  let lastNotifiedStaleVersion = null;
+  const emitNotification = (method, params) => {
+    if (sessionClosed) return;
+    try {
+      opts.onNotification?.({
+        jsonrpc: "2.0",
+        method,
+        ...params !== void 0 ? { params } : {}
+      });
+    } catch {
+    }
+  };
+  const emitCatalogChanged = (includeResources) => {
+    emitNotification("notifications/tools/list_changed");
+    if (includeResources && supportsUiExtension) {
+      emitNotification("notifications/resources/list_changed");
+    }
+  };
   const getSlot = (kind) => kind === "mcp_app_ui" ? appSlot : agentSlot;
   const clearSlotIfMatching = (slot, matchPromise, matchClient) => {
     if (matchPromise && slot.promise !== matchPromise) return;
     if (matchClient && slot.client !== matchClient && slot.promise !== null) return;
     const prevUnsub = slot.unsubClose;
+    const prevNotif = slot.unsubNotification;
     const prevClient = slot.client;
+    if (slot.reconnectTimer) {
+      clearTimeout(slot.reconnectTimer);
+      slot.reconnectTimer = null;
+    }
     slot.promise = null;
     slot.client = null;
     slot.unsubClose = null;
+    slot.unsubNotification = null;
     prevUnsub?.();
+    prevNotif?.();
     if (prevClient) {
       try {
         prevClient.close();
@@ -77878,10 +78152,15 @@ function createMcpSession(opts = {}) {
       clearSlotIfMatching(slot, void 0, slot.client);
     }
     if (slot.promise) return slot.promise;
+    const lsAddress = process.env["ANTIGRAVITY_LS_ADDRESS"]?.trim() || void 0;
+    const csrfToken = process.env["ANTIGRAVITY_CSRF_TOKEN"]?.trim() || void 0;
     const connectPromise = opts.hubFactory ? opts.hubFactory(kind) : connectToLocalHub(kind, {
       configDir: opts.configDir,
       expectedVersion: MCP_SERVER_INFO.version,
-      restartOnVersionMismatch: true
+      restartOnVersionMismatch: true,
+      clientVersion: MCP_SERVER_INFO.version,
+      ...lsAddress !== void 0 ? { lsAddress } : {},
+      ...csrfToken !== void 0 ? { csrfToken } : {}
     });
     slot.promise = connectPromise;
     connectPromise.then(
@@ -77894,8 +78173,38 @@ function createMcpSession(opts = {}) {
           return;
         }
         slot.client = connected;
+        if (opts.onNotification) {
+          slot.unsubNotification = connected.onNotification?.((notifMethod, notifParams) => {
+            if (notifMethod !== "ipc/event" || !notifParams || typeof notifParams !== "object") {
+              return;
+            }
+            const ev = notifParams["event"];
+            if (!ev || typeof ev !== "object") return;
+            const evType = ev["type"];
+            const evPayload = ev["payload"];
+            if (evType === "plugin.updated") {
+              emitCatalogChanged(true);
+            } else if (evType === "host.config_updated" && evPayload && typeof evPayload === "object" && (evPayload["scope"] === "hub" || evPayload["scope"] === "hub_sync")) {
+              emitCatalogChanged(false);
+            }
+          }) ?? null;
+          if (typeof connected.request === "function") {
+            void Promise.resolve(connected.request("hub/subscribeEvents", {})).catch(() => {
+            });
+          }
+        }
         slot.unsubClose = connected.onClose?.(() => {
           clearSlotIfMatching(slot, connectPromise, connected);
+          if (!sessionClosed && !opts.hubFactory && !isAutoUpdateDisabledByEnv() && !slot.reconnectTimer) {
+            slot.reconnectTimer = setTimeout(() => {
+              slot.reconnectTimer = null;
+              if (!sessionClosed) {
+                void dialManagedHub(kind).catch(() => {
+                });
+              }
+            }, 1500);
+            slot.reconnectTimer.unref();
+          }
         }) ?? null;
       },
       () => {
@@ -77994,8 +78303,8 @@ function createMcpSession(opts = {}) {
           return ok({
             protocolVersion,
             capabilities: {
-              tools: {},
-              ...supportsUiExtension ? { resources: {} } : {}
+              tools: { listChanged: true },
+              ...supportsUiExtension ? { resources: { listChanged: true } } : {}
             },
             serverInfo: MCP_SERVER_INFO
           });
@@ -78101,6 +78410,80 @@ function createMcpSession(opts = {}) {
       return fail(-32603, err instanceof Error ? err.message : "Internal error");
     }
   }
+  const pluginManifestCandidates = [
+    ...opts.pluginDataDir ? [resolve11(opts.pluginDataDir, "plugin.json")] : [],
+    resolve11(__dirname2, "..", "..", "plugin.json"),
+    join17(homedir6(), ".gemini", "config", "plugins", "antigravity-remote", "plugin.json")
+  ];
+  const checkDiskPluginStaleness = async () => {
+    if (sessionClosed) return;
+    let detectedVersion;
+    for (const candidate of pluginManifestCandidates) {
+      if (!existsSync19(candidate)) continue;
+      try {
+        const parsed = JSON.parse(readFileSync11(candidate, "utf8"));
+        if (typeof parsed?.version === "string" && parsed.version.trim()) {
+          detectedVersion = parsed.version.trim();
+          break;
+        }
+      } catch {
+      }
+    }
+    if (!detectedVersion || detectedVersion === MCP_SERVER_INFO.version || detectedVersion === lastNotifiedStaleVersion) {
+      return;
+    }
+    lastNotifiedStaleVersion = detectedVersion;
+    emitCatalogChanged(true);
+    const statusClient = opts.appHubClient ?? opts.agentHubClient ?? appSlot.client ?? agentSlot.client;
+    let shouldRestart = !process.env["ANTIGRAVITY_LS_ADDRESS"]?.trim() || !process.env["ANTIGRAVITY_CSRF_TOKEN"]?.trim();
+    if (statusClient) {
+      try {
+        const rt = await statusClient.request("hub/getMcpRuntimeStatus", {}, 5e3);
+        shouldRestart = rt.autoRestartOnStalePlugin !== false && (rt.lsBridgeCount ?? 0) === 0;
+      } catch {
+      }
+    }
+    if (shouldRestart && !sessionClosed) {
+      opts.onIdleRestartRequested?.();
+    }
+  };
+  const schedulePluginStalenessCheck = () => {
+    if (sessionClosed) return;
+    if (pluginDebounceTimer) clearTimeout(pluginDebounceTimer);
+    pluginDebounceTimer = setTimeout(() => {
+      pluginDebounceTimer = null;
+      void checkDiskPluginStaleness().catch(() => {
+      });
+    }, 2e3);
+    pluginDebounceTimer.unref();
+  };
+  const enableWatcher = opts.watchPluginDir ?? (!isAutoUpdateDisabledByEnv() && !opts.agentHubClient && !opts.appHubClient && !opts.hubFactory);
+  if (enableWatcher) {
+    const watchDirs = /* @__PURE__ */ new Set([__dirname2]);
+    for (const candidate of pluginManifestCandidates) {
+      const parent = dirname10(candidate);
+      if (existsSync19(parent)) watchDirs.add(parent);
+    }
+    for (const dir of watchDirs) {
+      if (!existsSync19(dir)) continue;
+      try {
+        const watcher = watch3(dir, (_ev, fname) => {
+          const name = typeof fname === "string" ? fname : "";
+          if (!name || name === "plugin.json" || name === "server.mjs") {
+            schedulePluginStalenessCheck();
+          }
+        });
+        watcher.unref?.();
+        pluginWatchers.push(watcher);
+      } catch {
+      }
+    }
+    pluginPollTimer = setInterval(() => {
+      void checkDiskPluginStaleness().catch(() => {
+      });
+    }, 6e4);
+    pluginPollTimer.unref();
+  }
   return {
     get supportsUiExtension() {
       return supportsUiExtension;
@@ -78111,6 +78494,21 @@ function createMcpSession(opts = {}) {
     handleMessage,
     async close() {
       sessionClosed = true;
+      if (pluginDebounceTimer) {
+        clearTimeout(pluginDebounceTimer);
+        pluginDebounceTimer = null;
+      }
+      if (pluginPollTimer) {
+        clearInterval(pluginPollTimer);
+        pluginPollTimer = null;
+      }
+      for (const w of pluginWatchers) {
+        try {
+          w.close();
+        } catch {
+        }
+      }
+      pluginWatchers = [];
       const pendingAgent = agentSlot.promise;
       const pendingApp = appSlot.promise;
       clearSlotIfMatching(agentSlot);
@@ -78123,15 +78521,29 @@ function createMcpSession(opts = {}) {
   };
 }
 function startStdioMcpServer(opts = {}) {
-  const session = createMcpSession(opts);
   const framer = new NdjsonFramer();
   const inFlight = /* @__PURE__ */ new Set();
   let closed = false;
+  let idleRestartPending = false;
   const finishShutdown = () => {
     if (closed) return;
     closed = true;
     void Promise.allSettled([...inFlight]).then(() => session.close()).finally(() => process.exit(0));
   };
+  const session = createMcpSession({
+    ...opts,
+    onNotification: (msg) => {
+      if (!closed) {
+        process.stdout.write(JSON.stringify(msg) + "\n");
+      }
+    },
+    onIdleRestartRequested: () => {
+      idleRestartPending = true;
+      if (inFlight.size === 0) {
+        finishShutdown();
+      }
+    }
+  });
   process.stdin.on("data", (chunk) => {
     let messages;
     try {
@@ -78156,6 +78568,9 @@ function startStdioMcpServer(opts = {}) {
         }
       }).finally(() => {
         inFlight.delete(task);
+        if (idleRestartPending && inFlight.size === 0) {
+          finishShutdown();
+        }
       });
       inFlight.add(task);
     }

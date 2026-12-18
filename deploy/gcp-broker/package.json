@@ -1,6 +1,6 @@
 {
   "name": "@ag-remote/gcp-broker",
-  "version": "8.0.0",
+  "version": "9.0.0",
   "private": true,
   "type": "module",
   "description": "GCP-native AuthBroker (Cloud Run v2 + Firestore Native + Cloud KMS Ed25519) and Split-Origin HostRelay / SwarmBoard Gateway (COS VM).",
