@@ -250,6 +250,8 @@ export function openConfirmModal(opts: ConfirmModalOptions): CockpitDialogHandle
  * Opens a non-modal `<dialog popover="manual">` inspector drawer so operators can keep
  * interacting with underlying tables and controls while inspecting details.
  */
+const activePopoverCloseByDoc = new WeakMap<object, () => void>();
+
 export function openCockpitPopoverInspector(opts: {
   readonly doc: Document;
   readonly hostParent?: HTMLElement | undefined;
@@ -257,6 +259,10 @@ export function openCockpitPopoverInspector(opts: {
   readonly bodyBuilder: (body: HTMLElement, close: () => void) => void;
 }): CockpitDialogHandle {
   const { doc, title } = opts;
+  const prevClose = activePopoverCloseByDoc.get(doc as object);
+  if (prevClose) {
+    prevClose();
+  }
   const existing = doc.querySelector?.('[data-cockpit-popover="true"]');
   if (existing && typeof existing.remove === 'function') {
     existing.remove();
@@ -325,13 +331,21 @@ export function openCockpitPopoverInspector(opts: {
   const winObj = typeof window !== 'undefined' ? window : null;
   winObj?.addEventListener?.('pointermove', onPointerMove);
   winObj?.addEventListener?.('pointerup', onPointerUp);
+  winObj?.addEventListener?.('pointercancel', onPointerUp);
   doc.addEventListener?.('keydown', onKeyDown);
 
+  let closed = false;
   const close = () => {
+    if (closed) return;
+    closed = true;
     dragActive = false;
     winObj?.removeEventListener?.('pointermove', onPointerMove);
     winObj?.removeEventListener?.('pointerup', onPointerUp);
+    winObj?.removeEventListener?.('pointercancel', onPointerUp);
     doc.removeEventListener?.('keydown', onKeyDown);
+    if (activePopoverCloseByDoc.get(doc as object) === close) {
+      activePopoverCloseByDoc.delete(doc as object);
+    }
     try {
       if (typeof dialog.hidePopover === 'function') dialog.hidePopover();
     } catch {
@@ -340,6 +354,7 @@ export function openCockpitPopoverInspector(opts: {
     dialog.removeAttribute?.('open');
     dialog.remove?.();
   };
+  activePopoverCloseByDoc.set(doc as object, close);
 
   closeBtn.addEventListener('click', close);
   opts.bodyBuilder(body, close);

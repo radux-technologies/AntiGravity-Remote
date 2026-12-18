@@ -2032,7 +2032,9 @@ function createFixtureStore() {
                 { hostId: 'host-win-01', connectedAtMs: Date.now() - 3_600_000, lastActivityAtMs: Date.now() - 2_000, callerCount: 2, framesRelayed: 28_100, bytesRelayed: 41_200_000 },
                 { hostId: 'host-lin-02', connectedAtMs: Date.now() - 7_200_000, lastActivityAtMs: Date.now() - 12_000, callerCount: 1, framesRelayed: 20_820, bytesRelayed: 21_200_000 },
               ],
-              swarmSocketsByScope: { 'swarm-release-qa': 3 },
+              swarmSocketsByScope: {
+                [createHash('sha256').update('swarm-release-qa').digest('hex')]: 3,
+              },
               activeHosts: 2,
               activeCallers: 3,
               activeSwarmSockets: 3,

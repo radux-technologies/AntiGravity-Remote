@@ -677,7 +677,6 @@ button {
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
-  scroll-behavior: smooth;
   padding-bottom: 1px;
 }
 
@@ -2226,6 +2225,9 @@ details[open] > summary.agr-details-summary::after {
 .agr-check-detail {
   white-space: nowrap;
   flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   margin-left: auto;
 }
 
@@ -2335,6 +2337,11 @@ details[open] > summary.agr-details-summary::after {
 
   .agr-topbar .agr-id-badge {
     max-width: 120px;
+  }
+
+  .agr-check-detail {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .agr-tabs {

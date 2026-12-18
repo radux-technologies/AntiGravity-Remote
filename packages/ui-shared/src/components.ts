@@ -8367,8 +8367,16 @@ export function createFleetBoardApp(
     const nextTabsWrap = container.querySelector?.<HTMLElement>('.agr-tabs-wrap');
     const nextTabs = container.querySelector?.<HTMLElement>('.agr-tabs');
     if (nextTabs) {
-      if (savedTabsScrollLeft > 0 && typeof nextTabs.scrollLeft === 'number') {
-        nextTabs.scrollLeft = savedTabsScrollLeft;
+      if (savedTabsScrollLeft > 0) {
+        if (typeof nextTabs.scrollTo === 'function') {
+          try {
+            nextTabs.scrollTo({ left: savedTabsScrollLeft, behavior: 'instant' });
+          } catch {
+            if (typeof nextTabs.scrollLeft === 'number') nextTabs.scrollLeft = savedTabsScrollLeft;
+          }
+        } else if (typeof nextTabs.scrollLeft === 'number') {
+          nextTabs.scrollLeft = savedTabsScrollLeft;
+        }
       }
       const updateTabOverflow = () => {
         try {

@@ -152,7 +152,7 @@ export function buildSparklineSvg(
       x: width / 2,
       y: height / 2 + 4,
       'text-anchor': 'middle',
-      fill: 'var(--agr-muted, currentColor)',
+      fill: 'var(--agr-fg-muted, currentColor)',
       'font-size': '11',
     });
     emptyText.textContent = 'No data';
@@ -302,6 +302,10 @@ export async function refreshHubSectionData(
         .getHubMetrics(opts)
         .then((res) => {
           store.hubMetrics = res;
+          const known = new Set<string>(store.hubKnownMetricSources ?? []);
+          for (const b of res.buckets ?? []) known.add(b.sourceId);
+          if (res.liveBucket) known.add(res.liveBucket.sourceId);
+          store.hubKnownMetricSources = Array.from(known).sort();
           delete store.hubErrors['analytics'];
         })
         .catch((err) => {
@@ -1265,17 +1269,12 @@ function renderRemoteHubSection(
   }
   mgmtGrid.appendChild(revCard);
 
-  // Prune Swarm card
+  // Prune Swarm card (only real swarmIds — never hashed relay boardScopes!)
   const swarmCard = domEl(doc, 'div', 'agr-cockpit-card');
   swarmCard.appendChild(domEl(doc, 'strong', 'agr-section-title', `Remote Swarms (${st.counts.swarmRegistry})`));
   const knownSwarms = new Map<string, string>();
   if (Array.isArray(st.swarms)) {
     for (const s of st.swarms) knownSwarms.set(s.swarmId, s.title ?? '');
-  }
-  if (relayOk?.swarmSocketsByScope) {
-    for (const [scope, count] of Object.entries(relayOk.swarmSocketsByScope)) {
-      if (!knownSwarms.has(scope)) knownSwarms.set(scope, `${count} active socket(s)`);
-    }
   }
   if (Array.isArray(state.swarmWorkstreams)) {
     for (const s of state.swarmWorkstreams) {
@@ -1286,10 +1285,24 @@ function renderRemoteHubSection(
     const rows = Array.from(knownSwarms.entries()).map(([swarmId, meta]) => {
       const btn = domEl(doc, 'button', 'agr-btn agr-btn-danger agr-btn-sm', 'Prune Swarm');
       btn.type = 'button';
+      btn.setAttribute('data-action', 'hub-remote-prune-row');
+      btn.setAttribute('data-swarm-id', swarmId);
       btn.addEventListener('click', () => triggerPruneSwarm(doc, swarmId, api, store, ctx));
       return [swarmId, meta || '—', btn];
     });
     swarmCard.appendChild(createSemanticTable(doc, 'Swarms', ['Swarm ID', 'Detail', 'Action'], rows));
+  }
+  const scopeEntries = relayOk?.swarmSocketsByScope ? Object.entries(relayOk.swarmSocketsByScope) : [];
+  if (scopeEntries.length > 0) {
+    const scopeRows = scopeEntries.map(([scope, count]) => [scope, `${count} active socket(s)`]);
+    const scopeTable = createSemanticTable(
+      doc,
+      'Active Relay Swarm Scopes (SHA-256 digests, read-only)',
+      ['Board Scope Digest', 'Sockets'],
+      scopeRows,
+    );
+    scopeTable.setAttribute('data-relay-swarm-scopes', 'true');
+    swarmCard.appendChild(scopeTable);
   }
   if (api.remotePruneSwarm) {
     const row = domEl(doc, 'div', 'agr-cockpit-flex');
@@ -1831,6 +1844,25 @@ function openExpirePreauthKeyModal(
   });
 }
 
+/**
+ * Deduplicates fetched metric buckets with an optional in-progress `liveBucket`
+ * keyed by `(sourceId, bucketStartMs)`, letting `liveBucket` overwrite any matching
+ * flushed bucket so counters are never double-counted.
+ */
+export function mergeMetricsBuckets(
+  rawBuckets: readonly HubMetricsBucket[],
+  liveBucket?: HubMetricsBucket | null,
+): HubMetricsBucket[] {
+  const byKey = new Map<string, HubMetricsBucket>();
+  for (const b of rawBuckets) {
+    byKey.set(`${b.sourceId}:${b.bucketStartMs}`, b);
+  }
+  if (liveBucket) {
+    byKey.set(`${liveBucket.sourceId}:${liveBucket.bucketStartMs}`, liveBucket);
+  }
+  return Array.from(byKey.values());
+}
+
 function aggregateBucketsByTime(buckets: readonly HubMetricsBucket[]): HubMetricsBucket[] {
   const byStart = new Map<number, HubMetricsBucket>();
   const avgCounts = new Map<number, Record<string, number>>();
@@ -1907,7 +1939,7 @@ function renderAnalyticsSection(
 
   const rawBuckets = store.hubMetrics?.buckets ?? [];
   const liveBucket = store.hubMetrics?.liveBucket ?? null;
-  const sourceIds = new Set<string>();
+  const sourceIds = new Set<string>(store.hubKnownMetricSources ?? []);
   for (const b of rawBuckets) sourceIds.add(b.sourceId);
   if (liveBucket) sourceIds.add(liveBucket.sourceId);
   if (store.hubMetricsSourceId && store.hubMetricsSourceId !== 'all') {
@@ -1974,7 +2006,7 @@ function renderAnalyticsSection(
     );
   }
 
-  const combined = [...rawBuckets, ...(liveBucket ? [liveBucket] : [])];
+  const combined = mergeMetricsBuckets(rawBuckets, liveBucket);
   const filtered =
     store.hubMetricsSourceId === 'all'
       ? aggregateBucketsByTime(combined)

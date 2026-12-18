@@ -89,6 +89,7 @@ export interface CockpitRuntimeStore {
   hubMetrics: HubMetricsResponse | null;
   hubMetricsRange: HubMetricsRange;
   hubMetricsSourceId: string;
+  hubKnownMetricSources: string[];
   headscaleOverview: HeadscaleOverviewResponse | null;
   hubErrors: Record<string, string>;
   hubUnrevokeDraft: string;
@@ -128,6 +129,7 @@ export function createCockpitRuntimeStore(): CockpitRuntimeStore {
     hubMetrics: null,
     hubMetricsRange: '24h',
     hubMetricsSourceId: 'all',
+    hubKnownMetricSources: [],
     headscaleOverview: null,
     hubErrors: {},
     hubUnrevokeDraft: '',

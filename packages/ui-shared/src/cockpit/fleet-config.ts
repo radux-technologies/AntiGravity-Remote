@@ -109,13 +109,16 @@ function openEnrollHostDialog(
   });
 }
 
+const FORBIDDEN_DIFF_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function computeMinimalConfigDiff(
   base: Record<string, unknown>,
   next: Record<string, unknown>,
 ): Record<string, unknown> {
   const diff: Record<string, unknown> = {};
   for (const [key, val] of Object.entries(next)) {
-    const prev = base[key];
+    if (FORBIDDEN_DIFF_KEYS.has(key)) continue;
+    const prev = Object.prototype.hasOwnProperty.call(base, key) ? base[key] : undefined;
     if (prev === val) continue;
     if (
       val !== null &&
@@ -134,6 +137,12 @@ export function computeMinimalConfigDiff(
     }
     if (JSON.stringify(prev) !== JSON.stringify(val)) {
       diff[key] = val;
+    }
+  }
+  for (const key of Object.keys(base)) {
+    if (FORBIDDEN_DIFF_KEYS.has(key)) continue;
+    if (base[key] !== undefined && !Object.prototype.hasOwnProperty.call(next, key)) {
+      diff[key] = null;
     }
   }
   return diff;

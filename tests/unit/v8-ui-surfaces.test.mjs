@@ -498,10 +498,12 @@ describe('v8 UI Surfaces, Hub Dashboard & QA fixes', () => {
 
   it('computes minimal daemon config diff and edits known host with explicit overlayOnly boolean', async () => {
     const diff = uiShared.computeMinimalConfigDiff(
-      { httpsPort: 8443, nested: { a: 1, b: 2 }, readOnly: 'keep' },
-      { httpsPort: 8443, nested: { a: 1, b: 3 }, readOnly: 'keep' },
+      { httpsPort: 8443, nested: { a: 1, b: 2 }, readOnly: 'keep', removedKey: 'old' },
+      JSON.parse('{"httpsPort":8443,"nested":{"a":1,"b":3},"readOnly":"keep","__proto__":{"polluted":true},"constructor":"bad"}'),
     );
-    assert.deepEqual(diff, { nested: { b: 3 } });
+    assert.deepEqual(diff, { nested: { b: 3 }, removedKey: null });
+    assert.equal(Object.prototype.hasOwnProperty.call(diff, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(diff, 'constructor'), false);
 
     const { doc } = createFakeDom();
     const calls = [];
@@ -668,6 +670,93 @@ describe('v8 UI Surfaces, Hub Dashboard & QA fixes', () => {
       assert.ok(html.includes('--color-background-primary'));
     } finally {
       proc.kill();
+    }
+  });
+
+  it('keeps relay swarmSocketsByScope read-only, deduplicates liveBucket metrics, preserves known sources, and avoids popover listener leaks', async () => {
+    // 1. mergeMetricsBuckets deduplicates (sourceId, bucketStartMs) with liveBucket overwriting
+    const merged = uiShared.mergeMetricsBuckets(
+      [
+        { sourceKind: 'local_hub', sourceId: 'h1', bucketStartMs: 1000, metrics: { ipcRequests: 10 } },
+        { sourceKind: 'local_hub', sourceId: 'h1', bucketStartMs: 2000, metrics: { ipcRequests: 20 } },
+      ],
+      { sourceKind: 'local_hub', sourceId: 'h1', bucketStartMs: 2000, metrics: { ipcRequests: 25 } },
+    );
+    assert.equal(merged.length, 2);
+    assert.equal(merged.find((b) => b.bucketStartMs === 2000).metrics.ipcRequests, 25);
+
+    // 2. swarmSocketsByScope digest is rendered read-only (never wired to Prune Swarm)
+    const { doc } = createFakeDom();
+    const digest = 'a'.repeat(64);
+    const state = uiShared.createInitialFleetState('sidecar');
+    const store = uiShared.createCockpitRuntimeStore();
+    store.hubLoaded = true;
+    store.hubKnownMetricSources = ['h1', 'relay-1'];
+    store.hubMetricsSourceId = 'h1';
+    store.hubMetrics = {
+      ok: true,
+      range: '24h',
+      bucketMs: 300_000,
+      buckets: [{ sourceKind: 'local_hub', sourceId: 'h1', bucketStartMs: 1000, metrics: { ipcRequests: 5 } }],
+      liveBucket: null,
+    };
+    store.remoteHubStatus = {
+      ok: true,
+      configured: true,
+      status: {
+        ok: true,
+        broker: { service: 'b', channel: 'stable', version: '7.0.0', activeKeyId: 'k1', relayOrigin: 'wss://r', uptimeSec: 1, startedAtMs: 1, memoryRssBytes: 1, allowedEmails: [], allowedDomains: [], timestamp: '2026-01-01T00:00:00Z' },
+        jwksKeys: [],
+        counts: { registeredHosts: 0, onlineHosts: 0, staleHosts: 0, attestedDevices: 0, swarmRegistry: 1, swarmBoards: 1, revocations: 0, pendingOauthSessions: 0 },
+        hosts: [],
+        relay: {
+          ok: true, service: 'r', channel: 'stable', version: '7.0.0', relayOrigin: 'wss://r', uptimeSec: 1, startedAtMs: 1, memoryRssBytes: 1, heapUsedBytes: 1, maxCallersPerHost: 4,
+          counters: { framesRelayed: 0, bytesRelayed: 0, hostConnects: 0, callerConnects: 0, ticketRejects: 0, ticketReplays: 0, authErrors: 0 },
+          hosts: [], swarmSocketsByScope: { [digest]: 2 }, activeHosts: 0, activeCallers: 0, activeSwarmSockets: 2, timestamp: '2026-01-01T00:00:00Z',
+        },
+        headscaleConfigured: false,
+      },
+    };
+    const pruned = [];
+    const dash = uiShared.renderHubDashboard(
+      doc,
+      state,
+      { remotePruneSwarm: async (i) => { pruned.push(i.swarmId); return { ok: true }; }, getAg2Health: async () => ({ available: false, pluginFound: false, mcpServers: [], sidecars: [], drift: { staleFiles: [], syncRecommended: false } }) },
+      store,
+      { controller: { render() {}, showToast() {} } },
+    );
+    assert.ok(dash.querySelector('[data-relay-swarm-scopes="true"]'));
+    assert.equal(dash.querySelector('[data-action="hub-remote-prune-row"]'), null);
+    assert.equal(pruned.length, 0);
+
+    // 3. hubKnownMetricSources retains relay-1 even when filtered to h1
+    const srcSel = dash.querySelector('[data-field-id="hub-metrics-source"]');
+    assert.ok(srcSel.querySelectorAll('option').some((o) => o.value === 'relay-1'));
+
+    // 4. Replacing an open popover inspector removes previous window & doc listeners
+    const prevWin = globalThis.window;
+    const winListeners = new Map();
+    const docListeners = new Map();
+    globalThis.window = {
+      addEventListener(ev, fn) { if (!winListeners.has(ev)) winListeners.set(ev, new Set()); winListeners.get(ev).add(fn); },
+      removeEventListener(ev, fn) { winListeners.get(ev)?.delete(fn); },
+    };
+    doc.addEventListener = (ev, fn) => { if (!docListeners.has(ev)) docListeners.set(ev, new Set()); docListeners.get(ev).add(fn); };
+    doc.removeEventListener = (ev, fn) => { docListeners.get(ev)?.delete(fn); };
+    try {
+      uiShared.openCockpitPopoverInspector({ doc, title: 'First', bodyBuilder() {} });
+      const h2 = uiShared.openCockpitPopoverInspector({ doc, title: 'Second', bodyBuilder() {} });
+      assert.equal(winListeners.get('pointermove')?.size, 1);
+      assert.equal(winListeners.get('pointerup')?.size, 1);
+      assert.equal(winListeners.get('pointercancel')?.size, 1);
+      assert.equal(docListeners.get('keydown')?.size, 1);
+      h2.close();
+      assert.equal(winListeners.get('pointermove')?.size, 0);
+      assert.equal(winListeners.get('pointercancel')?.size, 0);
+      assert.equal(docListeners.get('keydown')?.size, 0);
+    } finally {
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
     }
   });
 });
