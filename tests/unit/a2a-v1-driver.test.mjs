@@ -6,6 +6,7 @@ import { createServer as createHttpsServer } from 'node:https';
 
 import {
   assertSameOriginAgentCardInterfaces,
+  filterSafeAgentCardInterfaces,
   createGuardedA2aFetch,
   generateEd25519KeyPair,
   generateSelfSignedTlsCert,
@@ -1690,6 +1691,47 @@ describe('A2aV1Driver — Strict A2A v1.0 Discovery, Streaming, Auth, Parts & SS
           base,
           { supportedInterfaces: [{ url: 'https://evil.example:8444', protocolBinding: 'GRPC', protocolVersion: '1.0' }] },
           { allowGrpcSameHost: true },
+        ),
+      /cross-host/i,
+    );
+
+    // Multi-homed AgentCard: unselected cross-host GRPC is stripped with warning when JSONRPC matches baseUrl
+    const skippedUrls = [];
+    const filtered = filterSafeAgentCardInterfaces(
+      new URL('https://rdx-dc1.tailnet.rdx.internal:8443'),
+      {
+        supportedInterfaces: [
+          { url: 'https://rdx-dc1.tailnet.rdx.internal:8443/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0' },
+          { url: 'https://rdx-dc1.radux.uk:8444', protocolBinding: 'GRPC', protocolVersion: '1.0' },
+        ],
+      },
+      {
+        allowGrpcSameHost: true,
+        ignoreUnselectedCrossHostGrpc: true,
+        preferredBindings: ['JSONRPC', 'HTTP+JSON', 'GRPC'],
+        onSkippedCrossHostGrpc: (u) => skippedUrls.push(u),
+      },
+    );
+    assert.deepEqual(skippedUrls, ['https://rdx-dc1.radux.uk:8444']);
+    assert.equal(filtered.card.supportedInterfaces.length, 1);
+    assert.equal(filtered.card.supportedInterfaces[0].protocolBinding, 'JSONRPC');
+
+    // When GRPC IS preferred ahead of JSONRPC, cross-host GRPC must still fail closed!
+    assert.throws(
+      () =>
+        filterSafeAgentCardInterfaces(
+          new URL('https://rdx-dc1.tailnet.rdx.internal:8443'),
+          {
+            supportedInterfaces: [
+              { url: 'https://rdx-dc1.tailnet.rdx.internal:8443/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0' },
+              { url: 'https://rdx-dc1.radux.uk:8444', protocolBinding: 'GRPC', protocolVersion: '1.0' },
+            ],
+          },
+          {
+            allowGrpcSameHost: true,
+            ignoreUnselectedCrossHostGrpc: true,
+            preferredBindings: ['GRPC', 'JSONRPC'],
+          },
         ),
       /cross-host/i,
     );

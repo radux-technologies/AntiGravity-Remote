@@ -63,7 +63,7 @@ import {
   HostCardSchema,
   HostTelemetryMetadataSchema,
   LEGACY_TO_AG_A2A_METHOD_MAP,
-  assertSameOriginAgentCardInterfaces,
+  filterSafeAgentCardInterfaces,
   createGuardedA2aFetch,
   ensureA2aPartText,
   extractTextFromA2aMessage,
@@ -1348,15 +1348,19 @@ export class A2aFleetClient {
       );
     }
 
+    let safeCardJson = rawCard;
     if (this.#baseUrl && !opts.skipSameOriginCheck) {
-      assertSameOriginAgentCardInterfaces(this.#baseUrl, rawCard, {
+      const filtered = filterSafeAgentCardInterfaces(this.#baseUrl, rawCard, {
         allowGrpcSameHost: true,
+        ignoreUnselectedCrossHostGrpc: true,
+        preferredBindings: this.#opts.preferredBindings,
         allowInsecureLoopbackHttp:
           this.#opts.allowInsecureLoopbackHttp ?? this.#baseUrl.protocol === 'http:',
       });
+      safeCardJson = filtered.card;
     }
 
-    const agentCard = parseAgentCardJson(rawCard);
+    const agentCard = parseAgentCardJson(safeCardJson);
     let binding: A2aProtocolBinding;
     let client: Client;
 

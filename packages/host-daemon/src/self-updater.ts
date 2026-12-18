@@ -64,9 +64,10 @@ interface StoredUpdateConfig {
   readonly channel: UpdateChannel;
   readonly autoCheck: boolean;
   readonly autoApply: boolean;
-  readonly checkIntervalHours: number;
-  readonly checkIntervalMinutes?: number | undefined;
+  readonly checkIntervalMinutes: number;
   readonly autoRolloutFleet?: boolean | undefined;
+  readonly autoRefreshMcp?: boolean | undefined;
+  readonly autoRestartOnStalePlugin?: boolean | undefined;
   readonly updatePlugin: boolean;
   readonly updateHostDaemon: boolean;
   readonly updateCli: boolean;
@@ -267,16 +268,19 @@ export class HostSelfUpdateAgent {
       channel: fallbackChannel,
       autoCheck: true,
       autoApply: false,
-      checkIntervalHours: 12,
       checkIntervalMinutes: DEFAULT_CHECK_INTERVAL_MINUTES,
       autoRolloutFleet: false,
+      autoRefreshMcp: true,
+      autoRestartOnStalePlugin: true,
       updatePlugin: true,
       updateHostDaemon: true,
       updateCli: true,
     };
     if (!existsSync(this.#configPath)) return fallback;
     try {
-      const raw = JSON.parse(readFileSync(this.#configPath, 'utf8')) as Partial<StoredUpdateConfig>;
+      const raw = JSON.parse(readFileSync(this.#configPath, 'utf8')) as Partial<
+        StoredUpdateConfig & { readonly checkIntervalHours?: number | undefined }
+      >;
       const channel = normalizeUpdateChannel(raw.channel);
       const rawMinutes =
         typeof raw.checkIntervalMinutes === 'number' && Number.isFinite(raw.checkIntervalMinutes)
@@ -294,9 +298,11 @@ export class HostSelfUpdateAgent {
         channel,
         autoCheck: typeof raw.autoCheck === 'boolean' ? raw.autoCheck : fallback.autoCheck,
         autoApply: typeof raw.autoApply === 'boolean' ? raw.autoApply : fallback.autoApply,
-        checkIntervalHours: Math.max(1, Math.round(checkIntervalMinutes / 60)),
         checkIntervalMinutes,
         autoRolloutFleet: raw.autoRolloutFleet === true,
+        autoRefreshMcp: typeof raw.autoRefreshMcp === 'boolean' ? raw.autoRefreshMcp : true,
+        autoRestartOnStalePlugin:
+          typeof raw.autoRestartOnStalePlugin === 'boolean' ? raw.autoRestartOnStalePlugin : true,
         updatePlugin: typeof raw.updatePlugin === 'boolean' ? raw.updatePlugin : true,
         updateHostDaemon: typeof raw.updateHostDaemon === 'boolean' ? raw.updateHostDaemon : true,
         updateCli: typeof raw.updateCli === 'boolean' ? raw.updateCli : true,
@@ -350,17 +356,16 @@ export class HostSelfUpdateAgent {
   }
 
   #toPublicConfig(cfg: StoredUpdateConfig): UpdateConfig {
-    const minutes = clampIntervalMinutes(
-      cfg.checkIntervalMinutes ?? cfg.checkIntervalHours * 60,
-    );
+    const minutes = clampIntervalMinutes(cfg.checkIntervalMinutes);
     return {
       repo: cfg.repo,
       channel: cfg.channel,
       autoCheck: cfg.autoCheck,
       autoApply: cfg.autoApply,
-      checkIntervalHours: Math.max(1, Math.round(minutes / 60)),
       checkIntervalMinutes: minutes,
       autoRolloutFleet: cfg.autoRolloutFleet === true,
+      autoRefreshMcp: cfg.autoRefreshMcp !== false,
+      autoRestartOnStalePlugin: cfg.autoRestartOnStalePlugin !== false,
       updatePlugin: cfg.updatePlugin,
       updateHostDaemon: cfg.updateHostDaemon,
       updateCli: cfg.updateCli,
@@ -373,28 +378,15 @@ export class HostSelfUpdateAgent {
   }
 
   setConfig(patch: UpdateConfigPatch): UpdateStatusSnapshot {
-    const sanitizedPatch =
-      patch && typeof patch === 'object' && !Array.isArray(patch)
-        ? (() => {
-            const { canaryHostId: _legacyCanary, ...rest } = patch as Record<string, unknown>;
-            return rest;
-          })()
-        : patch;
-    const parsed = UpdateConfigPatchSchema.parse(sanitizedPatch);
+    const parsed = UpdateConfigPatchSchema.parse(patch);
     const current = this.#readStoredConfig();
     const nextChannel: UpdateChannel =
       parsed.channel !== undefined ? normalizeUpdateChannel(parsed.channel) : current.channel;
 
-    let nextIntervalMinutes: number;
-    if (parsed.checkIntervalMinutes !== undefined) {
-      nextIntervalMinutes = clampIntervalMinutes(parsed.checkIntervalMinutes);
-    } else if (parsed.checkIntervalHours !== undefined) {
-      nextIntervalMinutes = clampIntervalMinutes(parsed.checkIntervalHours * 60);
-    } else {
-      nextIntervalMinutes = clampIntervalMinutes(
-        current.checkIntervalMinutes ?? current.checkIntervalHours * 60,
-      );
-    }
+    const nextIntervalMinutes =
+      parsed.checkIntervalMinutes !== undefined
+        ? clampIntervalMinutes(parsed.checkIntervalMinutes)
+        : clampIntervalMinutes(current.checkIntervalMinutes);
 
     const nextToken =
       parsed.githubToken === null
@@ -409,9 +401,11 @@ export class HostSelfUpdateAgent {
       channel: nextChannel,
       autoCheck: parsed.autoCheck ?? current.autoCheck,
       autoApply: parsed.autoApply ?? current.autoApply,
-      checkIntervalHours: Math.max(1, Math.round(nextIntervalMinutes / 60)),
       checkIntervalMinutes: nextIntervalMinutes,
       autoRolloutFleet: parsed.autoRolloutFleet ?? current.autoRolloutFleet ?? false,
+      autoRefreshMcp: parsed.autoRefreshMcp ?? current.autoRefreshMcp ?? true,
+      autoRestartOnStalePlugin:
+        parsed.autoRestartOnStalePlugin ?? current.autoRestartOnStalePlugin ?? true,
       updatePlugin: parsed.updatePlugin ?? current.updatePlugin,
       updateHostDaemon: parsed.updateHostDaemon ?? current.updateHostDaemon,
       updateCli: parsed.updateCli ?? current.updateCli,
@@ -1077,18 +1071,16 @@ export class HostSelfUpdateAgent {
  * then restarts either the registered OS service (Windows Scheduled Task / systemd / launchd)
  * or a fresh detached `antigravity-remote-host.mjs serve` process with the original args.
  */
-export function spawnDetachedHostRestart(opts: {
+export function generateDetachedHostRestartScript(opts: {
   readonly dataDir: string;
   readonly hostScriptPath: string;
   readonly serviceStatus: 'service' | 'foreground' | 'unknown';
   readonly parentPid?: number | undefined;
-}): void {
+}): string {
   const pid = opts.parentPid ?? process.pid;
   const scriptPath = resolve(opts.hostScriptPath);
   const dataDir = resolve(opts.dataDir);
-  if (!existsSync(scriptPath)) return;
-
-  const helperCode = `
+  return `
 import { execFileSync, spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -1107,34 +1099,55 @@ for (let i = 0; i < 40; i += 1) {
 }
 await delay(300);
 
-if (process.platform === 'win32' && serviceStatus === 'service') {
+if (process.platform === 'win32') {
   try {
+    execFileSync('schtasks.exe', ['/Query', '/TN', 'AntiGravityRemoteHost'], { stdio: 'ignore', windowsHide: true });
     execFileSync('schtasks.exe', ['/Run', '/TN', 'AntiGravityRemoteHost'], { stdio: 'ignore', windowsHide: true });
     process.exit(0);
   } catch {}
-} else if (process.platform === 'linux' && serviceStatus === 'service') {
+} else if (process.platform === 'linux') {
   try {
+    execFileSync('systemctl', ['--user', 'cat', 'antigravity-remote-host.service'], { stdio: 'ignore' });
     execFileSync('systemctl', ['--user', 'restart', 'antigravity-remote-host.service'], { stdio: 'ignore' });
     process.exit(0);
   } catch {}
-} else if (process.platform === 'darwin' && serviceStatus === 'service') {
+} else if (process.platform === 'darwin' && typeof process.getuid === 'function') {
   try {
-    execFileSync('launchctl', ['kickstart', '-k', 'gui/' + process.getuid() + '/com.antigravity.remote.host'], { stdio: 'ignore' });
+    const target = 'gui/' + process.getuid() + '/com.antigravity.remote.host';
+    execFileSync('launchctl', ['print', target], { stdio: 'ignore' });
+    execFileSync('launchctl', ['kickstart', '-k', target], { stdio: 'ignore' });
     process.exit(0);
   } catch {}
 }
 
-const child = spawn(process.execPath, [scriptPath, 'serve', '--data-dir', dataDir], {
+const childArgs =
+  serviceStatus === 'service'
+    ? [scriptPath, 'serve', '--service', '--data-dir', dataDir]
+    : [scriptPath, 'serve', '--data-dir', dataDir];
+const child = spawn(process.execPath, childArgs, {
   detached: true,
   stdio: 'ignore',
+  shell: false,
   windowsHide: true,
 });
 child.unref();
 `;
+}
+
+export function spawnDetachedHostRestart(opts: {
+  readonly dataDir: string;
+  readonly hostScriptPath: string;
+  readonly serviceStatus: 'service' | 'foreground' | 'unknown';
+  readonly parentPid?: number | undefined;
+}): void {
+  const scriptPath = resolve(opts.hostScriptPath);
+  if (!existsSync(scriptPath)) return;
+  const helperCode = generateDetachedHostRestartScript(opts);
 
   const child = spawn(process.execPath, ['--input-type=module', '-e', helperCode], {
     detached: true,
     stdio: 'ignore',
+    shell: false,
     windowsHide: true,
   });
   child.unref();

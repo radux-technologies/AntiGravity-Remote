@@ -135,8 +135,15 @@ export interface LocalIpcClientContext {
   readonly socketId: string;
   readonly clientKind: LocalIpcClientKind;
   readonly clientPid: number;
+  readonly clientVersion?: string | undefined;
   readonly pushNotification: (method: string, params: Record<string, unknown>) => boolean;
   readonly signal?: AbortSignal | undefined;
+}
+
+export interface LocalIpcHelloMetadata {
+  readonly clientVersion?: string | undefined;
+  readonly lsAddress?: string | undefined;
+  readonly csrfToken?: string | undefined;
 }
 
 export interface LocalIpcRequestMessage {
@@ -170,6 +177,7 @@ export interface LocalIpcServerOptions {
     params: Record<string, unknown>,
     ctx: LocalIpcClientContext,
   ) => Promise<unknown> | unknown;
+  readonly onHello?: ((ctx: LocalIpcClientContext, meta: LocalIpcHelloMetadata) => void) | undefined;
   readonly onSocketClosed?: ((socketId: string) => void) | undefined;
   readonly onError?: ((err: Error) => void) | undefined;
 }
@@ -334,13 +342,47 @@ export async function createLocalIpcServer(
           }
 
           clearTimeout(authTimer);
+          const hasControlChars = (val: string): boolean => /[\r\n\0]/.test(val);
+          const rawVer =
+            typeof params['clientVersion'] === 'string' ? params['clientVersion'].trim() : '';
+          const clientVersion =
+            rawVer.length > 0 && rawVer.length <= 64 && !hasControlChars(rawVer) ? rawVer : undefined;
+          const allowLsBridge =
+            clientKind === 'mcp_agent' || clientKind === 'mcp_app_ui' || clientKind === 'sidecar_ui';
+          const rawLsAddr =
+            allowLsBridge && typeof params['lsAddress'] === 'string'
+              ? params['lsAddress'].trim()
+              : '';
+          const lsAddress =
+            rawLsAddr.length > 0 && rawLsAddr.length <= 256 && !hasControlChars(rawLsAddr)
+              ? rawLsAddr
+              : undefined;
+          const rawCsrf =
+            allowLsBridge && typeof params['csrfToken'] === 'string'
+              ? params['csrfToken'].trim()
+              : '';
+          const csrfToken =
+            rawCsrf.length > 0 && rawCsrf.length <= 512 && !hasControlChars(rawCsrf)
+              ? rawCsrf
+              : undefined;
+
           authedCtx = {
             socketId,
             clientKind,
             clientPid,
+            ...(clientVersion !== undefined ? { clientVersion } : {}),
             pushNotification,
             signal: disconnectController.signal,
           };
+          try {
+            opts.onHello?.(authedCtx, {
+              ...(clientVersion !== undefined ? { clientVersion } : {}),
+              ...(lsAddress !== undefined ? { lsAddress } : {}),
+              ...(csrfToken !== undefined ? { csrfToken } : {}),
+            });
+          } catch {
+            // Do not break handshake if onHello listener fails
+          }
           sendResponse({
             jsonrpc: '2.0',
             id,
@@ -419,6 +461,9 @@ export interface LocalIpcClientOptions {
   readonly endpointPath: string;
   readonly bootToken: string;
   readonly clientKind: LocalIpcClientKind;
+  readonly clientVersion?: string | undefined;
+  readonly lsAddress?: string | undefined;
+  readonly csrfToken?: string | undefined;
   readonly timeoutMs?: number;
 }
 
@@ -633,6 +678,9 @@ export async function connectLocalIpcClient(
       bootToken: opts.bootToken,
       clientKind: opts.clientKind,
       clientPid: process.pid,
+      ...(opts.clientVersion !== undefined ? { clientVersion: opts.clientVersion } : {}),
+      ...(opts.lsAddress !== undefined ? { lsAddress: opts.lsAddress } : {}),
+      ...(opts.csrfToken !== undefined ? { csrfToken: opts.csrfToken } : {}),
     });
   } catch (err) {
     socket.destroy();

@@ -119,8 +119,10 @@ import {
 } from './relay-connector.js';
 import { spawnDetachedHostRestart } from './self-updater.js';
 import { DaemonLogRingBuffer } from './telemetry-probes.js';
+import { FirewallManager } from './firewall-manager.js';
 
 export * from './audit-log.js';
+export * from './firewall-manager.js';
 export * from './policy-engine.js';
 export * from './approval-queue.js';
 export * from './artifacts.js';
@@ -1995,6 +1997,44 @@ export async function runHostDaemonCli(
     return 0;
   }
 
+  if (parsed.command === 'firewall') {
+    const sub = (parsed.positionals[1] ?? 'status').trim().toLowerCase();
+    if (sub !== 'status' && sub !== 'sync') {
+      throw new Error(
+        'Usage: antigravity-remote-host firewall <status|sync> [--dry-run] [--include-wireguard] [--data-dir <dir>] [--json]',
+      );
+    }
+    const daemonConfig = loadDaemonConfig(dataDir) ?? {};
+    const dryRun = sub === 'status' || parsed.booleans.has('dry-run');
+    const includeWireGuard = parsed.booleans.has('include-wireguard') ? true : undefined;
+    const manager = new FirewallManager({
+      getConfig: () => daemonConfig,
+    });
+    const res = await manager.reconcile({
+      dryRun,
+      ...(includeWireGuard !== undefined ? { includeWireGuard } : {}),
+    });
+    if (parsed.booleans.has('json')) {
+      out.write(`${JSON.stringify(res, null, 2)}\n`);
+    } else {
+      const s = res.status;
+      out.write(
+        `Host Firewall (${s.platform}/${s.backend}): ${s.status} (elevated=${String(s.elevated)}, dryRun=${String(res.dryRun)})\n` +
+          `  added:   ${res.addedRules.join(', ') || '(none)'}\n` +
+          `  removed: ${res.removedRules.join(', ') || '(none)'}\n` +
+          s.rules
+            .map(
+              (r) =>
+                `  - ${r.name}: ${r.present ? 'PRESENT' : 'MISSING'} (${r.protocol} ${r.port}, scope=${r.scope})\n`,
+            )
+            .join('') +
+          (s.commandHint ? `  hint: ${s.commandHint}\n` : '') +
+          (res.error ? `  error: ${res.error}\n` : ''),
+      );
+    }
+    return res.ok || dryRun ? 0 : 1;
+  }
+
   if (parsed.command === 'serve') {
     const paths = getHostDataPaths(dataDir);
     if (!existsSync(paths.identityPath) || !existsSync(paths.policyPath)) {
@@ -2332,6 +2372,33 @@ export async function runHostDaemonCli(
         process.stderr.write(
           `[antigravity-remote-host] WARN: HostRelayConnector did not start (fail-closed): ${msg}\n`,
         );
+      }
+    }
+
+    if (daemonConfig?.autoManageFirewall !== false) {
+      const disableFirewallByEnv =
+        env['NODE_ENV'] === 'test' ||
+        Boolean(env['NODE_TEST_CONTEXT']) ||
+        env['ANTIGRAVITY_REMOTE_DISABLE_FIREWALL'] === '1';
+      if (!disableFirewallByEnv) {
+        void daemon.firewallManager
+          .reconcile()
+          .then((fwRes) => {
+            if (!fwRes.ok) {
+              daemonLogRing.warn(
+                'firewall',
+                `Firewall reconcile incomplete (${fwRes.status.status}): ${fwRes.error ?? fwRes.status.commandHint ?? ''}`,
+                { hostId: identity.hostId },
+              );
+            } else if (fwRes.changed) {
+              daemonLogRing.info(
+                'firewall',
+                `Reconciled firewall rules (+${fwRes.addedRules.length} / -${fwRes.removedRules.length})`,
+                { hostId: identity.hostId },
+              );
+            }
+          })
+          .catch(() => {});
       }
     }
 

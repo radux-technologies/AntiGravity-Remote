@@ -342,6 +342,7 @@ describe('v8.0.0 Protocol Schemas, E2EE Inner Frames & Version Regex', () => {
       'low_disk_space',
       'competing_auto_rollout_hubs',
       'hub_sync_conflict',
+      'firewall_rule_missing',
     ]) {
       assert.equal(AuthHealthWarningKindSchema.safeParse(code).success, true);
       assert.equal(HealthAlertCodeSchema.safeParse(code).success, true);
@@ -1687,6 +1688,68 @@ describe('v8.0.0 Relay Header Lowercasing, Strict A2A-Version & ag.events/subscr
     } finally {
       await connector.stop();
       await a2a.close();
+      await daemon.stop();
+    }
+  });
+
+  it('derives request-matched gRPC interface URLs and avoids 0.0.0.0 default origin when httpsAdvertiseHost is set', async () => {
+    const dir = makeTmpDir('ag-grpc-origin-');
+    const kp = generateEd25519KeyPair();
+    const policy = createDefaultHostPolicy(kp.hostId, []);
+    const pki = generateMtlsPki(dir);
+    const daemon = new HostDaemon({
+      dataDir: dir,
+      identity: {
+        hostId: kp.hostId,
+        displayName: 'DC1',
+        publicKeyPem: kp.publicKeyPem,
+        privateKeyPem: kp.privateKeyPem,
+      },
+      policy,
+      enableLocalAttachIpc: false,
+      enableAutoUpdate: false,
+      enableFirewallManagement: false,
+    });
+    await daemon.start();
+
+    const srv = createHostHttpsServer({
+      daemon,
+      host: '127.0.0.1',
+      port: 0,
+      cert: pki.server.certPem,
+      key: pki.server.keyPem,
+      ca: pki.ca.certPem,
+      tlsMode: 'mtls',
+      grpcEnabled: true,
+      grpcPort: 0,
+      httpsAdvertiseHost: 'dc1.lan.example',
+      inboundA2a: { enabled: true, publicAgentCard: true, grpcEnabled: true, authModes: ['fleet_pop_mtls'] },
+    });
+
+    try {
+      const bound = await srv.start();
+      const gPort = srv.grpcPort;
+      assert.ok(typeof gPort === 'number' && gPort > 0);
+
+      // Default origin card (set via HostHttpsServer.setDefaultOrigin) must use httpsAdvertiseHost, never 0.0.0.0
+      const defaultCard = srv.a2aServer.buildMinimalAgentCard();
+      const defaultUrls = defaultCard.supportedInterfaces.map((i) => i.url);
+      assert.ok(defaultUrls.every((u) => !u.includes('0.0.0.0')));
+      assert.ok(defaultUrls.includes(`https://dc1.lan.example:${gPort}`));
+
+      // Simulated overlay Host header -> must advertise overlay hostname for gRPC (not dc1.lan.example!)
+      const overlayExt = srv.a2aServer.buildExtendedAgentCard(
+        `https://rdx-dc1.tailnet.rdx.internal:${bound.port}`,
+      );
+      const overlayGrpc = overlayExt.supportedInterfaces.find((i) => i.protocolBinding === 'GRPC');
+      assert.equal(overlayGrpc?.url, `https://rdx-dc1.tailnet.rdx.internal:${gPort}`);
+
+      // Wildcard httpOrigin -> falls back cleanly to #grpcAdvertiseHost
+      const wildcardExt = srv.a2aServer.buildExtendedAgentCard(`https://0.0.0.0:${bound.port}`);
+      const wildcardGrpc = wildcardExt.supportedInterfaces.find((i) => i.protocolBinding === 'GRPC');
+      assert.equal(wildcardGrpc?.url, `https://dc1.lan.example:${gPort}`);
+    } finally {
+      await srv.stop();
       await daemon.stop();
     }
   });

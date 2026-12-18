@@ -324,7 +324,7 @@ export function classifyAndValidatePolicyPatch(
   if (isRemote) {
     if (current.allowRemoteAdmin !== true && parsedPatch.allowRemoteAdmin === true) {
       throw new LocalOnlyEscalationError(
-        `${LOCAL_ONLY_ESCALATION}: enabling allowRemoteAdmin remotely is permanently blocked. Enable locally via CLI: antigravity-remote host policy set --allow-remote-admin true`,
+        `${LOCAL_ONLY_ESCALATION}: enabling allowRemoteAdmin remotely is permanently blocked. Edit host-policy.json locally on the host and restart/reload.`,
       );
     }
     if (
@@ -332,7 +332,7 @@ export function classifyAndValidatePolicyPatch(
       parsedPatch.allowRemoteSecurityEscalation === true
     ) {
       throw new LocalOnlyEscalationError(
-        `${LOCAL_ONLY_ESCALATION}: enabling allowRemoteSecurityEscalation remotely is permanently blocked. Enable locally via CLI: antigravity-remote host policy set --allow-remote-security-escalation true`,
+        `${LOCAL_ONLY_ESCALATION}: enabling allowRemoteSecurityEscalation remotely is permanently blocked. Edit host-policy.json locally on the host and restart/reload.`,
       );
     }
   }
@@ -771,12 +771,12 @@ export function classifyAndValidatePolicyPatch(
     if (tier2Reasons.length > 0) {
       if (current.allowRemoteAdmin !== true || current.allowRemoteSecurityEscalation !== true) {
         throw new LocalOnlyEscalationError(
-          `${LOCAL_ONLY_ESCALATION}: remote policy change requires local CLI approval (${tier2Reasons.join('; ')}). Run locally on host "${current.hostId}": antigravity-remote host policy set --data-dir <dataDir>`,
+          `${LOCAL_ONLY_ESCALATION}: remote policy change requires local approval (${tier2Reasons.join('; ')}). Edit host-policy.json locally on host "${current.hostId}" and restart/reload.`,
         );
       }
     } else if (hasAnyPatchKey && current.allowRemoteAdmin !== true) {
       throw new RemoteAdminForbiddenError(
-        `FORBIDDEN: remote administration is disabled on host "${current.hostId}". Enable locally via CLI: antigravity-remote host policy set --allow-remote-admin true`,
+        `FORBIDDEN: remote administration is disabled on host "${current.hostId}". Edit host-policy.json locally on the host and restart/reload.`,
         'REMOTE_ADMIN_DISABLED',
         403,
       );

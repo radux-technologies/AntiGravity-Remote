@@ -195,16 +195,9 @@ export class DisabledDriverPlaceholder implements HostDriver {
   }
 }
 
-/** Backwards-compatible alias for `DisabledDriverPlaceholder`. */
-export { DisabledDriverPlaceholder as Phase2StubDriver };
-
 export function createDisabledDriverPlaceholder(
   kind: Phase2DriverKind,
   version?: string,
 ): HostDriver {
   return new DisabledDriverPlaceholder(kind, version);
-}
-
-export function createPhase2StubDriver(kind: Phase2DriverKind): HostDriver {
-  return new DisabledDriverPlaceholder(kind);
 }

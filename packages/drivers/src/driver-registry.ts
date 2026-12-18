@@ -12,7 +12,7 @@ import {
   DisabledDriverPlaceholder,
   getDisabledDriverDescriptor,
   type Phase2DriverKind,
-} from './phase2-stubs.js';
+} from './disabled-driver-placeholder.js';
 
 export const DEFAULT_DRIVER_HEALTH_CACHE_TTL_MS = 30_000;
 

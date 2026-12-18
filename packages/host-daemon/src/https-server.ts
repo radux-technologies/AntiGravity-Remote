@@ -17,6 +17,7 @@ import {
   deriveHostId,
   EMPTY_BODY_SHA256_HEX,
   extractPopHeaders,
+  formatHostForUrl,
   InboundA2aConfigSchema,
   PopNonceReplayCache,
   SwarmBoardMemberRecordSchema,
@@ -407,8 +408,14 @@ export class HostHttpsServer {
       throw new Error('Unexpected non-TCP address from HTTPS server.');
     }
     this.#boundAddress = addr;
-    if (this.url && this.#ownsA2aServer) {
-      this.#a2aServer.setDefaultOrigin(this.url);
+    if (this.#ownsA2aServer) {
+      const advertiseHost = this.#httpsAdvertiseHost?.trim();
+      const defaultOrigin = advertiseHost
+        ? `https://${formatHostForUrl(advertiseHost)}:${addr.port}`
+        : addr.address !== '0.0.0.0' && addr.address !== '::' && this.url
+          ? this.url
+          : `https://localhost:${addr.port}`;
+      this.#a2aServer.setDefaultOrigin(defaultOrigin);
     }
     if (this.#ownsA2aServer && (this.#grpcEnabled || this.#a2aServer.grpcEnabled)) {
       try {

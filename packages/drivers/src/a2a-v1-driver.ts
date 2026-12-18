@@ -41,7 +41,6 @@ import {
 import { GrpcTransportFactory } from '@a2a-js/sdk/client/grpc';
 import * as grpc from '@grpc/grpc-js';
 import {
-  assertSameOriginAgentCardInterfaces,
   createGuardedA2aFetch,
   createOAuth2ClientCredentialsProvider,
   DEFAULT_A2A_CARD_CACHE_TTL_MS,
@@ -50,6 +49,7 @@ import {
   DEFAULT_MAX_AGENT_CARD_BYTES,
   DEFAULT_MAX_SSE_EVENT_BYTES,
   ensureA2aPartText,
+  filterSafeAgentCardInterfaces,
   normalizeCertFingerprintSha256,
   scrubA2aSecret,
   signHttpPopHeaders,
@@ -856,6 +856,7 @@ function validateDiscoveredAgentCard(
   targetId: string,
   baseUrl: URL,
   allowHttpLocalhost: boolean,
+  preferredBindings?: readonly A2aProtocolBinding[],
 ): AgentCard {
   if (!isPlainRecord(rawCard)) {
     throw new Error(`A2A AgentCard for target "${targetId}" must be a JSON object.`);
@@ -870,12 +871,14 @@ function validateDiscoveredAgentCard(
     );
   }
 
-  assertSameOriginAgentCardInterfaces(baseUrl, rawCard, {
+  const filtered = filterSafeAgentCardInterfaces(baseUrl, rawCard, {
     allowGrpcSameHost: true,
+    ignoreUnselectedCrossHostGrpc: true,
+    preferredBindings,
     allowInsecureLoopbackHttp: allowHttpLocalhost,
   });
 
-  const card = rawCard as unknown as AgentCard;
+  const card = filtered.card as unknown as AgentCard;
   const v1Interfaces = card.supportedInterfaces.filter(
     (iface) => !isLegacyProtocolVersion(iface.protocolVersion),
   );
@@ -1692,8 +1695,14 @@ export class A2aV1Driver implements HostDriver {
       );
     }
 
-    const card = validateDiscoveredAgentCard(rawCard, target.id, baseUrl, allowHttpLocalhost);
     const preferredBindings: readonly A2aProtocolBinding[] | undefined = target.preferredBindings;
+    const card = validateDiscoveredAgentCard(
+      rawCard,
+      target.id,
+      baseUrl,
+      allowHttpLocalhost,
+      preferredBindings,
+    );
     const factory = new ClientFactory({
       transports: [
         new JsonRpcTransportFactory({ fetchImpl: guardedFetch }),

@@ -28,6 +28,7 @@ const STRICT_NO_ENVELOPE_PARAM_METHODS = new Set<string>([
   'host/reloadOrRestart',
   'host/setUpdateConfig',
   'host/applyUpdate',
+  'host/reconcileFirewall',
   'session/updateControl',
 ]);
 

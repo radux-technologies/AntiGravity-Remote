@@ -295,6 +295,11 @@ export const AG_A2A_METHOD_EXTENSION_MAP = {
     legacyRpcMethod: 'host/applyUpdate',
     restPath: '/v1/extensions/ag/host/applyUpdate',
   },
+  'ag.host/reconcileFirewall': {
+    extensionUri: AG_A2A_EXT.FLEET_ADMIN,
+    legacyRpcMethod: 'host/reconcileFirewall',
+    restPath: '/v1/extensions/ag/host/reconcileFirewall',
+  },
   // Swarm, events & audit
   'ag.swarm/list': {
     extensionUri: AG_A2A_EXT.SWARM,
@@ -643,6 +648,12 @@ export const AG_A2A_METHOD_PARAM_SCHEMAS = {
   'ag.host/getUpdateStatus': EmptyParamsSchema,
   'ag.host/setUpdateConfig': HostSetUpdateConfigParamsSchema,
   'ag.host/applyUpdate': HostApplyUpdateParamsSchema,
+  'ag.host/reconcileFirewall': z
+    .object({
+      dryRun: z.boolean().optional(),
+      includeWireGuard: z.boolean().optional(),
+    })
+    .strict(),
   'ag.swarm/list': z
     .object({
       includeArchived: z.boolean().optional(),
@@ -963,6 +974,13 @@ function normalizeHostForCompare(hostname: string): string {
   return unbracketed.replace(/\.+$/, '');
 }
 
+/** Formats a hostname or IPv6 literal safely for interpolation into an HTTP/gRPC URL authority. */
+export function formatHostForUrl(rawHost: string): string {
+  const trimmed = rawHost.trim();
+  if (!trimmed) return 'localhost';
+  return trimmed.includes(':') && !trimmed.startsWith('[') ? `[${trimmed}]` : trimmed;
+}
+
 export function normalizeCertFingerprintSha256(fingerprint: string): string {
   const normalized = fingerprint.trim().replace(/:/g, '').toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(normalized)) {
@@ -1015,6 +1033,117 @@ export function validateRemoteA2aUrl(
 export interface AssertSameOriginAgentCardInterfacesOptions {
   readonly allowGrpcSameHost?: boolean | undefined;
   readonly allowInsecureLoopbackHttp?: boolean | undefined;
+  readonly preferredBindings?: readonly string[] | undefined;
+  readonly ignoreUnselectedCrossHostGrpc?: boolean | undefined;
+  readonly onSkippedCrossHostGrpc?: ((url: string) => void) | undefined;
+}
+
+export interface FilterSafeAgentCardInterfacesResult<TCard extends AgentCard | Record<string, unknown>> {
+  readonly card: TCard;
+  readonly skippedCrossHostGrpcUrls: readonly string[];
+}
+
+/**
+ * Validates all `supportedInterfaces[].url` entries on a remote `AgentCard` against SSRF
+ * and same-origin rules, returning a sanitized copy of `card` when `ignoreUnselectedCrossHostGrpc`
+ * skips an unselected off-origin `GRPC` interface on a multi-homed host.
+ */
+export function filterSafeAgentCardInterfaces<TCard extends AgentCard | Record<string, unknown>>(
+  baseUrl: URL,
+  card: TCard,
+  opts: AssertSameOriginAgentCardInterfacesOptions = {},
+): FilterSafeAgentCardInterfacesResult<TCard> {
+  const allowHttp = opts.allowInsecureLoopbackHttp ?? baseUrl.protocol === 'http:';
+  const rawIfaces = isPlainRecord(card)
+    ? card['supportedInterfaces']
+    : (card as AgentCard).supportedInterfaces;
+  if (!Array.isArray(rawIfaces)) {
+    return { card, skippedCrossHostGrpcUrls: [] };
+  }
+
+  const baseHost = normalizeHostForCompare(baseUrl.hostname);
+  const crossHostGrpcEntries: Array<{ readonly index: number; readonly url: string; readonly error: Error }> = [];
+  const sameOriginNonGrpcBindings = new Set<string>();
+  const sameHostGrpcAvailable: boolean[] = [];
+
+  for (let i = 0; i < rawIfaces.length; i += 1) {
+    const item = rawIfaces[i];
+    if (!isPlainRecord(item) && (typeof item !== 'object' || item === null)) {
+      throw new Error('Invalid AgentCard supportedInterfaces entry.');
+    }
+    const iface = item as Partial<AgentInterface>;
+    if (typeof iface.url !== 'string' || iface.url.trim().length === 0) {
+      throw new Error('AgentCard supportedInterfaces entry is missing a valid url.');
+    }
+    const parsed = validateRemoteA2aUrl(iface.url, { allowInsecureLoopbackHttp: allowHttp });
+    const binding =
+      typeof iface.protocolBinding === 'string' ? iface.protocolBinding.trim().toUpperCase() : '';
+    const version =
+      typeof iface.protocolVersion === 'string' ? iface.protocolVersion.trim() : '';
+    const isLegacyV0 = version.startsWith('0.');
+
+    if (opts.allowGrpcSameHost && binding === 'GRPC') {
+      const ifaceHost = normalizeHostForCompare(parsed.hostname);
+      if (parsed.protocol !== baseUrl.protocol || ifaceHost !== baseHost) {
+        crossHostGrpcEntries.push({
+          index: i,
+          url: parsed.origin,
+          error: new Error(
+            `SSRF protection rejected cross-host AgentCard GRPC interface URL (expected ${baseUrl.protocol}//${baseUrl.hostname}, got "${parsed.origin}").`,
+          ),
+        });
+      } else if (!isLegacyV0) {
+        sameHostGrpcAvailable.push(true);
+      }
+      continue;
+    }
+
+    if (parsed.origin !== baseUrl.origin) {
+      throw new Error(
+        `SSRF protection rejected cross-origin AgentCard interface URL (expected origin "${baseUrl.origin}", got "${parsed.origin}").`,
+      );
+    }
+
+    if (!isLegacyV0 && binding) {
+      sameOriginNonGrpcBindings.add(binding);
+    }
+  }
+
+  if (crossHostGrpcEntries.length === 0) {
+    return { card, skippedCrossHostGrpcUrls: [] };
+  }
+
+  const preferredOrder = (opts.preferredBindings ?? [])
+    .map((b) => b.trim().toUpperCase())
+    .filter((b) => b.length > 0);
+  let grpcPreferredAheadOfNonGrpc = false;
+  if (preferredOrder.length > 0 && sameHostGrpcAvailable.length === 0) {
+    const grpcIdx = preferredOrder.indexOf('GRPC');
+    if (grpcIdx !== -1) {
+      const earliestNonGrpcIdx = preferredOrder.findIndex(
+        (b) => b !== 'GRPC' && sameOriginNonGrpcBindings.has(b),
+      );
+      grpcPreferredAheadOfNonGrpc = earliestNonGrpcIdx === -1 || grpcIdx < earliestNonGrpcIdx;
+    }
+  }
+
+  if (
+    !opts.ignoreUnselectedCrossHostGrpc ||
+    sameOriginNonGrpcBindings.size === 0 ||
+    grpcPreferredAheadOfNonGrpc
+  ) {
+    throw crossHostGrpcEntries[0]!.error;
+  }
+
+  const skipIdxSet = new Set(crossHostGrpcEntries.map((e) => e.index));
+  const skippedUrls: string[] = [];
+  for (const entry of crossHostGrpcEntries) {
+    skippedUrls.push(entry.url);
+    opts.onSkippedCrossHostGrpc?.(entry.url);
+  }
+  const filteredIfaces = rawIfaces.filter((_, idx) => !skipIdxSet.has(idx));
+  const cloned = { ...(card as Record<string, unknown>), supportedInterfaces: filteredIfaces } as TCard;
+  return { card: cloned, skippedCrossHostGrpcUrls: skippedUrls };
 }
 
 /**
@@ -1028,42 +1157,7 @@ export function assertSameOriginAgentCardInterfaces(
   card: AgentCard | Record<string, unknown>,
   opts: AssertSameOriginAgentCardInterfacesOptions = {},
 ): void {
-  const allowHttp = opts.allowInsecureLoopbackHttp ?? baseUrl.protocol === 'http:';
-  const rawIfaces = isPlainRecord(card)
-    ? card['supportedInterfaces']
-    : (card as AgentCard).supportedInterfaces;
-  if (!Array.isArray(rawIfaces)) return;
-
-  const baseHost = normalizeHostForCompare(baseUrl.hostname);
-
-  for (const item of rawIfaces) {
-    if (!isPlainRecord(item) && (typeof item !== 'object' || item === null)) {
-      throw new Error('Invalid AgentCard supportedInterfaces entry.');
-    }
-    const iface = item as Partial<AgentInterface>;
-    if (typeof iface.url !== 'string' || iface.url.trim().length === 0) {
-      throw new Error('AgentCard supportedInterfaces entry is missing a valid url.');
-    }
-    const parsed = validateRemoteA2aUrl(iface.url, { allowInsecureLoopbackHttp: allowHttp });
-    const binding =
-      typeof iface.protocolBinding === 'string' ? iface.protocolBinding.trim().toUpperCase() : '';
-
-    if (opts.allowGrpcSameHost && binding === 'GRPC') {
-      const ifaceHost = normalizeHostForCompare(parsed.hostname);
-      if (parsed.protocol !== baseUrl.protocol || ifaceHost !== baseHost) {
-        throw new Error(
-          `SSRF protection rejected cross-host AgentCard GRPC interface URL (expected ${baseUrl.protocol}//${baseUrl.hostname}, got "${parsed.origin}").`,
-        );
-      }
-      continue;
-    }
-
-    if (parsed.origin !== baseUrl.origin) {
-      throw new Error(
-        `SSRF protection rejected cross-origin AgentCard interface URL (expected origin "${baseUrl.origin}", got "${parsed.origin}").`,
-      );
-    }
-  }
+  filterSafeAgentCardInterfaces(baseUrl, card, opts);
 }
 
 /**

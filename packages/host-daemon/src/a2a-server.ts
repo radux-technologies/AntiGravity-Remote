@@ -81,6 +81,7 @@ import {
   DEFAULT_POP_NONCE_TTL_MS,
   EMPTY_BODY_SHA256_HEX,
   extractPopHeaders,
+  formatHostForUrl,
   getA2aMethodExtension,
   HostTelemetryMetadataSchema,
   InboundA2aConfigSchema,
@@ -334,12 +335,6 @@ function isAsyncGenerator<T>(value: unknown): value is AsyncGenerator<T, void, u
     typeof (value as AsyncGenerator<T>)[Symbol.asyncIterator] === 'function' &&
     typeof (value as AsyncGenerator<T>).next === 'function'
   );
-}
-
-function formatHostForUrl(rawHost: string): string {
-  const trimmed = rawHost.trim();
-  if (!trimmed) return 'localhost';
-  return trimmed.includes(':') && !trimmed.startsWith('[') ? `[${trimmed}]` : trimmed;
 }
 
 function toBuffer(val: string | Buffer): Buffer {
@@ -884,7 +879,7 @@ export class A2aServer {
     };
   }
 
-  buildMinimalAgentCard(origin: string, grpcOrigin?: string): AgentCard {
+  buildMinimalAgentCard(origin: string = this.#defaultOrigin, grpcOrigin?: string): AgentCard {
     return buildFleetAgentCard({
       hostId: this.#daemon.identity.hostId,
       displayName: this.#daemon.identity.displayName,
@@ -898,7 +893,7 @@ export class A2aServer {
     });
   }
 
-  buildExtendedAgentCard(origin: string, grpcOrigin?: string): AgentCard {
+  buildExtendedAgentCard(origin: string = this.#defaultOrigin, grpcOrigin?: string): AgentCard {
     return buildFleetAgentCard({
       hostId: this.#daemon.identity.hostId,
       displayName: this.#daemon.identity.displayName,
@@ -916,15 +911,19 @@ export class A2aServer {
   #resolveGrpcOrigin(httpOrigin: string): string | undefined {
     if (!this.#grpcEnabled && this.#boundGrpcPort === null) return undefined;
     const port = this.#boundGrpcPort ?? this.#configuredGrpcPort;
+    try {
+      const parsed = new URL(httpOrigin);
+      const normalized = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      if (normalized && normalized !== '0.0.0.0' && normalized !== '::') {
+        return `${parsed.protocol}//${formatHostForUrl(parsed.hostname)}:${port}`;
+      }
+    } catch {
+      // Fall through to configured advertise host when httpOrigin is absent or invalid.
+    }
     if (this.#grpcAdvertiseHost && this.#grpcAdvertiseHost.trim().length > 0) {
       return `https://${formatHostForUrl(this.#grpcAdvertiseHost)}:${port}`;
     }
-    try {
-      const parsed = new URL(httpOrigin);
-      return `${parsed.protocol}//${formatHostForUrl(parsed.hostname)}:${port}`;
-    } catch {
-      return `https://localhost:${port}`;
-    }
+    return `https://localhost:${port}`;
   }
 
   #refreshBaseInterfaces(): void {

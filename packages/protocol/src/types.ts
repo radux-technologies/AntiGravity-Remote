@@ -66,7 +66,8 @@ export type AuthHealthWarningKind =
   | 'legacy_peer_missing_owner_identity'
   | 'low_disk_space'
   | 'competing_auto_rollout_hubs'
-  | 'hub_sync_conflict';
+  | 'hub_sync_conflict'
+  | 'firewall_rule_missing';
 
 export type HealthAlertCode = AuthHealthWarningKind;
 
@@ -1181,7 +1182,7 @@ export interface SetupJob {
 // ---------------------------------------------------------------------------
 
 export type UpdateChannel = 'stable';
-export type UpdateChannelInput = UpdateChannel | 'canary' | 'prerelease';
+export type UpdateChannelInput = UpdateChannel;
 
 export function normalizeUpdateChannel(_raw?: unknown): UpdateChannel {
   return 'stable';
@@ -1202,9 +1203,10 @@ export interface UpdateConfig {
   readonly channel: UpdateChannel;
   readonly autoCheck: boolean;
   readonly autoApply: boolean;
-  readonly checkIntervalHours: number;
   readonly checkIntervalMinutes: number;
   readonly autoRolloutFleet: boolean;
+  readonly autoRefreshMcp?: boolean | undefined;
+  readonly autoRestartOnStalePlugin?: boolean | undefined;
   readonly updatePlugin: boolean;
   readonly updateHostDaemon: boolean;
   readonly updateCli: boolean;
@@ -1216,9 +1218,10 @@ export interface UpdateConfigPatch {
   readonly channel?: UpdateChannelInput | undefined;
   readonly autoCheck?: boolean | undefined;
   readonly autoApply?: boolean | undefined;
-  readonly checkIntervalHours?: number | undefined;
   readonly checkIntervalMinutes?: number | undefined;
   readonly autoRolloutFleet?: boolean | undefined;
+  readonly autoRefreshMcp?: boolean | undefined;
+  readonly autoRestartOnStalePlugin?: boolean | undefined;
   readonly updatePlugin?: boolean | undefined;
   readonly updateHostDaemon?: boolean | undefined;
   readonly updateCli?: boolean | undefined;
@@ -2023,6 +2026,18 @@ export interface McpToolSchemas {
       prompt: string;
     };
   };
+  app_reconcile_host_firewall: {
+    input: {
+      hostId?: string | undefined;
+      dryRun?: boolean | undefined;
+      includeWireGuard?: boolean | undefined;
+    };
+    output: ReconcileFirewallResponse & { readonly hostId: string };
+  };
+  app_get_mcp_runtime_status: {
+    input: Record<string, never>;
+    output: McpRuntimeStatus;
+  };
 }
 
 export type FleetSnapshot = McpToolSchemas['app_get_fleet_state']['output'];
@@ -2046,6 +2061,8 @@ export interface HubConfig {
   readonly syncEnabled?: boolean | undefined;
   readonly autoRolloutHubId?: string | undefined;
   readonly preferredA2aBindings?: readonly A2aProtocolBinding[] | undefined;
+  readonly autoRefreshMcp?: boolean | undefined;
+  readonly autoRestartOnStalePlugin?: boolean | undefined;
 }
 
 export interface HubConfigPatch {
@@ -2063,6 +2080,8 @@ export interface HubConfigPatch {
   readonly syncEnabled?: boolean | undefined;
   readonly autoRolloutHubId?: string | undefined;
   readonly preferredA2aBindings?: readonly A2aProtocolBinding[] | undefined;
+  readonly autoRefreshMcp?: boolean | undefined;
+  readonly autoRestartOnStalePlugin?: boolean | undefined;
 }
 
 export interface KnownHostPatch {
@@ -2143,6 +2162,8 @@ export interface HostDaemonConfig {
   readonly overlayWhoisAuth?: boolean | undefined;
   readonly overlayAutoSelfSignedCert?: boolean | undefined;
   readonly overlaySocketPath?: string | undefined;
+  readonly autoManageFirewall?: boolean | undefined;
+  readonly firewallIncludeWireGuard?: boolean | undefined;
   readonly relay?: HostRelayConfig | undefined;
   readonly drivers?: HostDriversConfig | undefined;
   readonly inboundA2a?: InboundA2aConfig | undefined;
@@ -2175,6 +2196,8 @@ export interface DaemonConfigPatch {
   readonly overlayWhoisAuth?: boolean | undefined;
   readonly overlayAutoSelfSignedCert?: boolean | undefined;
   readonly overlaySocketPath?: string | undefined;
+  readonly autoManageFirewall?: boolean | undefined;
+  readonly firewallIncludeWireGuard?: boolean | undefined;
   readonly relay?:
     | {
         readonly enabled?: boolean | undefined;
@@ -2278,7 +2301,81 @@ export interface HostDiagnosticsSnapshot {
       }
     | undefined;
   readonly localHubStatus?: PeerLocalHubStatus | undefined;
+  readonly firewallStatus?: FirewallStatus | undefined;
   readonly warnings?: readonly string[] | undefined;
+}
+
+export type FirewallServiceKind = 'https' | 'grpc' | 'wireguard';
+export type FirewallRuleScope = 'lan' | 'tailnet' | 'global';
+export type FirewallBackendKind =
+  | 'windows_netsecurity'
+  | 'ufw'
+  | 'firewalld'
+  | 'macos_alf'
+  | 'unsupported';
+export type FirewallOverallState =
+  | 'ok'
+  | 'missing'
+  | 'elevation_required'
+  | 'not_required'
+  | 'disabled'
+  | 'error';
+
+export interface FirewallRuleStatus {
+  readonly name: string;
+  readonly service: FirewallServiceKind;
+  readonly protocol: 'TCP' | 'UDP';
+  readonly port: number;
+  readonly scope: FirewallRuleScope;
+  readonly present: boolean;
+  readonly profiles?: readonly string[] | undefined;
+  readonly remoteAddresses?: string | undefined;
+}
+
+export interface FirewallStatus {
+  readonly platform: HostPlatform;
+  readonly backend: FirewallBackendKind;
+  readonly status: FirewallOverallState;
+  readonly autoManageFirewall: boolean;
+  readonly elevated: boolean;
+  readonly rules: readonly FirewallRuleStatus[];
+  readonly staleRules?: readonly string[] | undefined;
+  readonly commandHint?: string | undefined;
+  readonly lastReconciledAt?: string | undefined;
+  readonly error?: string | undefined;
+}
+
+export interface ReconcileFirewallResponse {
+  readonly ok: boolean;
+  readonly changed: boolean;
+  readonly dryRun: boolean;
+  readonly addedRules: readonly string[];
+  readonly removedRules: readonly string[];
+  readonly status: FirewallStatus;
+  readonly error?: string | undefined;
+}
+
+export interface McpConnectedClientInfo {
+  readonly clientId: string;
+  readonly kind: LocalIpcClientKind;
+  readonly clientVersion?: string | undefined;
+  readonly hasLsBridge: boolean;
+  readonly connectedAt: string;
+}
+
+export interface McpRuntimeStatus {
+  readonly currentVersion: string;
+  readonly installedPluginVersion?: string | undefined;
+  readonly latestVersion?: string | undefined;
+  readonly staleClientCount: number;
+  readonly reloadRequired: boolean;
+  readonly autoRefreshMcp: boolean;
+  readonly autoRestartOnStalePlugin: boolean;
+  readonly lsBridgeCount: number;
+  readonly lastRefreshAt?: string | undefined;
+  readonly lastRefreshOk?: boolean | undefined;
+  readonly lastRefreshMessage?: string | undefined;
+  readonly connectedClients: readonly McpConnectedClientInfo[];
 }
 
 export type DaemonLogLevel = 'debug' | 'info' | 'warn' | 'error';
@@ -2378,7 +2475,14 @@ export type LocalIpcClientKind = 'mcp_agent' | 'mcp_app_ui' | 'sidecar_ui' | 'hu
 
 export interface LocalHubIpcMessages {
   'ipc/hello': {
-    params: { bootToken: string; clientKind: LocalIpcClientKind; clientPid: number };
+    params: {
+      bootToken: string;
+      clientKind: LocalIpcClientKind;
+      clientPid: number;
+      clientVersion?: string | undefined;
+      lsAddress?: string | undefined;
+      csrfToken?: string | undefined;
+    };
     result: { ok: true; hubHostId: string; hubVersion: string };
   };
   'hub/getOverview': {
@@ -2799,6 +2903,18 @@ export interface LocalHubIpcMessages {
       updatedAt: string;
     };
   };
+  'hub/reconcileHostFirewall': {
+    params: {
+      hostId?: string | undefined;
+      dryRun?: boolean | undefined;
+      includeWireGuard?: boolean | undefined;
+    };
+    result: ReconcileFirewallResponse & { readonly hostId: string };
+  };
+  'hub/getMcpRuntimeStatus': {
+    params: Record<string, never>;
+    result: McpRuntimeStatus;
+  };
 }
 
 export interface SessionCreateParams {
@@ -3076,5 +3192,9 @@ export interface RemoteRpcMethods {
   'host/applyUpdate': {
     params: ApplyUpdateInput & { actor?: ApprovalActor | undefined };
     result: ApplyUpdateResult;
+  };
+  'host/reconcileFirewall': {
+    params: { dryRun?: boolean | undefined; includeWireGuard?: boolean | undefined };
+    result: ReconcileFirewallResponse;
   };
 }

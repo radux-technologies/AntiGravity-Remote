@@ -8,7 +8,6 @@ import {
 import {
   DEFAULT_MAX_MESSAGE_BYTES,
   MAX_FINITE_LEASE_TTL_SEC,
-  normalizeUpdateChannel,
 } from './types.js';
 
 export const HostPlatformSchema = z.enum(['win32', 'linux', 'darwin']);
@@ -46,6 +45,7 @@ export const AuthHealthWarningKindSchema = z.enum([
   'low_disk_space',
   'competing_auto_rollout_hubs',
   'hub_sync_conflict',
+  'firewall_rule_missing',
 ]);
 export const HealthAlertCodeSchema = AuthHealthWarningKindSchema;
 export const SessionStreamEntryTypeSchema = z.enum([
@@ -124,11 +124,7 @@ export const EventTypeSchema = z.enum([
 export const SetupCardModeSchema = z.enum(['core', 'relay', 'lan_mtls', 'overlay']);
 export const SetupModeSchema = z.enum(['core', 'relay', 'lan_mtls', 'overlay', 'all']);
 export const AgentControlPolicySchema = z.enum(['standard', 'updates', 'admin', 'unrestricted']);
-// Accept legacy 'canary' / 'prerelease' values on read (e.g. legacy HostCards or cached files)
-// and coerce them to 'stable' without mutating raw input objects.
-export const UpdateChannelSchema = z
-  .enum(['stable', 'canary', 'prerelease'])
-  .transform((v) => normalizeUpdateChannel(v));
+export const UpdateChannelSchema = z.literal('stable');
 
 export const SetupPlanOptionsSchema = z
   .object({
@@ -157,9 +153,10 @@ export const UpdateConfigPatchSchema = z
     channel: UpdateChannelSchema.optional(),
     autoCheck: z.boolean().optional(),
     autoApply: z.boolean().optional(),
-    checkIntervalHours: z.number().int().min(1).max(168).optional(),
     checkIntervalMinutes: z.number().int().min(5).max(10_080).optional(),
     autoRolloutFleet: z.boolean().optional(),
+    autoRefreshMcp: z.boolean().optional(),
+    autoRestartOnStalePlugin: z.boolean().optional(),
     updatePlugin: z.boolean().optional(),
     updateHostDaemon: z.boolean().optional(),
     updateCli: z.boolean().optional(),
@@ -1431,6 +1428,8 @@ export const HubConfigSchema = z
     syncEnabled: z.boolean().optional(),
     autoRolloutHubId: z.string().min(1).max(128).optional(),
     preferredA2aBindings: z.array(A2aProtocolBindingSchema).min(1).max(3).optional(),
+    autoRefreshMcp: z.boolean().optional(),
+    autoRestartOnStalePlugin: z.boolean().optional(),
   })
   .strict();
 
@@ -1521,6 +1520,8 @@ export const DaemonConfigPatchSchema = z
     overlayWhoisAuth: z.boolean().optional(),
     overlayAutoSelfSignedCert: z.boolean().optional(),
     overlaySocketPath: z.string().min(1).max(1024).optional(),
+    autoManageFirewall: z.boolean().optional(),
+    firewallIncludeWireGuard: z.boolean().optional(),
     relay: z
       .object({
         enabled: z.boolean().optional(),
@@ -2127,4 +2128,106 @@ export const UiToolInputSchemas = {
       swarmId: SwarmIdSchema.optional(),
     })
     .strict(),
+
+  app_reconcile_host_firewall: z
+    .object({
+      hostId: NonEmptyId.optional(),
+      dryRun: z.boolean().optional(),
+      includeWireGuard: z.boolean().optional(),
+    })
+    .strict(),
+
+  app_get_mcp_runtime_status: z.object({}).strict(),
 } as const;
+
+export const FirewallServiceKindSchema = z.enum(['https', 'grpc', 'wireguard']);
+export const FirewallRuleScopeSchema = z.enum(['lan', 'tailnet', 'global']);
+export const FirewallBackendKindSchema = z.enum([
+  'windows_netsecurity',
+  'ufw',
+  'firewalld',
+  'macos_alf',
+  'unsupported',
+]);
+export const FirewallOverallStateSchema = z.enum([
+  'ok',
+  'missing',
+  'elevation_required',
+  'not_required',
+  'disabled',
+  'error',
+]);
+
+export const FirewallRuleStatusSchema = z
+  .object({
+    name: z.string().min(1).max(256),
+    service: FirewallServiceKindSchema,
+    protocol: z.enum(['TCP', 'UDP']),
+    port: z.number().int().min(1).max(65535),
+    scope: FirewallRuleScopeSchema,
+    present: z.boolean(),
+    profiles: z.array(z.string().min(1).max(64)).max(8).optional(),
+    remoteAddresses: z.string().max(256).optional(),
+  })
+  .strict();
+
+export const FirewallStatusSchema = z
+  .object({
+    platform: HostPlatformSchema,
+    backend: FirewallBackendKindSchema,
+    status: FirewallOverallStateSchema,
+    autoManageFirewall: z.boolean(),
+    elevated: z.boolean(),
+    rules: z.array(FirewallRuleStatusSchema),
+    staleRules: z.array(z.string().min(1).max(256)).optional(),
+    commandHint: z.string().max(2048).optional(),
+    lastReconciledAt: IsoTimestamp.optional(),
+    error: z.string().max(1024).optional(),
+  })
+  .strict();
+
+export const ReconcileFirewallResponseSchema = z
+  .object({
+    ok: z.boolean(),
+    changed: z.boolean(),
+    dryRun: z.boolean(),
+    addedRules: z.array(z.string().min(1).max(256)),
+    removedRules: z.array(z.string().min(1).max(256)),
+    status: FirewallStatusSchema,
+    error: z.string().max(1024).optional(),
+  })
+  .strict();
+
+export const LocalIpcClientKindSchema = z.enum([
+  'mcp_agent',
+  'mcp_app_ui',
+  'sidecar_ui',
+  'human_cli',
+]);
+
+export const McpConnectedClientInfoSchema = z
+  .object({
+    clientId: NonEmptyId,
+    kind: LocalIpcClientKindSchema,
+    clientVersion: z.string().min(1).max(64).optional(),
+    hasLsBridge: z.boolean(),
+    connectedAt: IsoTimestamp,
+  })
+  .strict();
+
+export const McpRuntimeStatusSchema = z
+  .object({
+    currentVersion: z.string().min(1).max(64),
+    installedPluginVersion: z.string().min(1).max(64).optional(),
+    latestVersion: z.string().min(1).max(64).optional(),
+    staleClientCount: z.number().int().nonnegative(),
+    reloadRequired: z.boolean(),
+    autoRefreshMcp: z.boolean(),
+    autoRestartOnStalePlugin: z.boolean(),
+    lsBridgeCount: z.number().int().nonnegative(),
+    lastRefreshAt: IsoTimestamp.optional(),
+    lastRefreshOk: z.boolean().optional(),
+    lastRefreshMessage: z.string().max(1024).optional(),
+    connectedClients: z.array(McpConnectedClientInfoSchema),
+  })
+  .strict();

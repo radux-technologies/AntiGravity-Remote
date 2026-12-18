@@ -571,7 +571,9 @@ export class MultiTransportAdapter implements TransportAdapter {
           if (candidate.kind === 'relay-wss-e2ee') {
             this.#relayQuotaExhausted = false;
           }
-          await this.#activateAdapter(candidateIdx, card, reason, false);
+          const combinedReason =
+            errors.length > 0 ? `${reason}; ${errors.join('; ')}` : reason;
+          await this.#activateAdapter(candidateIdx, card, combinedReason, false);
           return card;
         } catch (err) {
           if (isQuotaExhaustedTransportError(err)) {

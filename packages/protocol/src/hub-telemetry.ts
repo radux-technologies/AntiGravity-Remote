@@ -218,9 +218,11 @@ export const HubStateUpdateConfigSchema = z
   .object({
     channel: UpdateChannelSchema.optional(),
     autoCheck: z.boolean().optional(),
-    checkIntervalHours: z.number().min(1).max(720).optional(),
+    checkIntervalMinutes: z.number().int().min(5).max(10_080).optional(),
     autoApply: z.boolean().optional(),
     autoRolloutFleet: z.boolean().optional(),
+    autoRefreshMcp: z.boolean().optional(),
+    autoRestartOnStalePlugin: z.boolean().optional(),
   })
   .loose();
 export type HubStateUpdateConfig = z.infer<typeof HubStateUpdateConfigSchema>;

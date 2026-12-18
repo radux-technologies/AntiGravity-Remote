@@ -13,6 +13,7 @@ import {
 } from '@a2a-js/sdk';
 import {
   AG_A2A_EXT,
+  formatHostForUrl,
   signHttpPopHeaders,
   timingSafeEqualStrings,
   verifyFleetAgentCard,
@@ -674,10 +675,6 @@ function choosePeerAddress(peer: OverlayPeerInfo): string | null {
   const v4 = peer.tailscaleIps.find((ip) => isIPv4(ip));
   if (v4) return v4;
   return peer.tailscaleIps[0] ?? null;
-}
-
-function formatHostForUrl(host: string): string {
-  return isIP(host) === 6 && !host.startsWith('[') ? `[${host}]` : host;
 }
 
 function verifyOverlayCardFingerprint(

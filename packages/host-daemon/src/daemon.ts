@@ -98,6 +98,7 @@ import {
   type EphemeralBranchResult,
   type EventEnvelope,
   type EventType,
+  type FirewallStatus,
   type GoogleOidcBrokerAttestation,
   type HostArch,
   type HostCard,
@@ -145,6 +146,7 @@ import {
   stageSessionContext,
 } from './artifacts.js';
 import { AuditLog } from './audit-log.js';
+import { FirewallManager } from './firewall-manager.js';
 import { SessionHistoryStore } from './session-history.js';
 import {
   classifyAndValidatePolicyPatch,
@@ -405,11 +407,19 @@ export function loadDaemonConfig(dataDir: string): HostDaemonConfig | null {
     grpcPort: true,
     restEnabled: true,
     taskDbPath: true,
+    autoManageFirewall: true,
+    firewallIncludeWireGuard: true,
   }).parse({
     ...(obj['grpcEnabled'] !== undefined ? { grpcEnabled: obj['grpcEnabled'] } : {}),
     ...(obj['grpcPort'] !== undefined ? { grpcPort: obj['grpcPort'] } : {}),
     ...(obj['restEnabled'] !== undefined ? { restEnabled: obj['restEnabled'] } : {}),
     ...(obj['taskDbPath'] !== undefined ? { taskDbPath: obj['taskDbPath'] } : {}),
+    ...(obj['autoManageFirewall'] !== undefined
+      ? { autoManageFirewall: obj['autoManageFirewall'] }
+      : {}),
+    ...(obj['firewallIncludeWireGuard'] !== undefined
+      ? { firewallIncludeWireGuard: obj['firewallIncludeWireGuard'] }
+      : {}),
   });
   parsed = {
     ...parsed,
@@ -422,6 +432,12 @@ export function loadDaemonConfig(dataDir: string): HostDaemonConfig | null {
       : {}),
     ...(a2aTransportFields.taskDbPath !== undefined
       ? { taskDbPath: a2aTransportFields.taskDbPath }
+      : {}),
+    ...(a2aTransportFields.autoManageFirewall !== undefined
+      ? { autoManageFirewall: a2aTransportFields.autoManageFirewall }
+      : {}),
+    ...(a2aTransportFields.firewallIncludeWireGuard !== undefined
+      ? { firewallIncludeWireGuard: a2aTransportFields.firewallIncludeWireGuard }
       : {}),
   };
   return parsed;
@@ -538,6 +554,8 @@ function applyDaemonConfigPatch(
     'overlayWhoisAuth',
     'overlayAutoSelfSignedCert',
     'overlaySocketPath',
+    'autoManageFirewall',
+    'firewallIncludeWireGuard',
   ];
 
   for (const field of simpleFields) {
@@ -1211,6 +1229,8 @@ export interface HostDaemonOptions {
   readonly enableAutoUpdate?: boolean | undefined;
   readonly updateFetchImpl?: typeof fetch | undefined;
   readonly pluginDir?: string | undefined;
+  readonly firewallManager?: FirewallManager | undefined;
+  readonly enableFirewallManagement?: boolean | undefined;
 }
 
 export interface InboundA2aSessionCreateOptions {
@@ -1256,6 +1276,9 @@ export class HostDaemon {
   readonly swarmBoardStore: SwarmBoardStore;
   readonly sessionHistory: SessionHistoryStore;
   readonly selfUpdater: HostSelfUpdateAgent;
+  readonly firewallManager: FirewallManager;
+
+  readonly #enableFirewallManagement: boolean;
 
   readonly #paths: ReturnType<typeof getHostDataPaths>;
   readonly #transports: HostTransportDescriptor[];
@@ -1318,6 +1341,18 @@ export class HostDaemon {
     this.#serviceStatus = opts.serviceStatus ?? 'unknown';
     this.#driverRecoveryDelaysMs = opts.driverRecoveryDelaysMs ?? [15_000, 60_000];
     this.#onRestartRequested = opts.onRestartRequested;
+    const disableFirewallByEnv =
+      process.env['NODE_ENV'] === 'test' ||
+      Boolean(process.env['NODE_TEST_CONTEXT']) ||
+      process.env['ANTIGRAVITY_REMOTE_DISABLE_FIREWALL'] === '1';
+    this.#enableFirewallManagement =
+      opts.enableFirewallManagement ??
+      (opts.firewallManager !== undefined || !disableFirewallByEnv);
+    this.firewallManager =
+      opts.firewallManager ??
+      new FirewallManager({
+        getConfig: () => this.#readCurrentDaemonConfig(),
+      });
     this.#daemonLogRing =
       opts.daemonLogRing ??
       new DaemonLogRingBuffer({
@@ -1911,6 +1946,12 @@ export class HostDaemon {
       case 'host/applyUpdate':
         return this.#rpcHostApplyUpdate(
           params as unknown as RemoteRpcMethods['host/applyUpdate']['params'],
+          ctx,
+        );
+
+      case 'host/reconcileFirewall':
+        return this.#rpcHostReconcileFirewall(
+          params as unknown as RemoteRpcMethods['host/reconcileFirewall']['params'],
           ctx,
         );
 
@@ -4721,7 +4762,7 @@ export class HostDaemon {
     const policy = this.policyEngine.getPolicy();
     if (opts?.requireRemoteAdminEnabled !== false && policy.allowRemoteAdmin !== true) {
       throw new RemoteAdminForbiddenError(
-        `FORBIDDEN: remote administration is disabled on host "${this.identity.hostId}". Enable locally via CLI: antigravity-remote host policy set --allow-remote-admin true`,
+        `FORBIDDEN: remote administration is disabled on host "${this.identity.hostId}". Edit host-policy.json locally on the host and restart/reload.`,
         'REMOTE_ADMIN_DISABLED',
         403,
       );
@@ -4816,7 +4857,7 @@ export class HostDaemon {
     );
     if (isRemote && preCheck.tier === 'tier1' && currentPolicy.allowRemoteAdmin !== true) {
       throw new RemoteAdminForbiddenError(
-        `FORBIDDEN: remote administration is disabled on host "${this.identity.hostId}". Enable locally via CLI: antigravity-remote host policy set --allow-remote-admin true`,
+        `FORBIDDEN: remote administration is disabled on host "${this.identity.hostId}". Edit host-policy.json locally on the host and restart/reload.`,
         'REMOTE_ADMIN_DISABLED',
         403,
       );
@@ -4941,6 +4982,14 @@ export class HostDaemon {
         configHash,
         updatedAt: new Date().toISOString(),
       });
+      const touchesFirewall = diffSummary.some((d) =>
+        /^(httpsPort|grpcEnabled|grpcPort|overlayEnabled|autoManageFirewall|firewallIncludeWireGuard)\b/.test(
+          d,
+        ),
+      );
+      if (touchesFirewall && this.#enableFirewallManagement && saved.autoManageFirewall !== false) {
+        void this.firewallManager.reconcile().catch(() => {});
+      }
     }
 
     return {
@@ -5090,6 +5139,19 @@ export class HostDaemon {
           }
         : {}),
       localHubStatus: readCoLocatedLocalHubStatus(this.dataDir),
+      ...(await (async (): Promise<{ readonly firewallStatus?: FirewallStatus | undefined }> => {
+        if (!this.#enableFirewallManagement) {
+          const cached = this.firewallManager.getCachedStatus();
+          return cached ? { firewallStatus: cached } : {};
+        }
+        try {
+          const firewallStatus = await this.firewallManager.getStatus();
+          return { firewallStatus };
+        } catch {
+          const cached = this.firewallManager.getCachedStatus();
+          return cached ? { firewallStatus: cached } : {};
+        }
+      })()),
       ...(warnings.length > 0 ? { warnings } : {}),
     };
   }
@@ -5121,21 +5183,7 @@ export class HostDaemon {
   ): RemoteRpcMethods['host/setUpdateConfig']['result'] {
     const callerPeer = this.#assertRemoteTurboAdminGate(ctx);
     const stripped = this.#stripTransportEnvelopeKeys(rawParams);
-    const sanitized =
-      stripped &&
-      typeof stripped === 'object' &&
-      !Array.isArray(stripped) &&
-      (stripped as Record<string, unknown>)['patch'] &&
-      typeof (stripped as Record<string, unknown>)['patch'] === 'object' &&
-      !Array.isArray((stripped as Record<string, unknown>)['patch'])
-        ? (() => {
-            const { canaryHostId: _legacyCanary, ...restPatch } = (
-              stripped as Record<string, unknown>
-            )['patch'] as Record<string, unknown>;
-            return { ...stripped, patch: restPatch };
-          })()
-        : stripped;
-    const parsed = HostSetUpdateConfigParamsSchema.parse(sanitized);
+    const parsed = HostSetUpdateConfigParamsSchema.parse(stripped);
     const snap = this.selfUpdater.setConfig(parsed.patch);
     this.auditLog.append({
       event: 'host.update_config_changed',
@@ -5192,6 +5240,35 @@ export class HostDaemon {
       },
     });
     return result;
+  }
+
+  async #rpcHostReconcileFirewall(
+    rawParams: RemoteRpcMethods['host/reconcileFirewall']['params'],
+    ctx?: HandleRpcContext,
+  ): Promise<RemoteRpcMethods['host/reconcileFirewall']['result']> {
+    const callerPeer = this.#assertRemoteTurboAdminGate(ctx);
+    const stripped = this.#stripTransportEnvelopeKeys(rawParams);
+    const dryRun = stripped?.dryRun === true;
+    const includeWireGuard =
+      typeof stripped?.includeWireGuard === 'boolean' ? stripped.includeWireGuard : undefined;
+    const res = await this.firewallManager.reconcile({
+      dryRun,
+      ...(includeWireGuard !== undefined ? { includeWireGuard } : {}),
+    });
+    this.auditLog.append({
+      event: 'host.firewall_reconcile',
+      decision: res.ok ? 'allow' : 'deny',
+      actor: callerPeer ? `peer:${callerPeer.peerHostId}` : 'human_cli',
+      details: {
+        dryRun,
+        ok: res.ok,
+        changed: res.changed,
+        status: res.status.status,
+        addedRules: res.addedRules,
+        removedRules: res.removedRules,
+      },
+    });
+    return res;
   }
 
   async #rpcSessionUpdateControl(
