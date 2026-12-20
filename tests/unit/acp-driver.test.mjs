@@ -771,7 +771,7 @@ describe('1. AgyAcpDriver security invariants, lifecycle, steer/FIFO, fork, canc
     );
   });
 
-  it('supports mid-turn steer when advertised AND falls back to FIFO queue when unsupported', async () => {
+  it('supports mid-turn steer when advertised AND fails closed with STEER_UNSUPPORTED (requiring explicit queue) when unsupported', async () => {
     // 1. Driver WITH steer capability
     const steerDriver = new AgyAcpDriver({
       agyBinary: process.execPath,
@@ -819,7 +819,7 @@ describe('1. AgyAcpDriver security invariants, lifecycle, steer/FIFO, fork, canc
       await steerDriver.stop();
     }
 
-    // 2. Driver WITHOUT steer capability -> graceful FIFO fallback
+    // 2. Driver WITHOUT steer capability -> fail-closed STEER_UNSUPPORTED on steer:true; explicit mode:'queue' queues cleanly
     const noSteerDriver = new AgyAcpDriver({
       agyBinary: process.execPath,
       extraArgs: [mockAcpPath, '--no-steer'],
@@ -852,12 +852,30 @@ describe('1. AgyAcpDriver security invariants, lifecycle, steer/FIFO, fork, canc
       });
       assert.equal(r1.status, 'sent');
 
-      // Request steer: true -> must gracefully fall back to FIFO queued!
+      // Request steer: true -> MUST fail closed with STEER_UNSUPPORTED without queueing!
+      await assert.rejects(
+        () =>
+          noSteerDriver.sendPrompt({
+            driverSessionId: sess.driverSessionId,
+            turnId: 't2-rejected-steer',
+            prompt: 'should fail closed',
+            steer: true,
+            mode: 'steer',
+          }),
+        (err) =>
+          err instanceof Error &&
+          err.code === 'STEER_UNSUPPORTED' &&
+          /STEER_UNSUPPORTED/i.test(err.message),
+      );
+      assert.deepEqual(noSteerDriver.getTurnQueue(sess.driverSessionId), []);
+
+      // Explicit mode: 'queue' (steer: false) queues cleanly in FIFO order!
       const r2 = await noSteerDriver.sendPrompt({
         driverSessionId: sess.driverSessionId,
         turnId: 't2-fifo',
         prompt: 'queued follow-up',
-        steer: true,
+        steer: false,
+        mode: 'queue',
       });
       assert.equal(r2.status, 'queued');
       assert.equal(r2.queuedCount, 1);

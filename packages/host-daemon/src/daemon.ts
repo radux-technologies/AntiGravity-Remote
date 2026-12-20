@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createPublicKey, randomBytes, randomUUID } from 'node:crypto';
 import {
   appendFileSync,
   existsSync,
@@ -31,6 +31,7 @@ import {
   DaemonConfigPatchSchema,
   DaemonConfigUpdateParamsSchema,
   decryptSwarmBoardPost,
+  dedupeAffectedPaths,
   DEFAULT_HOST_DRIVER,
   DEFAULT_MAX_MESSAGE_BYTES,
   DELEGATION_ENV_VAR,
@@ -49,6 +50,7 @@ import {
   formatUntrustedSwarmBoardWakeupPrompt,
   generateEd25519KeyPair,
   generateStaticX25519KeyPair,
+  GoogleOidcBrokerAttestationSchema,
   hardenOwnerOnlyAcl,
   HostApplyUpdateParamsSchema,
   HostDriversConfigSchema,
@@ -60,6 +62,7 @@ import {
   isA2aCoreMethod,
   isAgA2aExtensionMethod,
   isAllowedSwarmBoardEndpointUrl,
+  isMutatingToolName,
   isPeerAutoEnrolledWithoutTurboStepUp,
   isProcessAlive,
   LandingModeSchema,
@@ -67,6 +70,7 @@ import {
   normalizeAgentControlPolicy,
   normalizeBrokerOrigin,
   normalizeSasDigits,
+  OverlayWhoisAttestationSchema,
   PERMISSION_MODE_RANK,
   PermissionModeSchema,
   probeIpcEndpoint,
@@ -84,6 +88,7 @@ import {
   validateX25519PrivateKeyPem,
   validateX25519PublicKeyPem,
   verifyCapabilityLease,
+  verifyGoogleOidcBrokerAttestation,
   writeFileAtomic,
   type ApprovalActor,
   type ApprovalRequest,
@@ -149,12 +154,14 @@ import { AuditLog } from './audit-log.js';
 import { FirewallManager } from './firewall-manager.js';
 import { SessionHistoryStore } from './session-history.js';
 import {
+  backfillTrustedPeerOwnership,
   classifyAndValidatePolicyPatch,
   createDefaultHostPolicy,
   createUnrestrictedTurboHostPolicy,
   HostPolicyEngine,
   HUMAN_APPROVAL_ACTORS,
   isSameOwnerPeer,
+  isSameOwnerPrincipal,
   LocalOnlyEscalationError,
   loadHostPolicy,
   RemoteAdminForbiddenError,
@@ -480,6 +487,22 @@ export function saveDaemonConfigAtomic(
   writeFileAtomic(daemonConfigPath, `${JSON.stringify(merged, null, 2)}\n`, { ownerOnly: true });
   hardenOwnerOnlyAcl(daemonConfigPath, false);
   return merged;
+}
+
+export interface TryBackfillPeerOwnershipResult {
+  readonly backfilled: boolean;
+  readonly peer?: TrustedPeerPolicy | undefined;
+  readonly reason?: string | undefined;
+}
+
+function spkiPublicKeysEqual(pemA: string, pemB: string): boolean {
+  try {
+    const derA = createPublicKey(pemA).export({ type: 'spki', format: 'der' });
+    const derB = createPublicKey(pemB).export({ type: 'spki', format: 'der' });
+    return Buffer.isBuffer(derA) && Buffer.isBuffer(derB) && derA.equals(derB);
+  } catch {
+    return false;
+  }
 }
 
 const DAEMON_CONFIG_FORBIDDEN_SECRET_FIELDS = new Set([
@@ -2114,6 +2137,145 @@ export class HostDaemon {
     };
   }
 
+  /**
+   * Cryptographically auto-backfills `sameOwner` + `(identityIss, identitySub, identityEmail,
+   * identityProvider)` onto a legacy `trustedPeers[]` entry (`sameOwner === undefined && !identitySub`)
+   * when the peer presents a verified same-owner `google-oidc-broker` attestation or a
+   * server-verified `overlay-whois` attestation whose pinned SPKI public key and owner identity
+   * strictly match.
+   *
+   * Strictly fail-closed:
+   * - Refuses on any missing/invalid/expired attestation, `publicKeyPem` mismatch, `identitySub`
+   *   mismatch, unverified `overlay-whois`, or revoked peer.
+   * - Never elevates `maxAllowedMode` or mutates `publicKeyPem`.
+   */
+  tryBackfillTrustedPeerOwnership(
+    attestation: IdentityAttestation,
+    opts?: {
+      readonly serverVerifiedOverlayWhois?: boolean | undefined;
+      readonly nowMs?: number | undefined;
+    },
+  ): TryBackfillPeerOwnershipResult {
+    if (!attestation || typeof attestation !== 'object') {
+      return { backfilled: false, reason: 'invalid_attestation' };
+    }
+    const policy = this.policyEngine.getPolicy();
+    const localOwner = policy.enrollment?.ownerIdentity;
+    if (!localOwner || !localOwner.sub?.trim()) {
+      return { backfilled: false, reason: 'missing_local_owner_identity' };
+    }
+
+    const existing = this.policyEngine.findTrustedPeer(attestation.deviceHostId);
+    if (!existing) {
+      return { backfilled: false, reason: 'peer_not_found' };
+    }
+    if (existing.revoked === true || this.policyEngine.isPeerRevoked(existing.peerHostId)) {
+      return { backfilled: false, reason: 'peer_revoked' };
+    }
+    if (existing.sameOwner !== undefined || Boolean(existing.identitySub?.trim())) {
+      return { backfilled: false, peer: existing, reason: 'already_populated' };
+    }
+
+    const nowMs = opts?.nowMs ?? Date.now();
+    if (attestation.provider === 'google-oidc-broker') {
+      const parsed = GoogleOidcBrokerAttestationSchema.safeParse(attestation);
+      if (!parsed.success) {
+        return { backfilled: false, reason: 'invalid_attestation_schema' };
+      }
+      const trustedBrokers = policy.enrollment?.trustedBrokers ?? [];
+      const check = verifyGoogleOidcBrokerAttestation(attestation, trustedBrokers, nowMs);
+      if (!check.valid) {
+        return { backfilled: false, reason: `attestation_invalid:${check.reason ?? 'unknown'}` };
+      }
+      if (!spkiPublicKeysEqual(existing.publicKeyPem, attestation.devicePublicKeyPem)) {
+        return { backfilled: false, reason: 'public_key_mismatch' };
+      }
+      if (!isSameOwnerPrincipal(attestation.principal, localOwner)) {
+        return { backfilled: false, reason: 'owner_identity_mismatch' };
+      }
+    } else if (attestation.provider === 'overlay-whois') {
+      if (opts?.serverVerifiedOverlayWhois !== true) {
+        return { backfilled: false, reason: 'unverified_overlay_whois' };
+      }
+      if (policy.enrollment?.allowOverlayWhois !== true) {
+        return { backfilled: false, reason: 'overlay_whois_disabled' };
+      }
+      const parsed = OverlayWhoisAttestationSchema.safeParse(attestation);
+      if (!parsed.success) {
+        return { backfilled: false, reason: 'invalid_attestation_schema' };
+      }
+      let derivedId: string;
+      try {
+        derivedId = deriveHostId(attestation.devicePublicKeyPem);
+      } catch {
+        return { backfilled: false, reason: 'invalid_public_key' };
+      }
+      if (derivedId !== attestation.deviceHostId) {
+        return { backfilled: false, reason: 'host_id_mismatch' };
+      }
+      if (!spkiPublicKeysEqual(existing.publicKeyPem, attestation.devicePublicKeyPem)) {
+        return { backfilled: false, reason: 'public_key_mismatch' };
+      }
+      if (
+        existing.overlayNodeStableId &&
+        existing.overlayNodeStableId !== attestation.overlayNodeStableId
+      ) {
+        return { backfilled: false, reason: 'overlay_node_mismatch' };
+      }
+      const sameOwnerBySub = isSameOwnerPrincipal(attestation.principal, localOwner);
+      const sameOwnerByOverlayEmail =
+        !sameOwnerBySub &&
+        attestation.principal.iss === 'overlay-whois' &&
+        localOwner.iss !== 'overlay-whois' &&
+        attestation.principal.sub.startsWith('overlay:') &&
+        attestation.principal.emailVerified === true &&
+        Boolean(attestation.principal.email?.trim()) &&
+        Boolean(localOwner.email?.trim()) &&
+        attestation.principal.email!.trim().toLowerCase() ===
+          localOwner.email!.trim().toLowerCase();
+      if (!sameOwnerBySub && !sameOwnerByOverlayEmail) {
+        return { backfilled: false, reason: 'owner_identity_mismatch' };
+      }
+    } else {
+      return { backfilled: false, reason: 'unsupported_provider' };
+    }
+
+    const res = backfillTrustedPeerOwnership({
+      policy,
+      peerHostId: existing.peerHostId,
+      sameOwner: true,
+      identityIss: attestation.principal.iss,
+      identitySub: attestation.principal.sub,
+      ...(attestation.principal.email !== undefined
+        ? { identityEmail: attestation.principal.email }
+        : {}),
+      ...(attestation.principal.hd !== undefined
+        ? { identityHd: attestation.principal.hd }
+        : {}),
+      identityProvider: attestation.provider,
+      policyPath: this.#paths.policyPath,
+    });
+    if (!res.updated) {
+      return { backfilled: false, peer: res.peer, reason: 'noop' };
+    }
+    this.policyEngine.reloadPolicy(res.policy);
+    this.auditLog.append({
+      event: 'peer.ownership_backfilled',
+      decision: 'allow',
+      actor: 'system_crypto_reconcile',
+      details: {
+        peerHostId: res.peer.peerHostId,
+        provider: attestation.provider,
+        identityIss: attestation.principal.iss,
+        identitySub: attestation.principal.sub,
+        identityEmail: attestation.principal.email ?? null,
+        sameOwner: true,
+        maxAllowedModePreserved: res.peer.maxAllowedMode,
+      },
+    });
+    return { backfilled: true, peer: res.peer };
+  }
+
   #rpcPeerEnroll(
     params: RemoteRpcMethods['peer/enroll']['params'],
     ctx?: HandleRpcContext,
@@ -2143,6 +2305,37 @@ export class HostDaemon {
       throw new Error(
         'FORBIDDEN: overlay-whois attestation cannot be accepted without server-side LocalAPI /whois verification.',
       );
+    }
+
+    // Bug #5: Cryptographic auto-backfill for existing legacy trustedPeers missing ownership metadata.
+    const existingPeer = this.policyEngine.findTrustedPeer(attestation.deviceHostId);
+    if (
+      existingPeer &&
+      existingPeer.revoked !== true &&
+      existingPeer.sameOwner === undefined &&
+      !existingPeer.identitySub
+    ) {
+      const backfillRes = this.tryBackfillTrustedPeerOwnership(attestation, {
+        serverVerifiedOverlayWhois: ctx?.serverVerifiedOverlayWhois === true,
+      });
+      if (backfillRes.backfilled && backfillRes.peer) {
+        const sas = deriveSasVerificationCode(
+          this.identity.hostId,
+          this.identity.publicKeyPem,
+          backfillRes.peer.peerHostId,
+          backfillRes.peer.publicKeyPem,
+        );
+        const autoMaxMode: 'bridged' | 'sandbox_auto' =
+          backfillRes.peer.maxAllowedMode === 'bridged' ? 'bridged' : 'sandbox_auto';
+        return {
+          enrolled: true,
+          peerHostId: backfillRes.peer.peerHostId,
+          maxAllowedMode: autoMaxMode,
+          turboRequiresStepUp: true,
+          sasCode: sas.formatted,
+          card: this.getHostCard(),
+        };
+      }
     }
 
     const enrolled = this.policyEngine.enrollPeerFromAttestation(
@@ -2391,7 +2584,7 @@ export class HostDaemon {
   async #rpcSessionCreate(
     params: RemoteRpcMethods['session/create']['params'],
     ctx?: HandleRpcContext,
-  ): Promise<RemoteRpcMethods['session/create']['result']> {
+  ): Promise<RemoteRpcMethods['session/create']['result'] & { readonly supportsSteer: boolean }> {
     if (!params.requestId || typeof params.requestId !== 'string') {
       throw new Error('session/create requires a non-empty requestId.');
     }
@@ -2498,7 +2691,9 @@ export class HostDaemon {
         403,
       );
     }
-    const idemp = this.policyEngine.checkIdempotency<RemoteRpcMethods['session/create']['result']>(
+    const idemp = this.policyEngine.checkIdempotency<
+      RemoteRpcMethods['session/create']['result'] & { readonly supportsSteer: boolean }
+    >(
       peer.peerHostId,
       params.requestId,
       idempPayload,
@@ -2527,7 +2722,7 @@ export class HostDaemon {
         isolationMode,
         originDepth: params.origin?.depth ?? 0,
         delegationChain: validatedIncomingChain,
-        activeSessionCount: this.#countActiveSessions() + this.#pendingCreations - 1,
+        activeSessionCount: this.#countLiveSessions() + this.#pendingCreations - 1,
         localSelfPeer,
       });
 
@@ -2765,7 +2960,7 @@ export class HostDaemon {
         effectiveMode: auth.effectiveMode,
         ...(params.model !== undefined ? { model: params.model } : {}),
         ...(params.agentName !== undefined ? { agentName: params.agentName } : {}),
-        supportsSteer: created.supportsSteer,
+        supportsSteer: Boolean(created.supportsSteer),
         supportsFork: created.supportsFork,
         supportsModelSwitch: created.supportsModelSwitch ?? false,
         supportsModeSwitch: created.supportsModeSwitch ?? false,
@@ -2811,7 +3006,7 @@ export class HostDaemon {
           session: this.#toPublicSessionState(record, true),
           ...this.#sessionEventContext(record),
           supportedModes: created.supportedModes,
-          supportsSteer: created.supportsSteer,
+          supportsSteer: Boolean(record.supportsSteer),
           supportsFork: created.supportsFork,
         },
         {
@@ -2845,10 +3040,13 @@ export class HostDaemon {
         throw sendErr;
       }
 
-      const result: RemoteRpcMethods['session/create']['result'] = {
+      const result: RemoteRpcMethods['session/create']['result'] & {
+        readonly supportsSteer: boolean;
+      } = {
         session: this.#toPublicSessionState(record, true),
         effectiveMode: auth.effectiveMode,
         notInherited: auth.notInherited,
+        supportsSteer: Boolean(record.supportsSteer),
         ...(worktreeHandle.branch !== undefined ? { worktreeBranch: worktreeHandle.branch } : {}),
       };
 
@@ -2962,17 +3160,44 @@ export class HostDaemon {
       );
     }
 
+    if (params.mode === 'steer' && !record.supportsSteer) {
+      const steerErr = new Error(
+        `STEER_UNSUPPORTED: Session "${record.sessionId}" (driver=${record.driverKind}) does not support mid-turn steer (supportsSteer=false). Re-send with mode="queue" and call cancel_remote_turn to preempt the active turn.`,
+      ) as Error & { code?: string };
+      steerErr.code = 'STEER_UNSUPPORTED';
+      this.auditLog.append({
+        sessionId: record.sessionId,
+        event: 'session.message_rejected',
+        effectiveMode: record.effectiveMode,
+        decision: 'deny',
+        actor: peer.peerHostId,
+        details: {
+          requestId: params.requestId,
+          requestedMode: params.mode,
+          code: 'STEER_UNSUPPORTED',
+          driverKind: record.driverKind,
+        },
+      });
+      throw steerErr;
+    }
+
     const turnId = `turn-${randomUUID()}`;
     record.turnTexts.set(turnId, '');
 
-    const res = await sessionDriver.sendPrompt({
-      driverSessionId: record.driverSessionId,
-      turnId,
-      prompt: params.message,
-      steer: params.mode === 'steer',
-      requestId: params.requestId,
-      mode: params.mode,
-    });
+    let res: Awaited<ReturnType<HostDriver['sendPrompt']>>;
+    try {
+      res = await sessionDriver.sendPrompt({
+        driverSessionId: record.driverSessionId,
+        turnId,
+        prompt: params.message,
+        steer: params.mode === 'steer',
+        requestId: params.requestId,
+        mode: params.mode,
+      });
+    } catch (sendErr) {
+      record.turnTexts.delete(turnId);
+      throw sendErr;
+    }
 
     const liveQueue = sessionDriver.getTurnQueue?.(record.driverSessionId);
     record.queuedCount = liveQueue ? liveQueue.length : res.queuedCount;
@@ -3416,8 +3641,16 @@ export class HostDaemon {
       }
 
       case 'turn.tool_call': {
-        if (ev.affectedPaths) {
-          for (const p of ev.affectedPaths) record.modifiedFiles.add(p);
+        const normalizedAffectedPaths =
+          ev.affectedPaths !== undefined
+            ? dedupeAffectedPaths(ev.affectedPaths, process.platform)
+            : undefined;
+        if (
+          normalizedAffectedPaths &&
+          normalizedAffectedPaths.length > 0 &&
+          isMutatingToolName(ev.toolName)
+        ) {
+          this.#addNormalizedModifiedPaths(record, normalizedAffectedPaths);
         }
         const env = this.#emitEvent(
           'turn.tool_call',
@@ -3428,7 +3661,9 @@ export class HostDaemon {
             ...(ev.sourceAgent !== undefined ? { sourceAgent: ev.sourceAgent } : {}),
             ...(ev.subagentId !== undefined ? { subagentId: ev.subagentId } : {}),
             ...(ev.summary !== undefined ? { summary: ev.summary } : {}),
-            ...(ev.affectedPaths !== undefined ? { affectedPaths: ev.affectedPaths } : {}),
+            ...(normalizedAffectedPaths !== undefined && normalizedAffectedPaths.length > 0
+              ? { affectedPaths: normalizedAffectedPaths }
+              : {}),
             ...this.#sessionEventContext(record),
           },
           {
@@ -3443,10 +3678,11 @@ export class HostDaemon {
       }
 
       case 'turn.diff': {
-        record.modifiedFiles.add(ev.path);
+        const normalizedDiffPaths = this.#addNormalizedModifiedPaths(record, [ev.path]);
+        const reportedPath = normalizedDiffPaths[0] ?? ev.path;
         const env = this.#emitEvent(
           'turn.diff',
-          { path: ev.path, diff: ev.diff, ...this.#sessionEventContext(record) },
+          { path: reportedPath, diff: ev.diff, ...this.#sessionEventContext(record) },
           {
             sessionId: record.sessionId,
             turnId: ev.turnId,
@@ -3459,7 +3695,7 @@ export class HostDaemon {
       }
 
       case 'turn.completed': {
-        for (const f of ev.modifiedFiles) record.modifiedFiles.add(f);
+        this.#addNormalizedModifiedPaths(record, ev.modifiedFiles);
         const finalText = ev.text || record.turnTexts.get(ev.turnId) || '';
         const snap = truncateSnapshot(finalText, maxSnapBytes);
         record.latestSnapshot = {
@@ -4502,10 +4738,36 @@ export class HostDaemon {
     return rec;
   }
 
-  #countActiveSessions(): number {
+  #addNormalizedModifiedPaths(record: SessionRecord, rawPaths: Iterable<string>): string[] {
+    const normalized = dedupeAffectedPaths(rawPaths, process.platform);
+    if (normalized.length === 0) return [];
+    const merged = dedupeAffectedPaths([...record.modifiedFiles, ...normalized], process.platform);
+    record.modifiedFiles.clear();
+    for (const p of merged) {
+      record.modifiedFiles.add(p);
+    }
+    return normalized;
+  }
+
+  #countLiveSessions(): number {
     let count = 0;
     for (const rec of this.#sessions.values()) {
       if (rec.lifecycle !== 'disposed') count += 1;
+    }
+    return count;
+  }
+
+  #countActiveSessions(): number {
+    let count = 0;
+    for (const rec of this.#sessions.values()) {
+      if (
+        rec.lifecycle === 'creating' ||
+        rec.lifecycle === 'running' ||
+        rec.lifecycle === 'needs_input' ||
+        rec.lifecycle === 'cancelling'
+      ) {
+        count += 1;
+      }
     }
     return count;
   }
@@ -4557,7 +4819,7 @@ export class HostDaemon {
       ...(rec.latestSnapshot !== undefined ? { latestSnapshot: rec.latestSnapshot } : {}),
       ...(rec.model !== undefined ? { model: rec.model } : {}),
       ...(rec.agentName !== undefined ? { agentName: rec.agentName } : {}),
-      supportsSteer: rec.supportsSteer,
+      supportsSteer: Boolean(rec.supportsSteer),
       supportsFork: rec.supportsFork,
       supportsModelSwitch: rec.supportsModelSwitch,
       supportsModeSwitch: rec.supportsModeSwitch,
@@ -5187,20 +5449,22 @@ export class HostDaemon {
     const callerPeer = this.#assertRemoteTurboAdminGate(ctx);
     const stripped = this.#stripTransportEnvelopeKeys(rawParams);
     const parsed = HostSetUpdateConfigParamsSchema.parse(stripped);
-    const snap = this.selfUpdater.setConfig(parsed.patch);
-    this.auditLog.append({
-      event: 'host.update_config_changed',
-      decision: 'allow',
-      actor: callerPeer
-        ? `${parsed.actor ?? 'human_cli'}:${callerPeer.peerHostId}`
-        : (parsed.actor ?? 'human_cli'),
-      details: {
-        channel: snap.config.channel,
-        autoCheck: snap.config.autoCheck,
-        autoApply: snap.config.autoApply,
-        checkIntervalMinutes: snap.config.checkIntervalMinutes,
-      },
-    });
+    const { snapshot: snap, changed } = this.selfUpdater.setConfigWithMeta(parsed.patch);
+    if (changed) {
+      this.auditLog.append({
+        event: 'host.update_config_changed',
+        decision: 'allow',
+        actor: callerPeer
+          ? `${parsed.actor ?? 'human_cli'}:${callerPeer.peerHostId}`
+          : (parsed.actor ?? 'human_cli'),
+        details: {
+          channel: snap.config.channel,
+          autoCheck: snap.config.autoCheck,
+          autoApply: snap.config.autoApply,
+          checkIntervalMinutes: snap.config.checkIntervalMinutes,
+        },
+      });
+    }
     return snap;
   }
 
@@ -5535,7 +5799,7 @@ export class HostDaemon {
     // Reserve creation slot synchronously BEFORE any await (and honor 0 === unlimited on unrestrictedTurbo hosts)
     if (
       policy.maxConcurrentSessions > 0 &&
-      this.#countActiveSessions() + this.#pendingCreations >= policy.maxConcurrentSessions
+      this.#countLiveSessions() + this.#pendingCreations >= policy.maxConcurrentSessions
     ) {
       throw new Error(
         `Host concurrency ceiling reached (${policy.maxConcurrentSessions} active sessions).`,
@@ -5685,7 +5949,7 @@ export class HostDaemon {
         useSandbox: !allowUnsandboxed,
         unrestrictedTurbo: false,
         effectiveMode,
-        supportsSteer: created.supportsSteer,
+        supportsSteer: Boolean(created.supportsSteer),
         supportsFork: created.supportsFork,
         supportsModelSwitch: created.supportsModelSwitch ?? false,
         supportsModeSwitch: created.supportsModeSwitch ?? false,
@@ -5744,7 +6008,7 @@ export class HostDaemon {
           session: this.#toPublicSessionState(record, true),
           ...this.#sessionEventContext(record),
           supportedModes: created.supportedModes,
-          supportsSteer: created.supportsSteer,
+          supportsSteer: Boolean(record.supportsSteer),
           supportsFork: created.supportsFork,
         },
         {

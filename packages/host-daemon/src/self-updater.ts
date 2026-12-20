@@ -13,6 +13,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import {
+  canonicalJson,
   ensureOwnerOnlyDir,
   isProcessAlive,
   normalizeUpdateChannel,
@@ -235,6 +236,7 @@ export class HostSelfUpdateAgent {
   #timer: NodeJS.Timeout | null = null;
   #busy = false;
   #transientState: 'downloading' | 'applying' | null = null;
+  #lastSetConfigChanged = false;
 
   constructor(opts: HostSelfUpdateAgentOptions) {
     this.#dataDir = resolve(opts.dataDir);
@@ -377,7 +379,14 @@ export class HostSelfUpdateAgent {
     return this.#toPublicConfig(this.#readStoredConfig());
   }
 
-  setConfig(patch: UpdateConfigPatch): UpdateStatusSnapshot {
+  get lastSetConfigChanged(): boolean {
+    return this.#lastSetConfigChanged;
+  }
+
+  setConfigWithMeta(patch: UpdateConfigPatch): {
+    readonly snapshot: UpdateStatusSnapshot;
+    readonly changed: boolean;
+  } {
     const parsed = UpdateConfigPatchSchema.parse(patch);
     const current = this.#readStoredConfig();
     const nextChannel: UpdateChannel =
@@ -412,12 +421,22 @@ export class HostSelfUpdateAgent {
       ...(nextToken ? { githubToken: nextToken } : {}),
     };
 
+    if (canonicalJson(current) === canonicalJson(next)) {
+      this.#lastSetConfigChanged = false;
+      return { snapshot: this.getUpdateStatus(), changed: false };
+    }
+
     ensureOwnerOnlyDir(this.#dataDir);
     writeFileAtomic(this.#configPath, `${JSON.stringify(next, null, 2)}\n`);
+    this.#lastSetConfigChanged = true;
     this.#rescheduleTimerIfRunning();
     const snap = this.getUpdateStatus();
     this.#onStatusChanged?.(snap);
-    return snap;
+    return { snapshot: snap, changed: true };
+  }
+
+  setConfig(patch: UpdateConfigPatch): UpdateStatusSnapshot {
+    return this.setConfigWithMeta(patch).snapshot;
   }
 
   #resolveGithubAuth(cfg: StoredUpdateConfig): {

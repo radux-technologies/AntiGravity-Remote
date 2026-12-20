@@ -2,7 +2,7 @@ import type { DriverKind, IsolationMode, PermissionMode, RemoteSessionState } fr
 import { formatTimestampShort, getFilteredSessions } from '../components.js';
 import type { FleetBoardRenderContext, FleetOverviewState } from '../types.js';
 import { addArtifactComment, openAuxPaneFileView } from './ag2-bridge.js';
-import type { CockpitApi } from './cockpit-api.js';
+import { isCockpitErrorCode, type CockpitApi } from './cockpit-api.js';
 import {
   createSemanticTable,
   createStatusPill,
@@ -11,24 +11,49 @@ import {
 } from './cockpit-dialogs.js';
 import { getOrCreateSessionControls, type CockpitRuntimeStore } from './cockpit-store.js';
 
-export function getDriverCapabilities(session: Pick<RemoteSessionState, 'driverKind' | 'supportsSteer' | 'supportsFork' | 'supportsModeSwitch'>): {
+export function getDriverCapabilities(
+  session: Pick<RemoteSessionState, 'driverKind' | 'supportsSteer' | 'supportsFork' | 'supportsModeSwitch'>,
+): {
   readonly steer: boolean;
   readonly fork: boolean;
   readonly modeSwitch: boolean;
 } {
   const fallback =
     session.driverKind === 'a2a-v1.0'
-      ? { steer: false, fork: false, modeSwitch: false }
+      ? { fork: false, modeSwitch: false }
       : session.driverKind === 'ahp-v1.1'
-        ? { steer: true, fork: false, modeSwitch: true }
-        : { steer: true, fork: true, modeSwitch: true };
+        ? { fork: false, modeSwitch: true }
+        : { fork: true, modeSwitch: true };
   return {
-    steer: typeof session.supportsSteer === 'boolean' ? session.supportsSteer : fallback.steer,
+    // Fail-closed: only advertise mid-turn steer when explicitly confirmed true by the driver.
+    steer: Boolean(session.supportsSteer),
     fork: typeof session.supportsFork === 'boolean' ? session.supportsFork : fallback.fork,
     modeSwitch:
       typeof session.supportsModeSwitch === 'boolean'
         ? session.supportsModeSwitch
         : fallback.modeSwitch,
+  };
+}
+
+export function formatSessionSendError(
+  err: unknown,
+  driverKind?: DriverKind,
+): {
+  readonly text: string;
+  readonly kind: 'warn' | 'err';
+  readonly steerUnsupported: boolean;
+} {
+  if (isCockpitErrorCode(err, ['STEER_UNSUPPORTED'])) {
+    return {
+      steerUnsupported: true,
+      kind: 'warn',
+      text: `Mid-turn steer is unsupported on ${driverKind ?? 'this'} sessions (STEER_UNSUPPORTED). Switched to Queue (FIFO) — queue your prompt and cancel the active turn to preempt.`,
+    };
+  }
+  return {
+    steerUnsupported: false,
+    kind: 'err',
+    text: `Send failed: ${err instanceof Error ? err.message : String(err)}`,
   };
 }
 
@@ -454,7 +479,7 @@ export function renderSessionCockpitExtension(opts: {
   steerBtn.type = 'button';
   steerBtn.disabled = !caps.steer;
   if (!caps.steer) {
-    steerBtn.title = `Steer redirect is unsupported on ${session.driverKind} sessions — use Queue (FIFO).`;
+    steerBtn.title = `Steer redirect is unsupported on ${session.driverKind} sessions — use Queue (FIFO) and Cancel Turn to preempt.`;
   }
   steerBtn.setAttribute('aria-pressed', activeMode === 'steer' ? 'true' : 'false');
   steerBtn.addEventListener('click', () => {
@@ -503,10 +528,11 @@ export function renderSessionCockpitExtension(opts: {
         });
       })
       .catch((err) => {
-        ctx.controller.showToast(
-          `Send failed: ${err instanceof Error ? err.message : String(err)}`,
-          'err',
-        );
+        const formatted = formatSessionSendError(err, session.driverKind);
+        if (formatted.steerUnsupported) {
+          sState.sendMode = 'queue';
+        }
+        ctx.controller.showToast(formatted.text, formatted.kind);
       })
       .finally(() => ctx.controller.render());
   });

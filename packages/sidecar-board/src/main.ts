@@ -58,6 +58,7 @@ import {
   type DesktopBookmarkRecord,
   type EventEnvelope,
   type HostCard,
+  type HostFreshnessStatus,
   type HostIdentityAndTransportSummary,
   type HostTransportStatus,
   type HubEndpointDescriptor,
@@ -1198,21 +1199,57 @@ export function redactSidecarAuthStatus(raw: unknown): RedactedAuthStatus | null
   };
 }
 
-function sanitizeHostIdentitySummary(
+export function sanitizeHostIdentitySummary(
   raw: unknown,
   host?: HostCard,
   trStatus?: HostTransportStatus,
+  freshness?: HostFreshnessStatus,
 ): HostIdentityAndTransportSummary {
   const obj =
     raw && typeof raw === 'object' && !Array.isArray(raw)
       ? (raw as Record<string, unknown>)
       : {};
 
+  const isLocalAttached =
+    typeof obj['isLocalAttached'] === 'boolean'
+      ? obj['isLocalAttached']
+      : typeof freshness?.isLocalAttached === 'boolean'
+        ? freshness.isLocalAttached
+        : typeof trStatus?.isLocalAttached === 'boolean'
+          ? trStatus.isLocalAttached
+          : undefined;
+  const probeTimedOut =
+    typeof obj['probeTimedOut'] === 'boolean'
+      ? obj['probeTimedOut']
+      : typeof freshness?.probeTimedOut === 'boolean'
+        ? freshness.probeTimedOut
+        : typeof trStatus?.probeTimedOut === 'boolean'
+          ? trStatus.probeTimedOut
+          : undefined;
+  const lastSeenAt =
+    typeof obj['lastSeenAt'] === 'string' && obj['lastSeenAt'].trim()
+      ? obj['lastSeenAt'].trim()
+      : typeof freshness?.lastSeenAt === 'string' && freshness.lastSeenAt.trim()
+        ? freshness.lastSeenAt.trim()
+        : typeof trStatus?.lastSeenAt === 'string' && trStatus.lastSeenAt.trim()
+          ? trStatus.lastSeenAt.trim()
+          : undefined;
+  const cardIssuedAt =
+    typeof obj['cardIssuedAt'] === 'string' && obj['cardIssuedAt'].trim()
+      ? obj['cardIssuedAt'].trim()
+      : typeof freshness?.cardIssuedAt === 'string' && freshness.cardIssuedAt.trim()
+        ? freshness.cardIssuedAt.trim()
+        : typeof trStatus?.cardIssuedAt === 'string' && trStatus.cardIssuedAt.trim()
+          ? trStatus.cardIssuedAt.trim()
+          : undefined;
+
   const activeTransport: TransportKind | null = isTransportKind(obj['activeTransport'])
     ? obj['activeTransport']
     : obj['activeTransport'] === null
       ? null
-      : (trStatus?.activeKind ?? host?.transports?.[0]?.kind ?? null);
+      : probeTimedOut === true || freshness?.connected === false
+        ? null
+        : (trStatus?.activeKind ?? host?.transports?.[0]?.kind ?? null);
 
   const rawAvailable = Array.isArray(obj['availableTransports'])
     ? obj['availableTransports'].filter(isTransportKind)
@@ -1272,7 +1309,41 @@ function sanitizeHostIdentitySummary(
     ...(autoEnrolledMode !== undefined ? { autoEnrolledMode } : {}),
     stepUpRequiredForTurbo,
     ...(relayQuotaExhausted ? { relayQuotaExhausted: true } : {}),
+    ...(isLocalAttached !== undefined ? { isLocalAttached } : {}),
+    ...(probeTimedOut !== undefined ? { probeTimedOut } : {}),
+    ...(lastSeenAt !== undefined ? { lastSeenAt } : {}),
+    ...(cardIssuedAt !== undefined ? { cardIssuedAt } : {}),
   };
+}
+
+function sanitizeHostFreshnessById(raw: unknown): Record<string, HostFreshnessStatus> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, HostFreshnessStatus> = {};
+  for (const [hostId, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!hostId || !value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const obj = value as Record<string, unknown>;
+    if (typeof obj['connected'] !== 'boolean') continue;
+    const isLocalAttached =
+      typeof obj['isLocalAttached'] === 'boolean' ? obj['isLocalAttached'] : undefined;
+    const probeTimedOut =
+      typeof obj['probeTimedOut'] === 'boolean' ? obj['probeTimedOut'] : undefined;
+    const lastSeenAt =
+      typeof obj['lastSeenAt'] === 'string' && obj['lastSeenAt'].trim()
+        ? obj['lastSeenAt'].trim()
+        : undefined;
+    const cardIssuedAt =
+      typeof obj['cardIssuedAt'] === 'string' && obj['cardIssuedAt'].trim()
+        ? obj['cardIssuedAt'].trim()
+        : undefined;
+    out[hostId] = {
+      connected: obj['connected'],
+      ...(isLocalAttached !== undefined ? { isLocalAttached } : {}),
+      ...(probeTimedOut !== undefined ? { probeTimedOut } : {}),
+      ...(lastSeenAt !== undefined ? { lastSeenAt } : {}),
+      ...(cardIssuedAt !== undefined ? { cardIssuedAt } : {}),
+    };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 const VALID_HEALTH_KINDS = new Set<AuthHealthWarningKind>([
@@ -1749,12 +1820,16 @@ export function projectRedactedSidecarSnapshot(overview: FleetStateSnapshot): Fl
       ? overview.transportSummaryByHostId
       : {};
 
+  const rawOverview = overview as unknown as Record<string, unknown>;
+  const hostFreshnessById = sanitizeHostFreshnessById(rawOverview['hostFreshnessById']);
+
   const transportSummaryByHostId: Record<string, HostIdentityAndTransportSummary> = {};
   for (const host of hosts) {
     transportSummaryByHostId[host.hostId] = sanitizeHostIdentitySummary(
       rawSummaries[host.hostId],
       host,
       transportStatus?.[host.hostId],
+      hostFreshnessById?.[host.hostId],
     );
   }
   for (const [hostId, summary] of Object.entries(rawSummaries)) {
@@ -1763,6 +1838,7 @@ export function projectRedactedSidecarSnapshot(overview: FleetStateSnapshot): Fl
         summary,
         undefined,
         transportStatus?.[hostId],
+        hostFreshnessById?.[hostId],
       );
     }
   }
@@ -1775,7 +1851,6 @@ export function projectRedactedSidecarSnapshot(overview: FleetStateSnapshot): Fl
       ? sanitizeSidecarSwarmWorkstreams(overview.swarmWorkstreams)
       : undefined;
 
-  const rawOverview = overview as unknown as Record<string, unknown>;
   const a2aBindingByHostId =
     rawOverview['a2aBindingByHostId'] &&
     typeof rawOverview['a2aBindingByHostId'] === 'object' &&
@@ -1804,6 +1879,7 @@ export function projectRedactedSidecarSnapshot(overview: FleetStateSnapshot): Fl
     cursors: overview.cursors && typeof overview.cursors === 'object' ? overview.cursors : {},
     ...(transportStatus !== undefined ? { transportStatus } : {}),
     transportSummaryByHostId,
+    ...(hostFreshnessById !== undefined ? { hostFreshnessById } : {}),
     ...(hostStatusById !== undefined ? { hostStatusById } : {}),
     ...(a2aBindingByHostId !== undefined ? { a2aBindingByHostId } : {}),
     ...(agentCardsByHostId !== undefined ? { agentCardsByHostId } : {}),
@@ -2113,6 +2189,9 @@ function inferSidecarErrorDetails(err: unknown): {
   }
   if (code === 'CONFLICT' || code === 'CONFIG_HASH_MISMATCH' || /expectedConfigHash|CONFIG_HASH_MISMATCH|\bCONFLICT:/i.test(message)) {
     return { status: 409, message, ...(code ? { code } : { code: 'CONFIG_HASH_MISMATCH' }) };
+  }
+  if (code === 'STEER_UNSUPPORTED' || /\bSTEER_UNSUPPORTED\b/.test(message)) {
+    return { status: 400, message, code: 'STEER_UNSUPPORTED' };
   }
   if ((err as { name?: string })?.name === 'ZodError' || /\b(?:confirmHostId|confirmDirectSend|confirmTurbo|Invalid |Validation|requires )\b/i.test(message)) {
     return { status: 400, message, ...(code ? { code } : {}) };

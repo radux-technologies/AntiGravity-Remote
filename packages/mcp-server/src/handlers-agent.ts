@@ -1,15 +1,17 @@
+import { randomUUID } from 'node:crypto';
+import { SwarmCorrelator, validateSwarmId } from '@ag-remote/local-hub';
 import {
   agentControlPolicyAllows,
   AgentToolInputSchemas,
   decodeDelegationToken,
-  DEFAULT_SNAPSHOT_MAX_BYTES,
+  DEFAULT_MCP_SNAPSHOT_BYTES,
   DELEGATION_ENV_VAR,
   frameUntrustedRemoteOutput,
+  isAlreadyFramedUntrustedOutput,
   isWellFormedEncodedDelegationToken,
   MANAGE_FLEET_ACTION_REQUIRED_POLICY,
   ManageFleetInputSchema,
   normalizeAgentControlPolicy,
-  truncateSnapshot,
   UNTRUSTED_REMOTE_NOTICE,
   UNTRUSTED_SWARM_POST_NOTICE,
   type AgentControlPolicy,
@@ -65,6 +67,7 @@ export interface HubRpcClient {
     params?: Record<string, unknown>,
     timeoutMs?: number,
   ): Promise<TResult>;
+  onNotification?(handler: (method: string, params: Record<string, unknown>) => void): () => void;
   close?(): void;
 }
 
@@ -125,6 +128,55 @@ const MANAGE_FLEET_ACTION_TO_IPC: Readonly<Record<ManageFleetAction, string>> = 
 
 export interface HandleAgentToolCallOptions {
   readonly agentControlPolicy?: AgentControlPolicy | undefined;
+  readonly brainDirs?: readonly string[] | undefined;
+  readonly progressIntervalMs?: number | undefined;
+  readonly progressToken?: string | number | undefined;
+  readonly emitProgress?:
+    | ((progress: {
+        readonly progress: number;
+        readonly total?: number | undefined;
+        readonly message?: string | undefined;
+      }) => void)
+    | undefined;
+  readonly hasActiveLocalSwarm?: (() => boolean | Promise<boolean>) | undefined;
+}
+
+async function detectActiveLocalSwarm(opts?: HandleAgentToolCallOptions): Promise<boolean> {
+  if (opts?.hasActiveLocalSwarm) {
+    try {
+      return Boolean(await opts.hasActiveLocalSwarm());
+    } catch {
+      return false;
+    }
+  }
+  const correlator = new SwarmCorrelator(
+    opts?.brainDirs !== undefined ? { brainDirs: opts.brainDirs } : {},
+  );
+  try {
+    const convId = process.env['ANTIGRAVITY_CONVERSATION_ID']?.trim();
+    if (convId && validateSwarmId(convId)) {
+      const local = correlator.readLocalSwarm(convId);
+      if (local) {
+        const specific = correlator.correlateWorkstreams({
+          sessions: [],
+          swarmId: convId,
+          includeDisposed: false,
+        });
+        if (specific.some((sw) => sw.activeWorkerCount > 0) || local.members !== null) {
+          return true;
+        }
+      }
+    }
+    const workstreams = correlator.correlateWorkstreams({
+      sessions: [],
+      includeDisposed: false,
+    });
+    return workstreams.some((sw) => sw.activeWorkerCount > 0);
+  } catch {
+    return false;
+  } finally {
+    correlator.close();
+  }
 }
 
 export async function handleAgentToolCall(
@@ -149,11 +201,40 @@ export async function handleAgentToolCall(
             : res.hosts.flatMap((h) => {
                 const trStatus = res.transportStatus?.[h.hostId];
                 const summary = res.transportSummaryByHostId?.[h.hostId];
-                const trLabel = summary
-                  ? `${summary.activeTransport ?? 'offline'} (avail=${summary.availableTransports.join(',')}${summary.relayQuotaExhausted ? ', relayQuotaExhausted=true' : ''})`
-                  : trStatus
-                    ? `${trStatus.activeKind}${trStatus.fallbackKinds.length > 0 ? `+fallback:${trStatus.fallbackKinds.join(',')}` : ''}`
-                    : h.transports.map((t) => t.kind).join(',') || 'unknown';
+                const freshness = res.hostFreshnessById?.[h.hostId];
+                const isLocalAttached = Boolean(
+                  freshness?.isLocalAttached ??
+                    summary?.isLocalAttached ??
+                    trStatus?.isLocalAttached,
+                );
+                const probeTimedOut = Boolean(
+                  freshness?.probeTimedOut ??
+                    summary?.probeTimedOut ??
+                    trStatus?.probeTimedOut,
+                );
+                const isConnected =
+                  freshness?.connected ??
+                  trStatus?.connected ??
+                  (summary ? summary.activeTransport !== null : true);
+                const lastSeenAt =
+                  freshness?.lastSeenAt ?? summary?.lastSeenAt ?? trStatus?.lastSeenAt;
+                const cardIssuedAt =
+                  freshness?.cardIssuedAt ??
+                  summary?.cardIssuedAt ??
+                  trStatus?.cardIssuedAt ??
+                  h.issuedAt;
+                const localTag = isLocalAttached ? ' [This Host]' : '';
+                const trLabel = probeTimedOut
+                  ? `offline (probe_timeout, cached=${sanitizeHostListText(cardIssuedAt, 64)})`
+                  : summary
+                    ? `${summary.activeTransport ?? 'offline'} (avail=${summary.availableTransports.join(',')}${summary.relayQuotaExhausted ? ', relayQuotaExhausted=true' : ''})`
+                    : trStatus
+                      ? `${trStatus.connected ? trStatus.activeKind : 'offline'}${trStatus.connected && trStatus.fallbackKinds.length > 0 ? `+fallback:${trStatus.fallbackKinds.join(',')}` : ''}`
+                      : h.transports.map((t) => t.kind).join(',') || 'unknown';
+                const lastSeenLabel =
+                  !isConnected && lastSeenAt
+                    ? `, lastSeen=${sanitizeHostListText(lastSeenAt, 64)}`
+                    : '';
                 const a2aBinding = res.a2aBindingByHostId?.[h.hostId];
                 const a2aLabel = a2aBinding ? `, a2a=${sanitizeHostListText(a2aBinding, 32)}` : '';
                 const identLabel = summary
@@ -170,7 +251,7 @@ export async function handleAgentToolCall(
                 const driversLabel = formatHostDriversSummary(h.drivers);
                 const workspaceIds = h.workspaces.map((w) => sanitizeHostListText(w.id, 64)).join(', ');
                 const entryLines = [
-                  `- ${sanitizeHostListText(h.displayName, 96)} (${sanitizeHostListText(h.hostId, 64)}): ${h.resources.platform}/${h.resources.arch}, ${h.resources.cpuCount} CPU, ${(h.resources.memoryBytes / 1024 ** 3).toFixed(1)} GiB RAM, load=${h.activeSessions}+${h.pendingCreations}, transport=${trLabel}${a2aLabel}${identLabel ? `, ${identLabel}` : ''}, ${modeFlags}, drivers=[${driversLabel}], workspaces=[${workspaceIds}]`,
+                  `- ${sanitizeHostListText(h.displayName, 96)} (${sanitizeHostListText(h.hostId, 64)})${localTag}: ${h.resources.platform}/${h.resources.arch}, ${h.resources.cpuCount} CPU, ${(h.resources.memoryBytes / 1024 ** 3).toFixed(1)} GiB RAM, load=${h.activeSessions}+${h.pendingCreations}, transport=${trLabel}${lastSeenLabel}${a2aLabel}${identLabel ? `, ${identLabel}` : ''}, ${modeFlags}, drivers=[${driversLabel}], workspaces=[${workspaceIds}]`,
                 ];
                 if (args.includeAgentCard) {
                   const agentCard = res.agentCardsByHostId?.[h.hostId];
@@ -273,9 +354,10 @@ export async function handleAgentToolCall(
           }
           throw err;
         }
+        const showSwarmHint = !args.swarmContext && (await detectActiveLocalSwarm(opts));
         const lines = [
           `Remote session started: host=${res.hostId}, session=${res.sessionId}`,
-          `effectiveMode=${res.effectiveMode} | placement=${res.placementReason}`,
+          `effectiveMode=${res.effectiveMode} | supportsSteer=${Boolean(res.supportsSteer)} | placement=${res.placementReason}`,
           ...(args.driverKind
             ? [
                 `driver=${args.driverKind}${args.driverProfile ? ` (${args.driverProfile})` : ''}`,
@@ -293,6 +375,11 @@ export async function handleAgentToolCall(
           ...(res.notInherited.length > 0
             ? [`notInherited: ${res.notInherited.join('; ')}`]
             : []),
+          ...(showSwarmHint
+            ? [
+                'Note: swarmContext omitted; pass swarmContext to correlate this session in the Swarm tab.',
+              ]
+            : []),
           'Use wait_remote_event (background) to wake reactively on completion or human approval requests.',
         ];
         return {
@@ -303,10 +390,40 @@ export async function handleAgentToolCall(
 
       case 'send_remote_message': {
         const args = AgentToolInputSchemas.send_remote_message.parse(obj);
-        const res = await hub.request<LocalHubIpcMessages['hub/sendMessage']['result']>(
-          'hub/sendMessage',
-          args as Record<string, unknown>,
-        );
+        let res: LocalHubIpcMessages['hub/sendMessage']['result'];
+        try {
+          res = await hub.request<LocalHubIpcMessages['hub/sendMessage']['result']>(
+            'hub/sendMessage',
+            args as Record<string, unknown>,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const errCode =
+            err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
+          if (errCode === 'STEER_UNSUPPORTED' || msg.includes('STEER_UNSUPPORTED')) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: 'text',
+                  text:
+                    `${msg}\n\n` +
+                    'Action required: this session driver does not support mid-turn mode="steer" (supportsSteer=false). ' +
+                    'Retry with mode="queue" to queue the follow-up turn, or call cancel_remote_turn first and then send_remote_message with mode="queue".',
+                },
+              ],
+              structuredContent: {
+                code: 'STEER_UNSUPPORTED',
+                ...(args.hostId ? { hostId: args.hostId } : {}),
+                ...(args.sessionId ? { sessionId: args.sessionId } : {}),
+                supportsSteer: false,
+                recommendedMode: 'queue',
+                message: msg,
+              },
+            };
+          }
+          throw err;
+        }
         const summaryText =
           res.boardSeq !== undefined
             ? `Swarm board post published (swarm=${res.swarmId ?? args.swarmBoard?.swarmId ?? ''}, seq=#${res.boardSeq}, backend=${res.backend ?? 'unknown'}, postId=${res.turnId}).`
@@ -329,26 +446,33 @@ export async function handleAgentToolCall(
           args as Record<string, unknown>,
         );
 
+        const hostLimit =
+          typeof res.maxSnapshotBytes === 'number' && Number.isFinite(res.maxSnapshotBytes)
+            ? Math.max(0, Math.trunc(res.maxSnapshotBytes))
+            : DEFAULT_MCP_SNAPSHOT_BYTES;
+        const effectiveLimit =
+          hostLimit === 0
+            ? (args.maxSnapshotBytes ?? 0)
+            : args.maxSnapshotBytes !== undefined && args.maxSnapshotBytes > 0
+              ? Math.min(args.maxSnapshotBytes, hostLimit)
+              : hostLimit;
+
         const sess = res.session;
         let framedSnapshotText = '';
         let boundedSession = sess;
         if (sess.latestSnapshot) {
-          const rawSnap = sess.latestSnapshot.text;
-          const alreadyFramed = rawSnap.startsWith(UNTRUSTED_REMOTE_NOTICE);
-          const trunc = truncateSnapshot(rawSnap, DEFAULT_SNAPSHOT_MAX_BYTES);
-          const finalSnapText = alreadyFramed
-            ? trunc.text
-            : frameUntrustedRemoteOutput(trunc.text, {
-                hostId: sess.hostId,
-                sessionId: sess.sessionId,
-              }).text;
-          framedSnapshotText = finalSnapText;
+          const framed = frameUntrustedRemoteOutput(sess.latestSnapshot.text, {
+            hostId: sess.hostId,
+            sessionId: sess.sessionId,
+            maxBytes: effectiveLimit,
+          });
+          framedSnapshotText = framed.text;
           boundedSession = {
             ...sess,
             latestSnapshot: {
               ...sess.latestSnapshot,
-              text: finalSnapText,
-              truncated: sess.latestSnapshot.truncated || trunc.truncated,
+              text: framed.text,
+              truncated: sess.latestSnapshot.truncated || framed.truncated,
             },
           };
         }
@@ -366,7 +490,7 @@ export async function handleAgentToolCall(
           ? `${boundedSession.driverKind} (${boundedSession.driverProfile})`
           : boundedSession.driverKind;
         const summary = [
-          `Session ${boundedSession.sessionId} on host ${boundedSession.hostId}: lifecycle=${boundedSession.lifecycle}, driver=${driverLabel}, mode=${boundedSession.effectiveMode}, pendingApprovals=${pendingCount}`,
+          `Session ${boundedSession.sessionId} on host ${boundedSession.hostId}: lifecycle=${boundedSession.lifecycle}, driver=${driverLabel}, mode=${boundedSession.effectiveMode}, supportsSteer=${Boolean(boundedSession.supportsSteer)}, pendingApprovals=${pendingCount}`,
           ...(swarmLine ? [swarmLine] : []),
           ...(branchLine ? [branchLine] : []),
           ...(pendingCount > 0
@@ -382,6 +506,7 @@ export async function handleAgentToolCall(
           structuredContent: {
             session: boundedSession,
             untrustedContentNotice: UNTRUSTED_REMOTE_NOTICE,
+            maxSnapshotBytes: effectiveLimit,
           } satisfies McpToolSchemas['get_remote_session']['output'],
         };
       }
@@ -393,11 +518,128 @@ export async function handleAgentToolCall(
           args.timeoutSec === 0
             ? 24 * 60 * 60 * 1000
             : ((args.timeoutSec ?? 1800) + 30) * 1000;
-        const res = await hub.request<LocalHubIpcMessages['hub/waitEvent']['result']>(
-          'hub/waitEvent',
-          args as Record<string, unknown>,
-          timeoutMs,
-        );
+
+        const hasProgressEmitter =
+          opts?.progressToken !== undefined && typeof opts.emitProgress === 'function';
+        const progressWaitId = hasProgressEmitter ? randomUUID() : undefined;
+        let progressTimer: NodeJS.Timeout | undefined;
+        let unsubNotif: (() => void) | undefined;
+        let subscribedEvents = false;
+
+        if (hasProgressEmitter) {
+          const progressIntervalMs = Math.max(50, opts.progressIntervalMs ?? 5_000);
+          const waitStartedAtMs = Date.now();
+          let lastActivityMs = waitStartedAtMs;
+          let lastToolName: string | undefined;
+          let lastEmittedAtMs = 0;
+          let progressCount = 0;
+          const watchedSessionSet =
+            args.sessionIds && args.sessionIds.length > 0 ? new Set(args.sessionIds) : undefined;
+
+          const emitProgressFrame = (force = false): void => {
+            const now = Date.now();
+            if (!force && lastEmittedAtMs > 0 && now - lastEmittedAtMs < progressIntervalMs) {
+              return;
+            }
+            lastEmittedAtMs = now;
+            progressCount += 1;
+            const elapsedSec = Math.max(0, Math.floor((now - waitStartedAtMs) / 1000));
+            const idleSec = Math.max(0, Math.floor((now - lastActivityMs) / 1000));
+            const toolPart = lastToolName
+              ? `, lastTool=${sanitizeHostListText(lastToolName, 64)}`
+              : '';
+            const message = `Waiting for remote events (elapsed=${elapsedSec}s, idle=${idleSec}s${toolPart})`;
+            try {
+              opts.emitProgress?.({
+                progress: progressCount,
+                message,
+              });
+            } catch {
+              // Isolate progress callback errors from wait_remote_event execution
+            }
+          };
+
+          if (typeof hub.onNotification === 'function') {
+            unsubNotif = hub.onNotification((notifMethod, notifParams) => {
+              if (!notifParams || typeof notifParams !== 'object') return;
+              if (
+                notifMethod === 'ipc/waitProgress' &&
+                notifParams['waitId'] === progressWaitId
+              ) {
+                if (notifParams['idleSec'] === 0) {
+                  lastActivityMs = Date.now();
+                }
+                const rawTool = notifParams['lastToolName'];
+                if (typeof rawTool === 'string' && rawTool.trim().length > 0) {
+                  lastToolName = rawTool.trim();
+                }
+                emitProgressFrame(false);
+                return;
+              }
+              if (notifMethod === 'ipc/event') {
+                const ev = notifParams['event'];
+                if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return;
+                const evRec = ev as Record<string, unknown>;
+                const evType = evRec['type'];
+                if (evType !== 'turn.delta' && evType !== 'turn.tool_call') return;
+                if (args.hostId && evRec['hostId'] !== args.hostId) return;
+                if (watchedSessionSet) {
+                  const sid = evRec['sessionId'];
+                  if (typeof sid !== 'string' || !watchedSessionSet.has(sid)) return;
+                }
+                lastActivityMs = Date.now();
+                if (
+                  evType === 'turn.tool_call' &&
+                  evRec['payload'] &&
+                  typeof evRec['payload'] === 'object' &&
+                  !Array.isArray(evRec['payload'])
+                ) {
+                  const rawTool = (evRec['payload'] as Record<string, unknown>)['toolName'];
+                  if (typeof rawTool === 'string' && rawTool.trim().length > 0) {
+                    lastToolName = rawTool.trim();
+                  }
+                }
+                emitProgressFrame(false);
+              }
+            });
+
+            try {
+              await hub.request('hub/subscribeEvents', {}, 5_000);
+              subscribedEvents = true;
+            } catch {
+              // Under standard policy, mcp_agent cannot call hub/subscribeEvents;
+              // hub/waitEvent pushes scoped ipc/waitProgress notifications directly.
+              subscribedEvents = false;
+            }
+          }
+
+          progressTimer = setInterval(() => {
+            emitProgressFrame(false);
+          }, progressIntervalMs);
+          progressTimer.unref();
+        }
+
+        let res: LocalHubIpcMessages['hub/waitEvent']['result'];
+        try {
+          res = await hub.request<LocalHubIpcMessages['hub/waitEvent']['result']>(
+            'hub/waitEvent',
+            {
+              ...(args as Record<string, unknown>),
+              ...(progressWaitId !== undefined ? { _progressWaitId: progressWaitId } : {}),
+            },
+            timeoutMs,
+          );
+        } finally {
+          if (progressTimer !== undefined) {
+            clearInterval(progressTimer);
+            progressTimer = undefined;
+          }
+          unsubNotif?.();
+          if (subscribedEvents) {
+            await hub.request('hub/unsubscribeEvents', {}, 5_000).catch(() => {});
+          }
+        }
+
         const framedEvents = res.events.map((ev) => {
           if (!ev.payload || typeof ev.payload !== 'object' || Array.isArray(ev.payload)) {
             return ev;
@@ -412,12 +654,12 @@ export async function handleAgentToolCall(
                 : null;
             if (!postObj || typeof postObj['text'] !== 'string') return ev;
             const rawText = postObj['text'];
-            const trunc = truncateSnapshot(rawText, DEFAULT_SNAPSHOT_MAX_BYTES);
             const framedText = rawText.startsWith(UNTRUSTED_SWARM_POST_NOTICE)
-              ? trunc.text
-              : `${UNTRUSTED_SWARM_POST_NOTICE}\n${frameUntrustedRemoteOutput(trunc.text, {
+              ? rawText
+              : `${UNTRUSTED_SWARM_POST_NOTICE}\n${frameUntrustedRemoteOutput(rawText, {
                   hostId: ev.hostId,
                   ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
+                  maxBytes: DEFAULT_MCP_SNAPSHOT_BYTES,
                 }).text}`;
             return {
               ...ev,
@@ -433,12 +675,12 @@ export async function handleAgentToolCall(
           let nextPayload: Record<string, unknown> | null = null;
           for (const key of ['delta', 'text', 'finalText', 'reason', 'error']) {
             const val = payloadRec[key];
-            if (typeof val === 'string' && val.length > 0 && !val.startsWith(UNTRUSTED_REMOTE_NOTICE)) {
-              const trunc = truncateSnapshot(val, DEFAULT_SNAPSHOT_MAX_BYTES);
+            if (typeof val === 'string' && val.length > 0 && !isAlreadyFramedUntrustedOutput(val)) {
               nextPayload ??= { ...payloadRec };
-              nextPayload[key] = frameUntrustedRemoteOutput(trunc.text, {
+              nextPayload[key] = frameUntrustedRemoteOutput(val, {
                 hostId: ev.hostId,
                 ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
+                maxBytes: DEFAULT_MCP_SNAPSHOT_BYTES,
               }).text;
             }
           }
@@ -448,16 +690,17 @@ export async function handleAgentToolCall(
             !Array.isArray(payloadRec['snapshot'])
           ) {
             const snap = payloadRec['snapshot'] as Record<string, unknown>;
-            if (typeof snap['text'] === 'string' && !snap['text'].startsWith(UNTRUSTED_REMOTE_NOTICE)) {
-              const trunc = truncateSnapshot(snap['text'], DEFAULT_SNAPSHOT_MAX_BYTES);
+            if (typeof snap['text'] === 'string' && !isAlreadyFramedUntrustedOutput(snap['text'])) {
+              const framedSnap = frameUntrustedRemoteOutput(snap['text'], {
+                hostId: ev.hostId,
+                ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
+                maxBytes: DEFAULT_MCP_SNAPSHOT_BYTES,
+              });
               nextPayload ??= { ...payloadRec };
               nextPayload['snapshot'] = {
                 ...snap,
-                text: frameUntrustedRemoteOutput(trunc.text, {
-                  hostId: ev.hostId,
-                  ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
-                }).text,
-                truncated: Boolean(snap['truncated']) || trunc.truncated,
+                text: framedSnap.text,
+                truncated: Boolean(snap['truncated']) || framedSnap.truncated,
               };
             }
           }
@@ -465,23 +708,51 @@ export async function handleAgentToolCall(
         });
         const framedPendingApprovals = res.pendingApprovals.map((a) => ({
           ...a,
-          toolSummary: frameUntrustedRemoteOutput(truncateSnapshot(a.toolSummary, 512).text, {
+          toolSummary: frameUntrustedRemoteOutput(a.toolSummary, {
             hostId: a.hostId,
             sessionId: a.sessionId,
+            maxBytes: 512,
           }).text,
-          argumentsPreview: frameUntrustedRemoteOutput(truncateSnapshot(a.argumentsPreview, 2048).text, {
+          argumentsPreview: frameUntrustedRemoteOutput(a.argumentsPreview, {
             hostId: a.hostId,
             sessionId: a.sessionId,
+            maxBytes: 2048,
           }).text,
         }));
         const framedRes = { ...res, events: framedEvents, pendingApprovals: framedPendingApprovals };
-        const lines =
-          framedEvents.length === 0
-            ? ['wait_remote_event timed out with no new matching events.']
-            : framedEvents.map(
-                (ev) =>
-                  `- [${ev.eventId}] ${ev.type} (host=${ev.hostId}, session=${ev.sessionId ?? '-'})`,
-              );
+        const lines: string[] = [];
+        if (framedEvents.length === 0) {
+          if (res.heartbeat === true) {
+            const lifecycleSummary = res.sessionLifecycles
+              ? Object.entries(res.sessionLifecycles)
+                  .map(
+                    ([sid, lc]) =>
+                      `${sanitizeHostListText(sid, 64)}=${sanitizeHostListText(lc, 32)}`,
+                  )
+                  .join(', ')
+              : '';
+            const hbParts = [
+              `elapsed=${res.elapsedSec ?? 0}s`,
+              `idle=${res.idleSec ?? 0}s`,
+              ...(res.lastToolName ? [`lastTool=${sanitizeHostListText(res.lastToolName, 64)}`] : []),
+              ...(res.lastActivityAt
+                ? [`lastActivityAt=${sanitizeHostListText(res.lastActivityAt, 64)}`]
+                : []),
+              ...(lifecycleSummary ? [`sessions=[${lifecycleSummary}]`] : []),
+            ];
+            lines.push(
+              `wait_remote_event idle heartbeat (no actionable events yet): ${hbParts.join(', ')}.`,
+            );
+          } else {
+            lines.push('wait_remote_event timed out with no new matching events.');
+          }
+        } else {
+          for (const ev of framedEvents) {
+            lines.push(
+              `- [${ev.eventId}] ${ev.type} (host=${ev.hostId}, session=${ev.sessionId ?? '-'})`,
+            );
+          }
+        }
         if (framedRes.pendingApprovals.length > 0) {
           lines.push(
             `Pending human approvals (${framedRes.pendingApprovals.length}): ${framedRes.pendingApprovals.map((a) => `${a.approvalId} (${sanitizeHostListText(a.toolSummary, 160)})`).join('; ')}`,
@@ -558,15 +829,19 @@ export async function handleAgentToolCall(
             // Bounded diff preview is best-effort after an ephemeral branch push
           }
 
-          const truncPatch = truncateSnapshot(patchSummary.patch, DEFAULT_SNAPSHOT_MAX_BYTES);
-          const framedPatch =
+          const framedPreview =
             patchSummary.patch.length > 0
-              ? frameUntrustedRemoteOutput(truncPatch.text, { hostId: args.hostId, sessionId: args.sessionId }).text
-              : '';
+              ? frameUntrustedRemoteOutput(patchSummary.patch, {
+                  hostId: args.hostId,
+                  sessionId: args.sessionId,
+                  maxBytes: boundedSummaryMaxBytes,
+                })
+              : { text: '', truncated: false };
+          const framedPatch = framedPreview.text;
           const combined: McpToolSchemas['export_remote_patch']['output'] = {
             ...patchSummary,
             patch: framedPatch,
-            truncated: patchSummary.truncated || truncPatch.truncated,
+            truncated: patchSummary.truncated || framedPreview.truncated,
             ephemeralBranch,
           };
           const header = `Pushed ephemeral branch ${ephemeralBranch.branchName} (${ephemeralBranch.commitSha.slice(0, 12)}) to remote "${ephemeralBranch.remoteName}" (summary: ${patchSummary.bytes} bytes, files=${patchSummary.changedFiles.length}, truncated=${combined.truncated}).`;
@@ -586,15 +861,15 @@ export async function handleAgentToolCall(
             ...(args.maxBytes !== undefined ? { maxBytes: args.maxBytes } : {}),
           },
         );
-        const truncResPatch = truncateSnapshot(res.patch, DEFAULT_SNAPSHOT_MAX_BYTES);
-        const preview = frameUntrustedRemoteOutput(truncResPatch.text, {
+        const preview = frameUntrustedRemoteOutput(res.patch, {
           hostId: args.hostId,
           sessionId: args.sessionId,
+          maxBytes: args.maxBytes ?? 0,
         });
         const framedPatchRes: McpToolSchemas['export_remote_patch']['output'] = {
           ...res,
           patch: preview.text,
-          truncated: res.truncated || truncResPatch.truncated,
+          truncated: res.truncated || preview.truncated,
         };
         return {
           content: [
@@ -613,10 +888,10 @@ export async function handleAgentToolCall(
           'hub/fetchArtifact',
           args as Record<string, unknown>,
         );
-        const truncArtifact = truncateSnapshot(res.content, DEFAULT_SNAPSHOT_MAX_BYTES);
-        const preview = frameUntrustedRemoteOutput(truncArtifact.text, {
+        const preview = frameUntrustedRemoteOutput(res.content, {
           hostId: args.hostId,
           sessionId: args.sessionId,
+          maxBytes: res.encoding === 'base64' ? 0 : (args.length ?? 0),
         });
         const framedArtifactRes = {
           ...res,

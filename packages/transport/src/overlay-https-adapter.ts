@@ -3,10 +3,13 @@ import { isIP } from 'node:net';
 import { join } from 'node:path';
 import type { A2aProtocolBinding, EventEnvelope, HostCard, HttpsTlsMode } from '@ag-remote/protocol';
 import {
+  createConnectTimeoutError,
   isRemoteRpcError,
+  toConnectAbortError,
   type FastSkipTransportError,
   type HostConnectionConfig,
   type TransportAdapter,
+  type TransportConnectOptions,
   type TransportRequest,
 } from './adapter.js';
 import { HttpsMtlsTransportAdapter } from './https-mtls-adapter.js';
@@ -60,6 +63,10 @@ function resolveDefaultOverlayTlsMode(config: HostConnectionConfig): HttpsTlsMod
   }
   return 'mtls';
 }
+
+type OverlayReadinessResult =
+  | { readonly ok: true; readonly probeMs: number }
+  | { readonly ok: false; readonly reason: string; readonly probeMs: number };
 
 /**
  * Track B WireGuard Mesh Overlay HTTPS transport (`overlay-https`).
@@ -162,15 +169,55 @@ export class OverlayHttpsTransportAdapter implements TransportAdapter {
 
   async #checkOverlayReadiness(
     forceFreshProbe: boolean,
-  ): Promise<
-    | { readonly ok: true; readonly probeMs: number }
-    | { readonly ok: false; readonly reason: string; readonly probeMs: number }
-  > {
-    const probe = await probeOverlayAvailability({
+    maxTimeoutMs?: number,
+    signal?: AbortSignal,
+  ): Promise<OverlayReadinessResult> {
+    const baseProbeTimeoutMs = this.#probeOpts.timeoutMs ?? this.#config.fastSkipProbeMs ?? 50;
+    const effectiveProbeTimeoutMs =
+      maxTimeoutMs !== undefined && Number.isFinite(maxTimeoutMs) && maxTimeoutMs > 0
+        ? Math.max(1, Math.min(baseProbeTimeoutMs, maxTimeoutMs))
+        : baseProbeTimeoutMs;
+
+    const probePromise = probeOverlayAvailability({
       ...this.#probeOpts,
-      timeoutMs: this.#probeOpts.timeoutMs ?? this.#config.fastSkipProbeMs ?? 50,
+      timeoutMs: effectiveProbeTimeoutMs,
       ...(forceFreshProbe ? { bypassCache: true } : {}),
     });
+
+    const probe = await (signal
+      ? new Promise<Awaited<typeof probePromise>>((resolve, reject) => {
+          if (signal.aborted) {
+            void probePromise.catch(() => {});
+            reject(
+              toConnectAbortError(signal.reason, `Overlay connect aborted for ${this.hostId}.`),
+            );
+            return;
+          }
+          let settled = false;
+          const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            reject(
+              toConnectAbortError(signal.reason, `Overlay connect aborted for ${this.hostId}.`),
+            );
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+          probePromise.then(
+            (res) => {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener('abort', onAbort);
+              resolve(res);
+            },
+            (err) => {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener('abort', onAbort);
+              reject(err);
+            },
+          );
+        })
+      : probePromise);
 
     if (!probe.available) {
       return {
@@ -211,12 +258,67 @@ export class OverlayHttpsTransportAdapter implements TransportAdapter {
     return { ok: true, probeMs: probe.probeDurationMs };
   }
 
-  async connect(): Promise<HostCard> {
-    const check = await this.#checkOverlayReadiness(false);
+  async connect(opts?: TransportConnectOptions): Promise<HostCard> {
+    if (opts?.signal?.aborted) {
+      if (this.#inner.isConnected()) {
+        await this.#inner.disconnect().catch(() => {});
+      }
+      throw toConnectAbortError(opts.signal.reason, `Overlay connect aborted for ${this.hostId}.`);
+    }
+
+    const hasTimeout = opts?.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs);
+    if (hasTimeout && opts!.timeoutMs! <= 0) {
+      if (this.#inner.isConnected()) {
+        await this.#inner.disconnect().catch(() => {});
+      }
+      throw createConnectTimeoutError(
+        `Overlay connect timed out after ${opts!.timeoutMs}ms for ${this.hostId}.`,
+      );
+    }
+
+    const deadlineMs = hasTimeout ? Date.now() + Math.max(1, Math.floor(opts!.timeoutMs!)) : undefined;
+    const probeCapMs = deadlineMs !== undefined ? Math.max(1, deadlineMs - Date.now()) : undefined;
+
+    let check: OverlayReadinessResult;
+    try {
+      check = await this.#checkOverlayReadiness(false, probeCapMs, opts?.signal);
+    } catch (err) {
+      if (this.#inner.isConnected()) {
+        await this.#inner.disconnect().catch(() => {});
+      }
+      throw err;
+    }
+
+    if (opts?.signal?.aborted) {
+      if (this.#inner.isConnected()) {
+        await this.#inner.disconnect().catch(() => {});
+      }
+      throw toConnectAbortError(opts.signal.reason, `Overlay connect aborted for ${this.hostId}.`);
+    }
     if (!check.ok) {
+      if (this.#inner.isConnected()) {
+        await this.#inner.disconnect().catch(() => {});
+      }
       throw new OverlayUnavailableError(this.hostId, check.reason, check.probeMs);
     }
-    return this.#inner.connect();
+
+    if (deadlineMs !== undefined) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        if (this.#inner.isConnected()) {
+          await this.#inner.disconnect().catch(() => {});
+        }
+        throw createConnectTimeoutError(
+          `Overlay connect timed out after ${opts!.timeoutMs}ms for ${this.hostId}.`,
+        );
+      }
+      return this.#inner.connect({
+        timeoutMs: remainingMs,
+        ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
+      });
+    }
+
+    return opts ? this.#inner.connect(opts) : this.#inner.connect();
   }
 
   disconnect(): Promise<void> {

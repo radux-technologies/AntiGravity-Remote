@@ -1,5 +1,5 @@
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, posix as posixPath, resolve, win32 as win32Path } from 'node:path';
 
 export interface ResolvedRuntimeDirs {
   /**
@@ -114,4 +114,143 @@ export function resolveCanonicalConfigDir(
     configDir,
     ...(pluginDataDir !== undefined ? { pluginDataDir } : {}),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Affected-Path Normalization & Mutating-Tool Classification (v9.1.0 #7B)
+// ---------------------------------------------------------------------------
+
+const ANTIGRAVITY_INTERNAL_SCRATCH_PATTERNS: readonly RegExp[] = [
+  /(?:^|\/)\.gemini\/antigravity[^/]*\/brain\/(?:.+\/)?[^/]+\.log$/i,
+  /(?:^|\/)\.system_generated\/(?:steps|logs)(?:\/|$)/i,
+];
+
+function isAntigravityInternalScratchPath(normalizedPath: string): boolean {
+  const slashPath = normalizedPath.replace(/\\/g, '/');
+  return ANTIGRAVITY_INTERNAL_SCRATCH_PATTERNS.some((re) => re.test(slashPath));
+}
+
+function decodePercentEscapes(input: string): string {
+  try {
+    return decodeURIComponent(input);
+  } catch {
+    return input.replace(/%([0-9a-fA-F]{2})/g, (_, hex: string) =>
+      String.fromCharCode(Number.parseInt(hex, 16)),
+    );
+  }
+}
+
+/**
+ * Normalizes a tool-reported file path across Windows and POSIX hosts:
+ * - Strips `file://` / `file:///` / `file://localhost/` URI prefixes and decodes `%XX` escapes.
+ * - Converts leading `/([A-Za-z]:[\\/])` drive forms (e.g. `/V:/Work/Foo.cs`) to `$1`.
+ * - Normalizes path separators using `path.win32.normalize` on `"win32"` and `path.posix.normalize` otherwise.
+ * - Returns `null` for empty/null-byte paths or Antigravity internal scratch/brain log paths
+ *   (`.gemini/antigravity*\/brain/**\/task-*.log`, `.system_generated/steps/**`, `.system_generated/logs/**`).
+ */
+export function normalizeAffectedPath(
+  raw: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  if (typeof raw !== 'string') return null;
+  let value = raw.trim();
+  if (!value || value.includes('\0')) return null;
+
+  if (/^file:\/\//i.test(value)) {
+    let rest = value.slice('file://'.length);
+    if (!rest || /^localhost$/i.test(rest)) return null;
+    if (/^localhost(?=[\\/])/i.test(rest)) {
+      rest = rest.slice('localhost'.length);
+    } else if (platform === 'win32' && !rest.startsWith('/') && !rest.startsWith('\\')) {
+      rest = `//${rest}`;
+    }
+    value = decodePercentEscapes(rest).trim();
+    if (!value || value.includes('\0')) return null;
+  }
+
+  // Strip leading slash(es) before a Windows drive letter (e.g. /V:/Work/Foo.cs -> V:/Work/Foo.cs).
+  value = value.replace(/^\/+([A-Za-z]:[\\/])/, '$1');
+
+  const isWinNativePath =
+    platform === 'win32' &&
+    (/^[A-Za-z]:[\\/]/.test(value) || /^[\\/]{2}/.test(value) || value.includes('\\'));
+  const normalized = isWinNativePath ? win32Path.normalize(value) : posixPath.normalize(value);
+  if (!normalized || normalized.includes('\0')) return null;
+  if (isAntigravityInternalScratchPath(normalized)) return null;
+  return normalized;
+}
+
+/**
+ * Normalizes and deduplicates an iterable of tool-reported paths, discarding `null` entries.
+ * Deduplicates case-insensitively (and across `/` vs `\`) on `"win32"` (preserving first-seen casing)
+ * and case-sensitively on POSIX platforms.
+ */
+export function dedupeAffectedPaths(
+  paths: Iterable<string>,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  const caseInsensitive = platform === 'win32';
+
+  for (const raw of paths) {
+    const normalized = normalizeAffectedPath(raw, platform);
+    if (normalized === null) continue;
+    const key = caseInsensitive ? normalized.replace(/\\/g, '/').toLowerCase() : normalized;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(normalized);
+  }
+
+  return result;
+}
+
+const MUTATING_TOOL_NAMES = new Set<string>([
+  'edit_file',
+  'write_file',
+  'write_to_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'apply_patch',
+  'patch_file',
+  'delete_file',
+  'remove_file',
+  'rename_file',
+  'move_file',
+  'create_file',
+  'notebook_edit',
+  'edit',
+  'write',
+  'str_replace_editor',
+  'str_replace_based_edit_tool',
+  'insert_text',
+  'append_file',
+  'truncate_file',
+]);
+
+/**
+ * Explicit allowlist check identifying file-mutating tools (write/edit/patch/delete/rename).
+ * Explicitly returns `false` for read-only, search, listing, and command-execution tools.
+ */
+export function isMutatingToolName(toolName: string | undefined): boolean {
+  if (typeof toolName !== 'string') return false;
+  const trimmed = toolName.trim().toLowerCase();
+  if (!trimmed) return false;
+  if (MUTATING_TOOL_NAMES.has(trimmed)) return true;
+
+  const sepIdx = Math.max(
+    trimmed.lastIndexOf(':'),
+    trimmed.lastIndexOf('/'),
+    trimmed.lastIndexOf('.'),
+  );
+  if (sepIdx >= 0 && MUTATING_TOOL_NAMES.has(trimmed.slice(sepIdx + 1))) {
+    return true;
+  }
+
+  const doubleUnderscoreIdx = trimmed.lastIndexOf('__');
+  if (doubleUnderscoreIdx >= 0 && MUTATING_TOOL_NAMES.has(trimmed.slice(doubleUnderscoreIdx + 2))) {
+    return true;
+  }
+
+  return false;
 }

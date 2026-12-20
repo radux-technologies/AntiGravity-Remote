@@ -54,6 +54,55 @@ const ALLOWED_PLUGIN_MANIFEST_KEYS = new Set([
   'disabled',
 ]);
 
+function parseYamlFrontmatter(markdownText, label) {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(markdownText);
+  assert.ok(match, `${label}: missing valid YAML frontmatter delimited by ---`);
+  const lines = match[1].split(/\r?\n/);
+  const result = {};
+  let currentListKey = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.trim() || line.trim().startsWith('#')) continue;
+    const listItem = /^\s+-\s+(.*)$/.exec(line);
+    if (listItem) {
+      assert.ok(currentListKey, `${label}: unexpected list item on line ${i + 2}`);
+      result[currentListKey].push(listItem[1].trim().replace(/^["']|["']$/g, ''));
+      continue;
+    }
+    currentListKey = null;
+    const kv = /^([A-Za-z0-9_-]+):(.*)$/.exec(line);
+    assert.ok(kv, `${label}: malformed YAML frontmatter line ${i + 2}: "${line}"`);
+    const key = kv[1];
+    const rawVal = kv[2].trim();
+    if (rawVal === '') {
+      result[key] = [];
+      currentListKey = key;
+      continue;
+    }
+    if (rawVal.startsWith('"')) {
+      assert.ok(
+        rawVal.endsWith('"') && rawVal.length >= 2,
+        `${label}: unterminated double-quoted YAML value for "${key}"`,
+      );
+      result[key] = JSON.parse(rawVal);
+    } else if (rawVal.startsWith("'")) {
+      assert.ok(
+        rawVal.endsWith("'") && rawVal.length >= 2,
+        `${label}: unterminated single-quoted YAML value for "${key}"`,
+      );
+      result[key] = rawVal.slice(1, -1).replace(/''/g, "'");
+    } else {
+      assert.equal(
+        /(?:^|\s):(?:\s|$)|:\s/.test(rawVal),
+        false,
+        `${label}: unquoted YAML value for "${key}" contains a colon hazard; quote the string`,
+      );
+      result[key] = rawVal;
+    }
+  }
+  return result;
+}
+
 function walkFiles(dir, skipDirs = new Set(['node_modules', '.git'])) {
   const out = [];
   if (!existsSync(dir)) return out;
@@ -251,7 +300,7 @@ describe('Plugin Packaging, Bundle Purity, Model-Agnostic Hygiene & Strict Valid
       );
     }
 
-    // Plugin rules/AGENTS.md must remain plain markdown with no YAML frontmatter and Plan 4 guardrails
+    // Plugin rules/AGENTS.md must remain plain markdown with no YAML frontmatter, < 24 KB, and core guardrails
     const rulesPath = join(PLUGIN_ROOT, 'rules', 'AGENTS.md');
     const rulesText = readFileSync(rulesPath, 'utf8');
     assert.ok(rulesText.trim().length > 0, 'rules/AGENTS.md must not be empty');
@@ -261,12 +310,88 @@ describe('Plugin Packaging, Bundle Purity, Model-Agnostic Hygiene & Strict Valid
       'rules/AGENTS.md must remain plain markdown without YAML frontmatter',
     );
     assert.ok(
+      Buffer.byteLength(rulesText, 'utf8') < 24 * 1024,
+      `rules/AGENTS.md must stay under 24 KB, got ${Buffer.byteLength(rulesText, 'utf8')} bytes`,
+    );
+    assert.ok(
       rulesText.includes('stepUpRequiredForTurbo'),
       'rules/AGENTS.md must document stepUpRequiredForTurbo guardrail',
     );
     assert.ok(
       rulesText.includes('Remote Control'),
       'rules/AGENTS.md must state independence from Antigravity Remote Control',
+    );
+    assert.ok(
+      rulesText.includes('swarmContext') && rulesText.includes('remote-shepherd'),
+      'rules/AGENTS.md must document the Swarm MCP & Visibility Boundary',
+    );
+
+    // Plugin README.md header version must match plugin.json version
+    const pluginReadmePath = join(PLUGIN_ROOT, 'README.md');
+    const pluginReadmeText = readFileSync(pluginReadmePath, 'utf8');
+    const pluginReadmeMatch = pluginReadmeText.match(
+      /Native cross-host agent-to-agent orchestration plugin \(`v([^`'",)\s]+)`/,
+    );
+    assert.ok(pluginReadmeMatch, 'plugins/antigravity-remote/README.md must contain version header');
+    assert.equal(
+      pluginReadmeMatch[1],
+      manifest.version,
+      `plugins/antigravity-remote/README.md header version (${pluginReadmeMatch[1]}) must match plugin.json (${manifest.version})`,
+    );
+
+    // Skills & Agent YAML frontmatter, context-budget description length, and progressive-disclosure reference checks
+    const remoteOrchSkillPath = join(PLUGIN_ROOT, 'skills', 'remote-orchestration', 'SKILL.md');
+    const remoteOrchText = readFileSync(remoteOrchSkillPath, 'utf8');
+    const remoteOrchFm = parseYamlFrontmatter(remoteOrchText, 'skills/remote-orchestration/SKILL.md');
+    assert.equal(remoteOrchFm.name, 'remote-orchestration');
+    assert.equal(typeof remoteOrchFm.description, 'string');
+    assert.ok(
+      remoteOrchFm.description.length > 0 && remoteOrchFm.description.length <= 400,
+      `skills/remote-orchestration/SKILL.md description must be <= 400 chars, got ${remoteOrchFm.description.length}`,
+    );
+    assert.ok(
+      Buffer.byteLength(remoteOrchFm.description, 'utf8') <= 400,
+      `skills/remote-orchestration/SKILL.md description must be <= 400 bytes, got ${Buffer.byteLength(remoteOrchFm.description, 'utf8')}`,
+    );
+    const archRefPath = join(
+      PLUGIN_ROOT,
+      'skills',
+      'remote-orchestration',
+      'references',
+      'architecture.md',
+    );
+    assert.ok(existsSync(archRefPath), 'Missing skills/remote-orchestration/references/architecture.md');
+    assert.ok(
+      readFileSync(archRefPath, 'utf8').trim().length > 200,
+      'skills/remote-orchestration/references/architecture.md must contain architecture reference content',
+    );
+    assert.ok(
+      remoteOrchText.includes('references/architecture.md'),
+      'skills/remote-orchestration/SKILL.md must link to references/architecture.md',
+    );
+
+    const fleetSwarmSkillPath = join(PLUGIN_ROOT, 'skills', 'fleet-swarm', 'SKILL.md');
+    const fleetSwarmFm = parseYamlFrontmatter(
+      readFileSync(fleetSwarmSkillPath, 'utf8'),
+      'skills/fleet-swarm/SKILL.md',
+    );
+    assert.equal(fleetSwarmFm.name, 'fleet-swarm');
+    assert.equal(typeof fleetSwarmFm.description, 'string');
+    assert.ok(fleetSwarmFm.description.length > 0);
+
+    const shepherdPath = join(PLUGIN_ROOT, 'agents', 'remote-shepherd.md');
+    const shepherdFm = parseYamlFrontmatter(
+      readFileSync(shepherdPath, 'utf8'),
+      'agents/remote-shepherd.md',
+    );
+    assert.equal(shepherdFm.name, 'remote-shepherd');
+    assert.equal(typeof shepherdFm.description, 'string');
+    assert.ok(shepherdFm.description.length > 0);
+    assert.ok(
+      Array.isArray(shepherdFm.skills) &&
+        shepherdFm.skills.includes('remote-orchestration') &&
+        shepherdFm.skills.includes('fleet-swarm'),
+      'agents/remote-shepherd.md frontmatter skills must include remote-orchestration and fleet-swarm',
     );
   });
 
@@ -393,6 +518,16 @@ describe('Plugin Packaging, Bundle Purity, Model-Agnostic Hygiene & Strict Valid
 
     const pluginManifest = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
     checkVersion('plugins/antigravity-remote/plugin.json', String(pluginManifest.version ?? ''));
+
+    const pluginReadmeSrc = readFileSync(join(PLUGIN_ROOT, 'README.md'), 'utf8');
+    const pluginReadmeMatch = pluginReadmeSrc.match(
+      /Native cross-host agent-to-agent orchestration plugin \(`v([^`'",)\s]+)`/,
+    );
+    assert.ok(
+      pluginReadmeMatch,
+      'Could not locate version header in plugins/antigravity-remote/README.md',
+    );
+    checkVersion('plugins/antigravity-remote/README.md header version', pluginReadmeMatch[1]);
 
     const toolRegistrySrc = readFileSync(join(REPO_ROOT, 'packages', 'mcp-server', 'src', 'tool-registry.ts'), 'utf8');
     const mcpVersionMatch = toolRegistrySrc.match(

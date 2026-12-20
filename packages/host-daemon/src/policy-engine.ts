@@ -158,14 +158,16 @@ export interface BackfillTrustedPeerOwnershipOptions {
   readonly identityIss?: string | undefined;
   readonly identitySub?: string | undefined;
   readonly identityEmail?: string | undefined;
+  readonly identityHd?: string | undefined;
   readonly identityProvider?: TrustedPeerPolicy['identityProvider'] | undefined;
   readonly policyPath?: string | undefined;
 }
 
 /**
  * Backfills explicit ownership metadata (`sameOwner`, `identityIss`, `identitySub`,
- * `identityEmail`) onto an existing `trustedPeers` entry, validating through
- * `TrustedPeerPolicySchema` and persisting atomically when `policyPath` is supplied.
+ * `identityEmail`, `identityHd`, `identityProvider`) onto an existing `trustedPeers` entry,
+ * validating through `TrustedPeerPolicySchema` and persisting atomically when `policyPath`
+ * is supplied. Never mutates `publicKeyPem` or elevates `maxAllowedMode`.
  */
 export function backfillTrustedPeerOwnership(opts: BackfillTrustedPeerOwnershipOptions): {
   readonly policy: HostPolicy;
@@ -183,9 +185,10 @@ export function backfillTrustedPeerOwnership(opts: BackfillTrustedPeerOwnershipO
     ...(opts.identityIss !== undefined ? { identityIss: opts.identityIss } : {}),
     ...(opts.identitySub !== undefined ? { identitySub: opts.identitySub } : {}),
     ...(opts.identityEmail !== undefined ? { identityEmail: opts.identityEmail } : {}),
+    ...(opts.identityHd !== undefined ? { identityHd: opts.identityHd } : {}),
     ...(opts.identityProvider !== undefined ? { identityProvider: opts.identityProvider } : {}),
   }) as TrustedPeerPolicy;
-  const updated = JSON.stringify(existing) !== JSON.stringify(candidate);
+  const updated = canonicalJson(existing) !== canonicalJson(candidate);
   if (!updated) {
     return { policy: opts.policy, peer: existing, updated: false };
   }

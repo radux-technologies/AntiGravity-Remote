@@ -746,6 +746,7 @@ export class A2aExecutor implements AgentExecutor {
           sessionId,
           effectiveMode: result.effectiveMode,
           notInherited: result.notInherited,
+          supportsSteer: Boolean(result.session.supportsSteer),
           ...(result.worktreeBranch !== undefined ? { worktreeBranch: result.worktreeBranch } : {}),
         },
       },
@@ -800,7 +801,13 @@ export class A2aExecutor implements AgentExecutor {
       );
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
-      const errCode = (err as { code?: unknown } | null)?.code;
+      const rawCode = (err as { code?: unknown } | null)?.code;
+      const errCode =
+        typeof rawCode === 'number' || typeof rawCode === 'string'
+          ? rawCode
+          : errMsg.includes('STEER_UNSUPPORTED')
+            ? 'STEER_UNSUPPORTED'
+            : undefined;
       const existingOnErr = requestContext.task;
       const failTask: Task = {
         id: taskId,
@@ -816,7 +823,7 @@ export class A2aExecutor implements AgentExecutor {
           ...(isPlainRecord(existingOnErr?.metadata) ? existingOnErr.metadata : {}),
           agError: {
             message: errMsg,
-            ...(typeof errCode === 'number' || typeof errCode === 'string' ? { code: errCode } : {}),
+            ...(errCode !== undefined ? { code: errCode } : {}),
           },
         },
       };

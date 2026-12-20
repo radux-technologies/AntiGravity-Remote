@@ -21367,6 +21367,15 @@ var HubEndpointDescriptorSchema = external_exports.object({
   version: external_exports.string().min(1).max(64),
   hostId: NonEmptyId
 }).strict();
+var DEFAULT_WAIT_EVENT_TYPES = [
+  "turn.completed",
+  "turn.failed",
+  "turn.cancelled",
+  "approval.requested",
+  "approval.resolved",
+  "session.disposed",
+  "swarm.board_post"
+];
 var AgentToolInputSchemas = {
   list_hosts: external_exports.object({
     includeOffline: external_exports.boolean().optional(),
@@ -21434,7 +21443,8 @@ var AgentToolInputSchemas = {
   get_remote_session: external_exports.object({
     hostId: NonEmptyId,
     sessionId: NonEmptyId,
-    includePendingApprovals: external_exports.boolean().optional()
+    includePendingApprovals: external_exports.boolean().optional(),
+    maxSnapshotBytes: external_exports.number().int().min(0).max(16 * 1024 * 1024).optional()
   }).strict(),
   wait_remote_event: external_exports.object({
     hostId: NonEmptyId.optional(),
@@ -21442,18 +21452,9 @@ var AgentToolInputSchemas = {
     swarmId: SwarmIdSchema.optional(),
     afterEventSeq: external_exports.record(external_exports.string(), external_exports.number().int().nonnegative()).optional(),
     afterBoardSeq: external_exports.number().int().nonnegative().optional(),
-    eventTypes: external_exports.array(
-      external_exports.enum([
-        "turn.completed",
-        "turn.failed",
-        "turn.cancelled",
-        "approval.requested",
-        "approval.resolved",
-        "session.disposed",
-        "swarm.board_post"
-      ])
-    ).min(1).optional(),
-    timeoutSec: external_exports.number().int().min(0).max(86400).optional()
+    eventTypes: external_exports.array(external_exports.enum(DEFAULT_WAIT_EVENT_TYPES)).min(1).optional(),
+    timeoutSec: external_exports.number().int().min(0).max(86400).optional(),
+    idleHeartbeatSec: external_exports.number().int().min(10).max(3600).optional()
   }).strict(),
   cancel_remote_turn: external_exports.object({
     hostId: NonEmptyId,
@@ -22106,6 +22107,7 @@ import { basename, dirname as dirname2, isAbsolute, join, resolve, sep } from "n
 // packages/protocol/src/framing.ts
 import { existsSync as existsSync3, lstatSync as lstatSync2, readlinkSync as readlinkSync2, realpathSync as realpathSync2, statSync } from "node:fs";
 import { basename as basename2, dirname as dirname3, isAbsolute as isAbsolute2, join as join2, resolve as resolve2, sep as sep2 } from "node:path";
+var DEFAULT_MCP_SNAPSHOT_BYTES = 32 * 1024;
 var DEFAULT_MAX_NDJSON_LINE_BYTES = 4 * 1024 * 1024;
 function encodeNdjsonLine(value, maxLineBytes = DEFAULT_MAX_NDJSON_LINE_BYTES) {
   const json2 = JSON.stringify(value);
@@ -22164,6 +22166,7 @@ var NdjsonFramer = class {
     this.#buffer = Buffer.alloc(0);
   }
 };
+var MIB_BYTES = 1024 * 1024;
 
 // packages/protocol/src/ipc.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
@@ -22418,7 +22421,7 @@ import {
 
 // packages/protocol/src/paths.ts
 import { homedir as homedir2 } from "node:os";
-import { join as join4, resolve as resolve3 } from "node:path";
+import { join as join4, posix as posixPath, resolve as resolve3, win32 as win32Path } from "node:path";
 function getDefaultCanonicalConfigDir(homeDir) {
   return resolve3(join4(homeDir ?? homedir2(), ".gemini", "config", "antigravity-remote"));
 }
@@ -25936,9 +25939,13 @@ function redactSidecarAuthStatus(raw) {
     ...pendingHeadlessAuth !== void 0 ? { pendingHeadlessAuth } : {}
   };
 }
-function sanitizeHostIdentitySummary(raw, host, trStatus) {
+function sanitizeHostIdentitySummary(raw, host, trStatus, freshness) {
   const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-  const activeTransport = isTransportKind(obj["activeTransport"]) ? obj["activeTransport"] : obj["activeTransport"] === null ? null : trStatus?.activeKind ?? host?.transports?.[0]?.kind ?? null;
+  const isLocalAttached = typeof obj["isLocalAttached"] === "boolean" ? obj["isLocalAttached"] : typeof freshness?.isLocalAttached === "boolean" ? freshness.isLocalAttached : typeof trStatus?.isLocalAttached === "boolean" ? trStatus.isLocalAttached : void 0;
+  const probeTimedOut = typeof obj["probeTimedOut"] === "boolean" ? obj["probeTimedOut"] : typeof freshness?.probeTimedOut === "boolean" ? freshness.probeTimedOut : typeof trStatus?.probeTimedOut === "boolean" ? trStatus.probeTimedOut : void 0;
+  const lastSeenAt = typeof obj["lastSeenAt"] === "string" && obj["lastSeenAt"].trim() ? obj["lastSeenAt"].trim() : typeof freshness?.lastSeenAt === "string" && freshness.lastSeenAt.trim() ? freshness.lastSeenAt.trim() : typeof trStatus?.lastSeenAt === "string" && trStatus.lastSeenAt.trim() ? trStatus.lastSeenAt.trim() : void 0;
+  const cardIssuedAt = typeof obj["cardIssuedAt"] === "string" && obj["cardIssuedAt"].trim() ? obj["cardIssuedAt"].trim() : typeof freshness?.cardIssuedAt === "string" && freshness.cardIssuedAt.trim() ? freshness.cardIssuedAt.trim() : typeof trStatus?.cardIssuedAt === "string" && trStatus.cardIssuedAt.trim() ? trStatus.cardIssuedAt.trim() : void 0;
+  const activeTransport = isTransportKind(obj["activeTransport"]) ? obj["activeTransport"] : obj["activeTransport"] === null ? null : probeTimedOut === true || freshness?.connected === false ? null : trStatus?.activeKind ?? host?.transports?.[0]?.kind ?? null;
   const rawAvailable = Array.isArray(obj["availableTransports"]) ? obj["availableTransports"].filter(isTransportKind) : trStatus?.availableKinds ? [...trStatus.availableKinds] : (host?.transports ?? []).map((t) => t.kind);
   const availableTransports = [...new Set(rawAvailable)];
   const rawOrder = Array.isArray(obj["transportOrder"]) ? obj["transportOrder"].filter(isTransportKind) : trStatus?.transportOrder ? [...trStatus.transportOrder] : [...DEFAULT_TRANSPORT_ORDER];
@@ -25962,8 +25969,33 @@ function sanitizeHostIdentitySummary(raw, host, trStatus) {
     ...overlayNodeStableId !== void 0 ? { overlayNodeStableId } : {},
     ...autoEnrolledMode !== void 0 ? { autoEnrolledMode } : {},
     stepUpRequiredForTurbo,
-    ...relayQuotaExhausted ? { relayQuotaExhausted: true } : {}
+    ...relayQuotaExhausted ? { relayQuotaExhausted: true } : {},
+    ...isLocalAttached !== void 0 ? { isLocalAttached } : {},
+    ...probeTimedOut !== void 0 ? { probeTimedOut } : {},
+    ...lastSeenAt !== void 0 ? { lastSeenAt } : {},
+    ...cardIssuedAt !== void 0 ? { cardIssuedAt } : {}
   };
+}
+function sanitizeHostFreshnessById(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return void 0;
+  const out = {};
+  for (const [hostId, value] of Object.entries(raw)) {
+    if (!hostId || !value || typeof value !== "object" || Array.isArray(value)) continue;
+    const obj = value;
+    if (typeof obj["connected"] !== "boolean") continue;
+    const isLocalAttached = typeof obj["isLocalAttached"] === "boolean" ? obj["isLocalAttached"] : void 0;
+    const probeTimedOut = typeof obj["probeTimedOut"] === "boolean" ? obj["probeTimedOut"] : void 0;
+    const lastSeenAt = typeof obj["lastSeenAt"] === "string" && obj["lastSeenAt"].trim() ? obj["lastSeenAt"].trim() : void 0;
+    const cardIssuedAt = typeof obj["cardIssuedAt"] === "string" && obj["cardIssuedAt"].trim() ? obj["cardIssuedAt"].trim() : void 0;
+    out[hostId] = {
+      connected: obj["connected"],
+      ...isLocalAttached !== void 0 ? { isLocalAttached } : {},
+      ...probeTimedOut !== void 0 ? { probeTimedOut } : {},
+      ...lastSeenAt !== void 0 ? { lastSeenAt } : {},
+      ...cardIssuedAt !== void 0 ? { cardIssuedAt } : {}
+    };
+  }
+  return Object.keys(out).length > 0 ? out : void 0;
 }
 var VALID_HEALTH_KINDS = /* @__PURE__ */ new Set([
   "attestation_expiring",
@@ -26219,12 +26251,15 @@ function projectRedactedSidecarSnapshot(overview) {
   const hosts = Array.isArray(overview.hosts) ? overview.hosts : [];
   const transportStatus = overview.transportStatus;
   const rawSummaries = overview.transportSummaryByHostId && typeof overview.transportSummaryByHostId === "object" ? overview.transportSummaryByHostId : {};
+  const rawOverview = overview;
+  const hostFreshnessById = sanitizeHostFreshnessById(rawOverview["hostFreshnessById"]);
   const transportSummaryByHostId = {};
   for (const host of hosts) {
     transportSummaryByHostId[host.hostId] = sanitizeHostIdentitySummary(
       rawSummaries[host.hostId],
       host,
-      transportStatus?.[host.hostId]
+      transportStatus?.[host.hostId],
+      hostFreshnessById?.[host.hostId]
     );
   }
   for (const [hostId, summary] of Object.entries(rawSummaries)) {
@@ -26232,14 +26267,14 @@ function projectRedactedSidecarSnapshot(overview) {
       transportSummaryByHostId[hostId] = sanitizeHostIdentitySummary(
         summary,
         void 0,
-        transportStatus?.[hostId]
+        transportStatus?.[hostId],
+        hostFreshnessById?.[hostId]
       );
     }
   }
   const redactedAuth = overview.authStatus !== void 0 ? redactSidecarAuthStatus(overview.authStatus) : void 0;
   const healthAlerts = sanitizeSidecarHealthAlerts(overview.healthAlerts);
   const swarmWorkstreams = overview.swarmWorkstreams !== void 0 ? sanitizeSidecarSwarmWorkstreams(overview.swarmWorkstreams) : void 0;
-  const rawOverview = overview;
   const a2aBindingByHostId = rawOverview["a2aBindingByHostId"] && typeof rawOverview["a2aBindingByHostId"] === "object" && !Array.isArray(rawOverview["a2aBindingByHostId"]) ? rawOverview["a2aBindingByHostId"] : void 0;
   const agentCardsByHostId = rawOverview["agentCardsByHostId"] && typeof rawOverview["agentCardsByHostId"] === "object" && !Array.isArray(rawOverview["agentCardsByHostId"]) ? rawOverview["agentCardsByHostId"] : void 0;
   const hostStatusById = rawOverview["hostStatusById"] && typeof rawOverview["hostStatusById"] === "object" && !Array.isArray(rawOverview["hostStatusById"]) ? rawOverview["hostStatusById"] : void 0;
@@ -26252,6 +26287,7 @@ function projectRedactedSidecarSnapshot(overview) {
     cursors: overview.cursors && typeof overview.cursors === "object" ? overview.cursors : {},
     ...transportStatus !== void 0 ? { transportStatus } : {},
     transportSummaryByHostId,
+    ...hostFreshnessById !== void 0 ? { hostFreshnessById } : {},
     ...hostStatusById !== void 0 ? { hostStatusById } : {},
     ...a2aBindingByHostId !== void 0 ? { a2aBindingByHostId } : {},
     ...agentCardsByHostId !== void 0 ? { agentCardsByHostId } : {},
@@ -26500,6 +26536,9 @@ function inferSidecarErrorDetails(err) {
   }
   if (code === "CONFLICT" || code === "CONFIG_HASH_MISMATCH" || /expectedConfigHash|CONFIG_HASH_MISMATCH|\bCONFLICT:/i.test(message)) {
     return { status: 409, message, ...code ? { code } : { code: "CONFIG_HASH_MISMATCH" } };
+  }
+  if (code === "STEER_UNSUPPORTED" || /\bSTEER_UNSUPPORTED\b/.test(message)) {
+    return { status: 400, message, code: "STEER_UNSUPPORTED" };
   }
   if (err?.name === "ZodError" || /\b(?:confirmHostId|confirmDirectSend|confirmTurbo|Invalid |Validation|requires )\b/i.test(message)) {
     return { status: 400, message, ...code ? { code } : {} };
@@ -29039,6 +29078,7 @@ export {
   redactSidecarAuthStatus,
   redactSidecarText,
   resolvePreloadJs,
+  sanitizeHostIdentitySummary,
   sanitizeSidecarHealthAlerts,
   sanitizeSidecarStreamEntries,
   sanitizeSidecarSwarmWorkstreams,

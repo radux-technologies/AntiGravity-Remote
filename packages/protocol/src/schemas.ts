@@ -1183,6 +1183,21 @@ export const HubEndpointDescriptorSchema = z
 // 10 Agent MCP Tool Input Schemas
 // ---------------------------------------------------------------------------
 
+/**
+ * Default actionable event types waited on by `wait_remote_event` when the caller
+ * omits `eventTypes`. Excludes high-frequency lifecycle/streaming noise such as
+ * `session.created`, `turn.started`, `turn.delta`, and `turn.tool_call`.
+ */
+export const DEFAULT_WAIT_EVENT_TYPES = [
+  'turn.completed',
+  'turn.failed',
+  'turn.cancelled',
+  'approval.requested',
+  'approval.resolved',
+  'session.disposed',
+  'swarm.board_post',
+] as const;
+
 export const AgentToolInputSchemas = {
     list_hosts: z
     .object({
@@ -1271,6 +1286,7 @@ export const AgentToolInputSchemas = {
       hostId: NonEmptyId,
       sessionId: NonEmptyId,
       includePendingApprovals: z.boolean().optional(),
+      maxSnapshotBytes: z.number().int().min(0).max(16 * 1024 * 1024).optional(),
     })
     .strict(),
 
@@ -1281,21 +1297,9 @@ export const AgentToolInputSchemas = {
       swarmId: SwarmIdSchema.optional(),
       afterEventSeq: z.record(z.string(), z.number().int().nonnegative()).optional(),
       afterBoardSeq: z.number().int().nonnegative().optional(),
-      eventTypes: z
-        .array(
-          z.enum([
-            'turn.completed',
-            'turn.failed',
-            'turn.cancelled',
-            'approval.requested',
-            'approval.resolved',
-            'session.disposed',
-            'swarm.board_post',
-          ]),
-        )
-        .min(1)
-        .optional(),
+      eventTypes: z.array(z.enum(DEFAULT_WAIT_EVENT_TYPES)).min(1).optional(),
       timeoutSec: z.number().int().min(0).max(86400).optional(),
+      idleHeartbeatSec: z.number().int().min(10).max(3600).optional(),
     })
     .strict(),
 

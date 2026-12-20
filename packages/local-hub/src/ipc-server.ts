@@ -198,6 +198,7 @@ export async function startHubIpcServer(
     {
       readonly pushNotification: LocalIpcClientContext['pushNotification'];
       minSeq: number;
+      refCount: number;
     }
   >();
 
@@ -370,11 +371,31 @@ export async function startHubIpcServer(
           }
           case 'hub/getSession':
             return service.getSession(params as LocalHubIpcMessages['hub/getSession']['params']);
-          case 'hub/waitEvent':
+          case 'hub/waitEvent': {
+            const rawProgressWaitId =
+              typeof params['_progressWaitId'] === 'string' && params['_progressWaitId'].trim().length > 0
+                ? params['_progressWaitId'].trim()
+                : undefined;
+            const { _progressWaitId: _omitProgressWaitId, ...waitParams } = params;
+            const onProgress = rawProgressWaitId
+              ? (progress: {
+                  readonly elapsedSec: number;
+                  readonly idleSec: number;
+                  readonly lastActivityAt?: string | undefined;
+                  readonly lastToolName?: string | undefined;
+                }) => {
+                  ctx.pushNotification('ipc/waitProgress', {
+                    waitId: rawProgressWaitId,
+                    ...progress,
+                  });
+                }
+              : undefined;
             return service.waitEvent(
-              params as LocalHubIpcMessages['hub/waitEvent']['params'],
+              waitParams as LocalHubIpcMessages['hub/waitEvent']['params'],
               ctx.signal,
+              onProgress,
             );
+          }
           case 'hub/pollEvents':
             return service.pollEvents(params as LocalHubIpcMessages['hub/pollEvents']['params']);
           case 'hub/cancelTurn':
@@ -514,7 +535,8 @@ export async function startHubIpcServer(
               actor: verifiedSessionActor(ctx.clientKind),
             });
           case 'hub/subscribeEvents': {
-            if (!eventSubscriptions.has(ctx.socketId) && eventSubscriptions.size >= MAX_IPC_EVENT_SUBSCRIPTIONS) {
+            const existingSub = eventSubscriptions.get(ctx.socketId);
+            if (!existingSub && eventSubscriptions.size >= MAX_IPC_EVENT_SUBSCRIPTIONS) {
               throw new Error('Too many active IPC event subscriptions.');
             }
             const latestEventId = service.getLatestEventSeq();
@@ -531,13 +553,22 @@ export async function startHubIpcServer(
             }
             eventSubscriptions.set(ctx.socketId, {
               pushNotification: ctx.pushNotification,
-              minSeq: Math.max(sinceEventId, lastSentSeq, latestEventId),
+              minSeq: Math.max(sinceEventId, lastSentSeq, latestEventId, existingSub?.minSeq ?? 0),
+              refCount: (existingSub?.refCount ?? 0) + 1,
             });
             return { subscribed: true, latestEventId };
           }
           case 'hub/unsubscribeEvents': {
-            const existed = eventSubscriptions.delete(ctx.socketId);
-            return { unsubscribed: existed };
+            const existingSub = eventSubscriptions.get(ctx.socketId);
+            if (!existingSub) {
+              return { unsubscribed: false };
+            }
+            if (existingSub.refCount > 1) {
+              existingSub.refCount -= 1;
+              return { unsubscribed: true };
+            }
+            eventSubscriptions.delete(ctx.socketId);
+            return { unsubscribed: true };
           }
           case 'hub/getHubConfig':
             return service.getHubConfig(
