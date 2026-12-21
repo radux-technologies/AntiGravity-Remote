@@ -9,6 +9,7 @@ import {
   connectLocalIpcClient,
   createGoogleOidcBrokerAttestation,
   createPairingToken,
+  DEFAULT_MAX_NDJSON_LINE_BYTES,
   DEFAULT_MCP_SNAPSHOT_BYTES,
   DEFAULT_SNAPSHOT_MAX_BYTES,
   DEFAULT_WAIT_EVENT_TYPES,
@@ -16,7 +17,6 @@ import {
   encodePairingToken,
   generateEd25519KeyPair,
   GOOGLE_OIDC_ISSUER,
-  signCanonicalPayload,
   UNTRUSTED_REMOTE_NOTICE,
   UNTRUSTED_SWARM_POST_NOTICE,
 } from '../../packages/protocol/dist/index.js';
@@ -2388,27 +2388,27 @@ describe('Copilot PR #1 Round 2 Regressions (R2-#3, #4, #6, #7, #11, #12, #13, #
     }
   });
 
-  it('R2-#14: refreshes live HostCard via verified host/card RPC on already-connected hosts and rejects forged cards fail-closed', async () => {
+  it('R2-#14 & R3-#1: refreshes live HostCard via host/card RPC (accepting A2A AgentCard JWS signature) and rejects forged hostId/publicKeyPem fail-closed', async () => {
     const dir = makeTempDir('ag-v91-r2-14-');
     const store = new LocalHubStore(dir);
     const kp = generateEd25519KeyPair();
     const otherKp = generateEd25519KeyPair();
 
     const staleRelayConnectCard = makeHostCard(kp, 'RelayBox', { activeSessions: 0 });
-    const unsignedFresh = makeHostCard(kp, 'RelayBox', { activeSessions: 3 });
-    const signedFreshCard = {
-      ...unsignedFresh,
-      signature: signCanonicalPayload(unsignedFresh, kp.privateKeyPem),
-    };
-    const badSigCard = {
-      ...makeHostCard(kp, 'RelayBox', { activeSessions: 99 }),
-      signature: signCanonicalPayload(unsignedFresh, otherKp.privateKeyPem),
-    };
+    // Simulates A2aFleetClient copying the enclosing AgentCard's JWS signature into HostCard.signature
+    const a2aFreshCard = makeHostCard(kp, 'RelayBox', {
+      activeSessions: 3,
+      signature: 'eyJhbGciOiJFZERTQSIsImtpZCI6ImEyYSJ9.a2a-enclosing-agentcard-jws-sig',
+    });
+    const forgedKeyCard = makeHostCard(kp, 'RelayBox', {
+      activeSessions: 99,
+      publicKeyPem: otherKp.publicKeyPem,
+    });
     const forgedHostIdCard = makeHostCard(otherKp, 'ForgedBox', { activeSessions: 0 });
 
     let connectCalls = 0;
     let hostCardInvokeCalls = 0;
-    let nextInvokeCard = signedFreshCard;
+    let nextInvokeCard = a2aFreshCard;
     let connected = false;
 
     const service = new LocalHubService({
@@ -2422,6 +2422,9 @@ describe('Copilot PR #1 Round 2 Regressions (R2-#3, #4, #6, #7, #11, #12, #13, #
       transportFactory: (cfg) => ({
         kind: 'relay-wss-e2ee',
         hostId: cfg.hostId,
+        isUsingA2a() {
+          return true;
+        },
         async connect() {
           connectCalls += 1;
           connected = true;
@@ -2465,7 +2468,7 @@ describe('Copilot PR #1 Round 2 Regressions (R2-#3, #4, #6, #7, #11, #12, #13, #
       assert.equal(connectCalls, 1);
       assert.equal(hostCardInvokeCalls, 0);
 
-      // 2. listHosts() triggers refreshCard=true -> invokes fresh host/card RPC (bypassing cached connect() card!)
+      // 2. listHosts() triggers refreshCard=true -> invokes fresh host/card RPC with A2A JWS signature and succeeds!
       const listed = await service.listHosts({ includeOffline: false });
       assert.equal(connectCalls, 1, 'Already-connected host refresh must use host/card RPC, not cached connect()');
       assert.equal(hostCardInvokeCalls, 1);
@@ -2473,8 +2476,8 @@ describe('Copilot PR #1 Round 2 Regressions (R2-#3, #4, #6, #7, #11, #12, #13, #
       const savedKnown = store.loadKnownHosts().find((h) => h.hostId === kp.hostId);
       assert.equal(savedKnown?.cachedCard?.activeSessions, 3);
 
-      // 3. Invalid signature on refreshed host/card fails closed without overwriting stored card
-      nextInvokeCard = badSigCard;
+      // 3. Mismatched pinned publicKeyPem on refreshed host/card fails closed without overwriting stored card
+      nextInvokeCard = forgedKeyCard;
       await assert.rejects(
         () =>
           service.ensureConnected(kp.hostId, {
@@ -2482,14 +2485,14 @@ describe('Copilot PR #1 Round 2 Regressions (R2-#3, #4, #6, #7, #11, #12, #13, #
             probe: true,
             timeoutMs: 300,
           }),
-        /signature verification failed/i,
+        /publicKeyPem does not match pinned key/i,
       );
       assert.equal(
         store.loadKnownHosts().find((h) => h.hostId === kp.hostId)?.cachedCard?.activeSessions,
         3,
       );
 
-      // 4. Forged hostId / mismatched pinned key fails closed
+      // 4. Forged hostId fails closed
       nextInvokeCard = forgedHostIdCard;
       await assert.rejects(
         () =>
@@ -3032,9 +3035,10 @@ describe('Copilot PR #1 Round 2 Regressions (R2-#3, #4, #6, #7, #11, #12, #13, #
         'Pre-IPC bounded snapshot must stay within 2 MiB + envelope overhead',
       );
       assert.ok(
-        hugeText.includes('truncated by host snapshot limit'),
-        'Pre-IPC truncated unlimited snapshot must surface trusted truncation notice inside </remote_output>',
+        hugeText.includes('truncated at 2 MiB limit'),
+        `Pre-IPC truncated unlimited snapshot must surface actual 2 MiB truncation notice inside </remote_output>:\n${hugeText.slice(-200)}`,
       );
+      assert.equal(hugeRes.structuredContent.appliedMaxSnapshotBytes, 2 * 1024 * 1024);
       assert.ok(hugeText.endsWith('</remote_output>'));
     } finally {
       agentClient.close();
@@ -3349,5 +3353,700 @@ describe('Copilot PR #1 Round 2 Regressions (R2-#3, #4, #6, #7, #11, #12, #13, #
     assert.equal(pushZeroRes.structuredContent.patch.includes('+UNLIMITED_TAIL'), false);
     assert.ok(pushZeroRes.structuredContent.patch.includes('16 KiB'));
     assert.ok(pushZeroRes.structuredContent.patch.endsWith('</remote_output>'));
+  });
+});
+
+describe('Copilot PR #1 Round 3 Regressions (R3-#7, #9, #10, #11, #13, #14, #15)', () => {
+  it('R3-#7: honors explicitly configured finite maxSnapshotBytes on both remote and local hosts even when unrestrictedTurbo=true', async () => {
+    const dir = makeTempDir('ag-v91-r3-7-');
+    const store = new LocalHubStore(dir);
+    const localId = store.loadOrCreateIdentity();
+    const remoteKp = generateEd25519KeyPair();
+
+    // Local host-policy.json sets unrestrictedTurbo=true WITH an explicit finite 16 KiB maxSnapshotBytes
+    writeFileSync(
+      join(dir, 'host-policy.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        hostId: localId.hostId,
+        maxAllowedMode: 'turbo',
+        allowTurbo: true,
+        allowUnsandboxedTurbo: true,
+        unrestrictedTurbo: true,
+        allowArbitraryCwd: true,
+        maxConcurrentSessions: 8,
+        maxDepth: 2,
+        rateLimitMessagesPerHour: 120,
+        approvalTimeoutSec: 300,
+        maxSnapshotBytes: 16_384,
+        maxPatchBytes: 512 * 1024,
+        maxStageBytes: 2 * 1024 * 1024,
+        hardDenyPathGlobs: [],
+        hardDenyCommandRegexes: [],
+        sandboxAutoEscalateRegexes: [],
+        workspaces: [],
+        trustedPeers: [],
+      }),
+      'utf8',
+    );
+
+    const remoteCard = makeHostCard(remoteKp, 'TurboFiniteRemote', { unrestrictedTurbo: true });
+    const localCard = makeHostCard(localId, 'TurboFiniteLocal', { unrestrictedTurbo: true });
+    const snap40k = 'T'.repeat(40_000) + '-TAIL40K';
+    const makeSess = (hostId, sessionId, extra = {}) => ({
+      sessionId,
+      driverKind: 'agy-acp',
+      driverSessionId: `acp-${sessionId}`,
+      hostId,
+      workspaceId: 'app-repo',
+      isolationMode: 'worktree',
+      effectiveMode: 'turbo',
+      notInherited: [],
+      lifecycle: 'completed',
+      origin: { hostId: localId.hostId, depth: 1, onComplete: 'notify_origin' },
+      delegationChain: [],
+      lastEventSeq: 1,
+      queuedCount: 0,
+      inputNeeded: [],
+      latestSnapshot: {
+        turnId: 't-r3-7',
+        status: 'completed',
+        text: snap40k,
+        truncated: false,
+        modifiedFiles: [],
+        updatedAt: new Date().toISOString(),
+      },
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      ...extra,
+    });
+
+    let localConn = false;
+    const service = new LocalHubService({
+      store,
+      brainDirs: [],
+      enableAutoUpdateTimer: false,
+      enableSwarmWatch: false,
+      enableBackgroundSync: false,
+      enableMetricsFlush: false,
+      localAttachClientFactory: () => ({
+        isConnected: () => localConn,
+        getHostId: () => localId.hostId,
+        isUsingA2a: () => false,
+        getVerifiedAgentCard: () => undefined,
+        getActiveA2aBinding: () => undefined,
+        async connect() {
+          localConn = true;
+          return true;
+        },
+        async invoke(method, params) {
+          if (method === 'host/card') return localCard;
+          if (method === 'session/list') return { sessions: [] };
+          if (method === 'session/get') {
+            // Omit remote.maxSnapshotBytes to exercise local host-policy.json fallback
+            return makeSess(localId.hostId, params.sessionId);
+          }
+          throw new Error(`Unexpected local method: ${method}`);
+        },
+        close() {
+          localConn = false;
+        },
+      }),
+      transportFactory: (cfg) =>
+        makeBasicAdapter(cfg.hostId, remoteCard, async (req) => {
+          if (req.method === 'session/get') {
+            return makeSess(cfg.hostId, req.params.sessionId, { maxSnapshotBytes: 16_384 });
+          }
+          return remoteCard;
+        }),
+    });
+
+    const tok = createPairingToken({
+      displayName: 'TurboFiniteRemote',
+      publicKeyPem: remoteKp.publicKeyPem,
+      privateKeyPem: remoteKp.privateKeyPem,
+      endpoints: [{ kind: 'https-mtls', endpoint: 'https://turbofinite:8443' }],
+    });
+    service.pairHost({ pairingToken: encodePairingToken(tok) });
+
+    try {
+      const remoteRes = await service.getSession({
+        hostId: remoteKp.hostId,
+        sessionId: 's-remote-r3-7',
+      });
+      assert.equal(
+        remoteRes.maxSnapshotBytes,
+        16_384,
+        'Explicit finite remote.maxSnapshotBytes must be honored even when unrestrictedTurbo=true',
+      );
+      assert.equal(remoteRes.appliedMaxSnapshotBytes, 16_384);
+      assert.equal(remoteRes.session.latestSnapshot?.truncated, true);
+      assert.equal(remoteRes.session.latestSnapshot?.text.includes('-TAIL40K'), false);
+
+      const localRes = await service.getSession({
+        hostId: localId.hostId,
+        sessionId: 's-local-r3-7',
+      });
+      assert.equal(
+        localRes.maxSnapshotBytes,
+        16_384,
+        'Explicit finite local host-policy.json maxSnapshotBytes must be honored even when unrestrictedTurbo=true',
+      );
+      assert.equal(localRes.appliedMaxSnapshotBytes, 16_384);
+      assert.equal(localRes.session.latestSnapshot?.truncated, true);
+    } finally {
+      await service.stop();
+    }
+  });
+
+  it('R3-#9: narrows isHostCapacityError so delegation ceiling rejections do NOT fail over while maxConcurrentSessions DOES fail over', async () => {
+    const dir = makeTempDir('ag-v91-r3-9-');
+    const store = new LocalHubStore(dir);
+    const firstKp = generateEd25519KeyPair();
+    const secondKp = generateEd25519KeyPair();
+    const firstCard = makeHostCard(firstKp, 'FirstBox', { activeSessions: 0 });
+    const secondCard = makeHostCard(secondKp, 'SecondBox', { activeSessions: 2 });
+
+    let firstErrorMsg = 'Delegation depth 4 exceeds hard ceiling 3.';
+    let secondAttempts = 0;
+
+    const service = new LocalHubService({
+      store,
+      brainDirs: [],
+      enableAutoUpdateTimer: false,
+      enableSwarmWatch: false,
+      enableBackgroundSync: false,
+      enableMetricsFlush: false,
+      transportFactory: (cfg) => {
+        const isFirst = cfg.hostId === firstKp.hostId;
+        const card = isFirst ? firstCard : secondCard;
+        return makeBasicAdapter(cfg.hostId, card, async (req) => {
+          if (req.method === 'session/create') {
+            if (isFirst) {
+              throw new Error(firstErrorMsg);
+            }
+            secondAttempts += 1;
+            const now = new Date().toISOString();
+            return {
+              session: {
+                sessionId: 'sess-second-ok',
+                driverKind: 'agy-acp',
+                driverSessionId: 'acp-second-ok',
+                hostId: secondKp.hostId,
+                workspaceId: 'app-repo',
+                isolationMode: 'worktree',
+                effectiveMode: 'bridged',
+                notInherited: [],
+                lifecycle: 'running',
+                origin: { hostId: 'local', depth: 1, onComplete: 'notify_origin' },
+                delegationChain: [],
+                lastEventSeq: 1,
+                queuedCount: 0,
+                inputNeeded: [],
+                createdAt: now,
+                updatedAt: now,
+              },
+              effectiveMode: 'bridged',
+              notInherited: [],
+            };
+          }
+          return card;
+        });
+      },
+    });
+
+    for (const [kp, name] of [
+      [firstKp, 'FirstBox'],
+      [secondKp, 'SecondBox'],
+    ]) {
+      const tok = createPairingToken({
+        displayName: name,
+        publicKeyPem: kp.publicKeyPem,
+        privateKeyPem: kp.privateKeyPem,
+        endpoints: [{ kind: 'https-mtls', endpoint: `https://${name.toLowerCase()}:8443` }],
+      });
+      service.pairHost({ pairingToken: encodePairingToken(tok) });
+    }
+
+    try {
+      // 1. Policy error containing generic word "ceiling" MUST NOT fail over to secondKp
+      await assert.rejects(
+        () =>
+          service.createSession({
+            requestId: 'req-r3-9-delegation',
+            prompt: 'nested work',
+            workspaceId: 'app-repo',
+          }),
+        /Delegation depth 4 exceeds hard ceiling 3/,
+      );
+      assert.equal(secondAttempts, 0, 'Delegation ceiling error must NOT trigger host failover');
+
+      // 2. Actual maxConcurrentSessions error MUST fail over to secondKp and succeed
+      firstErrorMsg = `Host "${firstKp.hostId}" reached maxConcurrentSessions (2).`;
+      const created = await service.createSession({
+        requestId: 'req-r3-9-concurrency',
+        prompt: 'normal work',
+        workspaceId: 'app-repo',
+      });
+      assert.equal(created.status, 'started');
+      assert.equal(created.hostId, secondKp.hostId);
+      assert.equal(secondAttempts, 1);
+    } finally {
+      await service.stop();
+    }
+  });
+
+  it('R3-#10: propagates non-timeout local host/card refresh errors without returning stale card or relabeling as HOST_PROBE_TIMEOUT', async () => {
+    const dir = makeTempDir('ag-v91-r3-10-');
+    const store = new LocalHubStore(dir);
+    const localId = store.loadOrCreateIdentity();
+
+    let connected = false;
+    let failRefresh = false;
+    const initialIssuedAt = '2026-01-15T10:00:00.000Z';
+
+    const service = new LocalHubService({
+      store,
+      brainDirs: [],
+      hostProbeTimeoutMs: 250,
+      enableAutoUpdateTimer: false,
+      enableSwarmWatch: false,
+      enableBackgroundSync: false,
+      enableMetricsFlush: false,
+      localAttachClientFactory: () => ({
+        isConnected: () => connected,
+        getHostId: () => localId.hostId,
+        isUsingA2a: () => false,
+        getVerifiedAgentCard: () => undefined,
+        getActiveA2aBinding: () => undefined,
+        async connect() {
+          connected = true;
+          return true;
+        },
+        async invoke(method) {
+          if (method === 'session/list') return { sessions: [] };
+          if (failRefresh) {
+            throw new Error('local daemon internal error');
+          }
+          return makeHostCard(localId, 'LocalBox', { issuedAt: initialIssuedAt });
+        },
+        close() {
+          connected = false;
+        },
+      }),
+    });
+
+    try {
+      // 1. Initial attach succeeds
+      const first = await service.ensureConnected(localId.hostId);
+      assert.equal(first.card.hostId, localId.hostId);
+      assert.equal(connected, true);
+
+      // 2. Subsequent host/card refresh fails with a non-timeout error while socket stays connected
+      failRefresh = true;
+      await assert.rejects(
+        () => service.ensureConnected(localId.hostId, { refreshCard: true }),
+        (err) =>
+          err instanceof Error &&
+          err.message.includes('local daemon internal error') &&
+          err.code !== 'HOST_PROBE_TIMEOUT',
+      );
+
+      // 3. listHosts(includeOffline=false) omits the failed local host (no stale card returned as live!)
+      const onlineOnly = await service.listHosts({ includeLocal: true, includeOffline: false });
+      assert.equal(
+        onlineOnly.hosts.some((h) => h.hostId === localId.hostId),
+        false,
+        'listHosts(includeOffline=false) must omit local host on non-timeout refresh failure',
+      );
+
+      // 4. listHosts(includeOffline=true) marks offline with probeTimedOut NOT true and no lastSeenAt advancement
+      const withOffline = await service.listHosts({ includeLocal: true, includeOffline: true });
+      const localFresh = withOffline.hostFreshnessById?.[localId.hostId];
+      assert.ok(localFresh);
+      assert.equal(localFresh.connected, false);
+      assert.equal(localFresh.probeTimedOut, undefined);
+      assert.equal(localFresh.isLocalAttached, undefined);
+      assert.equal(localFresh.lastSeenAt, undefined);
+
+      // 5. getOverview marks local host offline and localHostCard null
+      const overview = await service.getOverview({ includeOffline: true });
+      assert.equal(overview.localHostCard, null);
+      assert.equal(overview.hostStatusById?.[localId.hostId], 'offline');
+    } finally {
+      await service.stop();
+    }
+  });
+
+  it('R3-#11: accepts verified same-owner overlay-whois peers (identitySub="overlay:...") in local-policy backfill while enforcing revocation, email, and overlayNodeStableId pin', async () => {
+    const dir = makeTempDir('ag-v91-r3-11-');
+    const store = new LocalHubStore(dir);
+    const localId = store.loadOrCreateIdentity();
+    store.saveAuthSession(makeSignedAuthSession('https://broker.example.com', localId));
+
+    const overlayOkKp = generateEd25519KeyPair();
+    const overlayRevokedKp = generateEd25519KeyPair();
+    const overlayWrongEmailKp = generateEd25519KeyPair();
+    const overlayWrongPinKp = generateEd25519KeyPair();
+    const overlayNotSameOwnerKp = generateEd25519KeyPair();
+
+    writeFileSync(
+      join(dir, 'host-policy.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        hostId: localId.hostId,
+        maxAllowedMode: 'sandbox_auto',
+        allowTurbo: false,
+        allowRemoteAdmin: false,
+        allowRemoteSecurityEscalation: false,
+        maxConcurrentSessions: 8,
+        maxDepth: 2,
+        rateLimitMessagesPerHour: 120,
+        approvalTimeoutSec: 300,
+        maxSnapshotBytes: 32_768,
+        maxPatchBytes: 512 * 1024,
+        maxStageBytes: 2 * 1024 * 1024,
+        hardDenyPathGlobs: [],
+        hardDenyCommandRegexes: [],
+        sandboxAutoEscalateRegexes: [],
+        workspaces: [],
+        trustedPeers: [
+          {
+            peerHostId: overlayOkKp.hostId,
+            label: 'OverlayOk',
+            publicKeyPem: overlayOkKp.publicKeyPem,
+            maxAllowedMode: 'sandbox_auto',
+            allowedWorkspaces: ['*'],
+            sameOwner: true,
+            identityProvider: 'overlay-whois',
+            identitySub: 'overlay:node-ok-123',
+            overlayNodeStableId: 'node-ok-123',
+            identityEmail: 'OWNER@example.com',
+          },
+          {
+            peerHostId: overlayRevokedKp.hostId,
+            label: 'OverlayRevoked',
+            publicKeyPem: overlayRevokedKp.publicKeyPem,
+            maxAllowedMode: 'sandbox_auto',
+            allowedWorkspaces: ['*'],
+            revoked: true,
+            sameOwner: true,
+            identityProvider: 'overlay-whois',
+            identitySub: 'overlay:node-revoked',
+            identityEmail: 'owner@example.com',
+          },
+          {
+            peerHostId: overlayWrongEmailKp.hostId,
+            label: 'OverlayWrongEmail',
+            publicKeyPem: overlayWrongEmailKp.publicKeyPem,
+            maxAllowedMode: 'sandbox_auto',
+            allowedWorkspaces: ['*'],
+            sameOwner: true,
+            identityProvider: 'overlay-whois',
+            identitySub: 'overlay:node-wrong-email',
+            identityEmail: 'stranger@other.example',
+          },
+          {
+            peerHostId: overlayWrongPinKp.hostId,
+            label: 'OverlayWrongPin',
+            publicKeyPem: overlayWrongPinKp.publicKeyPem,
+            maxAllowedMode: 'sandbox_auto',
+            allowedWorkspaces: ['*'],
+            sameOwner: true,
+            identityProvider: 'overlay-whois',
+            identitySub: 'overlay:node-actual-999',
+            overlayNodeStableId: 'node-actual-999',
+            identityEmail: 'owner@example.com',
+          },
+          {
+            peerHostId: overlayNotSameOwnerKp.hostId,
+            label: 'OverlayNotSameOwner',
+            publicKeyPem: overlayNotSameOwnerKp.publicKeyPem,
+            maxAllowedMode: 'sandbox_auto',
+            allowedWorkspaces: ['*'],
+            sameOwner: false,
+            identityProvider: 'overlay-whois',
+            identitySub: 'overlay:node-not-owner',
+            identityEmail: 'owner@example.com',
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const peers = [
+      [overlayOkKp, 'OverlayOk', undefined],
+      [overlayRevokedKp, 'OverlayRevoked', undefined],
+      [overlayWrongEmailKp, 'OverlayWrongEmail', undefined],
+      [overlayWrongPinKp, 'OverlayWrongPin', 'node-pinned-different'],
+      [overlayNotSameOwnerKp, 'OverlayNotSameOwner', undefined],
+    ];
+    const cardsById = new Map();
+    for (const [kp, name, pinnedNodeId] of peers) {
+      store.upsertKnownHost({
+        hostId: kp.hostId,
+        displayName: name,
+        publicKeyPem: kp.publicKeyPem,
+        transport: { kind: 'https-mtls', endpoint: `https://${name.toLowerCase()}:8443` },
+        ...(pinnedNodeId ? { overlayNodeStableId: pinnedNodeId } : {}),
+        pairedAt: '2026-01-01T00:00:00.000Z',
+      });
+      cardsById.set(kp.hostId, makeHostCard(kp, name));
+    }
+
+    const service = new LocalHubService({
+      store,
+      brainDirs: [],
+      enableAutoUpdateTimer: false,
+      enableSwarmWatch: false,
+      enableBackgroundSync: false,
+      enableMetricsFlush: false,
+      transportFactory: (cfg) => makeBasicAdapter(cfg.hostId, cardsById.get(cfg.hostId)),
+    });
+
+    try {
+      await service.listHosts();
+      const knownAfter = store.loadKnownHosts();
+      const byId = (kp) => knownAfter.find((h) => h.hostId === kp.hostId);
+
+      assert.equal(byId(overlayOkKp)?.ownerSub, 'user-sub-v91');
+      assert.equal(byId(overlayOkKp)?.identityProvider, 'overlay-whois');
+      assert.equal(byId(overlayOkKp)?.overlayNodeStableId, 'node-ok-123');
+
+      assert.equal(byId(overlayRevokedKp)?.ownerSub, undefined, 'Revoked overlay peer must NOT backfill');
+      assert.equal(byId(overlayWrongEmailKp)?.ownerSub, undefined, 'Mismatched email overlay peer must NOT backfill');
+      assert.equal(byId(overlayWrongPinKp)?.ownerSub, undefined, 'Mismatched pinned overlayNodeStableId must NOT backfill');
+      assert.equal(byId(overlayNotSameOwnerKp)?.ownerSub, undefined, 'sameOwner=false overlay peer must NOT backfill');
+    } finally {
+      await service.stop();
+    }
+  });
+
+  it('R3-#13 & R3-#15: budgets complete serialized JSON (2 MiB backslashes) below 4 MiB NDJSON frame limit and reports actual appliedMaxSnapshotBytes in get_remote_session', async () => {
+    const dir = makeTempDir('ag-v91-r3-13-15-');
+    const store = new LocalHubStore(dir);
+    const turboKp = generateEd25519KeyPair();
+    const turboCard = makeHostCard(turboKp, 'BackslashTurboBox', { unrestrictedTurbo: true });
+
+    const ascii3M = 'A'.repeat(2_600_000) + '-ASCII_TAIL';
+    const backslash2M = '\\'.repeat(2 * 1024 * 1024);
+
+    const service = new LocalHubService({
+      store,
+      brainDirs: [],
+      enableAutoUpdateTimer: false,
+      enableSwarmWatch: false,
+      enableBackgroundSync: false,
+      enableMetricsFlush: false,
+      transportFactory: (cfg) =>
+        makeBasicAdapter(cfg.hostId, turboCard, async (req) => {
+          if (req.method === 'session/get') {
+            const now = new Date().toISOString();
+            const text = req.params.sessionId === 's-backslash' ? backslash2M : ascii3M;
+            return {
+              sessionId: req.params.sessionId,
+              driverKind: 'agy-acp',
+              driverSessionId: `acp-${req.params.sessionId}`,
+              hostId: cfg.hostId,
+              workspaceId: 'app-repo',
+              isolationMode: 'worktree',
+              effectiveMode: 'turbo',
+              notInherited: [],
+              lifecycle: 'completed',
+              origin: { hostId: 'local', depth: 1, onComplete: 'notify_origin' },
+              delegationChain: [],
+              lastEventSeq: 1,
+              queuedCount: 0,
+              inputNeeded: [],
+              maxSnapshotBytes: 0,
+              latestSnapshot: {
+                turnId: 't-r3-13',
+                status: 'completed',
+                text,
+                truncated: false,
+                modifiedFiles: [],
+                updatedAt: now,
+              },
+              createdAt: now,
+              updatedAt: now,
+            };
+          }
+          return turboCard;
+        }),
+    });
+
+    const tok = createPairingToken({
+      displayName: 'BackslashTurboBox',
+      publicKeyPem: turboKp.publicKeyPem,
+      privateKeyPem: turboKp.privateKeyPem,
+      endpoints: [{ kind: 'https-mtls', endpoint: 'https://backslash:8443' }],
+    });
+    service.pairHost({ pairingToken: encodePairingToken(tok) });
+
+    const endpointPath = deriveIpcEndpointPath('hub', {
+      userSeed: `v91-r3-13-${randomBytes(8).toString('hex')}`,
+      configDir: dir,
+    });
+    const running = await startHubIpcServer({ service, endpointPath });
+    const agentClient = await connectLocalIpcClient({
+      endpointPath: running.descriptor.pipeOrSocket,
+      bootToken: running.descriptor.agentBootToken ?? running.descriptor.bootToken,
+      clientKind: 'mcp_agent',
+    });
+
+    try {
+      // 1. 8 MiB request on unlimited host with 2.6 MiB ASCII -> capped at 2 MiB; reports 2 MiB in BOTH metadata and banner (NEVER 8 MiB!)
+      const asciiRes = await handleAgentToolCall(
+        'get_remote_session',
+        { hostId: turboKp.hostId, sessionId: 's-ascii', maxSnapshotBytes: 8_388_608 },
+        agentClient,
+      );
+      assert.equal(asciiRes.isError, undefined);
+      assert.equal(asciiRes.structuredContent.appliedMaxSnapshotBytes, 2 * 1024 * 1024);
+      assert.equal(asciiRes.structuredContent.maxSnapshotBytes, 2 * 1024 * 1024);
+      assert.equal(asciiRes.structuredContent.session.latestSnapshot.truncated, true);
+      assert.ok(asciiRes.structuredContent.session.latestSnapshot.text.includes('truncated at 2 MiB limit'));
+      assert.equal(asciiRes.structuredContent.session.latestSnapshot.text.includes('8 MiB'), false);
+
+      // 2. 2 MiB backslash string (would expand to >4 MiB after JSON escaping!) -> binary-search shrunk below 4 MiB - 64 KiB
+      const directHubRes = await service.getSession({
+        hostId: turboKp.hostId,
+        sessionId: 's-backslash',
+        maxSnapshotBytes: 8_388_608,
+      });
+      const serializedBytes = Buffer.byteLength(JSON.stringify(directHubRes), 'utf8');
+      assert.ok(
+        serializedBytes <= DEFAULT_MAX_NDJSON_LINE_BYTES - 65_536,
+        `Complete serialized hub/getSession response (${serializedBytes} B) must fit within 4 MiB - 64 KiB`,
+      );
+      assert.equal(directHubRes.session.latestSnapshot?.truncated, true);
+      assert.ok(
+        typeof directHubRes.appliedMaxSnapshotBytes === 'number' &&
+          directHubRes.appliedMaxSnapshotBytes < 2 * 1024 * 1024 &&
+          directHubRes.appliedMaxSnapshotBytes > 1_900_000,
+        `Expected shrunk appliedMaxSnapshotBytes between 1.9M and 2 MiB, got ${directHubRes.appliedMaxSnapshotBytes}`,
+      );
+
+      // 3. Real NDJSON IPC roundtrip via MCP get_remote_session succeeds and surfaces exact shrunk appliedMaxSnapshotBytes
+      const bsRes = await handleAgentToolCall(
+        'get_remote_session',
+        { hostId: turboKp.hostId, sessionId: 's-backslash', maxSnapshotBytes: 8_388_608 },
+        agentClient,
+      );
+      assert.equal(bsRes.isError, undefined);
+      assert.equal(bsRes.structuredContent.appliedMaxSnapshotBytes, directHubRes.appliedMaxSnapshotBytes);
+      assert.equal(bsRes.structuredContent.maxSnapshotBytes, directHubRes.appliedMaxSnapshotBytes);
+      assert.equal(bsRes.structuredContent.session.latestSnapshot.truncated, true);
+      assert.ok(
+        bsRes.structuredContent.session.latestSnapshot.text.includes('truncated at '),
+        'Shrunk backslash snapshot must surface exact applied limit truncation notice',
+      );
+      assert.ok(bsRes.structuredContent.session.latestSnapshot.text.endsWith('</remote_output>'));
+    } finally {
+      agentClient.close();
+      await running.close();
+    }
+  });
+
+  it('R3-#14: default waitEvent wakes on terminal session.state lifecycle="failed" while ignoring non-terminal session.state updates', async () => {
+    const dir = makeTempDir('ag-v91-r3-14-');
+    const store = new LocalHubStore(dir);
+    const hostKp = generateEd25519KeyPair();
+    const service = new LocalHubService({
+      store,
+      brainDirs: [],
+      enableAutoUpdateTimer: false,
+      enableSwarmWatch: false,
+      enableBackgroundSync: false,
+      enableMetricsFlush: false,
+    });
+
+    try {
+      // 1. Live default waitEvent ignores session.state(running/idle) and wakes on session.state(failed)
+      const waitLive = service.waitEvent({
+        hostId: hostKp.hostId,
+        sessionIds: ['s-ahp-live'],
+        timeoutSec: 4,
+      });
+
+      setTimeout(() => {
+        service.ingestEvent({
+          eventSeq: 1,
+          eventId: `${hostKp.hostId}:1`,
+          hostId: hostKp.hostId,
+          sessionId: 's-ahp-live',
+          type: 'session.state',
+          timestamp: new Date().toISOString(),
+          payload: { lifecycle: 'running' },
+        });
+      }, 20);
+
+      setTimeout(() => {
+        service.ingestEvent({
+          eventSeq: 2,
+          eventId: `${hostKp.hostId}:2`,
+          hostId: hostKp.hostId,
+          sessionId: 's-ahp-live',
+          type: 'session.state',
+          timestamp: new Date().toISOString(),
+          payload: { lifecycle: 'failed', reason: 'AHP worker exited unexpectedly' },
+        });
+      }, 60);
+
+      const liveRes = await waitLive;
+      assert.equal(liveRes.timedOut, false);
+      assert.equal(liveRes.events.length, 1);
+      assert.equal(liveRes.events[0].type, 'session.state');
+      assert.equal(liveRes.events[0].eventSeq, 2);
+
+      // 2. Buffered fast-path default waitEvent also matches nested payload.session.lifecycle="failed"
+      service.ingestEvent({
+        eventSeq: 3,
+        eventId: `${hostKp.hostId}:3`,
+        hostId: hostKp.hostId,
+        sessionId: 's-ahp-nested',
+        type: 'session.state',
+        timestamp: new Date().toISOString(),
+        payload: {
+          session: {
+            sessionId: 's-ahp-nested',
+            driverKind: 'ahp',
+            driverSessionId: 'ahp-1',
+            hostId: hostKp.hostId,
+            isolationMode: 'worktree',
+            effectiveMode: 'bridged',
+            notInherited: [],
+            lifecycle: 'failed',
+            origin: { hostId: 'local', depth: 1, onComplete: 'notify_origin' },
+            delegationChain: [],
+            lastEventSeq: 3,
+            queuedCount: 0,
+            inputNeeded: [],
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+        },
+      });
+      const bufferedRes = await service.waitEvent({
+        hostId: hostKp.hostId,
+        sessionIds: ['s-ahp-nested'],
+        timeoutSec: 1,
+      });
+      assert.equal(bufferedRes.timedOut, false);
+      assert.equal(bufferedRes.events.length, 1);
+      assert.equal(bufferedRes.events[0].eventSeq, 3);
+
+      // 3. Explicit eventTypes filter still excludes failed session.state when not requested
+      const explicitRes = await service.waitEvent({
+        hostId: hostKp.hostId,
+        sessionIds: ['s-ahp-nested'],
+        eventTypes: ['turn.completed'],
+        timeoutSec: 0.08,
+      });
+      assert.equal(explicitRes.timedOut, true);
+      assert.deepEqual(explicitRes.events, []);
+    } finally {
+      await service.stop();
+    }
   });
 });

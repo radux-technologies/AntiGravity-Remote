@@ -1963,10 +1963,23 @@ export class A2aFleetClient {
           tenant: '',
           id: sessionId,
         };
+        const getHeaders: Record<string, string> = { ...(opts.extraHeaders ?? {}) };
+        const rawMaxSnapshotBytes = params['maxSnapshotBytes'];
+        if (
+          typeof rawMaxSnapshotBytes === 'number' &&
+          Number.isFinite(rawMaxSnapshotBytes) &&
+          rawMaxSnapshotBytes >= 0
+        ) {
+          getHeaders['x-ag-max-snapshot-bytes'] = String(Math.trunc(rawMaxSnapshotBytes));
+        }
+        if (params['includePendingApprovals'] === false) {
+          getHeaders['x-ag-include-pending-approvals'] = '0';
+        }
         const extensions = [AG_A2A_EXT.SESSION_CONTROL];
         const task = await this.invokeCore<Task>('GetTask', getReq, {
           ...opts,
           extensions,
+          ...(Object.keys(getHeaders).length > 0 ? { extraHeaders: getHeaders } : {}),
         });
         const meta = task.metadata?.[AG_A2A_EXT.SESSION_CONTROL];
         if (isPlainRecord(meta)) {

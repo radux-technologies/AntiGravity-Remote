@@ -21398,6 +21398,7 @@ var RemoteSessionStateSchema = external_exports.object({
   ownerScope: SessionOwnerScopeSchema.optional(),
   persistedHistory: external_exports.boolean().optional(),
   maxSnapshotBytes: external_exports.number().int().min(0).max(16 * 1024 * 1024).optional(),
+  appliedMaxSnapshotBytes: external_exports.number().int().min(0).max(16 * 1024 * 1024).optional(),
   createdAt: IsoTimestamp,
   updatedAt: IsoTimestamp
 }).strict();
@@ -22218,14 +22219,71 @@ var McpRuntimeStatusSchema = external_exports.object({
 
 // packages/protocol/src/permissions.ts
 import { existsSync as existsSync3, lstatSync as lstatSync2, readlinkSync as readlinkSync2, realpathSync as realpathSync2 } from "node:fs";
-import { basename as basename2, dirname as dirname3, isAbsolute as isAbsolute2, join as join2, resolve as resolve2, sep as sep2 } from "node:path";
+import { basename as basename2, dirname as dirname3, isAbsolute as isAbsolute2, join as join3, resolve as resolve3, sep as sep2 } from "node:path";
+
+// packages/protocol/src/paths.ts
+import { homedir } from "node:os";
+import { join as join2, posix as posixPath, resolve as resolve2, win32 as win32Path } from "node:path";
+function getDefaultCanonicalConfigDir(homeDir) {
+  return resolve2(join2(homeDir ?? homedir(), ".gemini", "config", "antigravity-remote"));
+}
+function readCliFlagValue(argv, names) {
+  let found;
+  const nameSet = new Set(names);
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (!arg.startsWith("--")) continue;
+    const eqIdx = arg.indexOf("=");
+    if (eqIdx > 2) {
+      const flagName2 = arg.slice(2, eqIdx);
+      if (nameSet.has(flagName2)) {
+        const val = arg.slice(eqIdx + 1).trim();
+        if (val.length > 0) found = val;
+      }
+      continue;
+    }
+    const flagName = arg.slice(2);
+    if (nameSet.has(flagName)) {
+      const next = argv[i + 1];
+      if (next !== void 0 && !next.startsWith("--")) {
+        const val = next.trim();
+        if (val.length > 0) found = val;
+        i += 1;
+      }
+    }
+  }
+  return found;
+}
+function resolveCanonicalConfigDir(opts = {}) {
+  const argv = opts.argv ?? [];
+  const env = opts.env ?? process.env;
+  const acceptLegacy = opts.acceptLegacyDataDirAsConfig === true;
+  const cliConfigDir = readCliFlagValue(
+    argv,
+    acceptLegacy ? ["config-dir", "config_dir", "data-dir", "data_dir"] : ["config-dir", "config_dir"]
+  );
+  const envConfigDir = env["ANTIGRAVITY_REMOTE_CONFIG_DIR"]?.trim() || (acceptLegacy ? env["ANTIGRAVITY_REMOTE_DATA_DIR"]?.trim() : void 0) || void 0;
+  const rawConfigDir = cliConfigDir ?? envConfigDir;
+  const configDir = rawConfigDir ? resolve2(rawConfigDir) : getDefaultCanonicalConfigDir(opts.homeDir);
+  const cliPluginDataDir = readCliFlagValue(
+    argv,
+    acceptLegacy ? ["plugin-data-dir", "plugin_data_dir"] : ["plugin-data-dir", "plugin_data_dir", "data-dir", "data_dir"]
+  );
+  const envPluginDataDir = env["ANTIGRAVITY_REMOTE_PLUGIN_DATA_DIR"]?.trim() || void 0;
+  const rawPluginDataDir = cliPluginDataDir ?? envPluginDataDir;
+  const pluginDataDir = rawPluginDataDir ? resolve2(rawPluginDataDir) : void 0;
+  return {
+    configDir,
+    ...pluginDataDir !== void 0 ? { pluginDataDir } : {}
+  };
+}
 
 // packages/protocol/src/ipc.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
 import { existsSync as existsSync4, mkdirSync as mkdirSync2, unlinkSync as unlinkSync2 } from "node:fs";
 import { createConnection, createServer } from "node:net";
-import { homedir, tmpdir, userInfo as userInfo2 } from "node:os";
-import { dirname as dirname4, join as join3 } from "node:path";
+import { homedir as homedir2, tmpdir, userInfo as userInfo2 } from "node:os";
+import { dirname as dirname4, join as join4 } from "node:path";
 function isProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -22470,63 +22528,6 @@ import {
   sign as cryptoSign2,
   verify as cryptoVerify3
 } from "node:crypto";
-
-// packages/protocol/src/paths.ts
-import { homedir as homedir2 } from "node:os";
-import { join as join4, posix as posixPath, resolve as resolve3, win32 as win32Path } from "node:path";
-function getDefaultCanonicalConfigDir(homeDir) {
-  return resolve3(join4(homeDir ?? homedir2(), ".gemini", "config", "antigravity-remote"));
-}
-function readCliFlagValue(argv, names) {
-  let found;
-  const nameSet = new Set(names);
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (!arg.startsWith("--")) continue;
-    const eqIdx = arg.indexOf("=");
-    if (eqIdx > 2) {
-      const flagName2 = arg.slice(2, eqIdx);
-      if (nameSet.has(flagName2)) {
-        const val = arg.slice(eqIdx + 1).trim();
-        if (val.length > 0) found = val;
-      }
-      continue;
-    }
-    const flagName = arg.slice(2);
-    if (nameSet.has(flagName)) {
-      const next = argv[i + 1];
-      if (next !== void 0 && !next.startsWith("--")) {
-        const val = next.trim();
-        if (val.length > 0) found = val;
-        i += 1;
-      }
-    }
-  }
-  return found;
-}
-function resolveCanonicalConfigDir(opts = {}) {
-  const argv = opts.argv ?? [];
-  const env = opts.env ?? process.env;
-  const acceptLegacy = opts.acceptLegacyDataDirAsConfig === true;
-  const cliConfigDir = readCliFlagValue(
-    argv,
-    acceptLegacy ? ["config-dir", "config_dir", "data-dir", "data_dir"] : ["config-dir", "config_dir"]
-  );
-  const envConfigDir = env["ANTIGRAVITY_REMOTE_CONFIG_DIR"]?.trim() || (acceptLegacy ? env["ANTIGRAVITY_REMOTE_DATA_DIR"]?.trim() : void 0) || void 0;
-  const rawConfigDir = cliConfigDir ?? envConfigDir;
-  const configDir = rawConfigDir ? resolve3(rawConfigDir) : getDefaultCanonicalConfigDir(opts.homeDir);
-  const cliPluginDataDir = readCliFlagValue(
-    argv,
-    acceptLegacy ? ["plugin-data-dir", "plugin_data_dir"] : ["plugin-data-dir", "plugin_data_dir", "data-dir", "data_dir"]
-  );
-  const envPluginDataDir = env["ANTIGRAVITY_REMOTE_PLUGIN_DATA_DIR"]?.trim() || void 0;
-  const rawPluginDataDir = cliPluginDataDir ?? envPluginDataDir;
-  const pluginDataDir = rawPluginDataDir ? resolve3(rawPluginDataDir) : void 0;
-  return {
-    configDir,
-    ...pluginDataDir !== void 0 ? { pluginDataDir } : {}
-  };
-}
 
 // packages/protocol/src/e2ee.ts
 import {

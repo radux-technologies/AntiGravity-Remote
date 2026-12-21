@@ -407,9 +407,12 @@ export function applyFleetStateSnapshot(
   if (snapshot.transportStatus && typeof snapshot.transportStatus === 'object') {
     state.transportStatusById = { ...snapshot.transportStatus };
   }
-  if (snapshot.hostFreshnessById && typeof snapshot.hostFreshnessById === 'object') {
-    state.hostFreshnessById = { ...snapshot.hostFreshnessById };
-  }
+  state.hostFreshnessById =
+    snapshot.hostFreshnessById &&
+    typeof snapshot.hostFreshnessById === 'object' &&
+    !Array.isArray(snapshot.hostFreshnessById)
+      ? { ...snapshot.hostFreshnessById }
+      : {};
   if (snapshot.transportSummaryByHostId && typeof snapshot.transportSummaryByHostId === 'object') {
     state.transportSummaryByHostId = { ...snapshot.transportSummaryByHostId };
   }

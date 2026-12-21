@@ -16,14 +16,17 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 
 import {
+  AG_A2A_EXT,
   evaluatePermissionRequest,
   generateEd25519KeyPair,
 } from '../../packages/protocol/dist/index.js';
 import {
+  A2aFleetClient,
   HttpsMtlsTransportAdapter,
   isConnectTimeoutError,
   MultiTransportAdapter,
   OverlayHttpsTransportAdapter,
+  RelayJsonRpcA2aTransport,
   RelayWssTransportAdapter,
 } from '../../packages/transport/dist/index.js';
 import {
@@ -299,6 +302,20 @@ rl.on('line', async (line) => {
             toolCallId: 'tc-partial-edit',
             toolName: 'edit_file',
             status: 'started',
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId,
+          turnId,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-partial-edit',
+            toolName: 'tool',
+            status: 'in_progress',
           },
         },
       });
@@ -1462,6 +1479,198 @@ describe('v9.1.0 #4: TransportAdapter abortable connect timeouts & immediate dis
     );
     assert.equal(hangingOverlay.isConnected(), false);
   });
+
+  it('MultiTransportAdapter clears connected state and disconnects candidate when failback subscribeEvents throws (R3-#3)', async () => {
+    let primaryShouldSucceedConnect = false;
+    let primaryConnected = false;
+    let primaryDisconnectCalls = 0;
+    let fallbackConnected = false;
+    let fallbackDisconnectCalls = 0;
+
+    const primary = {
+      kind: 'overlay-https',
+      hostId: hostKp.hostId,
+      isAvailable: () => true,
+      isConnected: () => primaryConnected,
+      getLastEventSeq: () => 0,
+      getActiveTransportKind: () => 'overlay-https',
+      async connect() {
+        if (!primaryShouldSucceedConnect) {
+          throw new Error('primary initially unreachable');
+        }
+        primaryConnected = true;
+        return card;
+      },
+      async disconnect() {
+        primaryDisconnectCalls += 1;
+        primaryConnected = false;
+      },
+      async invoke() {
+        return { ok: true };
+      },
+      async subscribeEvents() {
+        throw new Error('subscribeEvents failed during failback');
+      },
+    };
+
+    const fallback = {
+      kind: 'https-mtls',
+      hostId: hostKp.hostId,
+      isAvailable: () => true,
+      isConnected: () => fallbackConnected,
+      getLastEventSeq: () => 0,
+      getActiveTransportKind: () => 'https-mtls',
+      async connect() {
+        fallbackConnected = true;
+        return card;
+      },
+      async disconnect() {
+        fallbackDisconnectCalls += 1;
+        fallbackConnected = false;
+      },
+      async invoke() {
+        return { ok: true };
+      },
+      async subscribeEvents() {
+        return () => {};
+      },
+    };
+
+    const mta = new MultiTransportAdapter([primary, fallback], {
+      failbackProbeIntervalMs: 0,
+      failbackHysteresisCount: 1,
+    });
+
+    await mta.connect();
+    assert.equal(mta.isConnected(), true);
+    assert.equal(mta.getActiveTransportKind(), 'https-mtls');
+
+    // Attach an active subscriber so failback must restore it on primary
+    const unsub = await mta.subscribeEvents(0, () => {});
+
+    // Primary now accepts connect() but fails subscribeEvents() during failback activation
+    primaryShouldSucceedConnect = true;
+    const switchedBack = await mta.probeHigherPriorityTransportsOnce();
+    assert.equal(switchedBack, false);
+    assert.equal(
+      mta.isConnected(),
+      false,
+      'MultiTransportAdapter must NOT report isConnected() === true after failback subscription restoration fails',
+    );
+    assert.equal(
+      primary.isConnected(),
+      false,
+      'Failed failback candidate must be disconnected',
+    );
+    assert.ok(
+      primaryDisconnectCalls >= 1,
+      `Expected failed failback candidate disconnect() to be called, got ${primaryDisconnectCalls}`,
+    );
+    assert.ok(fallbackDisconnectCalls >= 1, 'Previous fallback adapter was torn down during switch');
+
+    unsub();
+    await mta.disconnect();
+  });
+
+  it('A2aFleetClient propagates x-ag-max-snapshot-bytes and x-ag-include-pending-approvals headers on session/get GetTask (R3-#12)', async () => {
+    const relayCalls = [];
+    const relayTransport = new RelayJsonRpcA2aTransport({
+      async sendA2aRequest(method, params, opts) {
+        relayCalls.push({ method, params, headers: opts?.headers ?? {} });
+        return {
+          id: String(params['id'] ?? 'sess-1'),
+          contextId: String(params['id'] ?? 'sess-1'),
+          status: { state: 'TASK_STATE_WORKING' },
+          metadata: {
+            [AG_A2A_EXT.SESSION_CONTROL]: {
+              session: {
+                sessionId: String(params['id'] ?? 'sess-1'),
+                hostId: hostKp.hostId,
+                lifecycle: 'idle',
+                maxSnapshotBytes: 32768,
+                appliedMaxSnapshotBytes: 4096,
+              },
+            },
+          },
+        };
+      },
+      async *streamA2aRequest() {
+        // unused
+      },
+    });
+
+    const relayClient = new A2aFleetClient({
+      targetHostId: hostKp.hostId,
+      relayTransport,
+    });
+
+    const res1 = await relayClient.invokeLegacyMapped('session/get', {
+      sessionId: 'sess-relay-1',
+      maxSnapshotBytes: 4096,
+      includePendingApprovals: false,
+    });
+    assert.equal(res1.sessionId, 'sess-relay-1');
+    assert.equal(res1.appliedMaxSnapshotBytes, 4096);
+    assert.equal(relayCalls.length, 1);
+    assert.equal(relayCalls[0].method, 'GetTask');
+    assert.equal(relayCalls[0].headers['x-ag-max-snapshot-bytes'], '4096');
+    assert.equal(relayCalls[0].headers['x-ag-include-pending-approvals'], '0');
+
+    await relayClient.invokeLegacyMapped('session/get', {
+      sessionId: 'sess-relay-2',
+      maxSnapshotBytes: 0,
+    });
+    assert.equal(relayCalls.length, 2);
+    assert.equal(relayCalls[1].headers['x-ag-max-snapshot-bytes'], '0');
+    assert.equal(relayCalls[1].headers['x-ag-include-pending-approvals'], undefined);
+
+    // Also verify HTTP JSONRPC forwarding via baseFetch
+    const httpHeadersCaptured = [];
+    const httpClient = new A2aFleetClient({
+      baseUrl: 'http://127.0.0.1:18443',
+      targetHostId: hostKp.hostId,
+      allowInsecureLoopbackHttp: true,
+      baseFetch: async (_input, init) => {
+        const hdrs = new Headers(init?.headers);
+        httpHeadersCaptured.push({
+          maxSnapshotBytes: hdrs.get('x-ag-max-snapshot-bytes'),
+          includePendingApprovals: hdrs.get('x-ag-include-pending-approvals'),
+        });
+        const body = JSON.parse(Buffer.from(init?.body ?? new Uint8Array()).toString('utf8'));
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              id: 'sess-http-1',
+              contextId: 'sess-http-1',
+              status: { state: 'TASK_STATE_WORKING' },
+              metadata: {
+                [AG_A2A_EXT.SESSION_CONTROL]: {
+                  session: {
+                    sessionId: 'sess-http-1',
+                    hostId: hostKp.hostId,
+                    lifecycle: 'idle',
+                  },
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+
+    const httpRes = await httpClient.invokeLegacyMapped('session/get', {
+      sessionId: 'sess-http-1',
+      maxSnapshotBytes: 2048.9,
+      includePendingApprovals: false,
+    });
+    assert.equal(httpRes.sessionId, 'sess-http-1');
+    assert.equal(httpHeadersCaptured.length, 1);
+    assert.equal(httpHeadersCaptured[0].maxSnapshotBytes, '2048');
+    assert.equal(httpHeadersCaptured[0].includePendingApprovals, '0');
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1907,7 +2116,7 @@ describe('v9.1.0 #7B: Driver path normalization, case-insensitive win32 dedupe &
     }
   });
 
-  it('AgyAcpDriver caches mutating-tool classification by toolCallId for partial tool_call_update events and clears cache on turn completion (R2-#10)', async () => {
+  it('AgyAcpDriver caches mutating-tool classification and original toolName by toolCallId for partial tool_call_update events and clears cache on turn completion (R2-#10, R3-#5)', async () => {
     const driver = new AgyAcpDriver({
       agyBinary: process.execPath,
       extraArgs: [mockAcpPath],
@@ -1924,6 +2133,13 @@ describe('v9.1.0 #7B: Driver path normalization, case-insensitive win32 dedupe &
         sandbox: true,
       });
 
+      const toolEvents1 = [];
+      const unsub1 = driver.onEvent((ev) => {
+        if (ev.type === 'turn.tool_call' && ev.turnId === 't-partial-1') {
+          toolEvents1.push(ev);
+        }
+      });
+
       const doneP1 = waitForEvent(
         driver,
         (ev) => ev.type === 'turn.completed' && ev.turnId === 't-partial-1',
@@ -1934,6 +2150,7 @@ describe('v9.1.0 #7B: Driver path normalization, case-insensitive win32 dedupe &
         prompt: 'PARTIAL_TOOL_UPDATE_TEST',
       });
       const doneEv1 = await doneP1;
+      unsub1();
 
       assert.equal(doneEv1.text, 'PARTIAL_OK');
       assert.deepEqual(
@@ -1942,7 +2159,42 @@ describe('v9.1.0 #7B: Driver path normalization, case-insensitive win32 dedupe &
         `Expected partial tool_call_update locations for cached mutating toolCallIds only, got: ${JSON.stringify(doneEv1.modifiedFiles)}`,
       );
 
+      // R3-#5: Partial tool_call_update events omitting toolName/name/kind (or sending generic 'tool')
+      // must emit the cached original toolName (not 'tool') so HostDaemon classifies them accurately
+      const editInProgressEv = toolEvents1.find(
+        (e) => e.toolCallId === 'tc-partial-edit' && e.status === 'in_progress',
+      );
+      assert.equal(editInProgressEv?.toolName, 'edit_file');
+
+      const editCompletedEv = toolEvents1.find(
+        (e) => e.toolCallId === 'tc-partial-edit' && e.status === 'completed',
+      );
+      assert.equal(editCompletedEv?.toolName, 'edit_file');
+      assert.deepEqual(editCompletedEv?.affectedPaths, ['V:\\Work\\PartialEdited.cs']);
+
+      const moveCompletedEv = toolEvents1.find(
+        (e) => e.toolCallId === 'tc-partial-move' && e.status === 'completed',
+      );
+      assert.equal(moveCompletedEv?.toolName, 'move');
+      assert.deepEqual(moveCompletedEv?.affectedPaths, ['V:\\Work\\MovedFile.cs']);
+
+      const readCompletedEv = toolEvents1.find(
+        (e) => e.toolCallId === 'tc-partial-read' && e.status === 'completed',
+      );
+      assert.equal(readCompletedEv?.toolName, 'read_file');
+
+      const unknownCompletedEv = toolEvents1.find(
+        (e) => e.toolCallId === 'tc-unknown-partial' && e.status === 'completed',
+      );
+      assert.equal(unknownCompletedEv?.toolName, 'tool');
+
       // Next turn reusing an old toolCallId without declaring toolName/kind must NOT inherit stale cache
+      const toolEvents2 = [];
+      const unsub2 = driver.onEvent((ev) => {
+        if (ev.type === 'turn.tool_call' && ev.turnId === 't-partial-2') {
+          toolEvents2.push(ev);
+        }
+      });
       const doneP2 = waitForEvent(
         driver,
         (ev) => ev.type === 'turn.completed' && ev.turnId === 't-partial-2',
@@ -1953,12 +2205,17 @@ describe('v9.1.0 #7B: Driver path normalization, case-insensitive win32 dedupe &
         prompt: 'PARTIAL_STALE_ID_TEST',
       });
       const doneEv2 = await doneP2;
+      unsub2();
 
       assert.equal(doneEv2.text, 'STALE_OK');
       assert.deepEqual(
         doneEv2.modifiedFiles,
         [],
-        `Expected toolCallMutatingById cache to clear after turn completion, got: ${JSON.stringify(doneEv2.modifiedFiles)}`,
+        `Expected toolCallInfoById cache to clear after turn completion, got: ${JSON.stringify(doneEv2.modifiedFiles)}`,
+      );
+      assert.equal(
+        toolEvents2.find((e) => e.toolCallId === 'tc-partial-edit')?.toolName,
+        'tool',
       );
 
       await driver.disposeSession(sess.driverSessionId);

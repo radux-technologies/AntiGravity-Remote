@@ -34,6 +34,8 @@ import {
   dedupeAffectedPaths,
   DEFAULT_HOST_DRIVER,
   DEFAULT_MAX_MESSAGE_BYTES,
+  DEFAULT_MAX_NDJSON_LINE_BYTES,
+  DEFAULT_MCP_SNAPSHOT_BYTES,
   DELEGATION_ENV_VAR,
   DelegationChainSchema,
   deriveHostId,
@@ -185,6 +187,7 @@ export const DEFAULT_DAEMON_VERSION = '9.0.2';
 export const DEFAULT_EVENT_RING_CAPACITY = 4096;
 const MAX_TURN_TEXT_BUFFER_BYTES = 256 * 1024;
 const SAFE_IPC_SNAPSHOT_BYTES = 2 * 1024 * 1024;
+const MAX_SERIALIZED_SESSION_STATE_BYTES = DEFAULT_MAX_NDJSON_LINE_BYTES - 65_536;
 const MAX_STORED_DISPOSED_SESSIONS = 256;
 const TURBO_STEP_UP_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 const MAX_TURBO_STEP_UP_CHALLENGES = 256;
@@ -3205,8 +3208,6 @@ export class HostDaemon {
       return idemp.cachedResult;
     }
 
-    this.policyEngine.checkRateLimit(record.sessionId, params.lease);
-
     const sessionDriver = this.driverRegistry.get(record.driverKind);
     if (!sessionDriver) {
       throw new DriverRpcError(
@@ -3237,6 +3238,8 @@ export class HostDaemon {
       });
       throw steerErr;
     }
+
+    this.policyEngine.checkRateLimit(record.sessionId, params.lease);
 
     const turnId = `turn-${randomUUID()}`;
     record.turnTexts.set(turnId, '');
@@ -4849,42 +4852,100 @@ export class HostDaemon {
 
   #getEffectiveMaxSnapshotBytes(): number {
     const policy = this.policyEngine.getPolicy();
-    return policy.unrestrictedTurbo === true ? 0 : policy.maxSnapshotBytes;
+    if (typeof policy.maxSnapshotBytes === 'number' && Number.isFinite(policy.maxSnapshotBytes)) {
+      return Math.max(0, Math.trunc(policy.maxSnapshotBytes));
+    }
+    return DEFAULT_MCP_SNAPSHOT_BYTES;
   }
 
   #boundSessionSnapshotForRpc(
     state: RemoteSessionState,
     requestedMaxSnapshotBytes?: number | undefined,
   ): RemoteSessionState {
-    const snap = state.latestSnapshot;
-    if (!snap) return state;
-
     const hostCeiling = this.#getEffectiveMaxSnapshotBytes();
     const requested =
       typeof requestedMaxSnapshotBytes === 'number' && Number.isFinite(requestedMaxSnapshotBytes)
         ? Math.max(0, Math.trunc(requestedMaxSnapshotBytes))
         : undefined;
 
-    let cap = SAFE_IPC_SNAPSHOT_BYTES;
-    if (hostCeiling > 0 && hostCeiling < cap) {
-      cap = hostCeiling;
+    let effectiveCap = SAFE_IPC_SNAPSHOT_BYTES;
+    if (hostCeiling > 0 && hostCeiling < effectiveCap) {
+      effectiveCap = hostCeiling;
     }
-    if (requested !== undefined && requested > 0 && requested < cap) {
-      cap = requested;
+    if (requested !== undefined && requested > 0 && requested < effectiveCap) {
+      effectiveCap = requested;
     }
 
-    const trunc = truncateSnapshot(snap.text, cap);
-    if (!trunc.truncated) {
-      return state;
+    const snap = state.latestSnapshot;
+    if (!snap) {
+      return {
+        ...state,
+        appliedMaxSnapshotBytes: effectiveCap,
+      };
     }
-    return {
+
+    const initialTrunc = truncateSnapshot(snap.text, effectiveCap);
+    const initialCandidate: RemoteSessionState = {
       ...state,
+      appliedMaxSnapshotBytes: effectiveCap,
       latestSnapshot: {
         ...snap,
-        text: trunc.text,
-        truncated: Boolean(snap.truncated) || trunc.truncated,
+        text: initialTrunc.text,
+        truncated: Boolean(snap.truncated) || initialTrunc.truncated,
       },
     };
+
+    if (
+      Buffer.byteLength(JSON.stringify(initialCandidate), 'utf8') <=
+      MAX_SERIALIZED_SESSION_STATE_BYTES
+    ) {
+      return initialCandidate;
+    }
+
+    const sourceText = initialTrunc.text;
+    let lo = 0;
+    let hi = Buffer.byteLength(sourceText, 'utf8');
+    let bestCandidate: RemoteSessionState = {
+      ...state,
+      appliedMaxSnapshotBytes: 0,
+      latestSnapshot: {
+        ...snap,
+        text: '',
+        truncated: true,
+      },
+    };
+
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      let trialText = '';
+      let trialKeptBytes = 0;
+      if (mid > 0) {
+        const t = truncateSnapshot(sourceText, mid);
+        trialText = t.text;
+        trialKeptBytes = t.keptBytes;
+      }
+      const trialLimit = Math.min(effectiveCap, trialKeptBytes);
+      const trialCandidate: RemoteSessionState = {
+        ...state,
+        appliedMaxSnapshotBytes: trialLimit,
+        latestSnapshot: {
+          ...snap,
+          text: trialText,
+          truncated: true,
+        },
+      };
+      if (
+        Buffer.byteLength(JSON.stringify(trialCandidate), 'utf8') <=
+        MAX_SERIALIZED_SESSION_STATE_BYTES
+      ) {
+        bestCandidate = trialCandidate;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    return bestCandidate;
   }
 
   #toPublicSessionState(

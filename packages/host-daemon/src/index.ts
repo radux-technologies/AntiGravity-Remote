@@ -473,6 +473,17 @@ function appendLocalRevocationFile(
   writeFileAtomic(revPath, `${JSON.stringify(next, null, 2)}\n`, { ownerOnly: true });
 }
 
+export function resolveHostDaemonDataDir(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return resolveCanonicalConfigDir({
+    argv,
+    env,
+    acceptLegacyDataDirAsConfig: true,
+  }).configDir;
+}
+
 export function getDefaultHostDataDir(): string {
   return resolveCanonicalConfigDir({ acceptLegacyDataDirAsConfig: true }).configDir;
 }
@@ -941,11 +952,7 @@ export async function runHostDaemonCli(
   const isTTY = opts.isTTY ?? Boolean(process.stdin.isTTY);
   const out = opts.stdout ?? process.stdout;
   const errOut = opts.stderr ?? process.stderr;
-  const dataDir = resolveCanonicalConfigDir({
-    argv,
-    env,
-    acceptLegacyDataDirAsConfig: true,
-  }).configDir;
+  const dataDir = resolveHostDaemonDataDir(argv, env);
 
   if (parsed.command === 'help' || parsed.booleans.has('help')) {
     out.write(

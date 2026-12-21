@@ -140,6 +140,86 @@ function decodePercentEscapes(input: string): string {
   }
 }
 
+/**
+ * Returns `true` when `rawPath` is a `file://` URI carrying a non-local authority
+ * (anything other than an empty authority `file:///...` or `localhost`, case-insensitive).
+ *
+ * Examples returning `true`:
+ * - `file://attacker/etc/passwd`
+ * - `file://127.0.0.1/etc/passwd`
+ * - `file://server/share/file.txt`
+ * - `file://localhost\etc\passwd` (on POSIX, where `\` is not a path separator)
+ *
+ * Examples returning `false`:
+ * - `file:///workspace/a.ts`
+ * - `file://localhost/workspace/a.ts`
+ * - `file:///C:/Work/a.ts`
+ * - `/workspace/a.ts` (not a `file://` URI)
+ */
+export function isNonLocalFileUri(
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (typeof rawPath !== 'string') return false;
+  const trimmed = rawPath.trim();
+  if (!/^file:\/\//i.test(trimmed)) return false;
+  const rest = trimmed.slice('file://'.length);
+  if (!rest) return false;
+  if (rest.startsWith('/') || (platform === 'win32' && rest.startsWith('\\'))) {
+    return false;
+  }
+  const sepIdx =
+    platform === 'win32'
+      ? (() => {
+          const s1 = rest.indexOf('/');
+          const s2 = rest.indexOf('\\');
+          if (s1 === -1) return s2;
+          if (s2 === -1) return s1;
+          return Math.min(s1, s2);
+        })()
+      : rest.indexOf('/');
+  const authority = (sepIdx === -1 ? rest : rest.slice(0, sepIdx)).trim();
+  if (!authority) return false;
+  return !/^localhost$/i.test(authority);
+}
+
+/**
+ * Resolves a valid LOCAL `file://` URI (`file:///...` or `file://localhost/...`) into a
+ * normalized OS path. Returns `null` for non-`file://` strings, non-local authorities
+ * (e.g. `file://attacker/etc/passwd`), pathless URIs (`file://`, `file://localhost`), or
+ * NUL-containing paths.
+ */
+export function normalizeLocalFileUri(
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  if (typeof rawPath !== 'string') return null;
+  const trimmed = rawPath.trim();
+  if (!/^file:\/\//i.test(trimmed) || trimmed.includes('\0')) return null;
+  if (isNonLocalFileUri(trimmed, platform)) return null;
+  let rest = trimmed.slice('file://'.length);
+  if (!rest || /^localhost$/i.test(rest)) return null;
+  const localPrefixRe = platform === 'win32' ? /^localhost(?=[\\/])/i : /^localhost(?=\/)/i;
+  if (localPrefixRe.test(rest)) {
+    rest = rest.slice('localhost'.length);
+  } else if (!(rest.startsWith('/') || (platform === 'win32' && rest.startsWith('\\')))) {
+    return null;
+  }
+  let value = decodePercentEscapes(rest).trim();
+  if (!value || value.includes('\0')) return null;
+
+  if (platform === 'win32') {
+    value = value.replace(/^\/+([A-Za-z]:[\\/])/, '$1');
+  }
+
+  const isWinNativePath =
+    platform === 'win32' &&
+    (/^[A-Za-z]:[\\/]/.test(value) || /^[\\/]{2}/.test(value) || value.includes('\\'));
+  const normalized = isWinNativePath ? win32Path.normalize(value) : posixPath.normalize(value);
+  if (!normalized || normalized.includes('\0')) return null;
+  return normalized;
+}
+
 function normalizePathWithoutScratchFilter(
   raw: string,
   platform: NodeJS.Platform,
@@ -151,10 +231,18 @@ function normalizePathWithoutScratchFilter(
   if (/^file:\/\//i.test(value)) {
     let rest = value.slice('file://'.length);
     if (!rest || /^localhost$/i.test(rest)) return null;
-    if (/^localhost(?=[\\/])/i.test(rest)) {
+    const localPrefixRe = platform === 'win32' ? /^localhost(?=[\\/])/i : /^localhost(?=\/)/i;
+    if (localPrefixRe.test(rest)) {
       rest = rest.slice('localhost'.length);
-    } else if (platform === 'win32' && !rest.startsWith('/') && !rest.startsWith('\\')) {
+    } else if (rest.startsWith('/') || (platform === 'win32' && rest.startsWith('\\'))) {
+      // Local empty-authority `file:///...` URI
+    } else if (platform === 'win32') {
+      // Windows UNC `file://server/share/...` -> `\\server\share\...` (always non-relative)
+      if (!rest.includes('/') && !rest.includes('\\')) return null;
       rest = `//${rest}`;
+    } else {
+      // POSIX non-local `file://<host>/...` authority: NEVER turn into a workspace-relative path
+      return null;
     }
     value = decodePercentEscapes(rest).trim();
     if (!value || value.includes('\0')) return null;

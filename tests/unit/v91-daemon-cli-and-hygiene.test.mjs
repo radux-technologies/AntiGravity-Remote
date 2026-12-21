@@ -1,10 +1,10 @@
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createPrivateKey, randomBytes, sign as cryptoSign } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpsRequest } from 'node:https';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import {
   AG_A2A_EXT,
@@ -15,9 +15,11 @@ import {
   decodeHandshakeFrame,
   decodeRelayFrame,
   dedupeAffectedPaths,
+  DEFAULT_MAX_NDJSON_LINE_BYTES,
   DEFAULT_MCP_SNAPSHOT_BYTES,
   deriveIpcEndpointPath,
   encodeHandshakeFrame,
+  encodeNdjsonLine,
   ensureA2aPartText,
   generateEd25519KeyPair,
   generateSelfSignedTlsCert,
@@ -37,12 +39,14 @@ import {
   buildHostTelemetryMetadata,
   createDefaultHostPolicy,
   createHostHttpsServer,
+  DEFAULT_HOST_UPDATE_REPO,
   HostDaemon,
   HostDaemonHumanPrivilegeError,
   HostRelayConnector,
   HostSelfUpdateAgent,
   initHostDataDir,
   loadHostPolicy,
+  resolveHostDaemonDataDir,
   runHostDaemonCli,
   saveHostPolicy,
 } from '../../packages/host-daemon/dist/index.js';
@@ -52,6 +56,7 @@ import {
   frameCliSessionInspectResult,
   HumanPrivilegeError,
   PRIVILEGED_CLI_COMMANDS,
+  resolveDelegatedHostDataDir,
   runCli,
 } from '../../packages/cli/dist/index.js';
 import { LocalHubStore } from '../../packages/local-hub/dist/index.js';
@@ -1630,6 +1635,17 @@ describe('v9.1.0 Bug #5: Cryptographic peer ownership auto-backfill and host rec
         unrestrictedTurbo: true,
         maxSnapshotBytes: 65536,
       });
+      // R3-#7: explicit finite maxSnapshotBytes is honored even when unrestrictedTurbo is enabled
+      const sUnrestrictedFinite = await daemon.handleRpc('session/get', { sessionId }, rpcCtx);
+      assert.equal(sUnrestrictedFinite.maxSnapshotBytes, 65536);
+
+      daemon.policyEngine.reloadPolicy({
+        ...daemon.policyEngine.getPolicy(),
+        maxAllowedMode: 'turbo',
+        allowTurbo: true,
+        unrestrictedTurbo: true,
+        maxSnapshotBytes: 0,
+      });
       const sUnrestricted = await daemon.handleRpc('session/get', { sessionId }, rpcCtx);
       assert.equal(sUnrestricted.maxSnapshotBytes, 0);
 
@@ -2566,6 +2582,490 @@ describe('v9.1.0 Copilot Round 2: live CAS reconcile-peers, relay revocation fre
       assert.equal(turboReqCap.maxSnapshotBytes, 0);
       assert.ok(Buffer.byteLength(turboReqCap.latestSnapshot.text, 'utf8') <= 1024);
       assert.equal(turboReqCap.latestSnapshot.truncated, true);
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Copilot PR #1 Round 3 Regressions (R3-#4, R3-#6, R3-#7, R3-#8, R3-#12, R3-#13)
+// ---------------------------------------------------------------------------
+
+describe('v9.1.0 Copilot Round 3: delegated data-dir resolution, steer rate-limit exemption, finite unrestrictedTurbo snapshot cap, self-updater repair, A2A GetTask headers, and serialized JSON snapshot budgeting', () => {
+  it('resolves delegated host reconcile-peers data dir identically to host-daemon across --data_dir, env vars, and competing flag order (R3-#4)', () => {
+    const dirA = makeTmpDir('ag-r3-dir-a-');
+    const dirB = makeTmpDir('ag-r3-dir-b-');
+    const dirEnvData = makeTmpDir('ag-r3-env-data-');
+    const dirEnvCfg = makeTmpDir('ag-r3-env-cfg-');
+
+    const cases = [
+      {
+        label: '--data_dir space form',
+        argv: ['host', 'reconcile-peers', '--same-owner', '--data_dir', dirA],
+        env: {},
+        expected: resolve(dirA),
+      },
+      {
+        label: '--data_dir=value form',
+        argv: ['host', 'reconcile-peers', '--same-owner', `--data_dir=${dirA}`],
+        env: {},
+        expected: resolve(dirA),
+      },
+      {
+        label: 'ANTIGRAVITY_REMOTE_DATA_DIR env var',
+        argv: ['host', 'reconcile-peers', '--same-owner'],
+        env: { ANTIGRAVITY_REMOTE_DATA_DIR: dirEnvData },
+        expected: resolve(dirEnvData),
+      },
+      {
+        label: 'ANTIGRAVITY_REMOTE_CONFIG_DIR beats ANTIGRAVITY_REMOTE_DATA_DIR',
+        argv: ['host', 'reconcile-peers', '--same-owner'],
+        env: {
+          ANTIGRAVITY_REMOTE_CONFIG_DIR: dirEnvCfg,
+          ANTIGRAVITY_REMOTE_DATA_DIR: dirEnvData,
+        },
+        expected: resolve(dirEnvCfg),
+      },
+      {
+        label: 'competing --config-dir then --data-dir (last wins -> data-dir)',
+        argv: ['host', 'reconcile-peers', '--same-owner', '--config-dir', dirA, '--data-dir', dirB],
+        env: { ANTIGRAVITY_REMOTE_DATA_DIR: dirEnvData },
+        expected: resolve(dirB),
+      },
+      {
+        label: 'competing --data-dir then --config-dir (last wins -> config-dir)',
+        argv: ['host', 'reconcile-peers', '--same-owner', `--data-dir=${dirB}`, `--config-dir=${dirA}`],
+        env: { ANTIGRAVITY_REMOTE_DATA_DIR: dirEnvData },
+        expected: resolve(dirA),
+      },
+      {
+        label: 'competing --data_dir then --config_dir (last wins -> config_dir)',
+        argv: ['host', 'reconcile-peers', '--same-owner', '--data_dir', dirA, '--config_dir', dirB],
+        env: {},
+        expected: resolve(dirB),
+      },
+    ];
+
+    for (const tc of cases) {
+      const cliResolved = resolveDelegatedHostDataDir(tc.argv, tc.env);
+      const daemonResolved = resolveHostDaemonDataDir(buildHostDaemonForwardArgs(tc.argv), tc.env);
+      assert.equal(cliResolved, tc.expected, `${tc.label}: CLI resolution mismatch`);
+      assert.equal(daemonResolved, tc.expected, `${tc.label}: host-daemon resolution mismatch`);
+      assert.equal(cliResolved, daemonResolved, `${tc.label}: CLI and host-daemon diverged`);
+    }
+  });
+
+  it('does not charge unsupported mode="steer" rejections against the session rate limit (R3-#6)', async () => {
+    const { dataDir, identity, policy, peerKp } = createTestHostAndPeer({
+      maxAllowedMode: 'sandbox_auto',
+      peerMaxAllowedMode: 'sandbox_auto',
+    });
+    const strictLease = createCapabilityLease({
+      issuerPublicKeyPem: peerKp.publicKeyPem,
+      issuerPrivateKeyPem: peerKp.privateKeyPem,
+      subjectHostId: identity.hostId,
+      humanAuthorized: true,
+      allowedWorkspaces: ['*'],
+      allowedIsolations: ['folder', 'none'],
+      maxMode: 'sandbox_auto',
+      maxDepth: 5,
+      maxMessagesPerHour: 1,
+    });
+
+    const driver = createControllableDriver({ supportsSteer: false });
+    const daemon = new HostDaemon({
+      dataDir,
+      identity,
+      policy: { ...policy, rateLimitMessagesPerHour: 1 },
+      driver,
+      enableLocalAttachIpc: false,
+      enableFirewallManagement: false,
+    });
+    await daemon.start();
+
+    try {
+      const rpcCtx = { isRemote: true, authenticatedPeerHostId: peerKp.hostId };
+      const created = await daemon.handleRpc(
+        'session/create',
+        {
+          requestId: 'req-r3-6-create',
+          lease: strictLease,
+          callerMode: 'sandbox_auto',
+          requestedMode: 'sandbox_auto',
+          workspaceId: 'repo-main',
+          isolationMode: 'folder',
+          prompt: 'initial turn',
+        },
+        rpcCtx,
+      );
+      const sessionId = created.session.sessionId;
+
+      // 1. Unsupported steer fails with STEER_UNSUPPORTED and MUST NOT consume the 1-message rate slot
+      await assert.rejects(
+        () =>
+          daemon.handleRpc(
+            'session/message',
+            {
+              requestId: 'req-r3-6-steer',
+              lease: strictLease,
+              sessionId,
+              message: 'try steering',
+              mode: 'steer',
+            },
+            rpcCtx,
+          ),
+        (err) => err?.code === 'STEER_UNSUPPORTED' && /STEER_UNSUPPORTED/.test(err.message),
+      );
+
+      // 2. Immediate retry with mode="queue" MUST succeed using the untouched rate-limit slot!
+      const queued = await daemon.handleRpc(
+        'session/message',
+        {
+          requestId: 'req-r3-6-queue-1',
+          lease: strictLease,
+          sessionId,
+          message: 'retry with queue',
+          mode: 'queue',
+        },
+        rpcCtx,
+      );
+      assert.equal(queued.status, 'sent');
+
+      // 3. Subsequent queue call exceeds the 1-message/hour limit (confirming rate limit is still enforced)
+      await assert.rejects(
+        () =>
+          daemon.handleRpc(
+            'session/message',
+            {
+              requestId: 'req-r3-6-queue-2',
+              lease: strictLease,
+              sessionId,
+              message: 'exceed rate limit',
+              mode: 'queue',
+            },
+            rpcCtx,
+          ),
+        /rate limit/i,
+      );
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it('honors an explicitly configured finite maxSnapshotBytes even when unrestrictedTurbo is enabled (R3-#7)', async () => {
+    const { dataDir, identity, policy, peerKp, lease } = createTestHostAndPeer({
+      maxAllowedMode: 'turbo',
+      peerMaxAllowedMode: 'turbo',
+    });
+    const driver = createControllableDriver();
+    const daemon = new HostDaemon({
+      dataDir,
+      identity,
+      policy: {
+        ...policy,
+        maxAllowedMode: 'turbo',
+        allowTurbo: true,
+        unrestrictedTurbo: true,
+        maxSnapshotBytes: 4096,
+      },
+      driver,
+      enableLocalAttachIpc: false,
+      enableFirewallManagement: false,
+    });
+    await daemon.start();
+
+    try {
+      const rpcCtx = { isRemote: true, authenticatedPeerHostId: peerKp.hostId };
+      const created = await daemon.handleRpc(
+        'session/create',
+        {
+          requestId: 'req-r3-7-create',
+          lease,
+          callerMode: 'turbo',
+          requestedMode: 'turbo',
+          workspaceId: 'repo-main',
+          isolationMode: 'folder',
+          prompt: 'emit 10 KiB under unrestrictedTurbo with explicit 4 KiB snapshot cap',
+        },
+        rpcCtx,
+      );
+      const sessionId = created.session.sessionId;
+      driver.emit({
+        type: 'turn.completed',
+        driverSessionId: created.session.driverSessionId,
+        turnId: driver.sendCalls[0].turnId,
+        text: 'T'.repeat(10_000),
+        modifiedFiles: [],
+        timestamp: new Date().toISOString(),
+      });
+
+      const res = await daemon.handleRpc('session/get', { sessionId }, rpcCtx);
+      assert.equal(res.maxSnapshotBytes, 4096);
+      assert.equal(res.appliedMaxSnapshotBytes, 4096);
+      assert.equal(Buffer.byteLength(res.latestSnapshot.text, 'utf8'), 4096);
+      assert.equal(res.latestSnapshot.truncated, true);
+
+      // Explicitly configuring maxSnapshotBytes: 0 switches to unlimited (0)
+      daemon.policyEngine.reloadPolicy({
+        ...daemon.policyEngine.getPolicy(),
+        maxSnapshotBytes: 0,
+      });
+      const resUnlimited = await daemon.handleRpc('session/get', { sessionId }, rpcCtx);
+      assert.equal(resUnlimited.maxSnapshotBytes, 0);
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it('persists and repairs update-config.json in HostSelfUpdateAgent.setConfig when file is missing or malformed (R3-#8)', () => {
+    const updaterDir = makeTmpDir('ag-r3-updater-repair-');
+    const configPath = join(updaterDir, 'update-config.json');
+    let callbacks = 0;
+    const updater = new HostSelfUpdateAgent({
+      dataDir: updaterDir,
+      currentVersion: '9.1.0',
+      enableAutoUpdate: false,
+      onStatusChanged: () => {
+        callbacks += 1;
+      },
+    });
+
+    // 1. Missing update-config.json + default-valued patch MUST create file and report changed=true
+    assert.equal(existsSync(configPath), false);
+    const created = updater.setConfigWithMeta({
+      autoCheck: true,
+      autoApply: false,
+    });
+    assert.equal(created.changed, true);
+    assert.equal(updater.lastSetConfigChanged, true);
+    assert.equal(callbacks, 1);
+    assert.equal(existsSync(configPath), true);
+    assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).schemaVersion, 1);
+
+    // 2. Identical call with valid file on disk is a clean no-op
+    const noop = updater.setConfigWithMeta({ autoCheck: true, autoApply: false });
+    assert.equal(noop.changed, false);
+    assert.equal(updater.lastSetConfigChanged, false);
+    assert.equal(callbacks, 1);
+
+    // 3. Malformed (unparseable) JSON on disk MUST be repaired even for default-valued patch
+    writeFileSync(configPath, '{not valid json!!!', 'utf8');
+    const repairedSyntax = updater.setConfigWithMeta({ autoCheck: true, autoApply: false });
+    assert.equal(repairedSyntax.changed, true);
+    assert.equal(updater.lastSetConfigChanged, true);
+    assert.equal(callbacks, 2);
+    assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).autoCheck, true);
+
+    // 4. Structurally invalid JSON object (bad repo / missing fields) MUST also be repaired
+    writeFileSync(configPath, JSON.stringify({ schemaVersion: 1, repo: 'bad repo!!' }), 'utf8');
+    const repairedStruct = updater.setConfigWithMeta({ autoCheck: true, autoApply: false });
+    assert.equal(repairedStruct.changed, true);
+    assert.equal(updater.lastSetConfigChanged, true);
+    assert.equal(callbacks, 3);
+    assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).repo, DEFAULT_HOST_UPDATE_REPO);
+  });
+
+  it('propagates x-ag-max-snapshot-bytes and x-ag-include-pending-approvals headers through A2A GetTask to daemon session/get (R3-#12)', async () => {
+    const { dataDir, identity, policy, peerKp, lease } = createTestHostAndPeer({
+      maxAllowedMode: 'turbo',
+      peerMaxAllowedMode: 'turbo',
+    });
+    const driver = createControllableDriver();
+    const daemon = new HostDaemon({
+      dataDir,
+      identity,
+      policy: { ...policy, unrestrictedTurbo: false, maxSnapshotBytes: 65536 },
+      driver,
+      enableLocalAttachIpc: false,
+      enableFirewallManagement: false,
+    });
+    const a2aServer = new A2aServer({
+      daemon,
+      taskDbPath: ':memory:',
+      restEnabled: false,
+      grpcEnabled: false,
+      pruneIntervalMs: 0,
+    });
+    daemon.attachA2aServer(a2aServer);
+    await daemon.start();
+
+    try {
+      const rpcCtx = { isRemote: true, authenticatedPeerHostId: peerKp.hostId };
+      const created = await daemon.handleRpc(
+        'session/create',
+        {
+          requestId: 'req-r3-12-create',
+          lease,
+          callerMode: 'sandbox_auto',
+          requestedMode: 'sandbox_auto',
+          workspaceId: 'repo-main',
+          isolationMode: 'folder',
+          prompt: 'generate 8 KiB snapshot for A2A GetTask',
+        },
+        rpcCtx,
+      );
+      const sessionId = created.session.sessionId;
+      driver.emit({
+        type: 'turn.completed',
+        driverSessionId: created.session.driverSessionId,
+        turnId: driver.sendCalls[0].turnId,
+        text: 'G'.repeat(8192),
+        modifiedFiles: [],
+        timestamp: new Date().toISOString(),
+      });
+
+      daemon.approvalQueue.enqueue({
+        approvalId: 'apr-r3-12',
+        hostId: identity.hostId,
+        sessionId,
+        turnId: driver.sendCalls[0].turnId,
+        kind: 'tool_permission',
+        sourceAgent: 'primary',
+        toolName: 'run_command',
+        toolSummary: 'Run test command',
+        argumentsPreview: 'npm test',
+        reasonForEscalation: 'bridged_mode',
+        options: [{ id: 'allow', label: 'Allow', action: 'allow' }],
+        timeoutSec: 60,
+        onDecision: () => {},
+      });
+
+      const knownPeer = daemon.policyEngine.findTrustedPeer(peerKp.hostId);
+      const ctx = a2aServer.createCallContext({
+        caller: {
+          authKind: 'fleet_pop_mtls',
+          actor: `peer:${peerKp.hostId}`,
+          peerHostId: peerKp.hostId,
+          knownPeer,
+        },
+        requestedVersion: '1.0',
+        requestedExtensions: [AG_A2A_EXT.SESSION_CONTROL],
+        headers: {
+          'X-AG-Max-Snapshot-Bytes': '1024',
+          'X-AG-Include-Pending-Approvals': '0',
+        },
+      });
+
+      const rpcRes = await a2aServer.handleJsonRpc(
+        {
+          jsonrpc: '2.0',
+          id: 'r3-12-get-task',
+          method: 'GetTask',
+          params: { tenant: '', id: sessionId },
+        },
+        ctx,
+      );
+      assert.equal(rpcRes.error, undefined, JSON.stringify(rpcRes.error));
+      const sessionMeta = rpcRes.result?.metadata?.[AG_A2A_EXT.SESSION_CONTROL];
+      assert.ok(sessionMeta, 'Expected session-control metadata on GetTask result');
+      assert.equal(sessionMeta.maxSnapshotBytes, 65536);
+      assert.equal(sessionMeta.appliedMaxSnapshotBytes, 1024);
+      assert.equal(Buffer.byteLength(sessionMeta.latestSnapshot.text, 'utf8'), 1024);
+      assert.equal(sessionMeta.latestSnapshot.truncated, true);
+      assert.deepEqual(sessionMeta.inputNeeded, []);
+
+      // Without opt-out headers, GetTask includes pending approvals and uses host ceiling
+      const defaultCtx = a2aServer.createCallContext({
+        caller: {
+          authKind: 'fleet_pop_mtls',
+          actor: `peer:${peerKp.hostId}`,
+          peerHostId: peerKp.hostId,
+          knownPeer,
+        },
+        requestedVersion: '1.0',
+        requestedExtensions: [AG_A2A_EXT.SESSION_CONTROL],
+      });
+      const defaultRes = await a2aServer.handleJsonRpc(
+        {
+          jsonrpc: '2.0',
+          id: 'r3-12-get-task-default',
+          method: 'GetTask',
+          params: { tenant: '', id: sessionId },
+        },
+        defaultCtx,
+      );
+      assert.equal(defaultRes.error, undefined, JSON.stringify(defaultRes.error));
+      const defaultMeta = defaultRes.result?.metadata?.[AG_A2A_EXT.SESSION_CONTROL];
+      assert.equal(defaultMeta.appliedMaxSnapshotBytes, 65536);
+      assert.equal(Buffer.byteLength(defaultMeta.latestSnapshot.text, 'utf8'), 8192);
+      assert.equal(defaultMeta.latestSnapshot.truncated, false);
+      assert.equal(defaultMeta.inputNeeded.length, 1);
+      assert.equal(defaultMeta.inputNeeded[0].approvalId, 'apr-r3-12');
+    } finally {
+      daemon.attachA2aServer(null);
+      await a2aServer.close();
+      await daemon.stop();
+    }
+  });
+
+  it('shrinks heavily JSON-escaped 2 MiB backslash snapshot in session/get so complete serialized JSON fits under 4 MiB NDJSON budget and reports appliedMaxSnapshotBytes (R3-#13)', async () => {
+    const { dataDir, identity, policy, peerKp, lease } = createTestHostAndPeer({
+      maxAllowedMode: 'turbo',
+      peerMaxAllowedMode: 'turbo',
+    });
+    const driver = createControllableDriver();
+    const daemon = new HostDaemon({
+      dataDir,
+      identity,
+      policy: {
+        ...policy,
+        maxAllowedMode: 'turbo',
+        allowTurbo: true,
+        unrestrictedTurbo: true,
+        maxSnapshotBytes: 0,
+      },
+      driver,
+      enableLocalAttachIpc: false,
+      enableFirewallManagement: false,
+    });
+    await daemon.start();
+
+    try {
+      const rpcCtx = { isRemote: true, authenticatedPeerHostId: peerKp.hostId };
+      const created = await daemon.handleRpc(
+        'session/create',
+        {
+          requestId: 'req-r3-13-create',
+          lease,
+          callerMode: 'turbo',
+          requestedMode: 'turbo',
+          workspaceId: 'repo-main',
+          isolationMode: 'folder',
+          prompt: 'emit 2 MiB of backslashes',
+        },
+        rpcCtx,
+      );
+      const sessionId = created.session.sessionId;
+      // 2 MiB of backslashes doubles to >4 MiB once JSON-escaped!
+      driver.emit({
+        type: 'turn.completed',
+        driverSessionId: created.session.driverSessionId,
+        turnId: driver.sendCalls[0].turnId,
+        text: '\\'.repeat(2 * 1024 * 1024),
+        modifiedFiles: [],
+        timestamp: new Date().toISOString(),
+      });
+
+      const res = await daemon.handleRpc('session/get', { sessionId }, rpcCtx);
+      const maxSerializedBudget = DEFAULT_MAX_NDJSON_LINE_BYTES - 65_536;
+      const actualSerializedBytes = Buffer.byteLength(JSON.stringify(res), 'utf8');
+      const actualRawTextBytes = Buffer.byteLength(res.latestSnapshot.text, 'utf8');
+
+      assert.ok(
+        actualSerializedBytes <= maxSerializedBudget,
+        `Serialized session (${actualSerializedBytes} B) exceeded budget (${maxSerializedBudget} B)`,
+      );
+      assert.equal(res.latestSnapshot.truncated, true);
+      assert.equal(res.maxSnapshotBytes, 0);
+      assert.equal(res.appliedMaxSnapshotBytes, actualRawTextBytes);
+      assert.ok(
+        res.appliedMaxSnapshotBytes < 2 * 1024 * 1024 && res.appliedMaxSnapshotBytes > 1_000_000,
+        `Expected shrunk appliedMaxSnapshotBytes between 1 MB and 2 MiB, got ${res.appliedMaxSnapshotBytes}`,
+      );
+      // Must encode cleanly as a valid NDJSON IPC response line under the 4 MiB wire ceiling!
+      const line = encodeNdjsonLine({ jsonrpc: '2.0', id: 'r3-13-ndjson', result: res });
+      assert.ok(Buffer.byteLength(line, 'utf8') <= DEFAULT_MAX_NDJSON_LINE_BYTES);
     } finally {
       await daemon.stop();
     }

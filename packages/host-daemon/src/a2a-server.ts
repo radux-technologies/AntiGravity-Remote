@@ -1350,6 +1350,38 @@ export class A2aServer {
           return this.#defaultHandler.getTask(params, context);
         }
 
+        const reqHeaders = context.state.get('headers') as
+          | Record<string, string | string[] | undefined>
+          | undefined;
+        const readHeader = (lowerName: string): string | undefined => {
+          if (!reqHeaders) return undefined;
+          const direct = reqHeaders[lowerName];
+          if (direct !== undefined) {
+            return Array.isArray(direct) ? direct[0] : direct;
+          }
+          for (const [k, v] of Object.entries(reqHeaders)) {
+            if (k.toLowerCase() === lowerName) {
+              return Array.isArray(v) ? v[0] : v;
+            }
+          }
+          return undefined;
+        };
+        const rawIncludePending = readHeader('x-ag-include-pending-approvals')?.trim().toLowerCase();
+        const includePendingApprovals =
+          rawIncludePending === '0' || rawIncludePending === 'false' ? false : true;
+        const rawMaxSnap = readHeader('x-ag-max-snapshot-bytes')?.trim();
+        let maxSnapshotBytes: number | undefined;
+        if (rawMaxSnap !== undefined && /^\d+$/.test(rawMaxSnap)) {
+          const parsedMax = Number.parseInt(rawMaxSnap, 10);
+          if (Number.isSafeInteger(parsedMax) && parsedMax >= 0) {
+            maxSnapshotBytes = parsedMax;
+          }
+        }
+        const sessionGetOpts = {
+          includePendingApprovals,
+          ...(maxSnapshotBytes !== undefined ? { maxSnapshotBytes } : {}),
+        };
+
         const rpcCtx = buildDaemonRpcContext(caller);
         const mappedId = this.#executor.resolveTaskIdForSession(params.id) ?? params.id;
         try {
@@ -1360,7 +1392,7 @@ export class A2aServer {
             try {
               const session = await this.#daemon.handleRpc(
                 'session/get',
-                { sessionId, includePendingApprovals: true },
+                { sessionId, ...sessionGetOpts },
                 rpcCtx,
               );
               return {
@@ -1385,7 +1417,7 @@ export class A2aServer {
           try {
             const session = await this.#daemon.handleRpc(
               'session/get',
-              { sessionId: params.id, includePendingApprovals: true },
+              { sessionId: params.id, ...sessionGetOpts },
               rpcCtx,
             );
             return synthesizeTaskFromSession(session);

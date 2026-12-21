@@ -367,6 +367,24 @@ export function buildHostDaemonForwardArgs(argv: readonly string[]): string[] {
   return argv.slice(1);
 }
 
+/**
+ * Resolves the exact data/config directory that delegated `antigravity-remote host ...`
+ * subcommands (`antigravity-remote-host.mjs`) operate on, honoring `--config-dir`,
+ * `--config_dir`, `--data-dir`, `--data_dir` (including `=value` forms and argument order),
+ * `ANTIGRAVITY_REMOTE_CONFIG_DIR`, and `ANTIGRAVITY_REMOTE_DATA_DIR`.
+ */
+export function resolveDelegatedHostDataDir(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const forwardedArgs = buildHostDaemonForwardArgs(argv);
+  return resolveCanonicalConfigDir({
+    argv: forwardedArgs,
+    env,
+    acceptLegacyDataDirAsConfig: true,
+  }).configDir;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((res) => {
     setTimeout(res, ms);
@@ -1199,10 +1217,7 @@ export async function runCli(
       });
       const exitCode = res.status ?? 1;
       if (hostSub === 'reconcile-peers' && flags['dry-run'] !== true && exitCode === 0) {
-        const effectiveDataDir =
-          typeof flags['data-dir'] === 'string' && flags['data-dir'].trim().length > 0
-            ? resolve(flags['data-dir'].trim())
-            : configDir;
+        const effectiveDataDir = resolveDelegatedHostDataDir(argv, env);
         try {
           const policyPath = join(effectiveDataDir, 'host-policy.json');
           if (existsSync(policyPath)) {

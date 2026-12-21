@@ -1124,6 +1124,13 @@ export class MultiTransportAdapter implements TransportAdapter {
 
     assertBudget();
 
+    // Mark disconnected BEFORE mutating #activeIndex or tearing down the previous transport /
+    // subscriptions. If restoring subscriptions throws during failback, isConnected() must NOT
+    // remain true with 0 active subscriptions and #canDisconnectAbandonedCandidate must be able
+    // to clean up nextAdapter.
+    this.#connected = false;
+    this.#stopFailbackTimer();
+
     try {
       if (switched) {
         const prevAdapter = this.#adapters[prevIdx]!;

@@ -824,6 +824,8 @@ export interface RemoteSessionState {
   readonly persistedHistory?: boolean | undefined;
   /** Host policy snapshot byte ceiling (`0` = unlimited) reported by `session/get`. */
   readonly maxSnapshotBytes?: number | undefined;
+  /** Actual snapshot byte cap applied to `latestSnapshot.text` after host, caller, and IPC serialization limits. */
+  readonly appliedMaxSnapshotBytes?: number | undefined;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -1428,6 +1430,7 @@ export interface McpToolSchemas {
       session: RemoteSessionState;
       untrustedContentNotice: string;
       maxSnapshotBytes?: number | undefined;
+      appliedMaxSnapshotBytes?: number | undefined;
     };
   };
   wait_remote_event: {

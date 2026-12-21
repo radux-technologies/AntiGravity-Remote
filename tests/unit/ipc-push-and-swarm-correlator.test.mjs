@@ -675,6 +675,9 @@ function makeMockHubServiceForPhase2B(options = {}) {
       },
       async invoke(req) {
         invokes.push(req);
+        if (req.method === 'host/card') {
+          return card;
+        }
         if (req.method === 'session/create') {
           const sess = {
             sessionId: 'sess-r1',

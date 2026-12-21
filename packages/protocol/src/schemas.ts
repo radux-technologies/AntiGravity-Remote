@@ -1132,6 +1132,7 @@ export const RemoteSessionStateSchema = z
     ownerScope: SessionOwnerScopeSchema.optional(),
     persistedHistory: z.boolean().optional(),
     maxSnapshotBytes: z.number().int().min(0).max(16 * 1024 * 1024).optional(),
+    appliedMaxSnapshotBytes: z.number().int().min(0).max(16 * 1024 * 1024).optional(),
     createdAt: IsoTimestamp,
     updatedAt: IsoTimestamp,
   })

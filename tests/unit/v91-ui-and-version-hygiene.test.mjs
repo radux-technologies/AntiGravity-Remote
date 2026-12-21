@@ -734,6 +734,135 @@ describe('v9.1.0 UI supportsSteer Fail-Closed & Freshness Badges (#2 & #4)', () 
       app.destroy();
     }
   });
+
+  it('clears stale hostFreshnessById when a subsequent full snapshot omits it (R3-#16)', async () => {
+    const state = createInitialFleetState('sidecar');
+    const hostA = makeFakeHostCard('host-a', 'RDX-WIN-PC1', '2026-12-19T09:00:00.000Z');
+
+    // Snapshot 1: marks host-a offline & probeTimedOut via hostFreshnessById
+    applyFleetStateSnapshot(state, {
+      hosts: [hostA],
+      sessions: [],
+      pendingApprovals: [],
+      cursors: {},
+      hostFreshnessById: {
+        'host-a': {
+          connected: false,
+          probeTimedOut: true,
+          lastSeenAt: '2026-12-19T12:00:00.000Z',
+          cardIssuedAt: '2026-12-19T09:00:00.000Z',
+        },
+      },
+      transportStatus: {
+        'host-a': {
+          activeKind: 'https-mtls',
+          primaryKind: 'https-mtls',
+          fallbackKinds: [],
+          availableKinds: ['https-mtls'],
+          transportOrder: ['https-mtls'],
+          connected: false,
+        },
+      },
+    });
+    assert.equal(state.hostStatusById['host-a'], 'offline');
+    assert.equal(isHostOnline(state, hostA), 'offline');
+    assert.equal(state.hostFreshnessById?.['host-a']?.probeTimedOut, true);
+
+    // Snapshot 2: full snapshot omitting hostFreshnessById with connected transport must clear stale freshness and flip online
+    applyFleetStateSnapshot(state, {
+      hosts: [hostA],
+      sessions: [],
+      pendingApprovals: [],
+      cursors: {},
+      transportStatus: {
+        'host-a': {
+          activeKind: 'https-mtls',
+          primaryKind: 'https-mtls',
+          fallbackKinds: [],
+          availableKinds: ['https-mtls'],
+          transportOrder: ['https-mtls'],
+          connected: true,
+        },
+      },
+    });
+    assert.deepEqual(state.hostFreshnessById, {});
+    assert.equal(state.hostFreshnessById?.['host-a'], undefined);
+    assert.equal(state.hostStatusById['host-a'], 'online');
+    assert.equal(isHostOnline(state, hostA), 'online');
+
+    const freshMeta = resolveHostFreshnessMeta({
+      status: isHostOnline(state, hostA),
+      freshness: state.hostFreshnessById?.['host-a'],
+      transportStatus: state.transportStatusById['host-a'],
+    });
+    assert.equal(freshMeta.probeTimedOut, false);
+    assert.equal(freshMeta.pillText, undefined);
+
+    // Verify rendered Fleet Board DOM also drops stale probe_timeout badge and switches to online dot
+    const { root, getHtmlWrites } = createFakeDom();
+    const app = createFleetBoardApp(root, {
+      surface: 'sidecar',
+      getFleetState: async () => ({
+        hosts: [hostA],
+        sessions: [],
+        pendingApprovals: [],
+        cursors: {},
+        hostFreshnessById: {
+          'host-a': {
+            connected: false,
+            probeTimedOut: true,
+            lastSeenAt: '2026-12-19T12:00:00.000Z',
+            cardIssuedAt: '2026-12-19T09:00:00.000Z',
+          },
+        },
+        transportStatus: {
+          'host-a': {
+            activeKind: 'https-mtls',
+            primaryKind: 'https-mtls',
+            fallbackKinds: [],
+            availableKinds: ['https-mtls'],
+            transportOrder: ['https-mtls'],
+            connected: false,
+          },
+        },
+      }),
+      resolveApproval: async () => ({}),
+      cancelOrDispose: async () => ({}),
+      pairHost: async () => ({}),
+      manageLease: async () => ({ leases: [] }),
+      readAuditTail: async () => ({ entries: [] }),
+    });
+    try {
+      await app.refresh();
+      assert.ok(root.querySelector('[data-host-probe-timeout="true"]'));
+      assert.ok(root.querySelector('.agr-dot-offline'));
+
+      app.applySnapshot({
+        hosts: [hostA],
+        sessions: [],
+        pendingApprovals: [],
+        cursors: {},
+        transportStatus: {
+          'host-a': {
+            activeKind: 'https-mtls',
+            primaryKind: 'https-mtls',
+            fallbackKinds: [],
+            availableKinds: ['https-mtls'],
+            transportOrder: ['https-mtls'],
+            connected: true,
+          },
+        },
+      });
+      assert.deepEqual(app.state.hostFreshnessById, {});
+      assert.equal(isHostOnline(app.state, hostA), 'online');
+      assert.equal(root.querySelector('[data-host-probe-timeout="true"]'), null);
+      assert.ok(root.querySelector('.agr-dot-online'));
+      assert.equal(root.querySelector('.agr-dot-offline'), null);
+      assert.equal(getHtmlWrites(), 0);
+    } finally {
+      app.destroy();
+    }
+  });
 });
 
 describe('v9.1.0 bump-version.mjs README.md Version Parity (#7C)', () => {

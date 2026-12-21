@@ -46558,6 +46558,7 @@ var RemoteSessionStateSchema = external_exports.object({
   ownerScope: SessionOwnerScopeSchema.optional(),
   persistedHistory: external_exports.boolean().optional(),
   maxSnapshotBytes: external_exports.number().int().min(0).max(16 * 1024 * 1024).optional(),
+  appliedMaxSnapshotBytes: external_exports.number().int().min(0).max(16 * 1024 * 1024).optional(),
   createdAt: IsoTimestamp,
   updatedAt: IsoTimestamp
 }).strict();
@@ -47378,22 +47379,79 @@ var McpRuntimeStatusSchema = external_exports.object({
 
 // packages/protocol/src/permissions.ts
 import { existsSync as existsSync3, lstatSync as lstatSync2, readlinkSync as readlinkSync2, realpathSync as realpathSync2 } from "node:fs";
-import { basename as basename2, dirname as dirname3, isAbsolute as isAbsolute2, join as join2, resolve as resolve2, sep as sep2 } from "node:path";
+import { basename as basename2, dirname as dirname3, isAbsolute as isAbsolute2, join as join3, resolve as resolve3, sep as sep2 } from "node:path";
+
+// packages/protocol/src/paths.ts
+import { homedir } from "node:os";
+import { join as join2, posix as posixPath, resolve as resolve2, win32 as win32Path } from "node:path";
+function getDefaultCanonicalConfigDir(homeDir) {
+  return resolve2(join2(homeDir ?? homedir(), ".gemini", "config", "antigravity-remote"));
+}
+function readCliFlagValue(argv, names) {
+  let found;
+  const nameSet = new Set(names);
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (!arg.startsWith("--")) continue;
+    const eqIdx = arg.indexOf("=");
+    if (eqIdx > 2) {
+      const flagName2 = arg.slice(2, eqIdx);
+      if (nameSet.has(flagName2)) {
+        const val = arg.slice(eqIdx + 1).trim();
+        if (val.length > 0) found = val;
+      }
+      continue;
+    }
+    const flagName = arg.slice(2);
+    if (nameSet.has(flagName)) {
+      const next = argv[i + 1];
+      if (next !== void 0 && !next.startsWith("--")) {
+        const val = next.trim();
+        if (val.length > 0) found = val;
+        i += 1;
+      }
+    }
+  }
+  return found;
+}
+function resolveCanonicalConfigDir(opts = {}) {
+  const argv = opts.argv ?? [];
+  const env = opts.env ?? process.env;
+  const acceptLegacy = opts.acceptLegacyDataDirAsConfig === true;
+  const cliConfigDir = readCliFlagValue(
+    argv,
+    acceptLegacy ? ["config-dir", "config_dir", "data-dir", "data_dir"] : ["config-dir", "config_dir"]
+  );
+  const envConfigDir = env["ANTIGRAVITY_REMOTE_CONFIG_DIR"]?.trim() || (acceptLegacy ? env["ANTIGRAVITY_REMOTE_DATA_DIR"]?.trim() : void 0) || void 0;
+  const rawConfigDir = cliConfigDir ?? envConfigDir;
+  const configDir = rawConfigDir ? resolve2(rawConfigDir) : getDefaultCanonicalConfigDir(opts.homeDir);
+  const cliPluginDataDir = readCliFlagValue(
+    argv,
+    acceptLegacy ? ["plugin-data-dir", "plugin_data_dir"] : ["plugin-data-dir", "plugin_data_dir", "data-dir", "data_dir"]
+  );
+  const envPluginDataDir = env["ANTIGRAVITY_REMOTE_PLUGIN_DATA_DIR"]?.trim() || void 0;
+  const rawPluginDataDir = cliPluginDataDir ?? envPluginDataDir;
+  const pluginDataDir = rawPluginDataDir ? resolve2(rawPluginDataDir) : void 0;
+  return {
+    configDir,
+    ...pluginDataDir !== void 0 ? { pluginDataDir } : {}
+  };
+}
 
 // packages/protocol/src/ipc.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
 import { existsSync as existsSync4, mkdirSync as mkdirSync2, unlinkSync as unlinkSync2 } from "node:fs";
 import { createConnection, createServer } from "node:net";
-import { homedir, tmpdir, userInfo as userInfo2 } from "node:os";
-import { dirname as dirname4, join as join3 } from "node:path";
+import { homedir as homedir2, tmpdir, userInfo as userInfo2 } from "node:os";
+import { dirname as dirname4, join as join4 } from "node:path";
 var POSIX_SUN_PATH_SAFE_BYTES = 100;
 function deriveDefaultUserSeed() {
   try {
     const info = userInfo2();
     const domain2 = process.env.USERDOMAIN?.trim() || "";
-    return `${domain2}\\${info.username}:${homedir()}`;
+    return `${domain2}\\${info.username}:${homedir2()}`;
   } catch {
-    return `${process.env.USERNAME || process.env.USER || "user"}:${homedir()}`;
+    return `${process.env.USERNAME || process.env.USER || "user"}:${homedir2()}`;
   }
 }
 function deriveIpcEndpointPath(kind, opts = {}) {
@@ -47403,13 +47461,13 @@ function deriveIpcEndpointPath(kind, opts = {}) {
   if (platform === "win32") {
     return `\\\\.\\pipe\\antigravity-remote-${kind}-${hash2}`;
   }
-  const configDir = opts.configDir ?? join3(homedir(), ".gemini", "config", "antigravity-remote");
-  const preferred = join3(configDir, "run", `${kind}.sock`);
+  const configDir = opts.configDir ?? join4(homedir2(), ".gemini", "config", "antigravity-remote");
+  const preferred = join4(configDir, "run", `${kind}.sock`);
   if (Buffer.byteLength(preferred, "utf8") < POSIX_SUN_PATH_SAFE_BYTES) {
     return preferred;
   }
   const baseRuntime = opts.runtimeDir || process.env.XDG_RUNTIME_DIR || opts.tmpDir || tmpdir();
-  return join3(baseRuntime, `ag-remote-${hash2}`, `${kind}.sock`);
+  return join4(baseRuntime, `ag-remote-${hash2}`, `${kind}.sock`);
 }
 function isProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -48119,63 +48177,6 @@ function signHttpPopHeaders(opts) {
     [POP_HEADER_TIMESTAMP]: String(timestampMs),
     [POP_HEADER_NONCE]: nonce,
     [POP_HEADER_SIGNATURE]: sig2
-  };
-}
-
-// packages/protocol/src/paths.ts
-import { homedir as homedir2 } from "node:os";
-import { join as join4, posix as posixPath, resolve as resolve3, win32 as win32Path } from "node:path";
-function getDefaultCanonicalConfigDir(homeDir) {
-  return resolve3(join4(homeDir ?? homedir2(), ".gemini", "config", "antigravity-remote"));
-}
-function readCliFlagValue(argv, names) {
-  let found;
-  const nameSet = new Set(names);
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (!arg.startsWith("--")) continue;
-    const eqIdx = arg.indexOf("=");
-    if (eqIdx > 2) {
-      const flagName2 = arg.slice(2, eqIdx);
-      if (nameSet.has(flagName2)) {
-        const val = arg.slice(eqIdx + 1).trim();
-        if (val.length > 0) found = val;
-      }
-      continue;
-    }
-    const flagName = arg.slice(2);
-    if (nameSet.has(flagName)) {
-      const next = argv[i + 1];
-      if (next !== void 0 && !next.startsWith("--")) {
-        const val = next.trim();
-        if (val.length > 0) found = val;
-        i += 1;
-      }
-    }
-  }
-  return found;
-}
-function resolveCanonicalConfigDir(opts = {}) {
-  const argv = opts.argv ?? [];
-  const env = opts.env ?? process.env;
-  const acceptLegacy = opts.acceptLegacyDataDirAsConfig === true;
-  const cliConfigDir = readCliFlagValue(
-    argv,
-    acceptLegacy ? ["config-dir", "config_dir", "data-dir", "data_dir"] : ["config-dir", "config_dir"]
-  );
-  const envConfigDir = env["ANTIGRAVITY_REMOTE_CONFIG_DIR"]?.trim() || (acceptLegacy ? env["ANTIGRAVITY_REMOTE_DATA_DIR"]?.trim() : void 0) || void 0;
-  const rawConfigDir = cliConfigDir ?? envConfigDir;
-  const configDir = rawConfigDir ? resolve3(rawConfigDir) : getDefaultCanonicalConfigDir(opts.homeDir);
-  const cliPluginDataDir = readCliFlagValue(
-    argv,
-    acceptLegacy ? ["plugin-data-dir", "plugin_data_dir"] : ["plugin-data-dir", "plugin_data_dir", "data-dir", "data_dir"]
-  );
-  const envPluginDataDir = env["ANTIGRAVITY_REMOTE_PLUGIN_DATA_DIR"]?.trim() || void 0;
-  const rawPluginDataDir = cliPluginDataDir ?? envPluginDataDir;
-  const pluginDataDir = rawPluginDataDir ? resolve3(rawPluginDataDir) : void 0;
-  return {
-    configDir,
-    ...pluginDataDir !== void 0 ? { pluginDataDir } : {}
   };
 }
 
@@ -73633,10 +73634,19 @@ var A2aFleetClient = class {
           tenant: "",
           id: sessionId
         };
+        const getHeaders = { ...opts.extraHeaders ?? {} };
+        const rawMaxSnapshotBytes = params["maxSnapshotBytes"];
+        if (typeof rawMaxSnapshotBytes === "number" && Number.isFinite(rawMaxSnapshotBytes) && rawMaxSnapshotBytes >= 0) {
+          getHeaders["x-ag-max-snapshot-bytes"] = String(Math.trunc(rawMaxSnapshotBytes));
+        }
+        if (params["includePendingApprovals"] === false) {
+          getHeaders["x-ag-include-pending-approvals"] = "0";
+        }
         const extensions = [AG_A2A_EXT.SESSION_CONTROL];
         const task = await this.invokeCore("GetTask", getReq, {
           ...opts,
-          extensions
+          extensions,
+          ...Object.keys(getHeaders).length > 0 ? { extraHeaders: getHeaders } : {}
         });
         const meta3 = task.metadata?.[AG_A2A_EXT.SESSION_CONTROL];
         if (isPlainRecord3(meta3)) {
@@ -75005,6 +75015,8 @@ var MultiTransportAdapter = class {
       }
     };
     assertBudget();
+    this.#connected = false;
+    this.#stopFailbackTimer();
     try {
       if (switched) {
         const prevAdapter = this.#adapters[prevIdx];
@@ -85480,6 +85492,7 @@ var MAX_EVENT_RING = 4096;
 var MAX_WAIT_EVENT_BATCH = 200;
 var MAX_SWARM_REMOTE_MESSAGES = 500;
 var SAFE_IPC_SNAPSHOT_BYTES = 2 * 1024 * 1024;
+var MAX_HUB_GET_SESSION_SERIALIZED_BYTES = DEFAULT_MAX_NDJSON_LINE_BYTES - 65536;
 var ATTESTATION_EXPIRY_WARN_DAYS = 7;
 var MS_PER_DAY = 864e5;
 var LOCAL_HOST_CARD_TTL_MS = 2e3;
@@ -85500,10 +85513,31 @@ function isProbeTimeoutError(err) {
   }
   return typeof rec.message === "string" && /timed?\s*out|abort/i.test(rec.message);
 }
-var HOST_CAPACITY_ERROR_RE = /concurrency|maxConcurrentSessions|capacity|ceiling/i;
+var HOST_CAPACITY_ERROR_RE = /\b(?:maxConcurrentSessions|SESSION_LIMIT_REACHED|MAX_CONCURRENT_SESSIONS|HOST_CONCURRENCY_LIMIT)\b|max(?:imum)?\s+concurrent\s+sessions?|concurrent\s+sessions?\s+limit|reached\s+concurrent\s+sessions?/i;
+var HOST_CAPACITY_ERROR_CODES = /* @__PURE__ */ new Set([
+  "SESSION_LIMIT_REACHED",
+  "MAX_CONCURRENT_SESSIONS",
+  "HOST_CONCURRENCY_LIMIT"
+]);
 function isHostCapacityError(err) {
+  if (err && typeof err === "object") {
+    const code = err.code;
+    if (typeof code === "string" && HOST_CAPACITY_ERROR_CODES.has(code)) {
+      return true;
+    }
+  }
   const msg = err instanceof Error ? err.message : String(err ?? "");
   return HOST_CAPACITY_ERROR_RE.test(msg);
+}
+function isTerminalFailedSessionStateEvent(ev) {
+  if (ev.type !== "session.state") return false;
+  if (!ev.payload || typeof ev.payload !== "object" || Array.isArray(ev.payload)) {
+    return false;
+  }
+  const rec = ev.payload;
+  if (rec["lifecycle"] === "failed") return true;
+  const nestedSession = rec["session"];
+  return Boolean(nestedSession) && typeof nestedSession === "object" && !Array.isArray(nestedSession) && nestedSession["lifecycle"] === "failed";
 }
 function publicKeysMatch(pemA, pemB) {
   const trimmedA = pemA.trim();
@@ -86253,6 +86287,7 @@ var LocalHubService = class {
   async #ensureLocalHostAttached(opts) {
     const deadlineMs = opts?.timeoutMs !== void 0 && Number.isFinite(opts.timeoutMs) ? Math.max(10, Math.floor(opts.timeoutMs)) : void 0;
     const rpcTimeoutMs = deadlineMs ?? this.#hostProbeTimeoutMs;
+    const propagateRefreshFailure = opts?.refreshCard === true || opts?.timeoutMs !== void 0 || opts?.throwOnTimeout === true;
     const createLocalProbeTimeoutError = (ms) => {
       const hostLabel = this.#localHostCard?.hostId ?? this.identity.hostId;
       const err = new Error(`Local host probe timed out after ${ms}ms for host "${hostLabel}".`);
@@ -86306,15 +86341,11 @@ var LocalHubService = class {
               this.#localHostCard = null;
               this.#localHostCardFetchedAtMs = 0;
               this.#localAttachAdapter = null;
-              if (isProbeTimeoutError(err)) {
-                throw createLocalProbeTimeoutError(rpcTimeoutMs);
-              }
-              return null;
             }
             if (isProbeTimeoutError(err)) {
               throw createLocalProbeTimeoutError(rpcTimeoutMs);
             }
-            return this.#localHostCard;
+            throw err;
           }
         })().finally(() => {
           if (this.#localCardRefreshInFlight === createdRefresh) {
@@ -86329,8 +86360,17 @@ var LocalHubService = class {
       try {
         return await raceLocalDeadline(refreshPromise);
       } catch (err) {
-        if (opts?.throwOnTimeout === true) {
-          throw isProbeTimeoutError(err) ? err : createLocalProbeTimeoutError(rpcTimeoutMs);
+        if (isProbeTimeoutError(err)) {
+          if (opts?.throwOnTimeout === true || opts?.timeoutMs !== void 0) {
+            throw err;
+          }
+          if (!this.#localAttachClient?.isConnected()) {
+            return null;
+          }
+          return this.#localHostCard;
+        }
+        if (propagateRefreshFailure) {
+          throw err;
         }
         if (!this.#localAttachClient?.isConnected()) {
           return null;
@@ -86405,8 +86445,14 @@ var LocalHubService = class {
     try {
       return await raceLocalDeadline(syncPromise);
     } catch (err) {
-      if (opts?.throwOnTimeout === true) {
-        throw isProbeTimeoutError(err) ? err : createLocalProbeTimeoutError(rpcTimeoutMs);
+      if (isProbeTimeoutError(err)) {
+        if (opts?.throwOnTimeout === true || opts?.timeoutMs !== void 0) {
+          throw err;
+        }
+        return null;
+      }
+      if (propagateRefreshFailure) {
+        throw err;
       }
       return null;
     }
@@ -86423,6 +86469,19 @@ var LocalHubService = class {
     if (!localSub) {
       return { entry, backfilled: false };
     }
+    const localEmail = authSession.principal.email?.trim().toLowerCase();
+    const pinnedOverlayNodeId = entry.overlayNodeStableId?.trim();
+    const overlayNodePinMatches = (candidateNodeId) => {
+      if (!pinnedOverlayNodeId) return true;
+      return typeof candidateNodeId === "string" && candidateNodeId.trim() === pinnedOverlayNodeId;
+    };
+    const emailConsistentIfBothPresent = (candidateEmail) => {
+      const peerEmail = candidateEmail?.trim().toLowerCase();
+      if (localEmail && peerEmail) {
+        return peerEmail === localEmail;
+      }
+      return true;
+    };
     if (!publicKeysMatch(card.publicKeyPem, entry.publicKeyPem)) {
       return { entry, backfilled: false };
     }
@@ -86436,24 +86495,64 @@ var LocalHubService = class {
     let verifiedProvider;
     let verifiedEmail;
     let verifiedHd;
+    let verifiedOverlayNodeId;
     const discovered = this.#discoveredCache.get(entry.hostId);
-    if (discovered && discovered.hostId === entry.hostId && typeof discovered.publicKeyPem === "string" && publicKeysMatch(discovered.publicKeyPem, entry.publicKeyPem) && discovered.ownerSub?.trim() === localSub && (discovered.identityProvider === "google-oidc-broker" || discovered.identityProvider === "overlay-whois")) {
-      verifiedProvider = discovered.identityProvider;
-      verifiedEmail = discovered.ownerEmail ?? authSession.principal.email;
-      verifiedHd = discovered.ownerHd ?? authSession.principal.hd;
+    if (discovered && discovered.hostId === entry.hostId && typeof discovered.publicKeyPem === "string" && publicKeysMatch(discovered.publicKeyPem, entry.publicKeyPem)) {
+      const discoveredSub = discovered.ownerSub?.trim();
+      if (discovered.identityProvider === "google-oidc-broker" && discoveredSub === localSub) {
+        verifiedProvider = "google-oidc-broker";
+        verifiedEmail = discovered.ownerEmail ?? authSession.principal.email;
+        verifiedHd = discovered.ownerHd ?? authSession.principal.hd;
+      } else if (discovered.identityProvider === "overlay-whois") {
+        const discoveredNodeId = discovered.overlayNodeStableId?.trim() || (discoveredSub?.startsWith("overlay:") ? discoveredSub.slice("overlay:".length).trim() : void 0);
+        const overlaySubValid = discoveredSub === localSub || typeof discoveredSub === "string" && discoveredSub.startsWith("overlay:") && discoveredSub.length > "overlay:".length && (!discovered.overlayNodeStableId?.trim() || discoveredSub === `overlay:${discovered.overlayNodeStableId.trim()}`);
+        const overlayOwnerMatched = discoveredSub === localSub || Boolean(localEmail && discovered.ownerEmail?.trim().toLowerCase() === localEmail) || Boolean(pinnedOverlayNodeId && discoveredNodeId === pinnedOverlayNodeId);
+        if (overlaySubValid && overlayOwnerMatched && overlayNodePinMatches(discoveredNodeId) && emailConsistentIfBothPresent(discovered.ownerEmail)) {
+          verifiedProvider = "overlay-whois";
+          verifiedEmail = discovered.ownerEmail ?? authSession.principal.email;
+          verifiedHd = discovered.ownerHd ?? authSession.principal.hd;
+          verifiedOverlayNodeId = discoveredNodeId;
+        }
+      }
     }
     if (!verifiedProvider) {
       const localPolicyPath = join15(this.store.configDir, "host-policy.json");
       if (existsSync16(localPolicyPath)) {
         try {
           const policy = readLocalHostPolicyFile(this.store.configDir, this.identity.hostId);
-          const peer = (policy.trustedPeers ?? []).find(
-            (p) => p.peerHostId === entry.hostId && p.revoked !== true && publicKeysMatch(p.publicKeyPem, entry.publicKeyPem) && p.sameOwner === true && p.identitySub?.trim() === localSub && (p.identityProvider === "google-oidc-broker" || p.identityProvider === "overlay-whois")
-          );
+          const peer = (policy.trustedPeers ?? []).find((p) => {
+            if (p.peerHostId !== entry.hostId || p.revoked === true || !publicKeysMatch(p.publicKeyPem, entry.publicKeyPem) || p.sameOwner !== true) {
+              return false;
+            }
+            const peerSub = p.identitySub?.trim();
+            if (p.identityProvider === "google-oidc-broker") {
+              return peerSub === localSub;
+            }
+            if (p.identityProvider === "overlay-whois") {
+              if (!peerSub) return false;
+              const isPrefixedOverlaySub = peerSub.startsWith("overlay:") && peerSub.length > "overlay:".length;
+              if (peerSub !== localSub && !isPrefixedOverlaySub) {
+                return false;
+              }
+              const peerNodeId = p.overlayNodeStableId?.trim() || (isPrefixedOverlaySub ? peerSub.slice("overlay:".length).trim() : void 0);
+              if (p.overlayNodeStableId?.trim() && isPrefixedOverlaySub && peerSub !== `overlay:${p.overlayNodeStableId.trim()}`) {
+                return false;
+              }
+              if (!overlayNodePinMatches(peerNodeId)) {
+                return false;
+              }
+              if (!emailConsistentIfBothPresent(p.identityEmail)) {
+                return false;
+              }
+              return true;
+            }
+            return false;
+          });
           if (peer) {
             verifiedProvider = peer.identityProvider === "overlay-whois" ? "overlay-whois" : "google-oidc-broker";
             verifiedEmail = peer.identityEmail ?? authSession.principal.email;
             verifiedHd = peer.identityHd ?? authSession.principal.hd;
+            verifiedOverlayNodeId = peer.overlayNodeStableId?.trim() || (peer.identitySub?.trim().startsWith("overlay:") ? peer.identitySub.trim().slice("overlay:".length).trim() : void 0);
           }
         } catch {
         }
@@ -86463,12 +86562,14 @@ var LocalHubService = class {
       return { entry, backfilled: false };
     }
     const nextIdentityProvider = entry.identityProvider && entry.identityProvider !== "pinned-key-only" ? entry.identityProvider : verifiedProvider;
+    const nextOverlayNodeId = entry.overlayNodeStableId ?? verifiedOverlayNodeId;
     const updated = {
       ...entry,
       identityProvider: nextIdentityProvider,
       ownerSub: localSub,
       ...verifiedEmail !== void 0 ? { ownerEmail: verifiedEmail } : entry.ownerEmail !== void 0 ? { ownerEmail: entry.ownerEmail } : {},
-      ...verifiedHd !== void 0 ? { ownerHd: verifiedHd } : entry.ownerHd !== void 0 ? { ownerHd: entry.ownerHd } : {}
+      ...verifiedHd !== void 0 ? { ownerHd: verifiedHd } : entry.ownerHd !== void 0 ? { ownerHd: entry.ownerHd } : {},
+      ...nextOverlayNodeId !== void 0 ? { overlayNodeStableId: nextOverlayNodeId } : {}
     };
     return { entry: updated, backfilled: true };
   }
@@ -86528,14 +86629,6 @@ var LocalHubService = class {
         throw new Error(
           `Refreshed host/card derived hostId mismatch for host "${hostId}": got "${derivedId}".`
         );
-      }
-      if (typeof candidate.signature === "string") {
-        const { signature, ...unsignedCard } = candidate;
-        if (!verifyCanonicalPayload(unsignedCard, signature, entry.publicKeyPem)) {
-          throw new Error(
-            `Refreshed host/card signature verification failed for host "${hostId}".`
-          );
-        }
       }
       return candidate;
     };
@@ -87047,7 +87140,9 @@ var LocalHubService = class {
     }
     if (w.swarmId) {
       const payloadRec = ev.payload && typeof ev.payload === "object" && !Array.isArray(ev.payload) ? ev.payload : null;
-      const payloadSwarm = payloadRec?.["swarmContext"] && typeof payloadRec["swarmContext"] === "object" && !Array.isArray(payloadRec["swarmContext"]) ? payloadRec["swarmContext"]["swarmId"] : payloadRec?.["swarmId"];
+      const payloadSession = payloadRec?.["session"] && typeof payloadRec["session"] === "object" && !Array.isArray(payloadRec["session"]) ? payloadRec["session"] : null;
+      const payloadSessionSwarm = payloadSession?.["swarmContext"] && typeof payloadSession["swarmContext"] === "object" && !Array.isArray(payloadSession["swarmContext"]) ? payloadSession["swarmContext"]["swarmId"] : void 0;
+      const payloadSwarm = payloadRec?.["swarmContext"] && typeof payloadRec["swarmContext"] === "object" && !Array.isArray(payloadRec["swarmContext"]) ? payloadRec["swarmContext"]["swarmId"] : payloadRec?.["swarmId"] ?? payloadSessionSwarm;
       const sessSwarm = ev.sessionId ? this.#sessions.get(sessionKey(ev.hostId, ev.sessionId))?.swarmContext?.swarmId : void 0;
       if (payloadSwarm !== w.swarmId && sessSwarm !== w.swarmId) {
         return false;
@@ -87057,7 +87152,11 @@ var LocalHubService = class {
   }
   #eventMatchesWaiter(ev, w) {
     if (!this.#eventMatchesWaiterScope(ev, w)) return false;
-    if (w.eventTypes && w.eventTypes.size > 0 && !w.eventTypes.has(ev.type)) return false;
+    if (w.eventTypes && w.eventTypes.size > 0 && !w.eventTypes.has(ev.type)) {
+      if (!(w.wakeOnFailedSessionState === true && isTerminalFailedSessionStateEvent(ev))) {
+        return false;
+      }
+    }
     if (w.afterBoardSeq !== void 0 && ev.type === "swarm.board_post") {
       const payloadRec = ev.payload && typeof ev.payload === "object" && !Array.isArray(ev.payload) ? ev.payload : null;
       const postObj = payloadRec?.["post"] && typeof payloadRec["post"] === "object" && !Array.isArray(payloadRec["post"]) ? payloadRec["post"] : null;
@@ -87711,14 +87810,15 @@ var LocalHubService = class {
         timeoutMs: probeTimeoutMs,
         throwOnTimeout: true
       }).catch((err) => {
-        if (isProbeTimeoutError(err) && this.#localHostCard) {
+        if (this.#localHostCard) {
+          const probeTimedOut = isProbeTimeoutError(err);
           const localId = this.#localHostCard.hostId;
           if (includeOffline && !cards.some((c) => c.hostId === localId)) {
             cards.push(this.#localHostCard);
           }
           probeMetaByHostId.set(localId, {
             liveConnected: false,
-            probeTimedOut: true,
+            probeTimedOut,
             isLocalAttached: false,
             ...this.#localHostCard.issuedAt !== void 0 ? { cardIssuedAt: this.#localHostCard.issuedAt } : {}
           });
@@ -88795,18 +88895,18 @@ var LocalHubService = class {
       includeLocal: true,
       includeAgentCard: true
     });
-    const localHostCard = this.#localHostCard && Boolean(this.#localAttachClient?.isConnected()) && hostFreshnessById?.[this.#localHostCard.hostId]?.probeTimedOut !== true ? this.#localHostCard : null;
+    const localHostCard = this.#localHostCard && Boolean(this.#localAttachClient?.isConnected()) && hostFreshnessById?.[this.#localHostCard.hostId]?.connected === true ? this.#localHostCard : null;
     const hostStatusById = {};
     for (const host of hosts) {
-      const isLocalAttached = hostFreshnessById?.[host.hostId]?.isLocalAttached === true || this.#isLocalHostId(host.hostId) && Boolean(this.#localAttachClient?.isConnected()) && hostFreshnessById?.[host.hostId]?.probeTimedOut !== true;
-      const connected = hostFreshnessById?.[host.hostId]?.connected === true || transportStatus?.[host.hostId]?.connected === true || isLocalAttached;
+      const freshness = hostFreshnessById?.[host.hostId];
+      const connected = freshness !== void 0 ? freshness.connected === true : transportStatus?.[host.hostId]?.connected === true || this.#isLocalHostId(host.hostId) && Boolean(this.#localAttachClient?.isConnected());
       hostStatusById[host.hostId] = connected ? "online" : "offline";
     }
     if (params.includeOffline ?? true) {
       for (const known of this.store.loadKnownHosts()) {
         if (!Object.prototype.hasOwnProperty.call(hostStatusById, known.hostId)) {
-          const isLocalAttached = hostFreshnessById?.[known.hostId]?.isLocalAttached === true || this.#isLocalHostId(known.hostId) && Boolean(this.#localAttachClient?.isConnected()) && hostFreshnessById?.[known.hostId]?.probeTimedOut !== true;
-          const connected = hostFreshnessById?.[known.hostId]?.connected === true || transportStatus?.[known.hostId]?.connected === true || isLocalAttached;
+          const freshness = hostFreshnessById?.[known.hostId];
+          const connected = freshness !== void 0 ? freshness.connected === true : transportStatus?.[known.hostId]?.connected === true || this.#isLocalHostId(known.hostId) && Boolean(this.#localAttachClient?.isConnected());
           hostStatusById[known.hostId] = connected ? "online" : "offline";
         }
       }
@@ -89347,22 +89447,20 @@ var LocalHubService = class {
     };
     let hostMaxSnapshotBytes;
     if (typeof remote.maxSnapshotBytes === "number" && Number.isFinite(remote.maxSnapshotBytes) && remote.maxSnapshotBytes >= 0) {
-      hostMaxSnapshotBytes = card.unrestrictedTurbo === true || remote.maxSnapshotBytes === 0 ? 0 : Math.trunc(remote.maxSnapshotBytes);
+      hostMaxSnapshotBytes = Math.trunc(remote.maxSnapshotBytes);
     } else if (this.#isLocalHostId(params.hostId)) {
-      hostMaxSnapshotBytes = card.unrestrictedTurbo === true ? 0 : DEFAULT_MCP_SNAPSHOT_BYTES;
-      if (hostMaxSnapshotBytes > 0) {
-        const localPolicyPath = join15(this.store.configDir, "host-policy.json");
-        if (existsSync16(localPolicyPath)) {
-          try {
-            const localPolicy = readLocalHostPolicyFile(this.store.configDir, params.hostId);
-            if (localPolicy.unrestrictedTurbo === true || localPolicy.maxSnapshotBytes === 0) {
-              hostMaxSnapshotBytes = 0;
-            } else if (typeof localPolicy.maxSnapshotBytes === "number" && Number.isFinite(localPolicy.maxSnapshotBytes) && localPolicy.maxSnapshotBytes > 0) {
-              hostMaxSnapshotBytes = Math.trunc(localPolicy.maxSnapshotBytes);
-            }
-          } catch {
+      hostMaxSnapshotBytes = DEFAULT_MCP_SNAPSHOT_BYTES;
+      const localPolicyPath = join15(this.store.configDir, "host-policy.json");
+      if (existsSync16(localPolicyPath)) {
+        try {
+          const localPolicy = readLocalHostPolicyFile(this.store.configDir, params.hostId);
+          if (typeof localPolicy.maxSnapshotBytes === "number" && Number.isFinite(localPolicy.maxSnapshotBytes) && localPolicy.maxSnapshotBytes >= 0) {
+            hostMaxSnapshotBytes = Math.trunc(localPolicy.maxSnapshotBytes);
           }
+        } catch {
         }
+      } else if (card.unrestrictedTurbo === true) {
+        hostMaxSnapshotBytes = 0;
       }
     } else {
       hostMaxSnapshotBytes = card.unrestrictedTurbo === true ? 0 : DEFAULT_MCP_SNAPSHOT_BYTES;
@@ -89383,15 +89481,17 @@ var LocalHubService = class {
       }
     }
     this.#upsertSession(cachedSession);
+    const remoteAppliedCap = typeof remote.appliedMaxSnapshotBytes === "number" && Number.isFinite(remote.appliedMaxSnapshotBytes) && remote.appliedMaxSnapshotBytes > 0 ? Math.trunc(remote.appliedMaxSnapshotBytes) : void 0;
     const positiveCaps = [
       hostMaxSnapshotBytes,
       requestedMaxSnapshotBytes,
+      remoteAppliedCap,
       SAFE_IPC_SNAPSHOT_BYTES
     ].filter((n) => typeof n === "number" && Number.isFinite(n) && n > 0);
-    const ipcSnapshotCap = Math.min(...positiveCaps);
+    let appliedMaxSnapshotBytes = Math.min(...positiveCaps);
     let returnedSession = cachedSession;
     if (cachedSession.latestSnapshot && typeof cachedSession.latestSnapshot.text === "string") {
-      const trunc = truncateSnapshot(cachedSession.latestSnapshot.text, ipcSnapshotCap);
+      const trunc = truncateSnapshot(cachedSession.latestSnapshot.text, appliedMaxSnapshotBytes);
       if (trunc.truncated) {
         returnedSession = {
           ...cachedSession,
@@ -89403,16 +89503,64 @@ var LocalHubService = class {
         };
       }
     }
-    return {
-      session: returnedSession,
+    const buildGetSessionResult = (sess, appliedCap) => ({
+      session: sess,
       untrustedContentNotice: UNTRUSTED_REMOTE_NOTICE,
-      maxSnapshotBytes: hostMaxSnapshotBytes
+      maxSnapshotBytes: hostMaxSnapshotBytes,
+      appliedMaxSnapshotBytes: appliedCap
+    });
+    returnedSession = {
+      ...returnedSession,
+      appliedMaxSnapshotBytes
     };
+    let resultObj = buildGetSessionResult(returnedSession, appliedMaxSnapshotBytes);
+    if (returnedSession.latestSnapshot && typeof returnedSession.latestSnapshot.text === "string" && returnedSession.latestSnapshot.text.length > 0 && Buffer.byteLength(JSON.stringify(resultObj), "utf8") > MAX_HUB_GET_SESSION_SERIALIZED_BYTES) {
+      const baseText = returnedSession.latestSnapshot.text;
+      const baseUtf8Len = Buffer.byteLength(baseText, "utf8");
+      let lo = 0;
+      let hi = Math.min(baseUtf8Len, appliedMaxSnapshotBytes);
+      let bestText = "";
+      let bestLimit = 0;
+      while (lo <= hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        const candidateText = mid === 0 ? "" : truncateSnapshot(baseText, mid).text;
+        const candidateSess = {
+          ...returnedSession,
+          latestSnapshot: {
+            ...returnedSession.latestSnapshot,
+            text: candidateText,
+            truncated: true
+          },
+          appliedMaxSnapshotBytes: mid
+        };
+        const candidateRes = buildGetSessionResult(candidateSess, mid);
+        if (Buffer.byteLength(JSON.stringify(candidateRes), "utf8") <= MAX_HUB_GET_SESSION_SERIALIZED_BYTES) {
+          bestText = candidateText;
+          bestLimit = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      appliedMaxSnapshotBytes = bestLimit;
+      returnedSession = {
+        ...returnedSession,
+        latestSnapshot: {
+          ...returnedSession.latestSnapshot,
+          text: bestText,
+          truncated: true
+        },
+        appliedMaxSnapshotBytes
+      };
+      resultObj = buildGetSessionResult(returnedSession, appliedMaxSnapshotBytes);
+    }
+    return resultObj;
   }
   async waitEvent(params = {}, signal, onProgress) {
     const afterMap = params.afterEventSeq ?? {};
     const sessionSet = params.sessionIds && params.sessionIds.length > 0 ? new Set(params.sessionIds) : void 0;
-    const typeSet = params.eventTypes && params.eventTypes.length > 0 ? new Set(params.eventTypes) : new Set(DEFAULT_WAIT_EVENT_TYPES);
+    const usingDefaultEventTypes = !(params.eventTypes && params.eventTypes.length > 0);
+    const typeSet = usingDefaultEventTypes ? new Set(DEFAULT_WAIT_EVENT_TYPES) : new Set(params.eventTypes);
     const filterPendingApprovals = () => [...this.#pendingApprovals.values()].filter((a) => {
       if (a.status !== "pending") return false;
       if (params.hostId && a.hostId !== params.hostId) return false;
@@ -89483,6 +89631,7 @@ var LocalHubService = class {
       swarmId: params.swarmId,
       afterBoardSeq: params.afterBoardSeq,
       eventTypes: typeSet,
+      wakeOnFailedSessionState: usingDefaultEventTypes,
       afterEventSeq: afterMap,
       resolve: () => {
       }
@@ -89558,6 +89707,7 @@ var LocalHubService = class {
         swarmId: params.swarmId,
         afterBoardSeq: params.afterBoardSeq,
         eventTypes: typeSet,
+        wakeOnFailedSessionState: usingDefaultEventTypes,
         afterEventSeq: afterMap,
         resolve: finish,
         onActivity: (ev) => {

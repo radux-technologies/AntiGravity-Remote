@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import {
   AgentToolInputSchemas,
@@ -12,11 +16,15 @@ import {
   RemoteSessionStateSchema,
   UNTRUSTED_REMOTE_NOTICE,
   dedupeAffectedPaths,
+  evaluatePermissionRequest,
   formatByteLimit,
   frameUntrustedRemoteOutput,
   isAlreadyFramedUntrustedOutput,
   isMutatingToolName,
+  isNonLocalFileUri,
+  isPathContainedInRoot,
   normalizeAffectedPath,
+  normalizeLocalFileUri,
   normalizePermissionAffectedPath,
   normalizePermissionAffectedPaths,
   truncateSnapshot,
@@ -220,6 +228,38 @@ test('HostPolicySchema defaults maxSnapshotBytes to DEFAULT_MCP_SNAPSHOT_BYTES (
   );
   assert.throws(() =>
     RemoteSessionStateSchema.parse({ ...baseSession, maxSnapshotBytes: 1024.5 }),
+  );
+
+  // R3-#12/#13/#15: optional appliedMaxSnapshotBytes validation
+  assert.equal(RemoteSessionStateSchema.parse(baseSession).appliedMaxSnapshotBytes, undefined);
+  assert.equal(
+    RemoteSessionStateSchema.parse({ ...baseSession, appliedMaxSnapshotBytes: 0 })
+      .appliedMaxSnapshotBytes,
+    0,
+  );
+  assert.equal(
+    RemoteSessionStateSchema.parse({ ...baseSession, appliedMaxSnapshotBytes: 65536 })
+      .appliedMaxSnapshotBytes,
+    65536,
+  );
+  assert.equal(
+    RemoteSessionStateSchema.parse({
+      ...baseSession,
+      appliedMaxSnapshotBytes: 16 * 1024 * 1024,
+    }).appliedMaxSnapshotBytes,
+    16 * 1024 * 1024,
+  );
+  assert.throws(() =>
+    RemoteSessionStateSchema.parse({ ...baseSession, appliedMaxSnapshotBytes: -1 }),
+  );
+  assert.throws(() =>
+    RemoteSessionStateSchema.parse({
+      ...baseSession,
+      appliedMaxSnapshotBytes: 16 * 1024 * 1024 + 1,
+    }),
+  );
+  assert.throws(() =>
+    RemoteSessionStateSchema.parse({ ...baseSession, appliedMaxSnapshotBytes: 512.5 }),
   );
 });
 
@@ -702,5 +742,131 @@ test('isMutatingToolName allows explicit write/edit/patch/delete tools and rejec
   ];
   for (const name of nonMutating) {
     assert.equal(isMutatingToolName(name), false, `expected mutating=false for ${String(name)}`);
+  }
+});
+
+test('non-local file:// URI authorities are excluded from telemetry and rejected fail-closed by authorization (R3-#2)', () => {
+  // Explicit helper detection
+  assert.equal(isNonLocalFileUri('file://attacker/etc/passwd', 'linux'), true);
+  assert.equal(isNonLocalFileUri('file://attacker/etc/passwd', 'darwin'), true);
+  assert.equal(isNonLocalFileUri('file://attacker/etc/passwd', 'win32'), true);
+  assert.equal(isNonLocalFileUri('FILE://EVIL.EXAMPLE/etc/passwd', 'linux'), true);
+  assert.equal(isNonLocalFileUri('file://127.0.0.1/etc/passwd', 'linux'), true);
+  assert.equal(isNonLocalFileUri('file://localhost\\etc\\passwd', 'linux'), true);
+  assert.equal(isNonLocalFileUri('file://server/share/file.txt', 'win32'), true);
+
+  assert.equal(isNonLocalFileUri('file:///workspace/a.ts', 'linux'), false);
+  assert.equal(isNonLocalFileUri('file://localhost/workspace/a.ts', 'linux'), false);
+  assert.equal(isNonLocalFileUri('file://LOCALHOST/workspace/a.ts', 'linux'), false);
+  assert.equal(isNonLocalFileUri('file:///C:/workspace/a.ts', 'win32'), false);
+  assert.equal(isNonLocalFileUri('file://localhost/C:/workspace/a.ts', 'win32'), false);
+  assert.equal(isNonLocalFileUri('/workspace/a.ts', 'linux'), false);
+  assert.equal(isNonLocalFileUri('src/index.ts', 'linux'), false);
+
+  // Local URI normalizer accepts local forms and rejects non-local/malformed forms
+  assert.equal(normalizeLocalFileUri('file:///workspace/a.ts', 'linux'), '/workspace/a.ts');
+  assert.equal(normalizeLocalFileUri('file://localhost/workspace/a.ts', 'linux'), '/workspace/a.ts');
+  assert.equal(normalizeLocalFileUri('file://attacker/etc/passwd', 'linux'), null);
+  assert.equal(normalizeLocalFileUri('file://', 'linux'), null);
+  assert.equal(normalizeLocalFileUri('file://localhost', 'linux'), null);
+
+  // Telemetry normalizers discard POSIX non-local authorities instead of turning them into relative paths
+  assert.equal(normalizeAffectedPath('file://attacker/etc/passwd', 'linux'), null);
+  assert.equal(normalizeAffectedPath('file://attacker/etc/passwd', 'darwin'), null);
+  assert.equal(normalizeAffectedPath('file://127.0.0.1/etc/passwd', 'linux'), null);
+  assert.equal(normalizeAffectedPath('file:///workspace/a.ts', 'linux'), '/workspace/a.ts');
+  assert.equal(normalizeAffectedPath('file://localhost/workspace/a.ts', 'linux'), '/workspace/a.ts');
+  assert.deepEqual(
+    dedupeAffectedPaths(
+      [
+        'file://attacker/etc/passwd',
+        'file:///workspace/a.ts',
+        'file://localhost/workspace/a.ts',
+        'file://localhost/workspace/b.ts',
+      ],
+      'linux',
+    ),
+    ['/workspace/a.ts', '/workspace/b.ts'],
+  );
+
+  // On win32, file://server/share/... converts to UNC \\server\share\... (non-relative)
+  assert.equal(
+    normalizeAffectedPath('file://server/share/file.txt', 'win32'),
+    '\\\\server\\share\\file.txt',
+  );
+  assert.equal(
+    normalizePermissionAffectedPath('file://server/share/file.txt', 'win32'),
+    '\\\\server\\share\\file.txt',
+  );
+
+  // Permission normalizer preserves raw non-local POSIX file:// URI verbatim so authorization rejects it
+  assert.equal(
+    normalizePermissionAffectedPath('file://attacker/etc/passwd', 'linux'),
+    'file://attacker/etc/passwd',
+  );
+
+  // Authorization & workspace containment fail closed on non-local & malformed file:// URIs
+  const workspaceRoot = mkdtempSync(join(tmpdir(), 'ag-r3-fileuri-'));
+  try {
+    const policy = HostPolicySchema.parse({
+      schemaVersion: 1,
+      hostId: 'host-r3-2',
+      maxAllowedMode: 'sandbox_auto',
+      allowTurbo: false,
+      maxConcurrentSessions: 8,
+      maxDepth: 10,
+      rateLimitMessagesPerHour: 100,
+      approvalTimeoutSec: 600,
+      maxPatchBytes: 2 * 1024 * 1024,
+      maxStageBytes: 1024 * 1024,
+      hardDenyPathGlobs: [],
+      hardDenyCommandRegexes: [],
+      sandboxAutoEscalateRegexes: [],
+      workspaces: [],
+      trustedPeers: [],
+    });
+
+    assert.equal(isPathContainedInRoot('file://attacker/etc/passwd', workspaceRoot), false);
+    assert.equal(isPathContainedInRoot('file://', workspaceRoot), false);
+    assert.equal(isPathContainedInRoot('file://localhost', workspaceRoot), false);
+
+    const posixPermPaths = normalizePermissionAffectedPaths(['file://attacker/etc/passwd'], 'linux');
+    assert.deepEqual(posixPermPaths, ['file://attacker/etc/passwd']);
+
+    const nonLocalEval = evaluatePermissionRequest(
+      'sandbox_auto',
+      { toolName: 'write_file', affectedPaths: posixPermPaths },
+      policy,
+      workspaceRoot,
+    );
+    assert.equal(nonLocalEval.action, 'deny');
+    assert.equal(nonLocalEval.reason, 'hard_deny_rule');
+    assert.equal(nonLocalEval.matchedRule, 'non_local_file_uri');
+
+    const malformedEval = evaluatePermissionRequest(
+      'sandbox_auto',
+      { toolName: 'write_file', affectedPaths: ['file://'] },
+      policy,
+      workspaceRoot,
+    );
+    assert.equal(malformedEval.action, 'deny');
+    assert.equal(malformedEval.reason, 'hard_deny_rule');
+    assert.equal(malformedEval.matchedRule, 'invalid_file_uri');
+
+    // Local file:/// and file://localhost/ URIs inside the workspace still evaluate as contained
+    const insideFileUri = pathToFileURL(join(workspaceRoot, 'a.ts')).href;
+    const insideLocalhostUri = insideFileUri.replace(/^file:\/\/\//i, 'file://localhost/');
+    assert.equal(isPathContainedInRoot(insideFileUri, workspaceRoot), true);
+    assert.equal(isPathContainedInRoot(insideLocalhostUri, workspaceRoot), true);
+    const localInsideEval = evaluatePermissionRequest(
+      'sandbox_auto',
+      { toolName: 'write_file', affectedPaths: [insideFileUri, insideLocalhostUri] },
+      policy,
+      workspaceRoot,
+    );
+    assert.equal(localInsideEval.action, 'allow');
+    assert.equal(localInsideEval.reason, 'sandbox_auto_in_jail');
+  } finally {
+    rmSync(workspaceRoot, { recursive: true, force: true });
   }
 });

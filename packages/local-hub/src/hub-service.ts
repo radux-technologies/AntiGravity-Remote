@@ -14,6 +14,7 @@ import {
   DEFAULT_ALLOWED_DRIVERS,
   DEFAULT_AUTO_ENROLL_LEASE_TTL_SEC,
   DEFAULT_HOST_DRIVER,
+  DEFAULT_MAX_NDJSON_LINE_BYTES,
   DEFAULT_MCP_SNAPSHOT_BYTES,
   DEFAULT_TRANSPORT_ORDER,
   DEFAULT_WAIT_EVENT_TYPES,
@@ -61,7 +62,6 @@ import {
   UNTRUSTED_REMOTE_NOTICE,
   unwrapSwarmBoardKey,
   validateRemoteSsrfUrl,
-  verifyCanonicalPayload,
   verifyCapabilityLease,
   verifyFleetAgentCard,
   verifyPairingToken,
@@ -203,6 +203,7 @@ const MAX_EVENT_RING = 4096;
 const MAX_WAIT_EVENT_BATCH = 200;
 const MAX_SWARM_REMOTE_MESSAGES = 500;
 const SAFE_IPC_SNAPSHOT_BYTES = 2 * 1024 * 1024;
+const MAX_HUB_GET_SESSION_SERIALIZED_BYTES = DEFAULT_MAX_NDJSON_LINE_BYTES - 65_536;
 const ATTESTATION_EXPIRY_WARN_DAYS = 7;
 const MS_PER_DAY = 86_400_000;
 const LOCAL_HOST_CARD_TTL_MS = 2_000;
@@ -235,11 +236,40 @@ function isProbeTimeoutError(err: unknown): boolean {
   return typeof rec.message === 'string' && /timed?\s*out|abort/i.test(rec.message);
 }
 
-const HOST_CAPACITY_ERROR_RE = /concurrency|maxConcurrentSessions|capacity|ceiling/i;
+const HOST_CAPACITY_ERROR_RE =
+  /\b(?:maxConcurrentSessions|SESSION_LIMIT_REACHED|MAX_CONCURRENT_SESSIONS|HOST_CONCURRENCY_LIMIT)\b|max(?:imum)?\s+concurrent\s+sessions?|concurrent\s+sessions?\s+limit|reached\s+concurrent\s+sessions?/i;
+
+const HOST_CAPACITY_ERROR_CODES = new Set([
+  'SESSION_LIMIT_REACHED',
+  'MAX_CONCURRENT_SESSIONS',
+  'HOST_CONCURRENCY_LIMIT',
+]);
 
 function isHostCapacityError(err: unknown): boolean {
+  if (err && typeof err === 'object') {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === 'string' && HOST_CAPACITY_ERROR_CODES.has(code)) {
+      return true;
+    }
+  }
   const msg = err instanceof Error ? err.message : String(err ?? '');
   return HOST_CAPACITY_ERROR_RE.test(msg);
+}
+
+function isTerminalFailedSessionStateEvent(ev: EventEnvelope): boolean {
+  if (ev.type !== 'session.state') return false;
+  if (!ev.payload || typeof ev.payload !== 'object' || Array.isArray(ev.payload)) {
+    return false;
+  }
+  const rec = ev.payload as Record<string, unknown>;
+  if (rec['lifecycle'] === 'failed') return true;
+  const nestedSession = rec['session'];
+  return (
+    Boolean(nestedSession) &&
+    typeof nestedSession === 'object' &&
+    !Array.isArray(nestedSession) &&
+    (nestedSession as Record<string, unknown>)['lifecycle'] === 'failed'
+  );
 }
 
 function publicKeysMatch(pemA: string, pemB: string): boolean {
@@ -286,6 +316,7 @@ interface EventWaiter {
   readonly swarmId?: string | undefined;
   readonly afterBoardSeq?: number | undefined;
   readonly eventTypes?: ReadonlySet<string> | undefined;
+  readonly wakeOnFailedSessionState?: boolean | undefined;
   readonly afterEventSeq: Readonly<Record<string, number>>;
   readonly resolve: (outcome: WaitEventOutcome) => void;
   readonly onActivity?: ((ev: EventEnvelope) => void) | undefined;
@@ -1324,6 +1355,8 @@ export class LocalHubService {
         ? Math.max(10, Math.floor(opts.timeoutMs))
         : undefined;
     const rpcTimeoutMs = deadlineMs ?? this.#hostProbeTimeoutMs;
+    const propagateRefreshFailure =
+      opts?.refreshCard === true || opts?.timeoutMs !== undefined || opts?.throwOnTimeout === true;
     const createLocalProbeTimeoutError = (ms: number): Error => {
       const hostLabel = this.#localHostCard?.hostId ?? this.identity.hostId;
       const err = new Error(`Local host probe timed out after ${ms}ms for host "${hostLabel}".`);
@@ -1381,15 +1414,11 @@ export class LocalHubService {
               this.#localHostCard = null;
               this.#localHostCardFetchedAtMs = 0;
               this.#localAttachAdapter = null;
-              if (isProbeTimeoutError(err)) {
-                throw createLocalProbeTimeoutError(rpcTimeoutMs);
-              }
-              return null;
             }
             if (isProbeTimeoutError(err)) {
               throw createLocalProbeTimeoutError(rpcTimeoutMs);
             }
-            return this.#localHostCard;
+            throw err;
           }
         })().finally(() => {
           if (this.#localCardRefreshInFlight === createdRefresh) {
@@ -1403,8 +1432,17 @@ export class LocalHubService {
       try {
         return await raceLocalDeadline(refreshPromise);
       } catch (err) {
-        if (opts?.throwOnTimeout === true) {
-          throw isProbeTimeoutError(err) ? err : createLocalProbeTimeoutError(rpcTimeoutMs);
+        if (isProbeTimeoutError(err)) {
+          if (opts?.throwOnTimeout === true || opts?.timeoutMs !== undefined) {
+            throw err;
+          }
+          if (!this.#localAttachClient?.isConnected()) {
+            return null;
+          }
+          return this.#localHostCard;
+        }
+        if (propagateRefreshFailure) {
+          throw err;
         }
         if (!this.#localAttachClient?.isConnected()) {
           return null;
@@ -1483,8 +1521,14 @@ export class LocalHubService {
     try {
       return await raceLocalDeadline(syncPromise);
     } catch (err) {
-      if (opts?.throwOnTimeout === true) {
-        throw isProbeTimeoutError(err) ? err : createLocalProbeTimeoutError(rpcTimeoutMs);
+      if (isProbeTimeoutError(err)) {
+        if (opts?.throwOnTimeout === true || opts?.timeoutMs !== undefined) {
+          throw err;
+        }
+        return null;
+      }
+      if (propagateRefreshFailure) {
+        throw err;
       }
       return null;
     }
@@ -1505,6 +1549,20 @@ export class LocalHubService {
     if (!localSub) {
       return { entry, backfilled: false };
     }
+    const localEmail = authSession.principal.email?.trim().toLowerCase();
+    const pinnedOverlayNodeId = entry.overlayNodeStableId?.trim();
+    const overlayNodePinMatches = (candidateNodeId: string | undefined): boolean => {
+      if (!pinnedOverlayNodeId) return true;
+      return typeof candidateNodeId === 'string' && candidateNodeId.trim() === pinnedOverlayNodeId;
+    };
+    const emailConsistentIfBothPresent = (candidateEmail: string | undefined): boolean => {
+      const peerEmail = candidateEmail?.trim().toLowerCase();
+      if (localEmail && peerEmail) {
+        return peerEmail === localEmail;
+      }
+      return true;
+    };
+
     // Fail-closed cryptographic key-pin verification
     if (!publicKeysMatch(card.publicKeyPem, entry.publicKeyPem)) {
       return { entry, backfilled: false };
@@ -1520,44 +1578,108 @@ export class LocalHubService {
     let verifiedProvider: 'google-oidc-broker' | 'overlay-whois' | undefined;
     let verifiedEmail: string | undefined;
     let verifiedHd: string | undefined;
+    let verifiedOverlayNodeId: string | undefined;
 
-    // 1. Independently verified broker/overlay discovery cache matching hostId + pinned key + same ownerSub
+    // 1. Independently verified broker/overlay discovery cache matching hostId + pinned key + same owner
     const discovered = this.#discoveredCache.get(entry.hostId);
     if (
       discovered &&
       discovered.hostId === entry.hostId &&
       typeof discovered.publicKeyPem === 'string' &&
-      publicKeysMatch(discovered.publicKeyPem, entry.publicKeyPem) &&
-      discovered.ownerSub?.trim() === localSub &&
-      (discovered.identityProvider === 'google-oidc-broker' ||
-        discovered.identityProvider === 'overlay-whois')
+      publicKeysMatch(discovered.publicKeyPem, entry.publicKeyPem)
     ) {
-      verifiedProvider = discovered.identityProvider;
-      verifiedEmail = discovered.ownerEmail ?? authSession.principal.email;
-      verifiedHd = discovered.ownerHd ?? authSession.principal.hd;
+      const discoveredSub = discovered.ownerSub?.trim();
+      if (discovered.identityProvider === 'google-oidc-broker' && discoveredSub === localSub) {
+        verifiedProvider = 'google-oidc-broker';
+        verifiedEmail = discovered.ownerEmail ?? authSession.principal.email;
+        verifiedHd = discovered.ownerHd ?? authSession.principal.hd;
+      } else if (discovered.identityProvider === 'overlay-whois') {
+        const discoveredNodeId =
+          discovered.overlayNodeStableId?.trim() ||
+          (discoveredSub?.startsWith('overlay:')
+            ? discoveredSub.slice('overlay:'.length).trim()
+            : undefined);
+        const overlaySubValid =
+          discoveredSub === localSub ||
+          (typeof discoveredSub === 'string' &&
+            discoveredSub.startsWith('overlay:') &&
+            discoveredSub.length > 'overlay:'.length &&
+            (!discovered.overlayNodeStableId?.trim() ||
+              discoveredSub === `overlay:${discovered.overlayNodeStableId.trim()}`));
+        const overlayOwnerMatched =
+          discoveredSub === localSub ||
+          Boolean(localEmail && discovered.ownerEmail?.trim().toLowerCase() === localEmail) ||
+          Boolean(pinnedOverlayNodeId && discoveredNodeId === pinnedOverlayNodeId);
+        if (
+          overlaySubValid &&
+          overlayOwnerMatched &&
+          overlayNodePinMatches(discoveredNodeId) &&
+          emailConsistentIfBothPresent(discovered.ownerEmail)
+        ) {
+          verifiedProvider = 'overlay-whois';
+          verifiedEmail = discovered.ownerEmail ?? authSession.principal.email;
+          verifiedHd = discovered.ownerHd ?? authSession.principal.hd;
+          verifiedOverlayNodeId = discoveredNodeId;
+        }
+      }
     }
 
-    // 2. Local host-policy.json trustedPeer already cryptographically verified as sameOwner with matching sub & provider
+    // 2. Local host-policy.json trustedPeer already cryptographically verified as sameOwner with pinned key & provider
     if (!verifiedProvider) {
       const localPolicyPath = join(this.store.configDir, 'host-policy.json');
       if (existsSync(localPolicyPath)) {
         try {
           const policy = readLocalHostPolicyFile(this.store.configDir, this.identity.hostId);
-          const peer = (policy.trustedPeers ?? []).find(
-            (p) =>
-              p.peerHostId === entry.hostId &&
-              p.revoked !== true &&
-              publicKeysMatch(p.publicKeyPem, entry.publicKeyPem) &&
-              p.sameOwner === true &&
-              p.identitySub?.trim() === localSub &&
-              (p.identityProvider === 'google-oidc-broker' ||
-                p.identityProvider === 'overlay-whois'),
-          );
+          const peer = (policy.trustedPeers ?? []).find((p) => {
+            if (
+              p.peerHostId !== entry.hostId ||
+              p.revoked === true ||
+              !publicKeysMatch(p.publicKeyPem, entry.publicKeyPem) ||
+              p.sameOwner !== true
+            ) {
+              return false;
+            }
+            const peerSub = p.identitySub?.trim();
+            if (p.identityProvider === 'google-oidc-broker') {
+              return peerSub === localSub;
+            }
+            if (p.identityProvider === 'overlay-whois') {
+              if (!peerSub) return false;
+              const isPrefixedOverlaySub =
+                peerSub.startsWith('overlay:') && peerSub.length > 'overlay:'.length;
+              if (peerSub !== localSub && !isPrefixedOverlaySub) {
+                return false;
+              }
+              const peerNodeId =
+                p.overlayNodeStableId?.trim() ||
+                (isPrefixedOverlaySub ? peerSub.slice('overlay:'.length).trim() : undefined);
+              if (
+                p.overlayNodeStableId?.trim() &&
+                isPrefixedOverlaySub &&
+                peerSub !== `overlay:${p.overlayNodeStableId.trim()}`
+              ) {
+                return false;
+              }
+              if (!overlayNodePinMatches(peerNodeId)) {
+                return false;
+              }
+              if (!emailConsistentIfBothPresent(p.identityEmail)) {
+                return false;
+              }
+              return true;
+            }
+            return false;
+          });
           if (peer) {
             verifiedProvider =
               peer.identityProvider === 'overlay-whois' ? 'overlay-whois' : 'google-oidc-broker';
             verifiedEmail = peer.identityEmail ?? authSession.principal.email;
             verifiedHd = peer.identityHd ?? authSession.principal.hd;
+            verifiedOverlayNodeId =
+              peer.overlayNodeStableId?.trim() ||
+              (peer.identitySub?.trim().startsWith('overlay:')
+                ? peer.identitySub.trim().slice('overlay:'.length).trim()
+                : undefined);
           }
         } catch {
           // ignore unreadable local host policy
@@ -1573,6 +1695,7 @@ export class LocalHubService {
       entry.identityProvider && entry.identityProvider !== 'pinned-key-only'
         ? entry.identityProvider
         : verifiedProvider;
+    const nextOverlayNodeId = entry.overlayNodeStableId ?? verifiedOverlayNodeId;
     const updated: KnownHostEntry = {
       ...entry,
       identityProvider: nextIdentityProvider,
@@ -1587,6 +1710,7 @@ export class LocalHubService {
         : entry.ownerHd !== undefined
           ? { ownerHd: entry.ownerHd }
           : {}),
+      ...(nextOverlayNodeId !== undefined ? { overlayNodeStableId: nextOverlayNodeId } : {}),
     };
     return { entry: updated, backfilled: true };
   }
@@ -1669,14 +1793,9 @@ export class LocalHubService {
           `Refreshed host/card derived hostId mismatch for host "${hostId}": got "${derivedId}".`,
         );
       }
-      if (typeof candidate.signature === 'string') {
-        const { signature, ...unsignedCard } = candidate;
-        if (!verifyCanonicalPayload(unsignedCard, signature, entry.publicKeyPem)) {
-          throw new Error(
-            `Refreshed host/card signature verification failed for host "${hostId}".`,
-          );
-        }
-      }
+      // Note: `HostCard.signature` is populated exclusively from the enclosing A2A AgentCard's
+      // Ed25519 JWS signature (already verified by A2aFleetClient against the pinned key), never
+      // via `signCanonicalPayload` over the flattened HostCard.
       return candidate as HostCard;
     };
 
@@ -2325,12 +2444,24 @@ export class LocalHubService {
         ev.payload && typeof ev.payload === 'object' && !Array.isArray(ev.payload)
           ? (ev.payload as Record<string, unknown>)
           : null;
+      const payloadSession =
+        payloadRec?.['session'] &&
+        typeof payloadRec['session'] === 'object' &&
+        !Array.isArray(payloadRec['session'])
+          ? (payloadRec['session'] as Record<string, unknown>)
+          : null;
+      const payloadSessionSwarm =
+        payloadSession?.['swarmContext'] &&
+        typeof payloadSession['swarmContext'] === 'object' &&
+        !Array.isArray(payloadSession['swarmContext'])
+          ? (payloadSession['swarmContext'] as Record<string, unknown>)['swarmId']
+          : undefined;
       const payloadSwarm =
         payloadRec?.['swarmContext'] &&
         typeof payloadRec['swarmContext'] === 'object' &&
         !Array.isArray(payloadRec['swarmContext'])
           ? (payloadRec['swarmContext'] as Record<string, unknown>)['swarmId']
-          : payloadRec?.['swarmId'];
+          : (payloadRec?.['swarmId'] ?? payloadSessionSwarm);
       const sessSwarm = ev.sessionId
         ? this.#sessions.get(sessionKey(ev.hostId, ev.sessionId))?.swarmContext?.swarmId
         : undefined;
@@ -2343,7 +2474,11 @@ export class LocalHubService {
 
   #eventMatchesWaiter(ev: EventEnvelope, w: EventWaiter): boolean {
     if (!this.#eventMatchesWaiterScope(ev, w)) return false;
-    if (w.eventTypes && w.eventTypes.size > 0 && !w.eventTypes.has(ev.type)) return false;
+    if (w.eventTypes && w.eventTypes.size > 0 && !w.eventTypes.has(ev.type)) {
+      if (!(w.wakeOnFailedSessionState === true && isTerminalFailedSessionStateEvent(ev))) {
+        return false;
+      }
+    }
     if (w.afterBoardSeq !== undefined && ev.type === 'swarm.board_post') {
       const payloadRec =
         ev.payload && typeof ev.payload === 'object' && !Array.isArray(ev.payload)
@@ -3275,14 +3410,15 @@ export class LocalHubService {
         timeoutMs: probeTimeoutMs,
         throwOnTimeout: true,
       }).catch((err) => {
-        if (isProbeTimeoutError(err) && this.#localHostCard) {
+        if (this.#localHostCard) {
+          const probeTimedOut = isProbeTimeoutError(err);
           const localId = this.#localHostCard.hostId;
           if (includeOffline && !cards.some((c) => c.hostId === localId)) {
             cards.push(this.#localHostCard);
           }
           probeMetaByHostId.set(localId, {
             liveConnected: false,
-            probeTimedOut: true,
+            probeTimedOut,
             isLocalAttached: false,
             ...(this.#localHostCard.issuedAt !== undefined
               ? { cardIssuedAt: this.#localHostCard.issuedAt }
@@ -4723,34 +4859,29 @@ export class LocalHubService {
     const localHostCard =
       this.#localHostCard &&
       Boolean(this.#localAttachClient?.isConnected()) &&
-      hostFreshnessById?.[this.#localHostCard.hostId]?.probeTimedOut !== true
+      hostFreshnessById?.[this.#localHostCard.hostId]?.connected === true
         ? this.#localHostCard
         : null;
     const hostStatusById: Record<string, 'online' | 'offline'> = {};
     for (const host of hosts) {
-      const isLocalAttached =
-        hostFreshnessById?.[host.hostId]?.isLocalAttached === true ||
-        (this.#isLocalHostId(host.hostId) &&
-          Boolean(this.#localAttachClient?.isConnected()) &&
-          hostFreshnessById?.[host.hostId]?.probeTimedOut !== true);
+      const freshness = hostFreshnessById?.[host.hostId];
       const connected =
-        hostFreshnessById?.[host.hostId]?.connected === true ||
-        transportStatus?.[host.hostId]?.connected === true ||
-        isLocalAttached;
+        freshness !== undefined
+          ? freshness.connected === true
+          : transportStatus?.[host.hostId]?.connected === true ||
+            (this.#isLocalHostId(host.hostId) && Boolean(this.#localAttachClient?.isConnected()));
       hostStatusById[host.hostId] = connected ? 'online' : 'offline';
     }
     if (params.includeOffline ?? true) {
       for (const known of this.store.loadKnownHosts()) {
         if (!Object.prototype.hasOwnProperty.call(hostStatusById, known.hostId)) {
-          const isLocalAttached =
-            hostFreshnessById?.[known.hostId]?.isLocalAttached === true ||
-            (this.#isLocalHostId(known.hostId) &&
-              Boolean(this.#localAttachClient?.isConnected()) &&
-              hostFreshnessById?.[known.hostId]?.probeTimedOut !== true);
+          const freshness = hostFreshnessById?.[known.hostId];
           const connected =
-            hostFreshnessById?.[known.hostId]?.connected === true ||
-            transportStatus?.[known.hostId]?.connected === true ||
-            isLocalAttached;
+            freshness !== undefined
+              ? freshness.connected === true
+              : transportStatus?.[known.hostId]?.connected === true ||
+                (this.#isLocalHostId(known.hostId) &&
+                  Boolean(this.#localAttachClient?.isConnected()));
           hostStatusById[known.hostId] = connected ? 'online' : 'offline';
         }
       }
@@ -5444,7 +5575,10 @@ export class LocalHubService {
         : undefined;
     const { adapter, card } = await this.ensureConnected(params.hostId);
     const remote = await adapter.invoke<
-      RemoteSessionState & { readonly maxSnapshotBytes?: number | undefined }
+      RemoteSessionState & {
+        readonly maxSnapshotBytes?: number | undefined;
+        readonly appliedMaxSnapshotBytes?: number | undefined;
+      }
     >({
       method: 'session/get',
       requestId: randomUUID(),
@@ -5473,32 +5607,29 @@ export class LocalHubService {
       Number.isFinite(remote.maxSnapshotBytes) &&
       remote.maxSnapshotBytes >= 0
     ) {
-      hostMaxSnapshotBytes =
-        card.unrestrictedTurbo === true || remote.maxSnapshotBytes === 0
-          ? 0
-          : Math.trunc(remote.maxSnapshotBytes);
+      // Honor explicit host policy ceiling even when unrestrictedTurbo is enabled (`0` = unlimited).
+      hostMaxSnapshotBytes = Math.trunc(remote.maxSnapshotBytes);
     } else if (this.#isLocalHostId(params.hostId)) {
-      hostMaxSnapshotBytes = card.unrestrictedTurbo === true ? 0 : DEFAULT_MCP_SNAPSHOT_BYTES;
-      if (hostMaxSnapshotBytes > 0) {
-        const localPolicyPath = join(this.store.configDir, 'host-policy.json');
-        if (existsSync(localPolicyPath)) {
-          try {
-            const localPolicy = readLocalHostPolicyFile(this.store.configDir, params.hostId);
-            if (localPolicy.unrestrictedTurbo === true || localPolicy.maxSnapshotBytes === 0) {
-              hostMaxSnapshotBytes = 0;
-            } else if (
-              typeof localPolicy.maxSnapshotBytes === 'number' &&
-              Number.isFinite(localPolicy.maxSnapshotBytes) &&
-              localPolicy.maxSnapshotBytes > 0
-            ) {
-              hostMaxSnapshotBytes = Math.trunc(localPolicy.maxSnapshotBytes);
-            }
-          } catch {
-            // ignore unreadable optional local host policy
+      hostMaxSnapshotBytes = DEFAULT_MCP_SNAPSHOT_BYTES;
+      const localPolicyPath = join(this.store.configDir, 'host-policy.json');
+      if (existsSync(localPolicyPath)) {
+        try {
+          const localPolicy = readLocalHostPolicyFile(this.store.configDir, params.hostId);
+          if (
+            typeof localPolicy.maxSnapshotBytes === 'number' &&
+            Number.isFinite(localPolicy.maxSnapshotBytes) &&
+            localPolicy.maxSnapshotBytes >= 0
+          ) {
+            hostMaxSnapshotBytes = Math.trunc(localPolicy.maxSnapshotBytes);
           }
+        } catch {
+          // ignore unreadable optional local host policy
         }
+      } else if (card.unrestrictedTurbo === true) {
+        hostMaxSnapshotBytes = 0;
       }
     } else {
+      // Backwards-compatible fallback for older v9.0.2 daemons that omit `remote.maxSnapshotBytes`
       hostMaxSnapshotBytes = card.unrestrictedTurbo === true ? 0 : DEFAULT_MCP_SNAPSHOT_BYTES;
     }
 
@@ -5523,17 +5654,25 @@ export class LocalHubService {
     }
     this.#upsertSession(cachedSession);
 
+    const remoteAppliedCap =
+      typeof remote.appliedMaxSnapshotBytes === 'number' &&
+      Number.isFinite(remote.appliedMaxSnapshotBytes) &&
+      remote.appliedMaxSnapshotBytes > 0
+        ? Math.trunc(remote.appliedMaxSnapshotBytes)
+        : undefined;
+
     // Bound returned snapshot before returning over Hub NDJSON IPC (4 MiB frame limit)
     const positiveCaps = [
       hostMaxSnapshotBytes,
       requestedMaxSnapshotBytes,
+      remoteAppliedCap,
       SAFE_IPC_SNAPSHOT_BYTES,
     ].filter((n): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0);
-    const ipcSnapshotCap = Math.min(...positiveCaps);
+    let appliedMaxSnapshotBytes = Math.min(...positiveCaps);
 
     let returnedSession: RemoteSessionState = cachedSession;
     if (cachedSession.latestSnapshot && typeof cachedSession.latestSnapshot.text === 'string') {
-      const trunc = truncateSnapshot(cachedSession.latestSnapshot.text, ipcSnapshotCap);
+      const trunc = truncateSnapshot(cachedSession.latestSnapshot.text, appliedMaxSnapshotBytes);
       if (trunc.truncated) {
         returnedSession = {
           ...cachedSession,
@@ -5546,11 +5685,75 @@ export class LocalHubService {
       }
     }
 
-    return {
-      session: returnedSession,
+    const buildGetSessionResult = (
+      sess: RemoteSessionState,
+      appliedCap: number,
+    ): LocalHubIpcMessages['hub/getSession']['result'] => ({
+      session: sess,
       untrustedContentNotice: UNTRUSTED_REMOTE_NOTICE,
       maxSnapshotBytes: hostMaxSnapshotBytes,
+      appliedMaxSnapshotBytes: appliedCap,
+    });
+
+    returnedSession = {
+      ...returnedSession,
+      appliedMaxSnapshotBytes,
     };
+    let resultObj = buildGetSessionResult(returnedSession, appliedMaxSnapshotBytes);
+
+    // Budget against the COMPLETE serialized JSON response (JSON escaping like `\\` can double byte length!)
+    if (
+      returnedSession.latestSnapshot &&
+      typeof returnedSession.latestSnapshot.text === 'string' &&
+      returnedSession.latestSnapshot.text.length > 0 &&
+      Buffer.byteLength(JSON.stringify(resultObj), 'utf8') > MAX_HUB_GET_SESSION_SERIALIZED_BYTES
+    ) {
+      const baseText = returnedSession.latestSnapshot.text;
+      const baseUtf8Len = Buffer.byteLength(baseText, 'utf8');
+      let lo = 0;
+      let hi = Math.min(baseUtf8Len, appliedMaxSnapshotBytes);
+      let bestText = '';
+      let bestLimit = 0;
+
+      while (lo <= hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        const candidateText = mid === 0 ? '' : truncateSnapshot(baseText, mid).text;
+        const candidateSess: RemoteSessionState = {
+          ...returnedSession,
+          latestSnapshot: {
+            ...returnedSession.latestSnapshot,
+            text: candidateText,
+            truncated: true,
+          },
+          appliedMaxSnapshotBytes: mid,
+        };
+        const candidateRes = buildGetSessionResult(candidateSess, mid);
+        if (
+          Buffer.byteLength(JSON.stringify(candidateRes), 'utf8') <=
+          MAX_HUB_GET_SESSION_SERIALIZED_BYTES
+        ) {
+          bestText = candidateText;
+          bestLimit = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+
+      appliedMaxSnapshotBytes = bestLimit;
+      returnedSession = {
+        ...returnedSession,
+        latestSnapshot: {
+          ...returnedSession.latestSnapshot,
+          text: bestText,
+          truncated: true,
+        },
+        appliedMaxSnapshotBytes,
+      };
+      resultObj = buildGetSessionResult(returnedSession, appliedMaxSnapshotBytes);
+    }
+
+    return resultObj;
   }
 
   async waitEvent(
@@ -5561,10 +5764,10 @@ export class LocalHubService {
     const afterMap = params.afterEventSeq ?? {};
     const sessionSet =
       params.sessionIds && params.sessionIds.length > 0 ? new Set(params.sessionIds) : undefined;
-    const typeSet =
-      params.eventTypes && params.eventTypes.length > 0
-        ? new Set<string>(params.eventTypes)
-        : new Set<string>(DEFAULT_WAIT_EVENT_TYPES);
+    const usingDefaultEventTypes = !(params.eventTypes && params.eventTypes.length > 0);
+    const typeSet = usingDefaultEventTypes
+      ? new Set<string>(DEFAULT_WAIT_EVENT_TYPES)
+      : new Set<string>(params.eventTypes);
 
     const filterPendingApprovals = () =>
       [...this.#pendingApprovals.values()].filter((a) => {
@@ -5644,6 +5847,7 @@ export class LocalHubService {
       swarmId: params.swarmId,
       afterBoardSeq: params.afterBoardSeq,
       eventTypes: typeSet,
+      wakeOnFailedSessionState: usingDefaultEventTypes,
       afterEventSeq: afterMap,
       resolve: () => {},
     };
@@ -5731,6 +5935,7 @@ export class LocalHubService {
         swarmId: params.swarmId,
         afterBoardSeq: params.afterBoardSeq,
         eventTypes: typeSet,
+        wakeOnFailedSessionState: usingDefaultEventTypes,
         afterEventSeq: afterMap,
         resolve: finish,
         onActivity: (ev: EventEnvelope) => {

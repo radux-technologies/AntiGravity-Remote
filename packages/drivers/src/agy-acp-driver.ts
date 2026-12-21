@@ -200,7 +200,7 @@ interface AcpSessionEntry {
   readonly supportsFork: boolean;
   readonly promptQueue: QueuedPrompt[];
   readonly activeTurns: Map<string, TurnAccumulator>;
-  readonly toolCallMutatingById: Map<string, boolean>;
+  readonly toolCallInfoById: Map<string, { readonly toolName: string; readonly isMutating: boolean }>;
   currentTurnId: string | null;
   disposed: boolean;
 }
@@ -665,7 +665,7 @@ export class AgyAcpDriver implements HostDriver {
         supportsFork,
         promptQueue: [],
         activeTurns: new Map(),
-        toolCallMutatingById: new Map(),
+        toolCallInfoById: new Map(),
         currentTurnId: null,
         disposed: false,
       };
@@ -746,7 +746,7 @@ export class AgyAcpDriver implements HostDriver {
         supportsFork: proc.initCapabilities.supportsFork,
         promptQueue: [],
         activeTurns: new Map(),
-        toolCallMutatingById: new Map(),
+        toolCallInfoById: new Map(),
         currentTurnId: null,
         disposed: false,
       };
@@ -885,7 +885,7 @@ export class AgyAcpDriver implements HostDriver {
     if (!session) return;
 
     session.disposed = true;
-    session.toolCallMutatingById.clear();
+    session.toolCallInfoById.clear();
     clearTurnQueueCleanly(session.promptQueue);
     this.#sessions.delete(driverSessionId);
 
@@ -1071,7 +1071,7 @@ export class AgyAcpDriver implements HostDriver {
       for (const sid of [...proc.rawToHandleId.values()]) {
         const sess = this.#sessions.get(sid);
         if (sess && !sess.disposed) {
-          sess.toolCallMutatingById.clear();
+          sess.toolCallInfoById.clear();
           for (const [turnId, acc] of sess.activeTurns.entries()) {
             sess.activeTurns.delete(turnId);
             if (!acc.cancelled) {
@@ -1191,7 +1191,7 @@ export class AgyAcpDriver implements HostDriver {
       .then((resultRaw) => {
         session.activeTurns.delete(turnId);
         if (session.activeTurns.size === 0) {
-          session.toolCallMutatingById.clear();
+          session.toolCallInfoById.clear();
         }
         if (session.currentTurnId === turnId) {
           const nextActive = session.activeTurns.keys().next().value;
@@ -1229,7 +1229,7 @@ export class AgyAcpDriver implements HostDriver {
       .catch((err) => {
         const stillTracked = session.activeTurns.delete(turnId);
         if (session.activeTurns.size === 0) {
-          session.toolCallMutatingById.clear();
+          session.toolCallInfoById.clear();
         }
         if (session.currentTurnId === turnId) {
           const nextActive = session.activeTurns.keys().next().value;
@@ -1426,32 +1426,37 @@ export class AgyAcpDriver implements HostDriver {
       const hasExplicitToolCallId =
         typeof update['toolCallId'] === 'string' && update['toolCallId'].trim().length > 0;
       const toolCallId = hasExplicitToolCallId ? (update['toolCallId'] as string) : randomUUID();
-      const explicitToolName =
-        typeof update['toolName'] === 'string' && update['toolName'].trim().length > 0
-          ? update['toolName']
-          : typeof update['name'] === 'string' && update['name'].trim().length > 0
-            ? update['name']
-            : typeof update['kind'] === 'string' && update['kind'].trim().length > 0
-              ? update['kind']
-              : undefined;
-      const toolName = explicitToolName ?? 'tool';
+      const candidateNames = [
+        typeof update['toolName'] === 'string' ? update['toolName'].trim() : '',
+        typeof update['name'] === 'string' ? update['name'].trim() : '',
+        typeof update['kind'] === 'string' ? update['kind'].trim() : '',
+      ].filter((s) => s.length > 0);
+      const nonGenericName = candidateNames.find((s) => s.toLowerCase() !== 'tool');
+      const explicitToolName = nonGenericName ?? candidateNames[0];
+      const cachedInfo = hasExplicitToolCallId ? session.toolCallInfoById.get(toolCallId) : undefined;
+      let toolName: string;
       let isMutating: boolean;
-      if (explicitToolName !== undefined) {
+      if (nonGenericName !== undefined) {
+        toolName = nonGenericName;
         isMutating =
-          isMutatingToolName(explicitToolName) ||
+          isMutatingToolName(nonGenericName) ||
           (typeof update['kind'] === 'string' && isMutatingToolName(update['kind']));
         if (hasExplicitToolCallId) {
           if (
-            !session.toolCallMutatingById.has(toolCallId) &&
-            session.toolCallMutatingById.size >= MAX_TOOL_CALL_MUTATING_CACHE
+            !session.toolCallInfoById.has(toolCallId) &&
+            session.toolCallInfoById.size >= MAX_TOOL_CALL_MUTATING_CACHE
           ) {
-            const oldestKey = session.toolCallMutatingById.keys().next().value;
-            if (oldestKey !== undefined) session.toolCallMutatingById.delete(oldestKey);
+            const oldestKey = session.toolCallInfoById.keys().next().value;
+            if (oldestKey !== undefined) session.toolCallInfoById.delete(oldestKey);
           }
-          session.toolCallMutatingById.set(toolCallId, isMutating);
+          session.toolCallInfoById.set(toolCallId, { toolName, isMutating });
         }
+      } else if (cachedInfo !== undefined) {
+        toolName = cachedInfo.toolName;
+        isMutating = cachedInfo.isMutating;
       } else {
-        isMutating = hasExplicitToolCallId && session.toolCallMutatingById.get(toolCallId) === true;
+        toolName = explicitToolName ?? 'tool';
+        isMutating = false;
       }
       const rawStatus = typeof update['status'] === 'string' ? update['status'] : 'started';
       const status: 'started' | 'in_progress' | 'completed' | 'failed' =

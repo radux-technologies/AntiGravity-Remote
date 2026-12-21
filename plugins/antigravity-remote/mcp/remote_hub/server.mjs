@@ -46141,6 +46141,7 @@ var RemoteSessionStateSchema = external_exports.object({
   ownerScope: SessionOwnerScopeSchema.optional(),
   persistedHistory: external_exports.boolean().optional(),
   maxSnapshotBytes: external_exports.number().int().min(0).max(16 * 1024 * 1024).optional(),
+  appliedMaxSnapshotBytes: external_exports.number().int().min(0).max(16 * 1024 * 1024).optional(),
   createdAt: IsoTimestamp,
   updatedAt: IsoTimestamp
 }).strict();
@@ -46961,14 +46962,71 @@ var McpRuntimeStatusSchema = external_exports.object({
 
 // packages/protocol/src/permissions.ts
 import { existsSync as existsSync3, lstatSync as lstatSync2, readlinkSync as readlinkSync2, realpathSync as realpathSync2 } from "node:fs";
-import { basename as basename2, dirname as dirname3, isAbsolute as isAbsolute2, join as join2, resolve as resolve2, sep as sep2 } from "node:path";
+import { basename as basename2, dirname as dirname3, isAbsolute as isAbsolute2, join as join3, resolve as resolve3, sep as sep2 } from "node:path";
+
+// packages/protocol/src/paths.ts
+import { homedir } from "node:os";
+import { join as join2, posix as posixPath, resolve as resolve2, win32 as win32Path } from "node:path";
+function getDefaultCanonicalConfigDir(homeDir) {
+  return resolve2(join2(homeDir ?? homedir(), ".gemini", "config", "antigravity-remote"));
+}
+function readCliFlagValue(argv, names) {
+  let found;
+  const nameSet = new Set(names);
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (!arg.startsWith("--")) continue;
+    const eqIdx = arg.indexOf("=");
+    if (eqIdx > 2) {
+      const flagName2 = arg.slice(2, eqIdx);
+      if (nameSet.has(flagName2)) {
+        const val = arg.slice(eqIdx + 1).trim();
+        if (val.length > 0) found = val;
+      }
+      continue;
+    }
+    const flagName = arg.slice(2);
+    if (nameSet.has(flagName)) {
+      const next = argv[i + 1];
+      if (next !== void 0 && !next.startsWith("--")) {
+        const val = next.trim();
+        if (val.length > 0) found = val;
+        i += 1;
+      }
+    }
+  }
+  return found;
+}
+function resolveCanonicalConfigDir(opts = {}) {
+  const argv = opts.argv ?? [];
+  const env = opts.env ?? process.env;
+  const acceptLegacy = opts.acceptLegacyDataDirAsConfig === true;
+  const cliConfigDir = readCliFlagValue(
+    argv,
+    acceptLegacy ? ["config-dir", "config_dir", "data-dir", "data_dir"] : ["config-dir", "config_dir"]
+  );
+  const envConfigDir = env["ANTIGRAVITY_REMOTE_CONFIG_DIR"]?.trim() || (acceptLegacy ? env["ANTIGRAVITY_REMOTE_DATA_DIR"]?.trim() : void 0) || void 0;
+  const rawConfigDir = cliConfigDir ?? envConfigDir;
+  const configDir = rawConfigDir ? resolve2(rawConfigDir) : getDefaultCanonicalConfigDir(opts.homeDir);
+  const cliPluginDataDir = readCliFlagValue(
+    argv,
+    acceptLegacy ? ["plugin-data-dir", "plugin_data_dir"] : ["plugin-data-dir", "plugin_data_dir", "data-dir", "data_dir"]
+  );
+  const envPluginDataDir = env["ANTIGRAVITY_REMOTE_PLUGIN_DATA_DIR"]?.trim() || void 0;
+  const rawPluginDataDir = cliPluginDataDir ?? envPluginDataDir;
+  const pluginDataDir = rawPluginDataDir ? resolve2(rawPluginDataDir) : void 0;
+  return {
+    configDir,
+    ...pluginDataDir !== void 0 ? { pluginDataDir } : {}
+  };
+}
 
 // packages/protocol/src/ipc.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
 import { existsSync as existsSync4, mkdirSync as mkdirSync2, unlinkSync as unlinkSync2 } from "node:fs";
 import { createConnection, createServer } from "node:net";
-import { homedir, tmpdir, userInfo as userInfo2 } from "node:os";
-import { dirname as dirname4, join as join3 } from "node:path";
+import { homedir as homedir2, tmpdir, userInfo as userInfo2 } from "node:os";
+import { dirname as dirname4, join as join4 } from "node:path";
 function isProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -47256,63 +47314,6 @@ function signHttpPopHeaders(opts) {
     [POP_HEADER_TIMESTAMP]: String(timestampMs),
     [POP_HEADER_NONCE]: nonce,
     [POP_HEADER_SIGNATURE]: sig2
-  };
-}
-
-// packages/protocol/src/paths.ts
-import { homedir as homedir2 } from "node:os";
-import { join as join4, posix as posixPath, resolve as resolve3, win32 as win32Path } from "node:path";
-function getDefaultCanonicalConfigDir(homeDir) {
-  return resolve3(join4(homeDir ?? homedir2(), ".gemini", "config", "antigravity-remote"));
-}
-function readCliFlagValue(argv, names) {
-  let found;
-  const nameSet = new Set(names);
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (!arg.startsWith("--")) continue;
-    const eqIdx = arg.indexOf("=");
-    if (eqIdx > 2) {
-      const flagName2 = arg.slice(2, eqIdx);
-      if (nameSet.has(flagName2)) {
-        const val = arg.slice(eqIdx + 1).trim();
-        if (val.length > 0) found = val;
-      }
-      continue;
-    }
-    const flagName = arg.slice(2);
-    if (nameSet.has(flagName)) {
-      const next = argv[i + 1];
-      if (next !== void 0 && !next.startsWith("--")) {
-        const val = next.trim();
-        if (val.length > 0) found = val;
-        i += 1;
-      }
-    }
-  }
-  return found;
-}
-function resolveCanonicalConfigDir(opts = {}) {
-  const argv = opts.argv ?? [];
-  const env = opts.env ?? process.env;
-  const acceptLegacy = opts.acceptLegacyDataDirAsConfig === true;
-  const cliConfigDir = readCliFlagValue(
-    argv,
-    acceptLegacy ? ["config-dir", "config_dir", "data-dir", "data_dir"] : ["config-dir", "config_dir"]
-  );
-  const envConfigDir = env["ANTIGRAVITY_REMOTE_CONFIG_DIR"]?.trim() || (acceptLegacy ? env["ANTIGRAVITY_REMOTE_DATA_DIR"]?.trim() : void 0) || void 0;
-  const rawConfigDir = cliConfigDir ?? envConfigDir;
-  const configDir = rawConfigDir ? resolve3(rawConfigDir) : getDefaultCanonicalConfigDir(opts.homeDir);
-  const cliPluginDataDir = readCliFlagValue(
-    argv,
-    acceptLegacy ? ["plugin-data-dir", "plugin_data_dir"] : ["plugin-data-dir", "plugin_data_dir", "data-dir", "data_dir"]
-  );
-  const envPluginDataDir = env["ANTIGRAVITY_REMOTE_PLUGIN_DATA_DIR"]?.trim() || void 0;
-  const rawPluginDataDir = cliPluginDataDir ?? envPluginDataDir;
-  const pluginDataDir = rawPluginDataDir ? resolve3(rawPluginDataDir) : void 0;
-  return {
-    configDir,
-    ...pluginDataDir !== void 0 ? { pluginDataDir } : {}
   };
 }
 
@@ -71392,10 +71393,19 @@ var A2aFleetClient = class {
           tenant: "",
           id: sessionId
         };
+        const getHeaders = { ...opts.extraHeaders ?? {} };
+        const rawMaxSnapshotBytes = params["maxSnapshotBytes"];
+        if (typeof rawMaxSnapshotBytes === "number" && Number.isFinite(rawMaxSnapshotBytes) && rawMaxSnapshotBytes >= 0) {
+          getHeaders["x-ag-max-snapshot-bytes"] = String(Math.trunc(rawMaxSnapshotBytes));
+        }
+        if (params["includePendingApprovals"] === false) {
+          getHeaders["x-ag-include-pending-approvals"] = "0";
+        }
         const extensions = [AG_A2A_EXT.SESSION_CONTROL];
         const task = await this.invokeCore("GetTask", getReq, {
           ...opts,
-          extensions
+          extensions,
+          ...Object.keys(getHeaders).length > 0 ? { extraHeaders: getHeaders } : {}
         });
         const meta3 = task.metadata?.[AG_A2A_EXT.SESSION_CONTROL];
         if (isPlainRecord3(meta3)) {
@@ -76164,6 +76174,7 @@ var SwarmCorrelator = class {
 
 // packages/local-hub/src/hub-service.ts
 var SAFE_IPC_SNAPSHOT_BYTES = 2 * 1024 * 1024;
+var MAX_HUB_GET_SESSION_SERIALIZED_BYTES = DEFAULT_MAX_NDJSON_LINE_BYTES - 65536;
 
 // packages/local-hub/src/ipc-server.ts
 import { randomBytes as randomBytes7 } from "node:crypto";
@@ -76738,7 +76749,20 @@ Action required: this session driver does not support mid-turn mode="steer" (sup
           }
         );
         const hostLimit = typeof res.maxSnapshotBytes === "number" && Number.isFinite(res.maxSnapshotBytes) ? Math.max(0, Math.trunc(res.maxSnapshotBytes)) : DEFAULT_MCP_SNAPSHOT_BYTES;
-        const effectiveLimit = hostLimit === 0 ? requestedMaxSnapshotBytes ?? 0 : requestedMaxSnapshotBytes === void 0 ? Math.min(DEFAULT_MCP_SNAPSHOT_BYTES, hostLimit) : requestedMaxSnapshotBytes === 0 ? hostLimit : Math.min(requestedMaxSnapshotBytes, hostLimit);
+        const upstreamAppliedCaps = [
+          res.appliedMaxSnapshotBytes,
+          res.session.appliedMaxSnapshotBytes
+        ].filter((n) => typeof n === "number" && Number.isFinite(n) && n > 0).map((n) => Math.trunc(n));
+        const upstreamAppliedCap = upstreamAppliedCaps.length > 0 ? Math.min(...upstreamAppliedCaps) : void 0;
+        const policyEffectiveLimit = hostLimit === 0 ? requestedMaxSnapshotBytes ?? 0 : requestedMaxSnapshotBytes === void 0 ? Math.min(DEFAULT_MCP_SNAPSHOT_BYTES, hostLimit) : requestedMaxSnapshotBytes === 0 ? hostLimit : Math.min(requestedMaxSnapshotBytes, hostLimit);
+        const positiveAppliedCaps = [
+          hostLimit,
+          requestedMaxSnapshotBytes,
+          policyEffectiveLimit,
+          upstreamAppliedCap
+        ].filter((n) => typeof n === "number" && Number.isFinite(n) && n > 0);
+        const appliedLimit = positiveAppliedCaps.length > 0 ? Math.min(...positiveAppliedCaps) : 0;
+        const reportedMaxSnapshotBytes = policyEffectiveLimit === 0 ? 0 : appliedLimit;
         const sess = res.session;
         let framedSnapshotText = "";
         const framedInputNeeded = (sess.inputNeeded ?? []).map((a) => ({
@@ -76759,10 +76783,10 @@ Action required: this session driver does not support mid-turn mode="steer" (sup
           const framed = frameUntrustedRemoteOutput(sess.latestSnapshot.text, {
             hostId: sess.hostId,
             sessionId: sess.sessionId,
-            maxBytes: effectiveLimit,
+            maxBytes: appliedLimit,
             ...sess.latestSnapshot.truncated === true ? {
               forceTruncatedNotice: true,
-              truncatedLimitBytes: effectiveLimit > 0 ? effectiveLimit : hostLimit
+              truncatedLimitBytes: appliedLimit
             } : {}
           });
           framedSnapshotText = framed.text;
@@ -76781,7 +76805,8 @@ Action required: this session driver does not support mid-turn mode="steer" (sup
         const boundedSession = {
           ...sess,
           inputNeeded: framedInputNeeded,
-          ...framedLatestSnapshot !== void 0 ? { latestSnapshot: framedLatestSnapshot } : {}
+          ...framedLatestSnapshot !== void 0 ? { latestSnapshot: framedLatestSnapshot } : {},
+          appliedMaxSnapshotBytes: appliedLimit
         };
         const pendingCount = boundedSession.inputNeeded.filter((a) => a.status === "pending").length;
         const swarmLine = boundedSession.swarmContext ? `swarm=${boundedSession.swarmContext.swarmId}/${boundedSession.swarmContext.workerName}${boundedSession.swarmContext.threadId ? ` (thread=${boundedSession.swarmContext.threadId})` : ""}${boundedSession.landingMode ? `, landingMode=${boundedSession.landingMode}` : ""}` : boundedSession.landingMode ? `landingMode=${boundedSession.landingMode}` : void 0;
@@ -76801,7 +76826,8 @@ Action required: this session driver does not support mid-turn mode="steer" (sup
           structuredContent: {
             session: boundedSession,
             untrustedContentNotice: UNTRUSTED_REMOTE_NOTICE,
-            maxSnapshotBytes: effectiveLimit
+            maxSnapshotBytes: reportedMaxSnapshotBytes,
+            appliedMaxSnapshotBytes: appliedLimit
           }
         };
       }

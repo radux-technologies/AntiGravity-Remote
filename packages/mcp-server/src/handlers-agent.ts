@@ -465,7 +465,15 @@ export async function handleAgentToolCall(
           typeof res.maxSnapshotBytes === 'number' && Number.isFinite(res.maxSnapshotBytes)
             ? Math.max(0, Math.trunc(res.maxSnapshotBytes))
             : DEFAULT_MCP_SNAPSHOT_BYTES;
-        const effectiveLimit =
+        const upstreamAppliedCaps = [
+          res.appliedMaxSnapshotBytes,
+          res.session.appliedMaxSnapshotBytes,
+        ]
+          .filter((n): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0)
+          .map((n) => Math.trunc(n));
+        const upstreamAppliedCap =
+          upstreamAppliedCaps.length > 0 ? Math.min(...upstreamAppliedCaps) : undefined;
+        const policyEffectiveLimit =
           hostLimit === 0
             ? (requestedMaxSnapshotBytes ?? 0)
             : requestedMaxSnapshotBytes === undefined
@@ -473,6 +481,15 @@ export async function handleAgentToolCall(
               : requestedMaxSnapshotBytes === 0
                 ? hostLimit
                 : Math.min(requestedMaxSnapshotBytes, hostLimit);
+        const positiveAppliedCaps = [
+          hostLimit,
+          requestedMaxSnapshotBytes,
+          policyEffectiveLimit,
+          upstreamAppliedCap,
+        ].filter((n): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0);
+        const appliedLimit =
+          positiveAppliedCaps.length > 0 ? Math.min(...positiveAppliedCaps) : 0;
+        const reportedMaxSnapshotBytes = policyEffectiveLimit === 0 ? 0 : appliedLimit;
 
         const sess = res.session;
         let framedSnapshotText = '';
@@ -495,11 +512,11 @@ export async function handleAgentToolCall(
           const framed = frameUntrustedRemoteOutput(sess.latestSnapshot.text, {
             hostId: sess.hostId,
             sessionId: sess.sessionId,
-            maxBytes: effectiveLimit,
+            maxBytes: appliedLimit,
             ...(sess.latestSnapshot.truncated === true
               ? {
                   forceTruncatedNotice: true,
-                  truncatedLimitBytes: effectiveLimit > 0 ? effectiveLimit : hostLimit,
+                  truncatedLimitBytes: appliedLimit,
                 }
               : {}),
           });
@@ -524,6 +541,7 @@ export async function handleAgentToolCall(
           ...sess,
           inputNeeded: framedInputNeeded,
           ...(framedLatestSnapshot !== undefined ? { latestSnapshot: framedLatestSnapshot } : {}),
+          appliedMaxSnapshotBytes: appliedLimit,
         };
 
         const pendingCount = boundedSession.inputNeeded.filter((a) => a.status === 'pending').length;
@@ -555,7 +573,8 @@ export async function handleAgentToolCall(
           structuredContent: {
             session: boundedSession,
             untrustedContentNotice: UNTRUSTED_REMOTE_NOTICE,
-            maxSnapshotBytes: effectiveLimit,
+            maxSnapshotBytes: reportedMaxSnapshotBytes,
+            appliedMaxSnapshotBytes: appliedLimit,
           } satisfies McpToolSchemas['get_remote_session']['output'],
         };
       }
