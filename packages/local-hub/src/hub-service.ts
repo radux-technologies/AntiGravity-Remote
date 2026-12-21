@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createPublicKey, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, watch, type FSWatcher } from 'node:fs';
 import { arch as osArch, cpus as osCpus, freemem as osFreemem, platform as osPlatform, totalmem as osTotalmem } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -230,6 +230,27 @@ function isProbeTimeoutError(err: unknown): boolean {
     return true;
   }
   return typeof rec.message === 'string' && /timed?\s*out|abort/i.test(rec.message);
+}
+
+const HOST_CAPACITY_ERROR_RE = /concurrency|maxConcurrentSessions|capacity|ceiling/i;
+
+function isHostCapacityError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return HOST_CAPACITY_ERROR_RE.test(msg);
+}
+
+function publicKeysMatch(pemA: string, pemB: string): boolean {
+  const trimmedA = pemA.trim();
+  const trimmedB = pemB.trim();
+  if (!trimmedA || !trimmedB) return false;
+  if (trimmedA === trimmedB) return true;
+  try {
+    const derA = Buffer.from(createPublicKey(trimmedA).export({ type: 'spki', format: 'der' }));
+    const derB = Buffer.from(createPublicKey(trimmedB).export({ type: 'spki', format: 'der' }));
+    return derA.length === derB.length && derA.equals(derB);
+  } catch {
+    return false;
+  }
 }
 
 function isLeaseExpired(lease: CapabilityLease, nowMs: number): boolean {
@@ -698,6 +719,8 @@ export class LocalHubService {
   #autoUpdateIntervalTimer?: NodeJS.Timeout | undefined;
   readonly #adapters = new Map<string, TransportAdapter>();
   readonly #connectInFlight = new Map<string, Promise<HostCard>>();
+  readonly #probeConnectInFlight = new Map<string, Promise<HostCard>>();
+  readonly #peerOwnershipBackfillAttempted = new Set<string>();
   readonly #eventUnsubs = new Map<string, () => void>();
   readonly #cards = new Map<string, HostCard>();
   readonly #agentCards = new Map<string, CachedAgentCardRecord>();
@@ -1047,6 +1070,8 @@ export class LocalHubService {
     this.#eventUnsubs.clear();
 
     this.#connectInFlight.clear();
+    this.#probeConnectInFlight.clear();
+    this.#peerOwnershipBackfillAttempted.clear();
     for (const adapter of this.#adapters.values()) {
       await adapter.disconnect();
     }
@@ -1401,7 +1426,7 @@ export class LocalHubService {
       return { entry, backfilled: false };
     }
     // Fail-closed cryptographic key-pin verification
-    if (card.publicKeyPem.trim() !== entry.publicKeyPem.trim()) {
+    if (!publicKeysMatch(card.publicKeyPem, entry.publicKeyPem)) {
       return { entry, backfilled: false };
     }
     try {
@@ -1416,19 +1441,23 @@ export class LocalHubService {
     let verifiedEmail: string | undefined;
     let verifiedHd: string | undefined;
 
-    // 1. Verified broker/overlay discovery cache matching hostId + pinned key + same ownerSub
+    // 1. Independently verified broker/overlay discovery cache matching hostId + pinned key + same ownerSub
     const discovered = this.#discoveredCache.get(entry.hostId);
     if (
       discovered &&
+      discovered.hostId === entry.hostId &&
+      typeof discovered.publicKeyPem === 'string' &&
+      publicKeysMatch(discovered.publicKeyPem, entry.publicKeyPem) &&
       discovered.ownerSub?.trim() === localSub &&
-      (!discovered.publicKeyPem || discovered.publicKeyPem.trim() === entry.publicKeyPem.trim())
+      (discovered.identityProvider === 'google-oidc-broker' ||
+        discovered.identityProvider === 'overlay-whois')
     ) {
       verifiedProvider = discovered.identityProvider;
       verifiedEmail = discovered.ownerEmail ?? authSession.principal.email;
       verifiedHd = discovered.ownerHd ?? authSession.principal.hd;
     }
 
-    // 2. Local host-policy.json trustedPeer already cryptographically verified as sameOwner
+    // 2. Local host-policy.json trustedPeer already cryptographically verified as sameOwner with matching sub & provider
     if (!verifiedProvider) {
       const localPolicyPath = join(this.store.configDir, 'host-policy.json');
       if (existsSync(localPolicyPath)) {
@@ -1437,43 +1466,22 @@ export class LocalHubService {
           const peer = (policy.trustedPeers ?? []).find(
             (p) =>
               p.peerHostId === entry.hostId &&
-              p.publicKeyPem.trim() === entry.publicKeyPem.trim() &&
+              p.revoked !== true &&
+              publicKeysMatch(p.publicKeyPem, entry.publicKeyPem) &&
               p.sameOwner === true &&
-              (!p.identitySub || p.identitySub.trim() === localSub),
+              p.identitySub?.trim() === localSub &&
+              (p.identityProvider === 'google-oidc-broker' ||
+                p.identityProvider === 'overlay-whois'),
           );
           if (peer) {
             verifiedProvider =
               peer.identityProvider === 'overlay-whois' ? 'overlay-whois' : 'google-oidc-broker';
-            verifiedEmail = peer.identityEmail ?? card.ownerEmail ?? authSession.principal.email;
+            verifiedEmail = peer.identityEmail ?? authSession.principal.email;
             verifiedHd = peer.identityHd ?? authSession.principal.hd;
           }
         } catch {
           // ignore unreadable local host policy
         }
-      }
-    }
-
-    // 3. Verified live HostCard ownerEmail matching signed-in local owner under OIDC / overlay enrollment
-    if (!verifiedProvider) {
-      const localEmail =
-        authSession.principal.emailVerified !== false
-          ? authSession.principal.email?.trim().toLowerCase()
-          : undefined;
-      const cardEmail = card.ownerEmail?.trim().toLowerCase();
-      const hasVerifiedIdentitySource =
-        entry.identityProvider === 'google-oidc-broker' ||
-        entry.identityProvider === 'overlay-whois' ||
-        card.enrollmentEnabled === true ||
-        card.transports.some((t) => t.kind === 'overlay-https' && Boolean(t.overlayNodeStableId));
-      if (localEmail && cardEmail && cardEmail === localEmail && hasVerifiedIdentitySource) {
-        verifiedProvider =
-          entry.identityProvider === 'overlay-whois' ||
-          (card.enrollmentEnabled !== true &&
-            card.transports.some((t) => t.kind === 'overlay-https' && Boolean(t.overlayNodeStableId)))
-            ? 'overlay-whois'
-            : 'google-oidc-broker';
-        verifiedEmail = authSession.principal.email;
-        verifiedHd = authSession.principal.hd;
       }
     }
 
@@ -1507,6 +1515,7 @@ export class LocalHubService {
     hostId: string,
     opts?: {
       readonly refreshCard?: boolean | undefined;
+      readonly probe?: boolean | undefined;
       readonly timeoutMs?: number | undefined;
     },
   ): Promise<{ adapter: TransportAdapter; card: HostCard }> {
@@ -1536,149 +1545,330 @@ export class LocalHubService {
     }
     const activeAdapter = adapter;
 
-    let inFlight = this.#connectInFlight.get(hostId);
-    if (!inFlight) {
-      const timeoutMs = Math.max(10, opts?.timeoutMs ?? this.#hostProbeTimeoutMs);
-      const connectPromise = (async (): Promise<HostCard> => {
-        const connectStartedAt = performance.now();
-        const controller = new AbortController();
-        let timedOut = false;
-        let timer: NodeJS.Timeout | undefined;
-        let card: HostCard;
-        try {
-          const createTimeoutError = (): Error => {
-            const err = new Error(`Host probe timed out after ${timeoutMs}ms for host "${hostId}".`);
-            (err as Error & { code?: string; isProbeTimeout?: boolean }).code =
-              'HOST_PROBE_TIMEOUT';
-            (err as Error & { isProbeTimeout?: boolean }).isProbeTimeout = true;
-            return err;
-          };
+    const isProbe = opts?.probe === true || opts?.timeoutMs !== undefined;
+    const effectiveTimeoutMs = isProbe
+      ? Math.max(10, opts?.timeoutMs ?? this.#hostProbeTimeoutMs)
+      : undefined;
 
+    const createProbeTimeoutError = (deadlineMs: number): Error => {
+      const err = new Error(`Host probe timed out after ${deadlineMs}ms for host "${hostId}".`);
+      (err as Error & { code?: string; isProbeTimeout?: boolean }).code = 'HOST_PROBE_TIMEOUT';
+      (err as Error & { isProbeTimeout?: boolean }).isProbeTimeout = true;
+      return err;
+    };
+
+    const runConnectAttempt = async (
+      targetAdapter: TransportAdapter,
+      deadlineMs: number | undefined,
+    ): Promise<HostCard> => {
+      const connectStartedAt = performance.now();
+      const hasDeadline = deadlineMs !== undefined;
+      const controller = hasDeadline ? new AbortController() : undefined;
+      let timedOut = false;
+      let timer: NodeJS.Timeout | undefined;
+      let timeoutPromise: Promise<never> | undefined;
+
+      if (hasDeadline) {
+        timeoutPromise = new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            const err = createProbeTimeoutError(deadlineMs);
+            controller?.abort(err);
+            reject(err);
+          }, deadlineMs);
+          timer.unref();
+        });
+        timeoutPromise.catch(() => {});
+      }
+
+      const disconnectTimedOutAdapter = async (): Promise<void> => {
+        const staleUnsub = this.#eventUnsubs.get(hostId);
+        if (staleUnsub) {
+          this.#eventUnsubs.delete(hostId);
+          try {
+            staleUnsub();
+          } catch {
+            // ignore stale unsubscribe cleanup error
+          }
+        }
+        let graceTimer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            Promise.resolve(targetAdapter.disconnect()).catch(() => {}),
+            new Promise<void>((resolveGrace) => {
+              graceTimer = setTimeout(resolveGrace, 50);
+              graceTimer.unref();
+            }),
+          ]);
+        } finally {
+          if (graceTimer !== undefined) clearTimeout(graceTimer);
+        }
+      };
+
+      const wrapProbeTimeoutError = (err: unknown): Error => {
+        if (err instanceof Error && (err as { code?: unknown }).code === 'HOST_PROBE_TIMEOUT') {
+          return err;
+        }
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const wrapped = new Error(
+          errMsg || `Host probe timed out after ${deadlineMs}ms for host "${hostId}".`,
+        );
+        (wrapped as Error & { code?: string; isProbeTimeout?: boolean }).code =
+          'HOST_PROBE_TIMEOUT';
+        (wrapped as Error & { isProbeTimeout?: boolean }).isProbeTimeout = true;
+        return wrapped;
+      };
+
+      let card: HostCard;
+      let connectRttMs = 0;
+      let connectedKind: TransportKind = targetAdapter.kind;
+      try {
+        try {
           const rawConnect = Promise.resolve().then(() =>
-            activeAdapter.connect({ timeoutMs, signal: controller.signal }),
+            deadlineMs !== undefined && controller !== undefined
+              ? targetAdapter.connect({ timeoutMs: deadlineMs, signal: controller.signal })
+              : targetAdapter.connect(),
           );
           rawConnect.catch(() => {});
 
-          const timeoutPromise = new Promise<never>((_resolve, reject) => {
-            timer = setTimeout(() => {
-              timedOut = true;
-              const err = createTimeoutError();
-              controller.abort(err);
-              reject(err);
-            }, timeoutMs);
-            timer.unref();
-          });
-
-          card = await Promise.race([rawConnect, timeoutPromise]);
-          const connectRttMs = Math.max(0, Math.round(performance.now() - connectStartedAt));
-          const connectedKind = activeAdapter.getActiveTransportKind?.() ?? activeAdapter.kind;
-          this.#recordTransportOutcome(hostId, connectedKind, true, connectRttMs);
-          if (activeAdapter.isRelayQuotaExhausted?.() === true) {
-            this.#relayQuotaExhaustedHosts.add(hostId);
-          } else {
-            this.#relayQuotaExhaustedHosts.delete(hostId);
-          }
+          card = timeoutPromise
+            ? await Promise.race([rawConnect, timeoutPromise])
+            : await rawConnect;
+          connectRttMs = Math.max(0, Math.round(performance.now() - connectStartedAt));
+          connectedKind = targetAdapter.getActiveTransportKind?.() ?? targetAdapter.kind;
         } catch (err) {
           const failKind =
-            activeAdapter.getActiveTransportKind?.() ?? activeAdapter.kind ?? entry.transport.kind;
+            targetAdapter.getActiveTransportKind?.() ?? targetAdapter.kind ?? entry.transport.kind;
           const errMsg = err instanceof Error ? err.message : String(err);
           this.#recordTransportOutcome(hostId, failKind, false, undefined, errMsg);
-          if (isQuotaExhaustedTransportError(err) || activeAdapter.isRelayQuotaExhausted?.() === true) {
+          if (
+            isQuotaExhaustedTransportError(err) ||
+            targetAdapter.isRelayQuotaExhausted?.() === true
+          ) {
             this.#relayQuotaExhaustedHosts.add(hostId);
           }
-          if (timedOut || controller.signal.aborted) {
-            if (err instanceof Error && (err as { code?: unknown }).code === 'HOST_PROBE_TIMEOUT') {
-              throw err;
-            }
-            const wrapped = new Error(
-              errMsg || `Host probe timed out after ${timeoutMs}ms for host "${hostId}".`,
-            );
-            (wrapped as Error & { code?: string; isProbeTimeout?: boolean }).code =
-              'HOST_PROBE_TIMEOUT';
-            (wrapped as Error & { isProbeTimeout?: boolean }).isProbeTimeout = true;
-            throw wrapped;
+          if (timedOut || controller?.signal.aborted) {
+            await disconnectTimedOutAdapter();
+            throw wrapProbeTimeoutError(err);
           }
           throw err;
-        } finally {
-          if (timer !== undefined) clearTimeout(timer);
         }
 
-        const latestEntry = this.store.loadKnownHosts().find((h) => h.hostId === hostId) ?? entry;
-        this.#cards.set(hostId, card);
-        this.#trackHostTransportHealth(latestEntry, card, activeAdapter);
-        const mergedOverlay = mergeOverlayTransportsFromCard(latestEntry, card);
-        const { entry: reconciledEntry, backfilled } = this.#reconcileKnownHostOwnership(
-          mergedOverlay,
-          card,
-        );
-        const nowIso = new Date().toISOString();
-        const verifiedAgentCard = activeAdapter.getVerifiedAgentCard?.();
-        const activeA2aBinding = activeAdapter.getActiveA2aBinding?.();
-        if (verifiedAgentCard !== undefined) {
-          this.#agentCards.set(hostId, {
-            agentCard: verifiedAgentCard,
-            ...(activeA2aBinding !== undefined ? { binding: activeA2aBinding } : {}),
-            fetchedAt: nowIso,
-          });
-        }
-        this.store.upsertKnownHost({
-          ...reconciledEntry,
-          displayName: card.displayName,
-          ...(card.encryptionPublicKeyPem !== undefined
-            ? { encryptionPublicKeyPem: card.encryptionPublicKeyPem }
-            : reconciledEntry.encryptionPublicKeyPem !== undefined
-              ? { encryptionPublicKeyPem: reconciledEntry.encryptionPublicKeyPem }
-              : {}),
-          lastSeenAt: nowIso,
-          ...(HostCardSchema.safeParse(card).success ? { cachedCard: card } : {}),
-          ...(verifiedAgentCard !== undefined
-            ? { agentCard: verifiedAgentCard }
-            : reconciledEntry.agentCard !== undefined
-              ? { agentCard: reconciledEntry.agentCard }
-              : {}),
-          ...(activeA2aBinding !== undefined
-            ? { a2aBinding: activeA2aBinding }
-            : reconciledEntry.a2aBinding !== undefined
-              ? { a2aBinding: reconciledEntry.a2aBinding }
-              : {}),
-        });
-        if (backfilled) {
-          this.store.appendAudit({
-            hostId,
-            event: 'host.known_host_ownership_backfilled',
-            actor: 'system_crypto_reconcile',
-            details: {
-              identityProvider: reconciledEntry.identityProvider ?? null,
-              ownerSub: reconciledEntry.ownerSub ?? null,
-              ownerEmail: reconciledEntry.ownerEmail ?? null,
-            },
-          });
-        }
-
+        // Keep probe deadline active through event subscription setup
         if (!this.#eventUnsubs.has(hostId)) {
+          if (deadlineMs !== undefined && (timedOut || controller?.signal.aborted)) {
+            const timeoutErr = createProbeTimeoutError(deadlineMs);
+            const failKind =
+              targetAdapter.getActiveTransportKind?.() ?? targetAdapter.kind ?? entry.transport.kind;
+            this.#recordTransportOutcome(hostId, failKind, false, undefined, timeoutErr.message);
+            await disconnectTimedOutAdapter();
+            throw timeoutErr;
+          }
           const afterSeq = this.#cursors.get(hostId) ?? 0;
-          const unsub = await activeAdapter.subscribeEvents(
-            afterSeq,
-            (ev) => this.ingestEvent(ev),
-            () => {
-              void this.#resyncHostSessions(hostId);
-            },
+          const rawSubscribe = Promise.resolve().then(() =>
+            targetAdapter.subscribeEvents(
+              afterSeq,
+              (ev) => this.ingestEvent(ev),
+              () => {
+                void this.#resyncHostSessions(hostId);
+              },
+            ),
           );
-          this.#eventUnsubs.set(hostId, unsub);
-        }
+          rawSubscribe.catch(() => {});
 
-        return card;
-      })().finally(() => {
-        if (this.#connectInFlight.get(hostId) === connectPromise) {
-          this.#connectInFlight.delete(hostId);
+          let unsub: () => void;
+          try {
+            unsub = timeoutPromise
+              ? await Promise.race([rawSubscribe, timeoutPromise])
+              : await rawSubscribe;
+          } catch (err) {
+            if (timedOut || controller?.signal.aborted) {
+              rawSubscribe.then(
+                (lateUnsub) => {
+                  try {
+                    lateUnsub();
+                  } catch {
+                    // ignore late unsubscribe cleanup error
+                  }
+                },
+                () => {},
+              );
+              const failKind =
+                targetAdapter.getActiveTransportKind?.() ?? targetAdapter.kind ?? entry.transport.kind;
+              const errMsg = err instanceof Error ? err.message : String(err);
+              this.#recordTransportOutcome(hostId, failKind, false, undefined, errMsg);
+              await disconnectTimedOutAdapter();
+              throw wrapProbeTimeoutError(err);
+            }
+            throw err;
+          }
+
+          if (this.#eventUnsubs.has(hostId)) {
+            try {
+              unsub();
+            } catch {
+              // ignore duplicate subscription cleanup error
+            }
+          } else {
+            this.#eventUnsubs.set(hostId, unsub);
+          }
         }
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+
+      this.#recordTransportOutcome(hostId, connectedKind, true, connectRttMs);
+      if (targetAdapter.isRelayQuotaExhausted?.() === true) {
+        this.#relayQuotaExhaustedHosts.add(hostId);
+      } else {
+        this.#relayQuotaExhaustedHosts.delete(hostId);
+      }
+
+      const latestEntry = this.store.loadKnownHosts().find((h) => h.hostId === hostId) ?? entry;
+      this.#cards.set(hostId, card);
+      this.#trackHostTransportHealth(latestEntry, card, targetAdapter);
+      const mergedOverlay = mergeOverlayTransportsFromCard(latestEntry, card);
+      const { entry: reconciledEntry, backfilled } = this.#reconcileKnownHostOwnership(
+        mergedOverlay,
+        card,
+      );
+      const nowIso = new Date().toISOString();
+      const verifiedAgentCard = targetAdapter.getVerifiedAgentCard?.();
+      const activeA2aBinding = targetAdapter.getActiveA2aBinding?.();
+      if (verifiedAgentCard !== undefined) {
+        this.#agentCards.set(hostId, {
+          agentCard: verifiedAgentCard,
+          ...(activeA2aBinding !== undefined ? { binding: activeA2aBinding } : {}),
+          fetchedAt: nowIso,
+        });
+      }
+      this.store.upsertKnownHost({
+        ...reconciledEntry,
+        displayName: card.displayName,
+        ...(card.encryptionPublicKeyPem !== undefined
+          ? { encryptionPublicKeyPem: card.encryptionPublicKeyPem }
+          : reconciledEntry.encryptionPublicKeyPem !== undefined
+            ? { encryptionPublicKeyPem: reconciledEntry.encryptionPublicKeyPem }
+            : {}),
+        lastSeenAt: nowIso,
+        ...(HostCardSchema.safeParse(card).success ? { cachedCard: card } : {}),
+        ...(verifiedAgentCard !== undefined
+          ? { agentCard: verifiedAgentCard }
+          : reconciledEntry.agentCard !== undefined
+            ? { agentCard: reconciledEntry.agentCard }
+            : {}),
+        ...(activeA2aBinding !== undefined
+          ? { a2aBinding: activeA2aBinding }
+          : reconciledEntry.a2aBinding !== undefined
+            ? { a2aBinding: reconciledEntry.a2aBinding }
+            : {}),
       });
-      this.#connectInFlight.set(hostId, connectPromise);
-      inFlight = connectPromise;
+      if (backfilled) {
+        this.store.appendAudit({
+          hostId,
+          event: 'host.known_host_ownership_backfilled',
+          actor: 'system_crypto_reconcile',
+          details: {
+            identityProvider: reconciledEntry.identityProvider ?? null,
+            ownerSub: reconciledEntry.ownerSub ?? null,
+            ownerEmail: reconciledEntry.ownerEmail ?? null,
+          },
+        });
+      }
+
+      // One-time best-effort background peer/enroll to backfill legacy peer ownership on remote HostDaemon
+      if (card.enrollmentEnabled === true && !this.#isLocalHostId(hostId)) {
+        const activeAuth = this.#loadActiveAuthSession();
+        if (
+          activeAuth?.attestation?.provider === 'google-oidc-broker' &&
+          !this.#peerOwnershipBackfillAttempted.has(hostId)
+        ) {
+          this.#peerOwnershipBackfillAttempted.add(hostId);
+          try {
+            void Promise.resolve(
+              targetAdapter.invoke({
+                method: 'peer/enroll',
+                requestId: randomUUID(),
+                timeoutMs: 5_000,
+                params: { attestation: activeAuth.attestation },
+              }),
+            ).catch(() => {});
+          } catch {
+            // Never fail ensureConnected on best-effort ownership backfill
+          }
+        }
+      }
+
+      return card;
+    };
+
+    if (effectiveTimeoutMs !== undefined) {
+      // If a full-budget ordinary connect is already in flight, reuse it within our probe deadline
+      // without aborting or disconnecting the ordinary operation if the probe deadline elapses.
+      const existingFullConnect = this.#connectInFlight.get(hostId);
+      if (existingFullConnect) {
+        let raceTimer: NodeJS.Timeout | undefined;
+        try {
+          const card = await Promise.race([
+            existingFullConnect,
+            new Promise<never>((_resolve, reject) => {
+              raceTimer = setTimeout(() => {
+                reject(createProbeTimeoutError(effectiveTimeoutMs));
+              }, effectiveTimeoutMs);
+              raceTimer.unref();
+            }),
+          ]);
+          return { adapter: this.#adapters.get(hostId) ?? activeAdapter, card };
+        } finally {
+          if (raceTimer !== undefined) clearTimeout(raceTimer);
+        }
+      }
+
+      let probeInFlight = this.#probeConnectInFlight.get(hostId);
+      if (!probeInFlight) {
+        const probePromise = runConnectAttempt(activeAdapter, effectiveTimeoutMs).finally(() => {
+          if (this.#probeConnectInFlight.get(hostId) === probePromise) {
+            this.#probeConnectInFlight.delete(hostId);
+          }
+        });
+        this.#probeConnectInFlight.set(hostId, probePromise);
+        probeInFlight = probePromise;
+      }
+      const card = await probeInFlight;
+      return { adapter: this.#adapters.get(hostId) ?? activeAdapter, card };
+    }
+
+    // Ordinary operation (full adapter connection budget — never bounded by short probe timeout)
+    let inFlight = this.#connectInFlight.get(hostId);
+    if (!inFlight) {
+      const inFlightProbe = this.#probeConnectInFlight.get(hostId);
+      if (inFlightProbe) {
+        try {
+          const card = await inFlightProbe;
+          return { adapter: this.#adapters.get(hostId) ?? activeAdapter, card };
+        } catch (err) {
+          if (!isProbeTimeoutError(err)) {
+            throw err;
+          }
+          // Probe timed out / aborted under short deadline; transparently fall through to full-budget connect
+        }
+      }
+
+      inFlight = this.#connectInFlight.get(hostId);
+      if (!inFlight) {
+        const fullAdapter = this.#adapters.get(hostId) ?? activeAdapter;
+        const connectPromise = runConnectAttempt(fullAdapter, undefined).finally(() => {
+          if (this.#connectInFlight.get(hostId) === connectPromise) {
+            this.#connectInFlight.delete(hostId);
+          }
+        });
+        this.#connectInFlight.set(hostId, connectPromise);
+        inFlight = connectPromise;
+      }
     }
 
     const card = await inFlight;
-    return { adapter: activeAdapter, card };
+    return { adapter: this.#adapters.get(hostId) ?? activeAdapter, card };
   }
 
   async #resyncHostSessions(hostId: string): Promise<void> {
@@ -2272,6 +2462,16 @@ export class LocalHubService {
   // Placement Scorer
   // -------------------------------------------------------------------------
 
+  #countUndisposedTrackedSessions(hostId: string): number {
+    let count = 0;
+    for (const sess of this.#sessions.values()) {
+      if (sess.hostId === hostId && sess.lifecycle !== 'disposed' && sess.persistedHistory !== true) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   selectHostForSession(
     candidates: readonly HostCard[],
     opts: {
@@ -2288,6 +2488,7 @@ export class LocalHubService {
       readonly requestedMode?: PermissionMode | undefined;
       readonly driverKind?: SelectableDriverKind | undefined;
       readonly driverProfile?: string | undefined;
+      readonly excludeHostIds?: ReadonlySet<string> | undefined;
     },
   ): { readonly card: HostCard; readonly reason: string } {
     if (opts.hostId) {
@@ -2299,6 +2500,9 @@ export class LocalHubService {
     }
 
     const filtered = candidates.filter((c) => {
+      if (opts.excludeHostIds?.has(c.hostId)) {
+        return false;
+      }
       if (opts.requirements?.platform && c.resources.platform !== opts.requirements.platform) {
         return false;
       }
@@ -2355,16 +2559,21 @@ export class LocalHubService {
       throw new Error('No online remote host satisfies the requested placement requirements.');
     }
 
+    const effectiveLoad = (c: HostCard): number => {
+      const trackedLive = this.#countUndisposedTrackedSessions(c.hostId);
+      return Math.max(c.activeSessions, trackedLive) + c.pendingCreations;
+    };
+
     // Strict tie-break order:
-    // (1) allowlisted workspace match -> (2) lowest (activeSessions + pendingCreations)
+    // (1) allowlisted workspace match -> (2) lowest effective load (max(activeSessions, trackedLive) + pendingCreations)
     // -> (3) least-recently-selected round-robin -> (4) hostId
     const sorted = [...filtered].sort((a, b) => {
       const wsA = opts.workspaceId && a.workspaces.some((w) => w.id === opts.workspaceId) ? 0 : 1;
       const wsB = opts.workspaceId && b.workspaces.some((w) => w.id === opts.workspaceId) ? 0 : 1;
       if (wsA !== wsB) return wsA - wsB;
 
-      const loadA = a.activeSessions + a.pendingCreations;
-      const loadB = b.activeSessions + b.pendingCreations;
+      const loadA = effectiveLoad(a);
+      const loadB = effectiveLoad(b);
       if (loadA !== loadB) return loadA - loadB;
 
       const lruA = this.#lastSelectedAt.get(a.hostId) ?? 0;
@@ -2375,10 +2584,11 @@ export class LocalHubService {
     });
 
     const chosen = sorted[0]!;
+    const chosenLoad = effectiveLoad(chosen);
     this.#lastSelectedAt.set(chosen.hostId, Date.now());
     return {
       card: chosen,
-      reason: `auto-placed on ${chosen.displayName} (${chosen.hostId}; load=${chosen.activeSessions + chosen.pendingCreations})`,
+      reason: `auto-placed on ${chosen.displayName} (${chosen.hostId}; load=${chosenLoad})`,
     };
   }
 
@@ -2865,6 +3075,7 @@ export class LocalHubService {
         try {
           const { card } = await this.ensureConnected(entry.hostId, {
             refreshCard: true,
+            probe: true,
             timeoutMs: probeTimeoutMs,
           });
           const isLocalAttached =
@@ -3963,7 +4174,8 @@ export class LocalHubService {
           try {
             const connPromise = existingAdapter?.isConnected()
               ? Promise.resolve({ adapter: existingAdapter, card: card! })
-              : this.ensureConnected(kh.hostId);
+              : this.ensureConnected(kh.hostId, { probe: true, timeoutMs: probeBudgetMs });
+            connPromise.catch(() => {});
             const timeoutPromise = new Promise<null>((resolveTimeout) => {
               timer = setTimeout(() => resolveTimeout(null), probeBudgetMs);
               timer.unref();
@@ -4484,22 +4696,7 @@ export class LocalHubService {
         ? DriverProfileIdSchema.parse(params.driverProfile)
         : undefined;
 
-    const { hosts } = await this.listHosts({
-      includeOffline: false,
-      includeLocal: Boolean(params.hostId),
-    });
-    const { card, reason: placementReason } = this.selectHostForSession(hosts, {
-      hostId: params.hostId,
-      requirements: params.requirements,
-      workspaceId: params.workspaceId,
-      cwd: params.cwd,
-      requestedMode: params.requestedMode,
-      driverKind,
-      driverProfile,
-    });
-
     const hubConfig = this.store.loadHubConfig();
-    const knownHost = this.store.loadKnownHosts().find((h) => h.hostId === card.hostId);
 
     // Verify signed delegationToken against trusted local/known Ed25519 signer keys
     let verifiedChain: readonly DelegationHop[] | undefined;
@@ -4520,56 +4717,8 @@ export class LocalHubService {
     const delegationChain: DelegationHop[] = [
       ...(verifiedChain ?? params.delegationChain ?? []),
     ];
-
-    const baseCallerMode: PermissionMode =
-      params.callerMode ??
-      hubConfig.defaultCallerMode ??
-      hubConfig.defaultMode ??
-      knownHost?.defaultMode ??
-      'bridged';
-    let callerMode: PermissionMode = baseCallerMode;
     const effectiveParentMode = verifiedParentMode ?? params.parentEffectiveMode;
-    if (
-      effectiveParentMode !== undefined &&
-      PERMISSION_MODE_RANK[effectiveParentMode] < PERMISSION_MODE_RANK[callerMode]
-    ) {
-      callerMode = effectiveParentMode;
-    }
-    for (const hop of delegationChain) {
-      if (PERMISSION_MODE_RANK[hop.effectiveMode] < PERMISSION_MODE_RANK[callerMode]) {
-        callerMode = hop.effectiveMode;
-      }
-    }
-
-    let requestedMode: PermissionMode;
-    if (params.requestedMode !== undefined) {
-      requestedMode = params.requestedMode;
-    } else {
-      const inheritedMode: PermissionMode =
-        knownHost?.defaultMode ??
-        card.defaultMode ??
-        hubConfig.defaultMode ??
-        hubConfig.defaultCallerMode ??
-        'bridged';
-      // Never auto-escalate an omitted requestedMode above local callerMode
-      requestedMode =
-        PERMISSION_MODE_RANK[inheritedMode] <= PERMISSION_MODE_RANK[callerMode]
-          ? inheritedMode
-          : callerMode;
-    }
-
-    const allowArbitrary = card.allowArbitraryCwd === true || card.unrestrictedTurbo === true;
-    const isolationMode =
-      params.isolationMode ?? (!params.workspaceId && allowArbitrary ? 'folder' : 'worktree');
-
     const nextDepth = delegationChain.length + 1;
-
-    const lease = this.#resolveLeaseForSession(card, params.workspaceId, requestedMode, knownHost);
-    if (lease.maxDepth > 0 && nextDepth > Math.min(MAX_DELEGATION_DEPTH, lease.maxDepth)) {
-      throw new Error(
-        `Delegation depth ${nextDepth} exceeds hard limit ${Math.min(MAX_DELEGATION_DEPTH, lease.maxDepth)}.`,
-      );
-    }
 
     const swarmContext =
       params.swarmContext !== undefined
@@ -4578,120 +4727,291 @@ export class LocalHubService {
     const landingMode =
       params.landingMode !== undefined ? LandingModeSchema.parse(params.landingMode) : undefined;
 
-    // Stage 2: Resolve & bind distributed E2EE swarm board when swarmContext is active
-    let swarmBoardBinding: SwarmBoardSessionBinding | undefined;
-    if (swarmContext !== undefined) {
-      let boardTarget = this.#resolveDistributedBoardTarget(swarmContext, card);
-      if (boardTarget) {
-        let boardKeyB64u: string;
-        const isAutoMode = (swarmContext.distributedBoard ?? 'auto') === 'auto';
+    const hadSwarmBoardBefore = swarmContext
+      ? this.#swarmBoardClients.has(swarmContext.swarmId)
+      : false;
+    const cleanupNewSwarmBoardOnFailure = (): void => {
+      if (swarmContext && !hadSwarmBoardBefore) {
+        const leakedClient = this.#swarmBoardClients.get(swarmContext.swarmId);
+        if (leakedClient) {
+          try {
+            leakedClient.close();
+          } catch {
+            // ignore swarm board cleanup error
+          }
+          this.#swarmBoardClients.delete(swarmContext.swarmId);
+        }
+        this.#swarmBoardTargets.delete(swarmContext.swarmId);
+      }
+    };
+
+    const isAutoPlacement = !params.hostId;
+    const excludeHostIds = new Set<string>();
+    let { hosts } = await this.listHosts({
+      includeOffline: false,
+      includeLocal: Boolean(params.hostId),
+    });
+
+    type ResolvedBoardTarget = {
+      readonly backend: SwarmBoardBackend;
+      readonly endpointUrl: string;
+      readonly targetHostId?: string | undefined;
+      readonly certFingerprintSha256?: string | undefined;
+      readonly tlsMode?: HttpsTlsMode | undefined;
+    };
+    type CreateSessionAttemptResult = {
+      readonly card: HostCard;
+      readonly placementReason: string;
+      readonly res: {
+        session: RemoteSessionState;
+        effectiveMode: PermissionMode;
+        notInherited: string[];
+        worktreeBranch?: string;
+      };
+      readonly boardInfo?:
+        | {
+            readonly boardKeyB64u: string;
+            readonly boardTarget: ResolvedBoardTarget;
+          }
+        | undefined;
+    };
+
+    let lastCapacityError: unknown;
+    let createdAttempt: CreateSessionAttemptResult | undefined;
+
+    try {
+      while (true) {
+        let selection: { readonly card: HostCard; readonly reason: string };
         try {
-          ({ boardKeyB64u } = await this.#ensureHubSwarmBoardClient(
-            swarmContext.swarmId,
-            boardTarget,
-            { failFastInitialSync: isAutoMode && boardTarget.backend === 'broker' },
-          ));
-        } catch (err) {
-          if (isAutoMode && boardTarget.backend === 'broker') {
-            let fallbackTarget: typeof boardTarget | null = null;
-            try {
-              fallbackTarget = this.#resolveDistributedBoardTarget(
-                { ...swarmContext, distributedBoard: 'overlay' },
-                card,
-              );
-            } catch {
-              fallbackTarget = null;
-            }
-            if (!fallbackTarget) throw err;
-            boardTarget = fallbackTarget;
-            ({ boardKeyB64u } = await this.#ensureHubSwarmBoardClient(
-              swarmContext.swarmId,
-              boardTarget,
-            ));
-          } else {
-            throw err;
+          selection = this.selectHostForSession(hosts, {
+            hostId: params.hostId,
+            requirements: params.requirements,
+            workspaceId: params.workspaceId,
+            cwd: params.cwd,
+            requestedMode: params.requestedMode,
+            driverKind,
+            driverProfile,
+            ...(excludeHostIds.size > 0 ? { excludeHostIds } : {}),
+          });
+        } catch (selectErr) {
+          if (lastCapacityError !== undefined) {
+            throw lastCapacityError;
+          }
+          throw selectErr;
+        }
+
+        const { card, reason: placementReason } = selection;
+        const knownHost = this.store.loadKnownHosts().find((h) => h.hostId === card.hostId);
+
+        const baseCallerMode: PermissionMode =
+          params.callerMode ??
+          hubConfig.defaultCallerMode ??
+          hubConfig.defaultMode ??
+          knownHost?.defaultMode ??
+          'bridged';
+        let callerMode: PermissionMode = baseCallerMode;
+        if (
+          effectiveParentMode !== undefined &&
+          PERMISSION_MODE_RANK[effectiveParentMode] < PERMISSION_MODE_RANK[callerMode]
+        ) {
+          callerMode = effectiveParentMode;
+        }
+        for (const hop of delegationChain) {
+          if (PERMISSION_MODE_RANK[hop.effectiveMode] < PERMISSION_MODE_RANK[callerMode]) {
+            callerMode = hop.effectiveMode;
           }
         }
-        void this.syncLocalSwarmBoardToDistributed(swarmContext.swarmId).catch(() => {});
-        void this.#publishSwarmRegistry(swarmContext.swarmId, boardKeyB64u, boardTarget, {
+
+        let requestedMode: PermissionMode;
+        if (params.requestedMode !== undefined) {
+          requestedMode = params.requestedMode;
+        } else {
+          const inheritedMode: PermissionMode =
+            knownHost?.defaultMode ??
+            card.defaultMode ??
+            hubConfig.defaultMode ??
+            hubConfig.defaultCallerMode ??
+            'bridged';
+          // Never auto-escalate an omitted requestedMode above local callerMode
+          requestedMode =
+            PERMISSION_MODE_RANK[inheritedMode] <= PERMISSION_MODE_RANK[callerMode]
+              ? inheritedMode
+              : callerMode;
+        }
+
+        const allowArbitrary = card.allowArbitraryCwd === true || card.unrestrictedTurbo === true;
+        const isolationMode =
+          params.isolationMode ?? (!params.workspaceId && allowArbitrary ? 'folder' : 'worktree');
+
+        const lease = this.#resolveLeaseForSession(card, params.workspaceId, requestedMode, knownHost);
+        if (lease.maxDepth > 0 && nextDepth > Math.min(MAX_DELEGATION_DEPTH, lease.maxDepth)) {
+          throw new Error(
+            `Delegation depth ${nextDepth} exceeds hard limit ${Math.min(MAX_DELEGATION_DEPTH, lease.maxDepth)}.`,
+          );
+        }
+
+        // Stage 2: Resolve & bind distributed E2EE swarm board when swarmContext is active
+        let swarmBoardBinding: SwarmBoardSessionBinding | undefined;
+        let attemptBoardInfo:
+          | {
+              readonly boardKeyB64u: string;
+              readonly boardTarget: ResolvedBoardTarget;
+            }
+          | undefined;
+        if (swarmContext !== undefined) {
+          let boardTarget = this.#resolveDistributedBoardTarget(swarmContext, card);
+          if (boardTarget) {
+            let boardKeyB64u: string;
+            const isAutoMode = (swarmContext.distributedBoard ?? 'auto') === 'auto';
+            try {
+              ({ boardKeyB64u } = await this.#ensureHubSwarmBoardClient(
+                swarmContext.swarmId,
+                boardTarget,
+                {
+                  failFastInitialSync: isAutoMode && boardTarget.backend === 'broker',
+                  skipPublishRegistry: true,
+                },
+              ));
+            } catch (err) {
+              if (isAutoMode && boardTarget.backend === 'broker') {
+                let fallbackTarget: typeof boardTarget | null = null;
+                try {
+                  fallbackTarget = this.#resolveDistributedBoardTarget(
+                    { ...swarmContext, distributedBoard: 'overlay' },
+                    card,
+                  );
+                } catch {
+                  fallbackTarget = null;
+                }
+                if (!fallbackTarget) throw err;
+                boardTarget = fallbackTarget;
+                ({ boardKeyB64u } = await this.#ensureHubSwarmBoardClient(
+                  swarmContext.swarmId,
+                  boardTarget,
+                  { skipPublishRegistry: true },
+                ));
+              } else {
+                throw err;
+              }
+            }
+            attemptBoardInfo = { boardKeyB64u, boardTarget };
+            swarmBoardBinding = {
+              swarmId: swarmContext.swarmId,
+              backend: boardTarget.backend,
+              endpointUrl: boardTarget.endpointUrl,
+              ...(boardTarget.targetHostId !== undefined
+                ? { targetHostId: boardTarget.targetHostId }
+                : {}),
+              boardKeyB64u,
+              workerName: swarmContext.workerName,
+              role: swarmContext.role ?? 'worker',
+              channels:
+                swarmContext.channels && swarmContext.channels.length > 0
+                  ? [...swarmContext.channels]
+                  : ['main'],
+              autoWakeOnMention: true,
+              ...(boardTarget.certFingerprintSha256 !== undefined
+                ? { certFingerprintSha256: boardTarget.certFingerprintSha256 }
+                : {}),
+              ...(boardTarget.tlsMode !== undefined ? { tlsMode: boardTarget.tlsMode } : {}),
+            };
+          }
+        }
+
+        const { adapter } = await this.ensureConnected(card.hostId);
+
+        try {
+          const invokeRes = await adapter.invoke<{
+            session: RemoteSessionState;
+            effectiveMode: PermissionMode;
+            notInherited: string[];
+            worktreeBranch?: string;
+          }>({
+            method: 'session/create',
+            requestId: params.requestId,
+            lease,
+            params: {
+              callerMode,
+              prompt: params.prompt,
+              ...(params.workspaceId !== undefined ? { workspaceId: params.workspaceId } : {}),
+              ...(params.cwd !== undefined ? { cwd: params.cwd } : {}),
+              isolationMode,
+              baseBranch: params.baseBranch,
+              requestedMode,
+              agentName: params.agentName,
+              model: params.model,
+              ...(driverKind !== undefined ? { driverKind } : {}),
+              ...(driverProfile !== undefined ? { driverProfile } : {}),
+              forkFromSessionId: params.forkFromSessionId,
+              ...(swarmContext !== undefined ? { swarmContext } : {}),
+              ...(swarmBoardBinding !== undefined ? { swarmBoardBinding } : {}),
+              ...(landingMode !== undefined ? { landingMode } : {}),
+              origin: {
+                hostId: this.identity.hostId,
+                conversationId: params.originConversationId,
+                depth: nextDepth,
+                onComplete: params.onComplete ?? 'notify_origin',
+              },
+              delegationChain,
+            },
+          });
+          createdAttempt = {
+            card,
+            placementReason,
+            res: invokeRes,
+            ...(attemptBoardInfo !== undefined ? { boardInfo: attemptBoardInfo } : {}),
+          };
+          break;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes('TURBO_STEP_UP_REQUIRED')) {
+            this.#stepUpRequiredHosts.add(card.hostId);
+          }
+          if (isAutoPlacement && isHostCapacityError(err)) {
+            excludeHostIds.add(card.hostId);
+            lastCapacityError = err;
+            if (hosts.some((h) => !excludeHostIds.has(h.hostId))) {
+              try {
+                const refreshed = await this.listHosts({
+                  includeOffline: false,
+                  includeLocal: false,
+                });
+                hosts = refreshed.hosts;
+              } catch {
+                // keep previously discovered host list minus excluded hosts
+              }
+            }
+            continue;
+          }
+          throw err;
+        }
+      }
+    } catch (err) {
+      cleanupNewSwarmBoardOnFailure();
+      throw err;
+    }
+
+    if (!createdAttempt) {
+      cleanupNewSwarmBoardOnFailure();
+      throw lastCapacityError ?? new Error('No online remote host satisfies the requested placement requirements.');
+    }
+
+    const { card, placementReason, res, boardInfo: winningBoardInfo } = createdAttempt;
+
+    if (swarmContext !== undefined && winningBoardInfo !== undefined) {
+      void this.syncLocalSwarmBoardToDistributed(swarmContext.swarmId).catch(() => {});
+      void this.#publishSwarmRegistry(
+        swarmContext.swarmId,
+        winningBoardInfo.boardKeyB64u,
+        winningBoardInfo.boardTarget,
+        {
           participantHostId: card.hostId,
           channels:
             swarmContext.channels && swarmContext.channels.length > 0
               ? swarmContext.channels
               : ['main'],
-        }).catch(() => {});
-        swarmBoardBinding = {
-          swarmId: swarmContext.swarmId,
-          backend: boardTarget.backend,
-          endpointUrl: boardTarget.endpointUrl,
-          ...(boardTarget.targetHostId !== undefined
-            ? { targetHostId: boardTarget.targetHostId }
-            : {}),
-          boardKeyB64u,
-          workerName: swarmContext.workerName,
-          role: swarmContext.role ?? 'worker',
-          channels:
-            swarmContext.channels && swarmContext.channels.length > 0
-              ? [...swarmContext.channels]
-              : ['main'],
-          autoWakeOnMention: true,
-          ...(boardTarget.certFingerprintSha256 !== undefined
-            ? { certFingerprintSha256: boardTarget.certFingerprintSha256 }
-            : {}),
-          ...(boardTarget.tlsMode !== undefined ? { tlsMode: boardTarget.tlsMode } : {}),
-        };
-      }
-    }
-
-    const { adapter } = await this.ensureConnected(card.hostId);
-
-    let res: {
-      session: RemoteSessionState;
-      effectiveMode: PermissionMode;
-      notInherited: string[];
-      worktreeBranch?: string;
-    };
-    try {
-      res = await adapter.invoke<{
-        session: RemoteSessionState;
-        effectiveMode: PermissionMode;
-        notInherited: string[];
-        worktreeBranch?: string;
-      }>({
-        method: 'session/create',
-        requestId: params.requestId,
-        lease,
-        params: {
-          callerMode,
-          prompt: params.prompt,
-          ...(params.workspaceId !== undefined ? { workspaceId: params.workspaceId } : {}),
-          ...(params.cwd !== undefined ? { cwd: params.cwd } : {}),
-          isolationMode,
-          baseBranch: params.baseBranch,
-          requestedMode,
-          agentName: params.agentName,
-          model: params.model,
-          ...(driverKind !== undefined ? { driverKind } : {}),
-          ...(driverProfile !== undefined ? { driverProfile } : {}),
-          forkFromSessionId: params.forkFromSessionId,
-          ...(swarmContext !== undefined ? { swarmContext } : {}),
-          ...(swarmBoardBinding !== undefined ? { swarmBoardBinding } : {}),
-          ...(landingMode !== undefined ? { landingMode } : {}),
-          origin: {
-            hostId: this.identity.hostId,
-            conversationId: params.originConversationId,
-            depth: nextDepth,
-            onComplete: params.onComplete ?? 'notify_origin',
-          },
-          delegationChain,
         },
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('TURBO_STEP_UP_REQUIRED')) {
-        this.#stepUpRequiredHosts.add(card.hostId);
-      }
-      throw err;
+      ).catch(() => {});
     }
 
     const initiatedByActor = params.actor ?? 'mcp_agent';
@@ -4879,7 +5199,9 @@ export class LocalHubService {
     params: LocalHubIpcMessages['hub/getSession']['params'],
   ): Promise<LocalHubIpcMessages['hub/getSession']['result']> {
     const { adapter, card } = await this.ensureConnected(params.hostId);
-    const remote = await adapter.invoke<RemoteSessionState>({
+    const remote = await adapter.invoke<
+      RemoteSessionState & { readonly maxSnapshotBytes?: number | undefined }
+    >({
       method: 'session/get',
       requestId: randomUUID(),
       params: {
@@ -4899,28 +5221,39 @@ export class LocalHubService {
     };
     this.#upsertSession(mergedRemote);
 
-    let hostMaxSnapshotBytes = card.unrestrictedTurbo === true ? 0 : DEFAULT_MCP_SNAPSHOT_BYTES;
-    if (hostMaxSnapshotBytes > 0 && this.#isLocalHostId(params.hostId)) {
-      const localPolicyPath = join(this.store.configDir, 'host-policy.json');
-      if (existsSync(localPolicyPath)) {
-        try {
-          const localPolicy = readLocalHostPolicyFile(this.store.configDir, params.hostId);
-          if (localPolicy.unrestrictedTurbo === true || localPolicy.maxSnapshotBytes === 0) {
-            hostMaxSnapshotBytes = 0;
-          } else if (
-            typeof localPolicy.maxSnapshotBytes === 'number' &&
-            Number.isFinite(localPolicy.maxSnapshotBytes) &&
-            localPolicy.maxSnapshotBytes > 0
-          ) {
-            hostMaxSnapshotBytes = Math.min(
-              hostMaxSnapshotBytes,
-              Math.trunc(localPolicy.maxSnapshotBytes),
-            );
+    let hostMaxSnapshotBytes: number;
+    if (
+      typeof remote.maxSnapshotBytes === 'number' &&
+      Number.isFinite(remote.maxSnapshotBytes) &&
+      remote.maxSnapshotBytes >= 0
+    ) {
+      hostMaxSnapshotBytes =
+        card.unrestrictedTurbo === true || remote.maxSnapshotBytes === 0
+          ? 0
+          : Math.trunc(remote.maxSnapshotBytes);
+    } else if (this.#isLocalHostId(params.hostId)) {
+      hostMaxSnapshotBytes = card.unrestrictedTurbo === true ? 0 : DEFAULT_MCP_SNAPSHOT_BYTES;
+      if (hostMaxSnapshotBytes > 0) {
+        const localPolicyPath = join(this.store.configDir, 'host-policy.json');
+        if (existsSync(localPolicyPath)) {
+          try {
+            const localPolicy = readLocalHostPolicyFile(this.store.configDir, params.hostId);
+            if (localPolicy.unrestrictedTurbo === true || localPolicy.maxSnapshotBytes === 0) {
+              hostMaxSnapshotBytes = 0;
+            } else if (
+              typeof localPolicy.maxSnapshotBytes === 'number' &&
+              Number.isFinite(localPolicy.maxSnapshotBytes) &&
+              localPolicy.maxSnapshotBytes > 0
+            ) {
+              hostMaxSnapshotBytes = Math.trunc(localPolicy.maxSnapshotBytes);
+            }
+          } catch {
+            // ignore unreadable optional local host policy
           }
-        } catch {
-          // ignore unreadable optional local host policy
         }
       }
+    } else {
+      hostMaxSnapshotBytes = card.unrestrictedTurbo === true ? 0 : DEFAULT_MCP_SNAPSHOT_BYTES;
     }
 
     return {
@@ -5447,6 +5780,8 @@ export class LocalHubService {
 
     // Reset cached adapter if re-pairing an existing host so updated transports apply immediately
     this.#connectInFlight.delete(token.hostId);
+    this.#probeConnectInFlight.delete(token.hostId);
+    this.#peerOwnershipBackfillAttempted.delete(token.hostId);
     const existingAdapter = this.#adapters.get(token.hostId);
     if (existingAdapter) {
       void existingAdapter.disconnect().catch(() => {});
@@ -5520,6 +5855,8 @@ export class LocalHubService {
       this.#eventUnsubs.delete(hostId);
     }
     this.#connectInFlight.delete(hostId);
+    this.#probeConnectInFlight.delete(hostId);
+    this.#peerOwnershipBackfillAttempted.delete(hostId);
     const adapter = this.#adapters.get(hostId);
     if (adapter) {
       await adapter.disconnect();
@@ -5809,6 +6146,7 @@ export class LocalHubService {
         const nextTransportKey = mergedTransports.map((t) => `${t.kind}\0${t.endpoint}`).join('|');
         if (prevAdapter && prevTransportKey !== nextTransportKey) {
           this.#connectInFlight.delete(item.hostId);
+          this.#probeConnectInFlight.delete(item.hostId);
           void prevAdapter.disconnect().catch(() => {});
           this.#adapters.delete(item.hostId);
           const unsub = this.#eventUnsubs.get(item.hostId);
@@ -5904,6 +6242,8 @@ export class LocalHubService {
       this.#eventUnsubs.delete(params.deviceHostId);
     }
     this.#connectInFlight.delete(params.deviceHostId);
+    this.#probeConnectInFlight.delete(params.deviceHostId);
+    this.#peerOwnershipBackfillAttempted.delete(params.deviceHostId);
     const activeAdapter = this.#adapters.get(params.deviceHostId);
     if (activeAdapter) {
       await activeAdapter.disconnect().catch(() => {});
@@ -6071,6 +6411,7 @@ export class LocalHubService {
       };
       this.store.saveAuthSession(session);
       this.#pendingAuth = null;
+      this.#peerOwnershipBackfillAttempted.clear();
 
       if (hubConfig.defaultBrokerUrl !== brokerOrigin) {
         this.store.saveHubConfig({ ...hubConfig, defaultBrokerUrl: brokerOrigin });
@@ -6159,6 +6500,7 @@ export class LocalHubService {
   ): Promise<LocalHubIpcMessages['hub/logout']['result']> {
     const prev = this.store.loadAuthSession();
     this.#pendingAuth = null;
+    this.#peerOwnershipBackfillAttempted.clear();
     const cleared = this.store.clearAuthSession();
 
     // Flush active relay connections that cached broker credentials
@@ -6170,6 +6512,7 @@ export class LocalHubService {
           this.#eventUnsubs.delete(hostId);
         }
         this.#connectInFlight.delete(hostId);
+        this.#probeConnectInFlight.delete(hostId);
         await adapter.disconnect().catch(() => {});
         this.#adapters.delete(hostId);
       }
@@ -6664,6 +7007,8 @@ export class LocalHubService {
 
     // Reset stale adapter so new transport set takes effect cleanly
     this.#connectInFlight.delete(params.hostId);
+    this.#probeConnectInFlight.delete(params.hostId);
+    this.#peerOwnershipBackfillAttempted.delete(params.hostId);
     const prevAdapter = this.#adapters.get(params.hostId);
     if (prevAdapter) {
       void prevAdapter.disconnect().catch(() => {});
@@ -7011,6 +7356,8 @@ export class LocalHubService {
         this.#eventUnsubs.delete(idToClose);
       }
       this.#connectInFlight.delete(idToClose);
+      this.#probeConnectInFlight.delete(idToClose);
+      this.#peerOwnershipBackfillAttempted.delete(idToClose);
       const adapter = this.#adapters.get(idToClose);
       if (adapter) {
         await adapter.disconnect().catch(() => {});
@@ -7121,6 +7468,7 @@ export class LocalHubService {
       this.#eventUnsubs.delete(params.hostId);
     }
     this.#connectInFlight.delete(params.hostId);
+    this.#probeConnectInFlight.delete(params.hostId);
     const adapter = this.#adapters.get(params.hostId);
     if (adapter) {
       await adapter.disconnect().catch(() => {});
@@ -7396,6 +7744,7 @@ export class LocalHubService {
         this.#eventUnsubs.delete(id);
       }
       this.#connectInFlight.delete(id);
+      this.#probeConnectInFlight.delete(id);
       const adapter = this.#adapters.get(id);
       if (adapter) {
         await adapter.disconnect().catch(() => {});

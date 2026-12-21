@@ -1836,9 +1836,8 @@ export async function runHostDaemonCli(
       readonly maxAllowedMode: PermissionMode;
     }> = [];
     const skipped: Array<{ readonly peerHostId: string; readonly reason: string }> = [];
-    const auditLog = new AuditLog(dataDir, workingPolicy.hostId, {
-      enabled: workingPolicy.auditEnabled !== false,
-    });
+    const desc = readHostEndpointDescriptor(dataDir);
+    const daemonRunning = Boolean(desc && isProcessAlive(desc.pid));
 
     for (const peer of candidates) {
       if (peer.revoked === true) {
@@ -1862,8 +1861,7 @@ export async function runHostDaemonCli(
           continue;
         }
         const knownSub = known.ownerSub?.trim() || '';
-        const knownEmail =
-          (known.ownerEmail ?? known.cachedCard?.ownerEmail)?.trim().toLowerCase() || '';
+        const knownOwnerEmail = known.ownerEmail?.trim().toLowerCase() || '';
         if (knownSub && localSub && knownSub !== localSub) {
           if (targetPeerId) {
             throw new Error(
@@ -1873,20 +1871,23 @@ export async function runHostDaemonCli(
           skipped.push({ peerHostId: peer.peerHostId, reason: 'owner_sub_mismatch' });
           continue;
         }
-        if (knownEmail && localEmail && knownEmail !== localEmail) {
+        if (knownOwnerEmail && localEmail && knownOwnerEmail !== localEmail) {
           if (targetPeerId) {
             throw new Error(
-              `Security refusal: ownerEmail mismatch for peer "${peer.peerHostId}" ("${knownEmail}" !== "${localEmail}").`,
+              `Security refusal: ownerEmail mismatch for peer "${peer.peerHostId}" ("${knownOwnerEmail}" !== "${localEmail}").`,
             );
           }
           skipped.push({ peerHostId: peer.peerHostId, reason: 'owner_email_mismatch' });
           continue;
         }
+        const hasVerifiedProvenance =
+          known.identityProvider === 'google-oidc-broker' ||
+          known.identityProvider === 'overlay-whois';
         const hasVerifiedSameOwnerEvidence = Boolean(
           (knownSub && localSub && knownSub === localSub) ||
-            (knownEmail && localEmail && knownEmail === localEmail),
+            (!knownSub && knownOwnerEmail && localEmail && knownOwnerEmail === localEmail),
         );
-        if (!targetPeerId && !hasVerifiedSameOwnerEvidence) {
+        if (!targetPeerId && (!hasVerifiedProvenance || !hasVerifiedSameOwnerEvidence)) {
           skipped.push({ peerHostId: peer.peerHostId, reason: 'missing_verified_owner_evidence' });
           continue;
         }
@@ -1898,10 +1899,7 @@ export async function runHostDaemonCli(
       const nextIdentityIss = peer.identityIss ?? localOwner?.iss;
       const nextIdentitySub = known?.ownerSub?.trim() || localSub || undefined;
       const nextIdentityEmail =
-        known?.ownerEmail?.trim() ||
-        known?.cachedCard?.ownerEmail?.trim() ||
-        localOwner?.email?.trim() ||
-        undefined;
+        known?.ownerEmail?.trim() || localOwner?.email?.trim() || undefined;
       const nextIdentityHd = known?.ownerHd?.trim() || localOwner?.hd?.trim() || undefined;
       const knownAttestedProvider =
         known?.identityProvider === 'google-oidc-broker' || known?.identityProvider === 'overlay-whois'
@@ -1918,7 +1916,6 @@ export async function runHostDaemonCli(
         ...(nextIdentityEmail !== undefined ? { identityEmail: nextIdentityEmail } : {}),
         ...(nextIdentityHd !== undefined ? { identityHd: nextIdentityHd } : {}),
         ...(nextIdentityProvider !== undefined ? { identityProvider: nextIdentityProvider } : {}),
-        ...(!dryRun ? { policyPath: paths.policyPath } : {}),
       };
 
       const res = backfillTrustedPeerOwnership(backfillOpts);
@@ -1927,22 +1924,6 @@ export async function runHostDaemonCli(
         continue;
       }
       workingPolicy = res.policy;
-      if (!dryRun) {
-        auditLog.append({
-          event: 'peer.ownership_backfilled',
-          decision: 'allow',
-          actor: 'human_cli',
-          details: {
-            peerHostId: res.peer.peerHostId,
-            identityIss: res.peer.identityIss ?? null,
-            identitySub: res.peer.identitySub ?? null,
-            identityEmail: res.peer.identityEmail ?? null,
-            identityProvider: res.peer.identityProvider ?? null,
-            sameOwner: true,
-            maxAllowedModePreserved: res.peer.maxAllowedMode,
-          },
-        });
-      }
       reconciled.push({
         peerHostId: res.peer.peerHostId,
         label: res.peer.label,
@@ -1959,25 +1940,52 @@ export async function runHostDaemonCli(
 
     let daemonReloaded = false;
     if (!dryRun && reconciled.length > 0) {
-      const desc = readHostEndpointDescriptor(dataDir);
-      if (desc && isProcessAlive(desc.pid)) {
+      if (daemonRunning && desc) {
         const reachable = await probeIpcEndpoint(desc.pipeOrSocket, 800);
-        if (reachable) {
-          try {
-            await queryLocalAttachRpc<{ ok: boolean }>(
-              desc,
-              'ag.host/reloadOrRestart',
-              {
-                action: 'reload_policy',
-                confirmHostId: workingPolicy.hostId,
-                actor: 'human_cli',
-              },
-              { headers: { 'A2A-Extensions': AG_A2A_EXT.FLEET_ADMIN } },
-            );
-            daemonReloaded = true;
-          } catch {
-            // Best-effort hot-reload notification; disk policy is already persisted atomically.
-          }
+        if (!reachable) {
+          throw new Error(
+            `Running HostDaemon (pid=${desc.pid}) local attach IPC "${desc.pipeOrSocket}" is unreachable. Refusing to write host-policy.json or audit log directly while the daemon is alive to avoid forking the audit hash chain. Stop or restart the daemon and retry.`,
+          );
+        }
+        try {
+          await queryLocalAttachRpc<{ policy: unknown; hotReloaded: boolean }>(
+            desc,
+            'ag.host/updatePolicy',
+            {
+              patch: { trustedPeers: workingPolicy.trustedPeers },
+              confirmHostId: workingPolicy.hostId,
+              actor: 'human_cli',
+            },
+            { headers: { 'A2A-Extensions': AG_A2A_EXT.FLEET_ADMIN } },
+          );
+          daemonReloaded = true;
+        } catch (err) {
+          throw new Error(
+            `Failed to apply peer reconciliation through running HostDaemon (pid=${desc.pid}) via local attach IPC: ${
+              err instanceof Error ? err.message : String(err)
+            }. Refusing to write audit log directly while the daemon is alive to preserve audit hash chain integrity.`,
+          );
+        }
+      } else {
+        saveHostPolicy(paths.policyPath, workingPolicy);
+        const auditLog = new AuditLog(dataDir, workingPolicy.hostId, {
+          enabled: workingPolicy.auditEnabled !== false,
+        });
+        for (const r of reconciled) {
+          auditLog.append({
+            event: 'peer.ownership_backfilled',
+            decision: 'allow',
+            actor: 'human_cli',
+            details: {
+              peerHostId: r.peerHostId,
+              identityIss: r.identityIss ?? null,
+              identitySub: r.identitySub ?? null,
+              identityEmail: r.identityEmail ?? null,
+              identityProvider: r.identityProvider ?? null,
+              sameOwner: true,
+              maxAllowedModePreserved: r.maxAllowedMode,
+            },
+          });
         }
       }
     }

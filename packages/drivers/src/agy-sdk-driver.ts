@@ -25,6 +25,7 @@ import {
   isWellFormedSwarmToken,
   NdjsonFramer,
   normalizeAffectedPath,
+  normalizePermissionAffectedPaths,
   sha256Hex,
   SWARM_BOARD_PIPE_ENV_VAR,
   SWARM_BOARD_TOKEN_ENV_VAR,
@@ -194,7 +195,7 @@ function isPlatformNormalizedPathCandidate(raw: string): boolean {
 }
 
 function canonicalAffectedPathKey(normalized: string, platform: NodeJS.Platform): string {
-  return platform === 'win32' ? normalized.toLowerCase() : normalized;
+  return platform === 'win32' ? normalized.replace(/\\/g, '/').toLowerCase() : normalized;
 }
 
 function getEnvValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
@@ -1915,11 +1916,12 @@ export class AgySdkDriver implements HostDriver {
     const rawPermAffectedPaths = Array.isArray(params['affectedPaths'])
       ? params['affectedPaths'].filter((p): p is string => typeof p === 'string' && p.length > 0)
       : [];
-    const dedupedPermAffectedPaths =
+    const preservedPermAffectedPaths =
       rawPermAffectedPaths.length > 0
-        ? dedupeAffectedPaths(rawPermAffectedPaths, this.#platform)
+        ? normalizePermissionAffectedPaths(rawPermAffectedPaths, this.#platform)
         : [];
-    const affectedPaths = dedupedPermAffectedPaths.length > 0 ? dedupedPermAffectedPaths : undefined;
+    const affectedPaths =
+      preservedPermAffectedPaths.length > 0 ? preservedPermAffectedPaths : undefined;
     const options = normalizePermissionOptions(params['options']);
 
     // Fail closed if no permission handler is attached

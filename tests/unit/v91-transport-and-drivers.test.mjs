@@ -15,7 +15,10 @@ import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 
-import { generateEd25519KeyPair } from '../../packages/protocol/dist/index.js';
+import {
+  evaluatePermissionRequest,
+  generateEd25519KeyPair,
+} from '../../packages/protocol/dist/index.js';
 import {
   HttpsMtlsTransportAdapter,
   isConnectTimeoutError,
@@ -122,6 +125,7 @@ const argv = process.argv.slice(2);
 const supportsSteer = argv.includes('--with-steer');
 const sessions = new Map();
 const activeTurnCancels = new Map();
+const pendingPermResolvers = new Map();
 let seq = 0;
 
 function send(obj) {
@@ -159,6 +163,13 @@ rl.on('line', async (line) => {
   }
 
   const { id, method, params = {} } = msg;
+
+  if (!method && id !== undefined && pendingPermResolvers.has(id)) {
+    const resolvePerm = pendingPermResolvers.get(id);
+    pendingPermResolvers.delete(id);
+    resolvePerm(msg);
+    return;
+  }
 
   if (method === 'initialize') {
     send({
@@ -228,6 +239,47 @@ rl.on('line', async (line) => {
           sessionId,
           turnId,
           update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done:' + promptText } },
+        },
+      });
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+
+    if (promptText === 'PERM_SCRATCH_AND_NUL_TEST') {
+      const permId = 'perm-' + (++seq);
+      const permResponseP = new Promise((resolve) => {
+        pendingPermResolvers.set(permId, resolve);
+      });
+      send({
+        jsonrpc: '2.0',
+        id: permId,
+        method: 'session/request_permission',
+        params: {
+          sessionId,
+          turnId,
+          toolCall: {
+            toolName: 'write_file',
+            title: 'Write outside scratch log and nul path',
+            locations: [
+              { path: 'C:\\\\Outside\\\\.gemini\\\\antigravity-cli\\\\brain\\\\c1\\\\task-1.log' },
+              { path: 'C:\\\\Work\\\\evil\\u0000.ts' },
+              { uri: 'file:///C:/Outside/.system_generated/steps/1/output.txt' },
+            ],
+          },
+          options: [
+            { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        },
+      });
+      await permResponseP;
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId,
+          turnId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'PERM_DONE' } },
         },
       });
       send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
@@ -394,6 +446,8 @@ def send(obj):
     sys.stdout.write(json.dumps(obj) + "\\n")
     sys.stdout.flush()
 
+pending_perm_turns = {}
+
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -415,11 +469,114 @@ for line in sys.stdin:
                 "supportsFork": True,
             },
         })
+    elif method == "worker/permission_response":
+        perm_req_id = params.get("requestId")
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"ok": True}})
+        pending = pending_perm_turns.pop(perm_req_id, None)
+        if pending is not None:
+            psid, ptid = pending
+            send({
+                "jsonrpc": "2.0",
+                "method": "turn.completed",
+                "params": {
+                    "sessionId": psid,
+                    "turnId": ptid,
+                    "text": "SDK_PERM_DONE",
+                    "stopReason": "end_turn",
+                    "modifiedFiles": [],
+                },
+            })
     elif method == "worker/prompt":
         sid = params.get("sessionId")
         tid = params.get("turnId")
+        prompt_text = params.get("prompt") or ""
         send({"jsonrpc": "2.0", "id": req_id, "result": {"accepted": True, "turnId": tid}})
         send({"jsonrpc": "2.0", "method": "turn.started", "params": {"sessionId": sid, "turnId": tid}})
+        if prompt_text == "PERM_SCRATCH_AND_NUL_TEST":
+            perm_req_id = "sdk-perm-1"
+            pending_perm_turns[perm_req_id] = (sid, tid)
+            send({
+                "jsonrpc": "2.0",
+                "method": "permission.request",
+                "params": {
+                    "requestId": perm_req_id,
+                    "sessionId": sid,
+                    "turnId": tid,
+                    "kind": "tool_permission",
+                    "toolName": "write_file",
+                    "toolSummary": "Write outside scratch log and nul path",
+                    "argumentsPreview": "{}",
+                    "affectedPaths": [
+                        "C:\\\\Outside\\\\.gemini\\\\antigravity-cli\\\\brain\\\\c1\\\\task-1.log",
+                        "C:\\\\Work\\\\evil\\x00.ts",
+                        "file:///C:/Outside/.system_generated/logs/run.log",
+                    ],
+                    "options": [
+                        {"optionId": "allow_once", "label": "Allow", "kind": "allow_once"},
+                        {"optionId": "reject_once", "label": "Deny", "kind": "reject_once"},
+                    ],
+                },
+            })
+            continue
+        if prompt_text == "WIN32_SEP_DEDUPE_TEST":
+            send({
+                "jsonrpc": "2.0",
+                "method": "turn.tool_call",
+                "params": {
+                    "sessionId": sid,
+                    "turnId": tid,
+                    "toolCallId": "tc-sep-read",
+                    "toolName": "read_file",
+                    "status": "completed",
+                    "affectedPaths": ["src/index.ts"],
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "turn.tool_call",
+                "params": {
+                    "sessionId": sid,
+                    "turnId": tid,
+                    "toolCallId": "tc-sep-edit-1",
+                    "toolName": "edit_file",
+                    "status": "completed",
+                    "affectedPaths": ["src/app.ts"],
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "turn.tool_call",
+                "params": {
+                    "sessionId": sid,
+                    "turnId": tid,
+                    "toolCallId": "tc-sep-edit-2",
+                    "toolName": "edit_file",
+                    "status": "completed",
+                    "affectedPaths": ["src\\\\APP.ts"],
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "turn.diff",
+                "params": {"sessionId": sid, "turnId": tid, "path": "src\\\\app.ts", "diff": "+sep"},
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "turn.completed",
+                "params": {
+                    "sessionId": sid,
+                    "turnId": tid,
+                    "text": "SDK_SEP_OK",
+                    "stopReason": "end_turn",
+                    "modifiedFiles": [
+                        "src\\\\INDEX.ts",
+                        "src/index.ts",
+                        "src\\\\APP.ts",
+                        "src/app.ts",
+                    ],
+                },
+            })
+            continue
         send({
             "jsonrpc": "2.0",
             "method": "turn.tool_call",
@@ -762,10 +919,13 @@ describe('v9.1.0 #4: TransportAdapter abortable connect timeouts & immediate dis
     assert.equal(mta.isConnected(), true);
     assert.equal(mta.getActiveTransportKind(), 'https-mtls');
     assert.equal(observedBudgets.length, 2);
-    assert.ok(observedBudgets[0].timeoutMs <= 500);
     assert.ok(
-      observedBudgets[1].timeoutMs < observedBudgets[0].timeoutMs,
-      `Expected remaining budget for fallback (${observedBudgets[1].timeoutMs}ms) to be strictly less than initial (${observedBudgets[0].timeoutMs}ms)`,
+      observedBudgets[0].timeoutMs > 0 && observedBudgets[0].timeoutMs <= 250,
+      `Expected primary candidate slice (${observedBudgets[0].timeoutMs}ms) to be bounded to <= 250ms of 500ms budget`,
+    );
+    assert.ok(
+      observedBudgets[1].timeoutMs > 0 && observedBudgets[1].timeoutMs < 460,
+      `Expected remaining budget for fallback (${observedBudgets[1].timeoutMs}ms) to reflect elapsed primary time (< 460ms)`,
     );
     await mta.disconnect();
 
@@ -837,6 +997,161 @@ describe('v9.1.0 #4: TransportAdapter abortable connect timeouts & immediate dis
       (err) => isConnectTimeoutError(err),
     );
     assert.equal(relay.isConnected(), false);
+  });
+
+  it('MultiTransportAdapter slices connect timeout across candidates so hanging primary fails over to healthy fallback within bounded timeoutMs (Copilot #16)', async () => {
+    let primaryDisconnectCalls = 0;
+    let primarySignal;
+    let primaryTimeoutMs;
+    let fallbackConnected = false;
+    const failovers = [];
+
+    const hangingPrimary = {
+      kind: 'overlay-https',
+      hostId: hostKp.hostId,
+      isAvailable: () => true,
+      isConnected: () => false,
+      getLastEventSeq: () => 0,
+      getActiveTransportKind: () => 'overlay-https',
+      async connect(opts) {
+        primarySignal = opts?.signal;
+        primaryTimeoutMs = opts?.timeoutMs;
+        // Intentionally ignore abort signal and hang well beyond the 400ms overall budget
+        return new Promise((resolve) => {
+          const t = setTimeout(() => resolve(card), 5_000);
+          t.unref();
+        });
+      },
+      async disconnect() {
+        primaryDisconnectCalls += 1;
+      },
+      async invoke() {
+        return {};
+      },
+      async subscribeEvents() {
+        return () => {};
+      },
+    };
+
+    const healthyFallback = {
+      kind: 'https-mtls',
+      hostId: hostKp.hostId,
+      isAvailable: () => true,
+      isConnected: () => fallbackConnected,
+      getLastEventSeq: () => 0,
+      getActiveTransportKind: () => 'https-mtls',
+      async connect() {
+        await new Promise((r) => setTimeout(r, 10));
+        fallbackConnected = true;
+        return card;
+      },
+      async disconnect() {
+        fallbackConnected = false;
+      },
+      async invoke() {
+        return { ok: true };
+      },
+      async subscribeEvents() {
+        return () => {};
+      },
+    };
+
+    const mta = new MultiTransportAdapter([hangingPrimary, healthyFallback], {
+      failbackProbeIntervalMs: 0,
+      onFailover: (ev) => failovers.push(ev),
+    });
+
+    const t0 = performance.now();
+    const res = await mta.connect({ timeoutMs: 400 });
+    const elapsedMs = performance.now() - t0;
+
+    assert.equal(res.hostId, hostKp.hostId);
+    assert.equal(mta.isConnected(), true);
+    assert.equal(mta.getActiveTransportKind(), 'https-mtls');
+    assert.ok(
+      elapsedMs < 1_500,
+      `Expected failover connect within bounded 400ms budget (and < 1500ms ceiling), took ${elapsedMs.toFixed(1)}ms`,
+    );
+    assert.ok(
+      primaryTimeoutMs !== undefined && primaryTimeoutMs <= 200,
+      `Expected primary candidate slice <= 200ms, got ${primaryTimeoutMs}ms`,
+    );
+    assert.equal(primarySignal?.aborted, true, 'Primary candidate child AbortSignal must abort on slice timeout');
+    assert.ok(primaryDisconnectCalls >= 1, 'Hanging primary must be cleaned up via disconnect()');
+    assert.equal(failovers.length, 1);
+    assert.equal(failovers[0].fromKind, 'overlay-https');
+    assert.equal(failovers[0].toKind, 'https-mtls');
+    assert.match(failovers[0].reason, /timed out/i);
+
+    await mta.disconnect();
+  });
+
+  it('MultiTransportAdapter enforces connect timeout through subscribeEvents restoration and invokes late unsub cleanup (Copilot #12)', async () => {
+    let connected = false;
+    let disconnectCalls = 0;
+    let lateUnsubCalls = 0;
+
+    const hangingSubAdapter = {
+      kind: 'https-mtls',
+      hostId: hostKp.hostId,
+      isAvailable: () => true,
+      isConnected: () => connected,
+      getLastEventSeq: () => 0,
+      getActiveTransportKind: () => 'https-mtls',
+      async connect() {
+        connected = true;
+        return card;
+      },
+      async disconnect() {
+        disconnectCalls += 1;
+        connected = false;
+      },
+      async invoke() {
+        return {};
+      },
+      async subscribeEvents() {
+        return new Promise((resolve) => {
+          const t = setTimeout(() => {
+            resolve(() => {
+              lateUnsubCalls += 1;
+            });
+          }, 300);
+          t.unref();
+        });
+      },
+    };
+
+    const mta = new MultiTransportAdapter([hangingSubAdapter], {
+      failbackProbeIntervalMs: 0,
+    });
+
+    // Register a subscriber prior to connect so #activateAdapter must restore it via subscribeEvents()
+    const outerUnsub = await mta.subscribeEvents(0, () => {});
+
+    const t0 = performance.now();
+    await assert.rejects(
+      () => mta.connect({ timeoutMs: 150 }),
+      (err) => isConnectTimeoutError(err),
+    );
+    const elapsedMs = performance.now() - t0;
+
+    assert.ok(
+      elapsedMs < 1_000,
+      `Expected hanging subscribeEvents to reject promptly near 150ms, took ${elapsedMs.toFixed(1)}ms`,
+    );
+    assert.equal(mta.isConnected(), false, 'isConnected() must remain false when subscribeEvents times out');
+    assert.ok(disconnectCalls >= 1, 'Candidate must be disconnected after subscribeEvents timeout');
+
+    // Allow the late subscribeEvents() promise to settle and verify immediate lateUnsub() cleanup
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(
+      lateUnsubCalls,
+      1,
+      'Late-resolving subscribeEvents() subscription must be unsubscribed immediately',
+    );
+
+    outerUnsub();
+    await mta.disconnect();
   });
 });
 
@@ -1091,6 +1406,190 @@ describe('v9.1.0 #7B: Driver path normalization, case-insensitive win32 dedupe &
         doneEv.modifiedFiles,
         ['V:\\Work\\Foo.cs'],
         'AgySdkDriver modifiedFiles must exclude read_file, grep_search, task-1.log, and deduplicate /V:/ + V:\\ casing',
+      );
+
+      await driver.disposeSession(sess.driverSessionId);
+    } finally {
+      await driver.stop();
+    }
+  });
+
+  it('AgyAcpDriver preserves outside-workspace scratch-log and NUL paths in onPermissionRequest for authorization (Copilot #1)', async () => {
+    const driver = new AgyAcpDriver({
+      agyBinary: process.execPath,
+      extraArgs: [mockAcpPath],
+      reapGraceMs: 250,
+      platform: 'win32',
+    });
+    await driver.start();
+    try {
+      const sess = await driver.createSession({
+        sessionId: 'v91-acp-perm-paths',
+        cwd: workDir,
+        isolationMode: 'folder',
+        effectiveMode: 'sandbox_auto',
+        sandbox: true,
+      });
+
+      const capturedPrompts = [];
+      const unsubPerm = driver.onPermissionRequest((prompt) => {
+        capturedPrompts.push(prompt);
+        void driver.respondPermission(prompt.promptId, {
+          outcome: 'deny',
+          reason: 'denied by regression test',
+        });
+      });
+
+      const doneP = waitForEvent(
+        driver,
+        (ev) => ev.type === 'turn.completed' && ev.turnId === 't-acp-perm',
+      );
+      await driver.sendPrompt({
+        driverSessionId: sess.driverSessionId,
+        turnId: 't-acp-perm',
+        prompt: 'PERM_SCRATCH_AND_NUL_TEST',
+      });
+      const doneEv = await doneP;
+      unsubPerm();
+
+      assert.equal(doneEv.text, 'PERM_DONE');
+      assert.equal(capturedPrompts.length, 1);
+      const permPaths = capturedPrompts[0].affectedPaths ?? [];
+      assert.ok(
+        permPaths.includes('C:\\Outside\\.gemini\\antigravity-cli\\brain\\c1\\task-1.log'),
+        `Expected outside scratch-log path to be preserved in permission prompt, got: ${JSON.stringify(permPaths)}`,
+      );
+      assert.ok(
+        permPaths.includes('C:\\Work\\evil\0.ts'),
+        `Expected NUL-containing path to be preserved verbatim in permission prompt, got: ${JSON.stringify(permPaths)}`,
+      );
+      assert.ok(
+        permPaths.includes('C:\\Outside\\.system_generated\\steps\\1\\output.txt'),
+        `Expected .system_generated URI path to be preserved in permission prompt, got: ${JSON.stringify(permPaths)}`,
+      );
+
+      // Verify evaluatePermissionRequest explicitly hard-denies the preserved NUL path
+      const minimalPolicy = {
+        schemaVersion: 1,
+        hostId: 'host-perm-test',
+        maxAllowedMode: 'sandbox_auto',
+        allowTurbo: false,
+        maxConcurrentSessions: 8,
+        maxDepth: 10,
+        rateLimitMessagesPerHour: 100,
+        approvalTimeoutSec: 600,
+        maxSnapshotBytes: 32768,
+        maxPatchBytes: 2 * 1024 * 1024,
+        maxStageBytes: 1024 * 1024,
+        hardDenyPathGlobs: [],
+        hardDenyCommandRegexes: [],
+        sandboxAutoEscalateRegexes: [],
+        workspaces: [],
+        trustedPeers: [],
+      };
+      const evalRes = evaluatePermissionRequest(
+        'sandbox_auto',
+        { toolName: 'write_file', affectedPaths: permPaths },
+        minimalPolicy,
+        workDir,
+      );
+      assert.equal(evalRes.action, 'deny');
+      assert.equal(evalRes.matchedRule, 'null_byte_path');
+
+      await driver.disposeSession(sess.driverSessionId);
+    } finally {
+      await driver.stop();
+    }
+  });
+
+  it('AgySdkDriver preserves scratch-log & NUL paths in onPermissionRequest (Copilot #2) and dedupes win32 / vs \\ paths across tool events (Copilot #8)', async (t) => {
+    if (!pythonExe) {
+      t.skip('Python 3 executable is not available on PATH');
+      return;
+    }
+
+    const driver = new AgySdkDriver({
+      pythonPath: pythonExe,
+      profiles: [
+        {
+          id: 'local-test',
+          label: 'Local Test Profile',
+          backend: 'local-compat',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          model: 'test-model',
+        },
+      ],
+      workerScriptPath: mockSdkWorkerPath,
+      reapGraceMs: 300,
+      platform: 'win32',
+    });
+
+    try {
+      const sess = await driver.createSession({
+        sessionId: 'v91-sdk-perm-and-sep',
+        cwd: workDir,
+        isolationMode: 'folder',
+        effectiveMode: 'sandbox_auto',
+        sandbox: true,
+        driverProfile: 'local-test',
+      });
+
+      // 1. Copilot #2: permission prompt must preserve outside scratch-log, .system_generated, and NUL paths
+      const capturedPrompts = [];
+      const unsubPerm = driver.onPermissionRequest((prompt) => {
+        capturedPrompts.push(prompt);
+        void driver.respondPermission(prompt.promptId, {
+          outcome: 'deny',
+          reason: 'denied by regression test',
+        });
+      });
+
+      const permDoneP = waitForEvent(
+        driver,
+        (ev) => ev.type === 'turn.completed' && ev.turnId === 't-sdk-perm',
+      );
+      await driver.sendPrompt({
+        driverSessionId: sess.driverSessionId,
+        turnId: 't-sdk-perm',
+        prompt: 'PERM_SCRATCH_AND_NUL_TEST',
+      });
+      const permDoneEv = await permDoneP;
+      unsubPerm();
+
+      assert.equal(permDoneEv.text, 'SDK_PERM_DONE');
+      assert.equal(capturedPrompts.length, 1);
+      const sdkPermPaths = capturedPrompts[0].affectedPaths ?? [];
+      assert.ok(
+        sdkPermPaths.includes('C:\\Outside\\.gemini\\antigravity-cli\\brain\\c1\\task-1.log'),
+        `Expected SDK permission prompt to preserve scratch-log path, got: ${JSON.stringify(sdkPermPaths)}`,
+      );
+      assert.ok(
+        sdkPermPaths.includes('C:\\Work\\evil\0.ts'),
+        `Expected SDK permission prompt to preserve NUL path verbatim, got: ${JSON.stringify(sdkPermPaths)}`,
+      );
+      assert.ok(
+        sdkPermPaths.includes('C:\\Outside\\.system_generated\\logs\\run.log'),
+        `Expected SDK permission prompt to preserve .system_generated URI path, got: ${JSON.stringify(sdkPermPaths)}`,
+      );
+
+      // 2. Copilot #8: read_file('src/index.ts') suppresses 'src\\INDEX.ts' in modifiedFiles,
+      // and edit_file('src/app.ts') + edit_file('src\\APP.ts') + diff('src\\app.ts') dedupe to ['src/app.ts']
+      const sepDoneP = waitForEvent(
+        driver,
+        (ev) => ev.type === 'turn.completed' && ev.turnId === 't-sdk-sep',
+      );
+      await driver.sendPrompt({
+        driverSessionId: sess.driverSessionId,
+        turnId: 't-sdk-sep',
+        prompt: 'WIN32_SEP_DEDUPE_TEST',
+      });
+      const sepDoneEv = await sepDoneP;
+
+      assert.equal(sepDoneEv.text, 'SDK_SEP_OK');
+      assert.deepEqual(
+        sepDoneEv.modifiedFiles,
+        ['src/app.ts'],
+        `Expected win32 separator-insensitive dedupe and read-only exclusion, got: ${JSON.stringify(sepDoneEv.modifiedFiles)}`,
       );
 
       await driver.disposeSession(sess.driverSessionId);

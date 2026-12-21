@@ -178,6 +178,7 @@ interface ActiveSseStream {
 
 interface SocketWhoisCacheEntry {
   readonly stableId: string | null;
+  readonly attestation?: OverlayWhoisAttestation | null | undefined;
   readonly expiresAtMs: number;
 }
 
@@ -220,6 +221,8 @@ export class HostHttpsServer {
   readonly #requireOverlayWhoisOnTailnet: boolean;
   readonly #socketWhoisCache = new WeakMap<object, SocketWhoisCacheEntry>();
   readonly #auditedVerifiedSockets = new WeakSet<object>();
+  readonly #legacyBackfillAttemptedSockets = new WeakMap<object, Set<string>>();
+  readonly #legacyBackfillPeerCooldown = new Map<string, number>();
   readonly #keepaliveIntervalMs: number;
   readonly #maxBodyBytes: number;
   readonly #cert: string | Buffer;
@@ -682,6 +685,7 @@ export class HostHttpsServer {
           resolvedStableId = att?.overlayNodeStableId ?? null;
           this.#socketWhoisCache.set(req.socket, {
             stableId: resolvedStableId,
+            attestation: att,
             expiresAtMs: Date.now() + SOCKET_WHOIS_CACHE_TTL_MS,
           });
         } catch (err) {
@@ -762,6 +766,124 @@ export class HostHttpsServer {
     }
 
     return { ok: true };
+  }
+
+  /**
+   * Best-effort server-verified `overlay-whois` ownership auto-backfill when an already-trusted
+   * legacy peer (`sameOwner === undefined && !identitySub`) reconnects over Tailnet.
+   * Never disrupts an already-authenticated request on non-Tailnet, tagged, or transient whois failures.
+   */
+  async #tryBackfillLegacyOverlayPeer(
+    req: IncomingMessage,
+    knownPeer: TrustedPeerPolicy,
+  ): Promise<TrustedPeerPolicy> {
+    if (
+      !this.#overlayWhoisVerifierFn ||
+      knownPeer.revoked === true ||
+      knownPeer.sameOwner !== undefined ||
+      Boolean(knownPeer.identitySub?.trim()) ||
+      this.#daemon.policyEngine.isPeerRevoked(knownPeer.peerHostId)
+    ) {
+      return knownPeer;
+    }
+
+    const policy = this.#daemon.policyEngine.getPolicy();
+    if (
+      policy.enrollment?.enabled !== true ||
+      policy.enrollment?.allowOverlayWhois !== true ||
+      !policy.enrollment?.ownerIdentity
+    ) {
+      return knownPeer;
+    }
+
+    let attemptedPeers = this.#legacyBackfillAttemptedSockets.get(req.socket);
+    if (attemptedPeers?.has(knownPeer.peerHostId)) {
+      return this.#daemon.policyEngine.findTrustedPeer(knownPeer.peerHostId) ?? knownPeer;
+    }
+
+    const remoteIp = req.socket.remoteAddress ?? '';
+    const remotePort = req.socket.remotePort ?? 0;
+    const normIp = normalizeOverlayRemoteIp(remoteIp);
+    const cooldownKey = `${knownPeer.peerHostId}|${normIp}`;
+    const nowMs = Date.now();
+    const cooldownUntil = this.#legacyBackfillPeerCooldown.get(cooldownKey);
+    if (cooldownUntil !== undefined && cooldownUntil > nowMs) {
+      return this.#daemon.policyEngine.findTrustedPeer(knownPeer.peerHostId) ?? knownPeer;
+    }
+
+    if (!attemptedPeers) {
+      attemptedPeers = new Set<string>();
+      this.#legacyBackfillAttemptedSockets.set(req.socket, attemptedPeers);
+    }
+    attemptedPeers.add(knownPeer.peerHostId);
+    if (this.#legacyBackfillPeerCooldown.size >= 256) {
+      for (const [k, exp] of this.#legacyBackfillPeerCooldown.entries()) {
+        if (exp <= nowMs) this.#legacyBackfillPeerCooldown.delete(k);
+      }
+      if (this.#legacyBackfillPeerCooldown.size >= 256) {
+        const oldest = this.#legacyBackfillPeerCooldown.keys().next().value;
+        if (oldest !== undefined) this.#legacyBackfillPeerCooldown.delete(oldest);
+      }
+    }
+    this.#legacyBackfillPeerCooldown.set(cooldownKey, nowMs + SOCKET_WHOIS_CACHE_TTL_MS);
+
+    try {
+      let att: OverlayWhoisAttestation | null = null;
+      if (this.#overlayWhoisInstance) {
+        const peerIdentity = await this.#overlayWhoisInstance.resolveRemotePeer(
+          remoteIp,
+          remotePort,
+          req.socket,
+        );
+        if (!peerIdentity || peerIdentity.isTagged || !peerIdentity.email) {
+          return knownPeer;
+        }
+        att = await this.#overlayWhoisInstance.verify(
+          remoteIp,
+          remotePort,
+          knownPeer.peerHostId,
+          knownPeer.publicKeyPem,
+          req.socket,
+        );
+      } else {
+        const cached = this.#socketWhoisCache.get(req.socket);
+        if (
+          cached &&
+          cached.expiresAtMs > nowMs &&
+          (cached.attestation === null ||
+            cached.attestation?.deviceHostId === knownPeer.peerHostId)
+        ) {
+          att = cached.attestation;
+        } else {
+          att = await this.#overlayWhoisVerifierFn(
+            remoteIp,
+            remotePort,
+            knownPeer.peerHostId,
+            knownPeer.publicKeyPem,
+          );
+          this.#socketWhoisCache.set(req.socket, {
+            stableId: att?.overlayNodeStableId ?? null,
+            attestation: att,
+            expiresAtMs: Date.now() + SOCKET_WHOIS_CACHE_TTL_MS,
+          });
+        }
+      }
+
+      if (!att) {
+        return knownPeer;
+      }
+
+      const res = this.#daemon.tryBackfillTrustedPeerOwnership(att, {
+        serverVerifiedOverlayWhois: true,
+      });
+      if (res.backfilled && res.peer) {
+        return res.peer;
+      }
+    } catch {
+      // Best-effort auto-backfill: never break an already-authenticated request.
+    }
+
+    return this.#daemon.policyEngine.findTrustedPeer(knownPeer.peerHostId) ?? knownPeer;
   }
 
   /**
@@ -1029,7 +1151,7 @@ export class HostHttpsServer {
     rawBody: string,
     pop: ParsedPopHeaders,
     knownPeer: TrustedPeerPolicy,
-  ): Promise<boolean> {
+  ): Promise<TrustedPeerPolicy | null> {
     const pathAndQuery = `${parsedUrl.pathname}${parsedUrl.search}`;
     const bodySha256Hex = method === 'POST' ? computePopBodySha256Hex(rawBody) : EMPTY_BODY_SHA256_HEX;
     const sigOk = verifyPopSignature(
@@ -1048,19 +1170,19 @@ export class HostHttpsServer {
     if (!sigOk) {
       this.#auditPopRejection(pop.peerHostId, 'invalid_pop_signature_swarm', parsedUrl.pathname);
       sendJson(res, 403, { error: 'Invalid Ed25519 PoP signature.' });
-      return false;
+      return null;
     }
     if (!this.#popReplayCache.checkAndRemember(pop.peerHostId, pop.nonce, Date.now())) {
       this.#auditPopRejection(pop.peerHostId, 'nonce_replay', parsedUrl.pathname);
       sendJson(res, 401, { error: 'PoP nonce replay detected.' });
-      return false;
+      return null;
     }
     const pinCheck = await this.#verifyPinnedOverlayPeer(req, knownPeer, parsedUrl.pathname);
     if (!pinCheck.ok) {
       sendJson(res, pinCheck.status, { error: pinCheck.error });
-      return false;
+      return null;
     }
-    return true;
+    return this.#tryBackfillLegacyOverlayPeer(req, knownPeer);
   }
 
   async #handleSwarmRegistryListRoute(
@@ -1077,7 +1199,7 @@ export class HostHttpsServer {
     if (!this.#verifySwarmPeerHeaders(res, parsedUrl, auth)) {
       return;
     }
-    const sigPinOk = await this.#verifySwarmPeerSignatureAndPin(
+    const verifiedPeer = await this.#verifySwarmPeerSignatureAndPin(
       req,
       res,
       parsedUrl,
@@ -1086,9 +1208,9 @@ export class HostHttpsServer {
       auth.pop,
       auth.knownPeer,
     );
-    if (!sigPinOk) return;
+    if (!verifiedPeer) return;
 
-    if (!isSameOwnerPeer(auth.knownPeer, this.#daemon.policyEngine.getPolicy())) {
+    if (!isSameOwnerPeer(verifiedPeer, this.#daemon.policyEngine.getPolicy())) {
       sendJson(res, 403, {
         error: 'SWARM_REGISTRY_FORBIDDEN: peer is not a verified same-owner peer.',
       });
@@ -1147,7 +1269,7 @@ export class HostHttpsServer {
       }
     }
 
-    const sigPinOk = await this.#verifySwarmPeerSignatureAndPin(
+    const verifiedPeer = await this.#verifySwarmPeerSignatureAndPin(
       req,
       res,
       parsedUrl,
@@ -1156,12 +1278,12 @@ export class HostHttpsServer {
       auth.pop,
       auth.knownPeer,
     );
-    if (!sigPinOk) return;
+    if (!verifiedPeer) return;
 
     const peerId = auth.authedPeerHostId;
 
     if (action === 'meta' && method === 'POST') {
-      if (!isSameOwnerPeer(auth.knownPeer, this.#daemon.policyEngine.getPolicy())) {
+      if (!isSameOwnerPeer(verifiedPeer, this.#daemon.policyEngine.getPolicy())) {
         sendJson(res, 403, {
           error: 'SWARM_REGISTRY_FORBIDDEN: peer is not a verified same-owner peer.',
         });
@@ -1441,10 +1563,10 @@ export class HostHttpsServer {
       let parsedBody: unknown;
       let hasParsedBody = false;
       let serverVerifiedOverlayWhois = false;
+      let isEnrollCall = false;
 
       if (auth.pop) {
         let verifyPubKeyPem: string | undefined = auth.knownPeer?.publicKeyPem;
-        let isEnrollCall = false;
         let enrollParamsObj: Record<string, unknown> | null = null;
 
         if (rawBody !== undefined && rawBody.trim().length > 0) {
@@ -1609,11 +1731,16 @@ export class HostHttpsServer {
         }
       }
 
+      let effectiveKnownPeer = auth.knownPeer;
+      if (effectiveKnownPeer && !auth.pendingEnrollCandidate && !isEnrollCall) {
+        effectiveKnownPeer = await this.#tryBackfillLegacyOverlayPeer(req, effectiveKnownPeer);
+      }
+
       let fleetPeer: A2aFleetPeerAuth | undefined;
-      if (auth.authedPeerHostId && auth.knownPeer) {
+      if (auth.authedPeerHostId && effectiveKnownPeer) {
         fleetPeer = {
           peerHostId: auth.authedPeerHostId,
-          knownPeer: auth.knownPeer,
+          knownPeer: effectiveKnownPeer,
           ...(auth.lease !== undefined ? { lease: auth.lease } : {}),
         };
       }

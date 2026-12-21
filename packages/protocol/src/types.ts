@@ -822,6 +822,8 @@ export interface RemoteSessionState {
   readonly initiatedByActor?: ApprovalActor | 'mcp_agent' | 'swarm_worker' | undefined;
   readonly ownerScope?: SessionOwnerScope | undefined;
   readonly persistedHistory?: boolean | undefined;
+  /** Host policy snapshot byte ceiling (`0` = unlimited) reported by `session/get`. */
+  readonly maxSnapshotBytes?: number | undefined;
   readonly createdAt: string;
   readonly updatedAt: string;
 }

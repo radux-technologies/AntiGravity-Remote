@@ -9,6 +9,7 @@ import {
   isMutatingToolName,
   NdjsonFramer,
   normalizeAffectedPath,
+  normalizePermissionAffectedPaths,
   type DriverCapability,
   type QueuedTurnSummary,
 } from '@ag-remote/protocol';
@@ -259,14 +260,13 @@ function extractBooleanCapability(obj: Record<string, unknown> | null, keys: rea
   return false;
 }
 
-function extractAffectedPaths(
-  toolCall: Record<string, unknown> | null,
-  platform: NodeJS.Platform = process.platform,
-): string[] | undefined {
-  if (!toolCall) return undefined;
+function collectRawAffectedPaths(toolCall: Record<string, unknown> | null): string[] {
+  if (!toolCall) return [];
   const rawPaths: string[] = [];
   const addPath = (p: unknown) => {
-    if (typeof p === 'string' && p.trim()) rawPaths.push(p.trim());
+    if (typeof p === 'string' && (p.trim().length > 0 || p.includes('\0'))) {
+      rawPaths.push(p.includes('\0') ? p : p.trim());
+    }
   };
 
   if (Array.isArray(toolCall['affectedPaths'])) {
@@ -278,7 +278,12 @@ function extractAffectedPaths(
         addPath(loc);
       } else {
         const rec = asRecord(loc);
-        addPath(rec?.['path'] ?? rec?.['uri']);
+        const pathVal = rec?.['path'];
+        const uriVal = rec?.['uri'];
+        addPath(pathVal);
+        if (typeof uriVal === 'string' && uriVal !== pathVal) {
+          addPath(uriVal);
+        }
       }
     }
   }
@@ -303,8 +308,35 @@ function extractAffectedPaths(
       }
     }
   }
+  return rawPaths;
+}
+
+/**
+ * Extracts normalized, scratch-filtered target paths strictly for telemetry
+ * (`turn.tool_call.affectedPaths`) and `modifiedFiles` reporting.
+ */
+function extractAffectedPaths(
+  toolCall: Record<string, unknown> | null,
+  platform: NodeJS.Platform = process.platform,
+): string[] | undefined {
+  const rawPaths = collectRawAffectedPaths(toolCall);
   const deduped = dedupeAffectedPaths(rawPaths, platform);
   return deduped.length > 0 ? deduped : undefined;
+}
+
+/**
+ * Authorization-safe target path extractor strictly for `#handlePermissionRequest`.
+ * Preserves EVERY raw reported path (never dropping `.gemini/.../*.log`, `.system_generated/...`,
+ * malformed URIs, or NUL-containing paths) so `evaluatePermissionRequest` / workspace jail
+ * checks can explicitly deny or escalate them.
+ */
+function extractPermissionAffectedPaths(
+  toolCall: Record<string, unknown> | null,
+  platform: NodeJS.Platform = process.platform,
+): string[] | undefined {
+  const rawPaths = collectRawAffectedPaths(toolCall);
+  const preserved = normalizePermissionAffectedPaths(rawPaths, platform);
+  return preserved.length > 0 ? preserved : undefined;
 }
 
 function extractCommandLine(toolCall: Record<string, unknown> | null): string | undefined {
@@ -1503,7 +1535,7 @@ export class AgyAcpDriver implements HostDriver {
 
     const options = normalizePermissionOptions(params['options']);
     const commandLine = extractCommandLine(toolCall);
-    const affectedPaths = extractAffectedPaths(toolCall, this.#platform);
+    const affectedPaths = extractPermissionAffectedPaths(toolCall, this.#platform);
     const argumentsPreview = safeArgumentsPreview(toolCall);
 
     const promptId = randomUUID();

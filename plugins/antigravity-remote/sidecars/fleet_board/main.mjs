@@ -20097,6 +20097,70 @@ var AhpCreateSessionResultSchema = external_exports.object({
   supportsFork: external_exports.boolean().optional()
 });
 
+// packages/protocol/src/framing.ts
+import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+var DEFAULT_MCP_SNAPSHOT_BYTES = 32 * 1024;
+var DEFAULT_MAX_NDJSON_LINE_BYTES = 4 * 1024 * 1024;
+function encodeNdjsonLine(value, maxLineBytes = DEFAULT_MAX_NDJSON_LINE_BYTES) {
+  const json2 = JSON.stringify(value);
+  if (typeof json2 !== "string") {
+    throw new Error("NDJSON payload is not JSON-serializable.");
+  }
+  const byteLen = Buffer.byteLength(json2, "utf8") + 1;
+  if (byteLen > maxLineBytes) {
+    throw new Error(`NDJSON line exceeds ${maxLineBytes} byte limit (${byteLen} bytes).`);
+  }
+  return `${json2}
+`;
+}
+var NdjsonFramer = class {
+  #maxLineBytes;
+  #buffer = Buffer.alloc(0);
+  constructor(maxLineBytes = DEFAULT_MAX_NDJSON_LINE_BYTES) {
+    if (!Number.isInteger(maxLineBytes) || maxLineBytes < 64) {
+      throw new Error("maxLineBytes must be an integer >= 64.");
+    }
+    this.#maxLineBytes = maxLineBytes;
+  }
+  push(chunk) {
+    const incoming = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+    if (incoming.length === 0) return [];
+    this.#buffer = this.#buffer.length === 0 ? incoming : Buffer.concat([this.#buffer, incoming]);
+    const messages = [];
+    while (true) {
+      const nlIdx = this.#buffer.indexOf(10);
+      if (nlIdx === -1) {
+        if (this.#buffer.length > this.#maxLineBytes) {
+          this.#buffer = Buffer.alloc(0);
+          throw new Error(`NDJSON line exceeds maximum allowed size of ${this.#maxLineBytes} bytes.`);
+        }
+        break;
+      }
+      if (nlIdx > this.#maxLineBytes) {
+        this.#buffer = this.#buffer.subarray(nlIdx + 1);
+        throw new Error(`NDJSON line exceeds maximum allowed size of ${this.#maxLineBytes} bytes.`);
+      }
+      const lineBuf = this.#buffer.subarray(0, nlIdx);
+      this.#buffer = this.#buffer.subarray(nlIdx + 1);
+      const line = lineBuf.toString("utf8").trim();
+      if (!line) continue;
+      try {
+        messages.push(JSON.parse(line));
+      } catch (err) {
+        throw new Error(
+          `Malformed NDJSON frame: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+    return messages;
+  }
+  reset() {
+    this.#buffer = Buffer.alloc(0);
+  }
+};
+var MIB_BYTES = 1024 * 1024;
+
 // packages/protocol/src/swarm-board.ts
 import {
   createCipheriv,
@@ -20124,14 +20188,14 @@ import {
 } from "node:crypto";
 import {
   chmodSync,
-  existsSync,
+  existsSync as existsSync2,
   mkdirSync,
   renameSync,
   unlinkSync,
   writeFileSync
 } from "node:fs";
 import { userInfo } from "node:os";
-import { dirname } from "node:path";
+import { dirname as dirname2 } from "node:path";
 function canonicalJson(value) {
   if (value === null) return "null";
   const t = typeof value;
@@ -20250,16 +20314,16 @@ function hardenOwnerOnlyAcl(targetPath, isDir) {
   }
 }
 function ensureOwnerOnlyDir(dirPath) {
-  if (!existsSync(dirPath)) {
+  if (!existsSync2(dirPath)) {
     mkdirSync(dirPath, { recursive: true, mode: 448 });
   }
   hardenOwnerOnlyAcl(dirPath, true);
 }
 function writeFileAtomic(targetPath, content, opts = {}) {
-  const parent = dirname(targetPath);
+  const parent = dirname2(targetPath);
   if (opts.ownerOnly) {
     ensureOwnerOnlyDir(parent);
-  } else if (!existsSync(parent)) {
+  } else if (!existsSync2(parent)) {
     mkdirSync(parent, { recursive: true, mode: 493 });
   }
   const tmpPath = `${targetPath}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
@@ -20277,7 +20341,7 @@ function writeFileAtomic(targetPath, content, opts = {}) {
     }
   } catch (err) {
     try {
-      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+      if (existsSync2(tmpPath)) unlinkSync(tmpPath);
     } catch {
     }
     throw err;
@@ -21216,7 +21280,7 @@ var HostPolicySchema = external_exports.object({
   maxDepth: external_exports.number().int().min(0),
   rateLimitMessagesPerHour: external_exports.number().int().min(0),
   approvalTimeoutSec: external_exports.number().int().min(10).max(86400),
-  maxSnapshotBytes: external_exports.number().int().min(0),
+  maxSnapshotBytes: external_exports.number().int().min(0).default(DEFAULT_MCP_SNAPSHOT_BYTES),
   maxPatchBytes: external_exports.number().int().min(0),
   maxStageBytes: external_exports.number().int().min(0),
   hardDenyPathGlobs: external_exports.array(external_exports.string().min(1).max(512)),
@@ -21284,6 +21348,58 @@ var ApprovalRequestSchema = external_exports.object({
     signature: external_exports.string().min(16).max(512).optional(),
     resolvedAt: IsoTimestamp
   }).strict().optional()
+}).strict();
+var SessionSnapshotSchema = external_exports.object({
+  turnId: NonEmptyId,
+  status: external_exports.enum(["running", "completed", "failed", "cancelled", "needs_input"]),
+  text: external_exports.string(),
+  truncated: external_exports.boolean(),
+  error: external_exports.string().optional(),
+  modifiedFiles: external_exports.array(external_exports.string().max(4096)),
+  updatedAt: IsoTimestamp
+}).strict();
+var RemoteSessionStateSchema = external_exports.object({
+  sessionId: NonEmptyId,
+  driverKind: DriverKindSchema,
+  driverProfile: DriverProfileIdSchema.optional(),
+  driverSessionId: NonEmptyId,
+  hostId: NonEmptyId,
+  workspaceId: external_exports.string().min(1).max(64).optional(),
+  workspacePath: external_exports.string().min(1).max(4096).optional(),
+  isolationMode: IsolationModeSchema,
+  worktreeBranch: external_exports.string().min(1).max(256).optional(),
+  swarmContext: SwarmSessionContextSchema.optional(),
+  landingMode: LandingModeSchema.optional(),
+  ephemeralBranch: EphemeralBranchResultSchema.optional(),
+  effectiveMode: PermissionModeSchema,
+  notInherited: external_exports.array(external_exports.string().max(512)),
+  lifecycle: SessionLifecycleSchema,
+  origin: external_exports.object({
+    conversationId: NonEmptyId.optional(),
+    hostId: NonEmptyId,
+    depth: external_exports.number().int().nonnegative(),
+    onComplete: external_exports.enum(["notify_origin", "silent"])
+  }).strict(),
+  delegationChain: DelegationChainSchema,
+  lastEventSeq: external_exports.number().int().nonnegative(),
+  activeTurnId: NonEmptyId.optional(),
+  queuedCount: external_exports.number().int().nonnegative(),
+  inputNeeded: external_exports.array(ApprovalRequestSchema),
+  latestSnapshot: SessionSnapshotSchema.optional(),
+  model: external_exports.string().min(1).max(128).optional(),
+  agentName: external_exports.string().min(1).max(128).optional(),
+  supportsSteer: external_exports.boolean().optional(),
+  supportsFork: external_exports.boolean().optional(),
+  supportsModelSwitch: external_exports.boolean().optional(),
+  supportsModeSwitch: external_exports.boolean().optional(),
+  supportedModes: external_exports.array(PermissionModeSchema).optional(),
+  queuedTurnCount: external_exports.number().int().nonnegative().optional(),
+  initiatedByActor: ApprovalActorSchema.or(external_exports.literal("swarm_worker")).optional(),
+  ownerScope: SessionOwnerScopeSchema.optional(),
+  persistedHistory: external_exports.boolean().optional(),
+  maxSnapshotBytes: external_exports.number().int().min(0).max(16 * 1024 * 1024).optional(),
+  createdAt: IsoTimestamp,
+  updatedAt: IsoTimestamp
 }).strict();
 var ApprovalDecisionSchema = external_exports.object({
   schemaVersion: external_exports.literal(1),
@@ -22101,72 +22217,8 @@ var McpRuntimeStatusSchema = external_exports.object({
 }).strict();
 
 // packages/protocol/src/permissions.ts
-import { existsSync as existsSync2, lstatSync, readlinkSync, realpathSync } from "node:fs";
-import { basename, dirname as dirname2, isAbsolute, join, resolve, sep } from "node:path";
-
-// packages/protocol/src/framing.ts
-import { existsSync as existsSync3, lstatSync as lstatSync2, readlinkSync as readlinkSync2, realpathSync as realpathSync2, statSync } from "node:fs";
+import { existsSync as existsSync3, lstatSync as lstatSync2, readlinkSync as readlinkSync2, realpathSync as realpathSync2 } from "node:fs";
 import { basename as basename2, dirname as dirname3, isAbsolute as isAbsolute2, join as join2, resolve as resolve2, sep as sep2 } from "node:path";
-var DEFAULT_MCP_SNAPSHOT_BYTES = 32 * 1024;
-var DEFAULT_MAX_NDJSON_LINE_BYTES = 4 * 1024 * 1024;
-function encodeNdjsonLine(value, maxLineBytes = DEFAULT_MAX_NDJSON_LINE_BYTES) {
-  const json2 = JSON.stringify(value);
-  if (typeof json2 !== "string") {
-    throw new Error("NDJSON payload is not JSON-serializable.");
-  }
-  const byteLen = Buffer.byteLength(json2, "utf8") + 1;
-  if (byteLen > maxLineBytes) {
-    throw new Error(`NDJSON line exceeds ${maxLineBytes} byte limit (${byteLen} bytes).`);
-  }
-  return `${json2}
-`;
-}
-var NdjsonFramer = class {
-  #maxLineBytes;
-  #buffer = Buffer.alloc(0);
-  constructor(maxLineBytes = DEFAULT_MAX_NDJSON_LINE_BYTES) {
-    if (!Number.isInteger(maxLineBytes) || maxLineBytes < 64) {
-      throw new Error("maxLineBytes must be an integer >= 64.");
-    }
-    this.#maxLineBytes = maxLineBytes;
-  }
-  push(chunk) {
-    const incoming = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-    if (incoming.length === 0) return [];
-    this.#buffer = this.#buffer.length === 0 ? incoming : Buffer.concat([this.#buffer, incoming]);
-    const messages = [];
-    while (true) {
-      const nlIdx = this.#buffer.indexOf(10);
-      if (nlIdx === -1) {
-        if (this.#buffer.length > this.#maxLineBytes) {
-          this.#buffer = Buffer.alloc(0);
-          throw new Error(`NDJSON line exceeds maximum allowed size of ${this.#maxLineBytes} bytes.`);
-        }
-        break;
-      }
-      if (nlIdx > this.#maxLineBytes) {
-        this.#buffer = this.#buffer.subarray(nlIdx + 1);
-        throw new Error(`NDJSON line exceeds maximum allowed size of ${this.#maxLineBytes} bytes.`);
-      }
-      const lineBuf = this.#buffer.subarray(0, nlIdx);
-      this.#buffer = this.#buffer.subarray(nlIdx + 1);
-      const line = lineBuf.toString("utf8").trim();
-      if (!line) continue;
-      try {
-        messages.push(JSON.parse(line));
-      } catch (err) {
-        throw new Error(
-          `Malformed NDJSON frame: ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    }
-    return messages;
-  }
-  reset() {
-    this.#buffer = Buffer.alloc(0);
-  }
-};
-var MIB_BYTES = 1024 * 1024;
 
 // packages/protocol/src/ipc.ts
 import { randomUUID as randomUUID2 } from "node:crypto";

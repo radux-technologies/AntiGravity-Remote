@@ -2307,34 +2307,90 @@ export class HostDaemon {
       );
     }
 
-    // Bug #5: Cryptographic auto-backfill for existing legacy trustedPeers missing ownership metadata.
     const existingPeer = this.policyEngine.findTrustedPeer(attestation.deviceHostId);
-    if (
-      existingPeer &&
-      existingPeer.revoked !== true &&
-      existingPeer.sameOwner === undefined &&
-      !existingPeer.identitySub
-    ) {
-      const backfillRes = this.tryBackfillTrustedPeerOwnership(attestation, {
-        serverVerifiedOverlayWhois: ctx?.serverVerifiedOverlayWhois === true,
-      });
-      if (backfillRes.backfilled && backfillRes.peer) {
+    if (existingPeer) {
+      if (existingPeer.revoked === true || this.policyEngine.isPeerRevoked(existingPeer.peerHostId)) {
+        this.auditLog.append({
+          event: 'peer.enroll_rejected',
+          decision: 'deny',
+          details: {
+            peerHostId: existingPeer.peerHostId,
+            reason: 'peer_revoked',
+          },
+        });
+        throw new Error(
+          `PEER_REVOKED: peer "${existingPeer.peerHostId}" is revoked and cannot auto-enroll.`,
+        );
+      }
+      if (!spkiPublicKeysEqual(existingPeer.publicKeyPem, attestation.devicePublicKeyPem)) {
+        throw new Error(
+          `Key mismatch for existing peer "${existingPeer.peerHostId}" during peer/enroll.`,
+        );
+      }
+      if (
+        existingPeer.overlayNodeStableId &&
+        attestation.provider === 'overlay-whois' &&
+        attestation.overlayNodeStableId !== existingPeer.overlayNodeStableId
+      ) {
+        this.auditLog.append({
+          event: 'overlay.node_id_mismatch',
+          decision: 'deny',
+          actor: existingPeer.peerHostId,
+          details: {
+            expectedOverlayNodeStableId: existingPeer.overlayNodeStableId,
+            actualOverlayNodeStableId: attestation.overlayNodeStableId,
+            reason: 'enroll_pin_overwrite_blocked',
+          },
+        });
+        throw new Error(
+          `OVERLAY_NODE_MISMATCH: cannot overwrite pinned overlayNodeStableId "${existingPeer.overlayNodeStableId}" for peer "${existingPeer.peerHostId}" with "${attestation.overlayNodeStableId}".`,
+        );
+      }
+
+      // Already-trusted peer with populated ownership (`sameOwner !== undefined`):
+      // return idempotently without mutating `maxAllowedMode`, `publicKeyPem`, or disk state.
+      if (existingPeer.sameOwner !== undefined) {
         const sas = deriveSasVerificationCode(
           this.identity.hostId,
           this.identity.publicKeyPem,
-          backfillRes.peer.peerHostId,
-          backfillRes.peer.publicKeyPem,
+          existingPeer.peerHostId,
+          existingPeer.publicKeyPem,
         );
-        const autoMaxMode: 'bridged' | 'sandbox_auto' =
-          backfillRes.peer.maxAllowedMode === 'bridged' ? 'bridged' : 'sandbox_auto';
+        const reportedMaxMode: 'bridged' | 'sandbox_auto' =
+          existingPeer.maxAllowedMode === 'bridged' ? 'bridged' : 'sandbox_auto';
         return {
           enrolled: true,
-          peerHostId: backfillRes.peer.peerHostId,
-          maxAllowedMode: autoMaxMode,
+          peerHostId: existingPeer.peerHostId,
+          maxAllowedMode: reportedMaxMode,
           turboRequiresStepUp: true,
           sasCode: sas.formatted,
           card: this.getHostCard(),
         };
+      }
+
+      // Bug #5: Cryptographic auto-backfill for existing legacy trustedPeers missing ownership metadata.
+      if (!existingPeer.identitySub) {
+        const backfillRes = this.tryBackfillTrustedPeerOwnership(attestation, {
+          serverVerifiedOverlayWhois: ctx?.serverVerifiedOverlayWhois === true,
+        });
+        if (backfillRes.backfilled && backfillRes.peer) {
+          const sas = deriveSasVerificationCode(
+            this.identity.hostId,
+            this.identity.publicKeyPem,
+            backfillRes.peer.peerHostId,
+            backfillRes.peer.publicKeyPem,
+          );
+          const autoMaxMode: 'bridged' | 'sandbox_auto' =
+            backfillRes.peer.maxAllowedMode === 'bridged' ? 'bridged' : 'sandbox_auto';
+          return {
+            enrolled: true,
+            peerHostId: backfillRes.peer.peerHostId,
+            maxAllowedMode: autoMaxMode,
+            turboRequiresStepUp: true,
+            sasCode: sas.formatted,
+            card: this.getHostCard(),
+          };
+        }
       }
     }
 
@@ -3271,6 +3327,7 @@ export class HostDaemon {
     );
     return {
       ...hist.session,
+      maxSnapshotBytes: this.#getEffectiveMaxSnapshotBytes(),
       persistedHistory: true,
       ownerScope: this.#computeSessionOwnerScope(hist.creatorPeerHostId, ctx),
     };
@@ -3317,6 +3374,7 @@ export class HostDaemon {
         seenIds.add(hist.session.sessionId);
         sessions.push({
           ...hist.session,
+          maxSnapshotBytes: this.#getEffectiveMaxSnapshotBytes(),
           persistedHistory: true,
           ownerScope: this.#computeSessionOwnerScope(hist.creatorPeerHostId, ctx),
         });
@@ -3567,7 +3625,7 @@ export class HostDaemon {
     const record = this.#sessions.get(sessionId);
     if (!record || record.lifecycle === 'disposed') return;
 
-    const maxSnapBytes = this.policyEngine.getPolicy().maxSnapshotBytes;
+    const maxSnapBytes = this.#getEffectiveMaxSnapshotBytes();
     const now = ev.timestamp || new Date().toISOString();
     record.updatedAt = now;
 
@@ -4782,6 +4840,11 @@ export class HostDaemon {
     };
   }
 
+  #getEffectiveMaxSnapshotBytes(): number {
+    const policy = this.policyEngine.getPolicy();
+    return policy.unrestrictedTurbo === true ? 0 : policy.maxSnapshotBytes;
+  }
+
   #toPublicSessionState(
     rec: SessionRecord,
     includePendingApprovals: boolean,
@@ -4825,6 +4888,7 @@ export class HostDaemon {
       supportsModeSwitch: rec.supportsModeSwitch,
       supportedModes: [...rec.supportedModes],
       queuedTurnCount: liveQueueCount,
+      maxSnapshotBytes: this.#getEffectiveMaxSnapshotBytes(),
       ...(rec.initiatedByActor !== undefined ? { initiatedByActor: rec.initiatedByActor } : {}),
       ...(ownerScope !== undefined ? { ownerScope } : {}),
       createdAt: rec.createdAt,
@@ -5133,15 +5197,41 @@ export class HostDaemon {
       );
     }
 
+    const actorLabel = callerPeer ? `${parsed.actor}:${callerPeer.peerHostId}` : parsed.actor;
     const applied = this.policyEngine.updatePolicy(
       this.#paths.policyPath,
       parsed.patch,
       isRemote,
       {
         callerPeerHostId: callerPeer?.peerHostId,
-        actor: callerPeer ? `${parsed.actor}:${callerPeer.peerHostId}` : parsed.actor,
+        actor: actorLabel,
       },
     );
+
+    if (applied.changedFields.includes('trustedPeers')) {
+      const prevPeersById = new Map(
+        currentPolicy.trustedPeers.map((p) => [p.peerHostId, p]),
+      );
+      for (const nextPeer of applied.policy.trustedPeers) {
+        const prevPeer = prevPeersById.get(nextPeer.peerHostId);
+        if (prevPeer && prevPeer.sameOwner === undefined && nextPeer.sameOwner === true) {
+          this.auditLog.append({
+            event: 'peer.ownership_backfilled',
+            decision: 'allow',
+            actor: actorLabel,
+            details: {
+              peerHostId: nextPeer.peerHostId,
+              identityIss: nextPeer.identityIss ?? null,
+              identitySub: nextPeer.identitySub ?? null,
+              identityEmail: nextPeer.identityEmail ?? null,
+              identityProvider: nextPeer.identityProvider ?? null,
+              sameOwner: true,
+              maxAllowedModePreserved: nextPeer.maxAllowedMode,
+            },
+          });
+        }
+      }
+    }
 
     const nextHash = this.#computeUnifiedConfigHash(applied.policy, currentDaemonCfg);
     this.#daemonLogRing.info(

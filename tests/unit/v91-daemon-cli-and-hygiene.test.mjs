@@ -2,6 +2,7 @@ import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createPrivateKey, sign as cryptoSign } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { request as httpsRequest } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -10,18 +11,24 @@ import {
   createCapabilityLease,
   createGoogleOidcBrokerAttestation,
   dedupeAffectedPaths,
+  DEFAULT_MCP_SNAPSHOT_BYTES,
   ensureA2aPartText,
   generateEd25519KeyPair,
+  generateSelfSignedTlsCert,
   GOOGLE_OIDC_ISSUER,
   HostCardSchema,
   HostTelemetryLoadMetadataSchema,
   HostTelemetryMetadataSchema,
   RELAY_TICKET_PREFIX,
+  signHttpPopHeaders,
 } from '../../packages/protocol/dist/index.js';
 import {
   A2aExecutor,
+  A2aServer,
   assertHostDaemonHumanPrivilege,
   buildHostTelemetryMetadata,
+  createDefaultHostPolicy,
+  createHostHttpsServer,
   HostDaemon,
   HostDaemonHumanPrivilegeError,
   HostRelayConnector,
@@ -902,6 +909,20 @@ describe('v9.1.0 Bug #5: Cryptographic peer ownership auto-backfill and host rec
       assert.equal(diskPeer?.sameOwner, true);
       assert.equal(diskPeer?.identitySub, ownerIdentity.sub);
 
+      // 5b. Idempotent repeat peer/enroll for an already-trusted peer with sameOwner populated
+      // succeeds cleanly without mutating maxAllowedMode or appending duplicate audit noise.
+      const auditsBeforeRepeat = daemon.auditLog.readTail(100).length;
+      const repeatEnrollRes = await daemon.handleRpc(
+        'peer/enroll',
+        { attestation: validBrokerAtt },
+        { isRemote: true, authenticatedPeerHostId: peerKp.hostId },
+      );
+      assert.equal(repeatEnrollRes.enrolled, true);
+      assert.equal(repeatEnrollRes.peerHostId, peerKp.hostId);
+      assert.equal(repeatEnrollRes.maxAllowedMode, 'bridged');
+      assert.equal(daemon.policyEngine.findTrustedPeer(peerKp.hostId)?.maxAllowedMode, 'bridged');
+      assert.equal(daemon.auditLog.readTail(100).length, auditsBeforeRepeat);
+
       // 6. Success: server-verified overlay-whois attestation
       const overlayRes = daemon.tryBackfillTrustedPeerOwnership(overlayAtt, {
         serverVerifiedOverlayWhois: true,
@@ -969,6 +990,9 @@ describe('v9.1.0 Bug #5: Cryptographic peer ownership auto-backfill and host rec
     };
 
     const peerGood = generateEd25519KeyPair();
+    const peerOverlayVerified = generateEd25519KeyPair();
+    const peerSpoofedCard = generateEd25519KeyPair();
+    const peerPinnedEmail = generateEd25519KeyPair();
     const peerWrongSub = generateEd25519KeyPair();
     const peerWrongKey = generateEd25519KeyPair();
     const rogueKey = generateEd25519KeyPair();
@@ -989,6 +1013,30 @@ describe('v9.1.0 Bug #5: Cryptographic peer ownership auto-backfill and host rec
           peerHostId: peerGood.hostId,
           label: 'my-workstation',
           publicKeyPem: peerGood.publicKeyPem,
+          maxAllowedMode: 'bridged',
+          allowedWorkspaces: ['*'],
+          revoked: false,
+        },
+        {
+          peerHostId: peerOverlayVerified.hostId,
+          label: 'my-tailnet-box',
+          publicKeyPem: peerOverlayVerified.publicKeyPem,
+          maxAllowedMode: 'sandbox_auto',
+          allowedWorkspaces: ['*'],
+          revoked: false,
+        },
+        {
+          peerHostId: peerSpoofedCard.hostId,
+          label: 'guest-spoofed-card',
+          publicKeyPem: peerSpoofedCard.publicKeyPem,
+          maxAllowedMode: 'bridged',
+          allowedWorkspaces: ['*'],
+          revoked: false,
+        },
+        {
+          peerHostId: peerPinnedEmail.hostId,
+          label: 'guest-pinned-only',
+          publicKeyPem: peerPinnedEmail.publicKeyPem,
           maxAllowedMode: 'bridged',
           allowedWorkspaces: ['*'],
           revoked: false,
@@ -1022,6 +1070,56 @@ describe('v9.1.0 Bug #5: Cryptographic peer ownership auto-backfill and host rec
       identityProvider: 'google-oidc-broker',
       ownerEmail: 'alice@example.com',
       ownerSub: 'owner-sub-cli',
+      pairedAt: nowIso,
+    });
+    store.upsertKnownHost({
+      hostId: peerOverlayVerified.hostId,
+      displayName: 'my-tailnet-box',
+      publicKeyPem: peerOverlayVerified.publicKeyPem,
+      transport: { kind: 'overlay-https', endpoint: 'https://100.64.0.22:8443' },
+      identityProvider: 'overlay-whois',
+      ownerEmail: 'alice@example.com',
+      pairedAt: nowIso,
+    });
+    // Copilot #3 regression: manually paired guest spoofing cachedCard.ownerEmail === localEmail
+    store.upsertKnownHost({
+      hostId: peerSpoofedCard.hostId,
+      displayName: 'guest-spoofed-card',
+      publicKeyPem: peerSpoofedCard.publicKeyPem,
+      transport: { kind: 'https-mtls', endpoint: 'https://127.0.0.1:8446' },
+      identityProvider: 'pinned-key-only',
+      cachedCard: {
+        schemaVersion: 1,
+        hostId: peerSpoofedCard.hostId,
+        displayName: 'guest-spoofed-card',
+        publicKeyPem: peerSpoofedCard.publicKeyPem,
+        daemonVersion: '9.1.0',
+        resources: {
+          platform: 'linux',
+          arch: 'x64',
+          cpuCount: 4,
+          memoryBytes: 8_000_000_000,
+          freeMemoryBytes: 4_000_000_000,
+        },
+        drivers: [],
+        transports: [],
+        workspaces: [],
+        maxAllowedMode: 'bridged',
+        ownerEmail: 'alice@example.com',
+        activeSessions: 0,
+        pendingCreations: 0,
+        issuedAt: nowIso,
+      },
+      pairedAt: nowIso,
+    });
+    // Copilot #3 regression: unattested pinned-key-only entry must fail closed even with top-level ownerEmail
+    store.upsertKnownHost({
+      hostId: peerPinnedEmail.hostId,
+      displayName: 'guest-pinned-only',
+      publicKeyPem: peerPinnedEmail.publicKeyPem,
+      transport: { kind: 'https-mtls', endpoint: 'https://127.0.0.1:8447' },
+      identityProvider: 'pinned-key-only',
+      ownerEmail: 'alice@example.com',
       pairedAt: nowIso,
     });
     store.upsertKnownHost({
@@ -1067,8 +1165,23 @@ describe('v9.1.0 Bug #5: Cryptographic peer ownership auto-backfill and host rec
     const dryParsed = JSON.parse(dryOut);
     assert.equal(dryParsed.ok, true);
     assert.equal(dryParsed.dryRun, true);
-    assert.equal(dryParsed.reconciled.length, 1);
-    assert.equal(dryParsed.reconciled[0].peerHostId, peerGood.hostId);
+    assert.equal(dryParsed.reconciled.length, 2);
+    assert.ok(dryParsed.reconciled.some((r) => r.peerHostId === peerGood.hostId));
+    assert.ok(dryParsed.reconciled.some((r) => r.peerHostId === peerOverlayVerified.hostId));
+    assert.ok(
+      dryParsed.skipped.some(
+        (s) =>
+          s.peerHostId === peerSpoofedCard.hostId &&
+          s.reason === 'missing_verified_owner_evidence',
+      ),
+    );
+    assert.ok(
+      dryParsed.skipped.some(
+        (s) =>
+          s.peerHostId === peerPinnedEmail.hostId &&
+          s.reason === 'missing_verified_owner_evidence',
+      ),
+    );
     assert.ok(
       dryParsed.skipped.some(
         (s) => s.peerHostId === peerWrongSub.hostId && s.reason === 'owner_sub_mismatch',
@@ -1085,7 +1198,7 @@ describe('v9.1.0 Bug #5: Cryptographic peer ownership auto-backfill and host rec
       undefined,
     );
 
-    // Live apply mutates ONLY peerGood and preserves maxAllowedMode/publicKeyPem
+    // Live apply mutates ONLY verified peers and preserves maxAllowedMode/publicKeyPem
     let applyOut = '';
     const applyCode = await runHostDaemonCli(
       ['reconcile-peers', '--same-owner', '--data-dir', dataDir, '--json'],
@@ -1094,18 +1207,430 @@ describe('v9.1.0 Bug #5: Cryptographic peer ownership auto-backfill and host rec
     assert.equal(applyCode, 0);
     const applyParsed = JSON.parse(applyOut);
     assert.equal(applyParsed.dryRun, false);
-    assert.equal(applyParsed.reconciled.length, 1);
+    assert.equal(applyParsed.reconciled.length, 2);
 
     const finalPolicy = loadHostPolicy(paths.policyPath);
     const finalGood = finalPolicy.trustedPeers.find((p) => p.peerHostId === peerGood.hostId);
+    const finalOverlay = finalPolicy.trustedPeers.find(
+      (p) => p.peerHostId === peerOverlayVerified.hostId,
+    );
+    const finalSpoofed = finalPolicy.trustedPeers.find(
+      (p) => p.peerHostId === peerSpoofedCard.hostId,
+    );
+    const finalPinned = finalPolicy.trustedPeers.find(
+      (p) => p.peerHostId === peerPinnedEmail.hostId,
+    );
     const finalWrongSub = finalPolicy.trustedPeers.find((p) => p.peerHostId === peerWrongSub.hostId);
     const finalWrongKey = finalPolicy.trustedPeers.find((p) => p.peerHostId === peerWrongKey.hostId);
     assert.equal(finalGood?.sameOwner, true);
     assert.equal(finalGood?.identitySub, 'owner-sub-cli');
+    assert.equal(finalGood?.identityProvider, 'google-oidc-broker');
     assert.equal(finalGood?.maxAllowedMode, 'bridged');
     assert.equal(finalGood?.publicKeyPem, peerGood.publicKeyPem);
+    assert.equal(finalOverlay?.sameOwner, true);
+    assert.equal(finalOverlay?.identityEmail, 'alice@example.com');
+    assert.equal(finalOverlay?.identityProvider, 'overlay-whois');
+    assert.equal(finalOverlay?.maxAllowedMode, 'sandbox_auto');
+    assert.equal(finalSpoofed?.sameOwner, undefined);
+    assert.equal(finalPinned?.sameOwner, undefined);
     assert.equal(finalWrongSub?.sameOwner, undefined);
     assert.equal(finalWrongKey?.sameOwner, undefined);
+  });
+
+  it('routes reconcile-peers writes through a running HostDaemon over local attach IPC without forking the audit hash chain (Copilot #4)', async () => {
+    const dataDir = makeTmpDir('ag-reconcile-live-daemon-');
+    const { identity, paths } = initHostDataDir(dataDir, { displayName: 'reconcile-live-host' });
+    const ownerIdentity = {
+      iss: GOOGLE_OIDC_ISSUER,
+      sub: 'owner-sub-live-ipc',
+      email: 'live-owner@example.com',
+      emailVerified: true,
+    };
+    const legacyPeerKp = generateEd25519KeyPair();
+
+    const basePolicy = loadHostPolicy(paths.policyPath);
+    const seededPolicy = {
+      ...basePolicy,
+      enrollment: {
+        enabled: true,
+        ownerIdentity,
+        allowedIdentities: [],
+        autoEnrollMaxMode: 'sandbox_auto',
+        turboRequiresStepUp: true,
+        trustedBrokers: [],
+      },
+      trustedPeers: [
+        {
+          peerHostId: legacyPeerKp.hostId,
+          label: 'live-legacy-peer',
+          publicKeyPem: legacyPeerKp.publicKeyPem,
+          maxAllowedMode: 'bridged',
+          allowedWorkspaces: ['*'],
+          revoked: false,
+        },
+      ],
+    };
+    saveHostPolicy(paths.policyPath, seededPolicy);
+
+    const store = new LocalHubStore(dataDir);
+    store.upsertKnownHost({
+      hostId: legacyPeerKp.hostId,
+      displayName: 'live-legacy-peer',
+      publicKeyPem: legacyPeerKp.publicKeyPem,
+      transport: { kind: 'https-mtls', endpoint: 'https://127.0.0.1:8443' },
+      identityProvider: 'google-oidc-broker',
+      ownerEmail: 'live-owner@example.com',
+      ownerSub: 'owner-sub-live-ipc',
+      pairedAt: new Date().toISOString(),
+    });
+
+    const daemon = new HostDaemon({
+      dataDir,
+      identity,
+      policy: seededPolicy,
+      driver: createControllableDriver(),
+      enableLocalAttachIpc: true,
+      enableFirewallManagement: false,
+    });
+    const a2aServer = new A2aServer({
+      daemon,
+      taskDbPath: ':memory:',
+      restEnabled: false,
+      grpcEnabled: false,
+      pruneIntervalMs: 0,
+    });
+    daemon.attachA2aServer(a2aServer);
+    await daemon.start();
+
+    try {
+      let liveOut = '';
+      const code = await runHostDaemonCli(
+        ['reconcile-peers', '--same-owner', '--data-dir', dataDir, '--json'],
+        { env: {}, isTTY: true, stdout: { write: (s) => { liveOut += s; } } },
+      );
+      assert.equal(code, 0);
+      const parsed = JSON.parse(liveOut);
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.dryRun, false);
+      assert.equal(parsed.daemonReloaded, true);
+      assert.equal(parsed.reconciled.length, 1);
+      assert.equal(parsed.reconciled[0].peerHostId, legacyPeerKp.hostId);
+
+      // In-memory policy and disk policy are both updated via the running daemon
+      const memPeer = daemon.policyEngine.findTrustedPeer(legacyPeerKp.hostId);
+      assert.equal(memPeer?.sameOwner, true);
+      assert.equal(memPeer?.identitySub, 'owner-sub-live-ipc');
+      assert.equal(memPeer?.maxAllowedMode, 'bridged');
+      assert.equal(
+        loadHostPolicy(paths.policyPath).trustedPeers.find(
+          (p) => p.peerHostId === legacyPeerKp.hostId,
+        )?.sameOwner,
+        true,
+      );
+
+      // Subsequent daemon audit append MUST keep the tamper-evident hash chain valid
+      daemon.auditLog.append({
+        event: 'test.post_reconcile',
+        decision: 'allow',
+        actor: 'test',
+        details: { ok: true },
+      });
+
+      const chain = daemon.auditLog.verifyChain();
+      assert.equal(chain.valid, true, JSON.stringify(chain.firstError));
+      const tail = daemon.auditLog.readTail(50);
+      const backfillAudit = tail.find((e) => e.event === 'peer.ownership_backfilled');
+      assert.ok(backfillAudit, 'Expected peer.ownership_backfilled entry in daemon audit chain');
+      assert.equal(backfillAudit.actor, 'human_cli');
+      assert.equal(backfillAudit.details.peerHostId, legacyPeerKp.hostId);
+      assert.equal(backfillAudit.details.sameOwner, true);
+      assert.ok(tail.some((e) => e.event === 'test.post_reconcile'));
+    } finally {
+      daemon.attachA2aServer(null);
+      await a2aServer.close();
+      await daemon.stop();
+    }
+
+    // Fail-closed check: alive daemon PID with unreachable attach IPC must fail without writing disk/audit
+    const blockedDir = makeTmpDir('ag-reconcile-ipc-unreachable-');
+    const { identity: blockedIdentity, paths: blockedPaths } = initHostDataDir(blockedDir, {
+      displayName: 'unreachable-ipc-host',
+    });
+    const blockedPeerKp = generateEd25519KeyPair();
+    saveHostPolicy(blockedPaths.policyPath, {
+      ...loadHostPolicy(blockedPaths.policyPath),
+      enrollment: {
+        enabled: true,
+        ownerIdentity,
+        allowedIdentities: [],
+        autoEnrollMaxMode: 'sandbox_auto',
+        turboRequiresStepUp: true,
+        trustedBrokers: [],
+      },
+      trustedPeers: [
+        {
+          peerHostId: blockedPeerKp.hostId,
+          label: 'blocked-peer',
+          publicKeyPem: blockedPeerKp.publicKeyPem,
+          maxAllowedMode: 'bridged',
+          allowedWorkspaces: ['*'],
+          revoked: false,
+        },
+      ],
+    });
+    new LocalHubStore(blockedDir).upsertKnownHost({
+      hostId: blockedPeerKp.hostId,
+      displayName: 'blocked-peer',
+      publicKeyPem: blockedPeerKp.publicKeyPem,
+      transport: { kind: 'https-mtls', endpoint: 'https://127.0.0.1:8443' },
+      identityProvider: 'google-oidc-broker',
+      ownerEmail: 'live-owner@example.com',
+      ownerSub: 'owner-sub-live-ipc',
+      pairedAt: new Date().toISOString(),
+    });
+    writeFileSync(
+      blockedPaths.endpointPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+        pipeOrSocket:
+          process.platform === 'win32'
+            ? `\\\\.\\pipe\\ag-nonexistent-${Date.now()}-${Math.random().toString(16).slice(2)}`
+            : join(blockedDir, 'nonexistent.sock'),
+        bootToken: 'a'.repeat(64),
+        version: '9.1.0',
+        hostId: blockedIdentity.hostId,
+      }),
+      'utf8',
+    );
+    await assert.rejects(
+      () =>
+        runHostDaemonCli(['reconcile-peers', '--same-owner', '--data-dir', blockedDir, '--json'], {
+          env: {},
+          isTTY: true,
+          stdout: { write() {} },
+        }),
+      /unreachable|audit hash chain/i,
+    );
+    assert.equal(
+      loadHostPolicy(blockedPaths.policyPath).trustedPeers.find(
+        (p) => p.peerHostId === blockedPeerKp.hostId,
+      )?.sameOwner,
+      undefined,
+    );
+  });
+
+  it('auto-backfills legacy trusted peer on authenticated HostHttpsServer reconnect via server-verified overlayWhoisVerifier (Copilot #9)', async () => {
+    const ownerIdentity = {
+      iss: GOOGLE_OIDC_ISSUER,
+      sub: 'owner-sub-https-whois',
+      email: 'owner@example.com',
+      emailVerified: true,
+    };
+    const { dataDir, identity, paths, peerKp, policy } = createTestHostAndPeer({
+      maxAllowedMode: 'turbo',
+      peerMaxAllowedMode: 'bridged',
+      peerLegacy: true,
+      ownerIdentity,
+      allowOverlayWhois: true,
+    });
+
+    const daemon = new HostDaemon({
+      dataDir,
+      identity,
+      policy,
+      driver: createControllableDriver(),
+      enableLocalAttachIpc: false,
+      enableFirewallManagement: false,
+    });
+    await daemon.start();
+
+    const tlsCert = generateSelfSignedTlsCert({
+      commonName: '127.0.0.1',
+      ipAddresses: ['127.0.0.1'],
+    });
+    let whoisCalls = 0;
+    const httpsServer = createHostHttpsServer({
+      daemon,
+      host: '127.0.0.1',
+      port: 0,
+      cert: tlsCert.certPem,
+      key: tlsCert.keyPem,
+      tlsMode: 'pinned-pop',
+      taskDbPath: ':memory:',
+      overlayWhoisVerifier: async (_remoteIp, _remotePort, claimedPeerId, claimedPubKeyPem) => {
+        whoisCalls += 1;
+        return {
+          schemaVersion: 1,
+          provider: 'overlay-whois',
+          deviceHostId: claimedPeerId,
+          devicePublicKeyPem: claimedPubKeyPem,
+          overlayNodeStableId: 'node-legacy-reconnect-1',
+          overlayIp: '100.64.0.99',
+          principal: {
+            iss: 'overlay-whois',
+            sub: 'overlay:node-legacy-reconnect-1',
+            email: 'owner@example.com',
+            emailVerified: true,
+          },
+          verifiedAt: new Date().toISOString(),
+          verifiedByLocalApi: true,
+        };
+      },
+    });
+    const addr = await httpsServer.start();
+
+    const sendSignedHttps = ({ method, path, body, extraHeaders = {} }) =>
+      new Promise((resolvePromise, rejectPromise) => {
+        const popHeaders = signHttpPopHeaders({
+          method,
+          pathAndQuery: path,
+          targetHostId: identity.hostId,
+          peerHostId: peerKp.hostId,
+          privateKeyPem: peerKp.privateKeyPem,
+          ...(body !== undefined ? { body } : {}),
+        });
+        const req = httpsRequest(
+          {
+            hostname: '127.0.0.1',
+            port: addr.port,
+            path,
+            method,
+            agent: false,
+            rejectUnauthorized: false,
+            headers: {
+              ...popHeaders,
+              ...extraHeaders,
+            },
+          },
+          (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => {
+              resolvePromise({
+                statusCode: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString('utf8'),
+              });
+            });
+          },
+        );
+        req.on('error', rejectPromise);
+        if (body !== undefined) req.write(body);
+        req.end();
+      });
+
+    try {
+      assert.equal(daemon.policyEngine.findTrustedPeer(peerKp.hostId)?.sameOwner, undefined);
+
+      // 1. Authenticated POST /a2a (GetExtendedAgentCard) without ever calling peer/enroll
+      const cardBody = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'legacy-reconnect-1',
+        method: 'GetExtendedAgentCard',
+        params: { tenant: '' },
+      });
+      const res1 = await sendSignedHttps({
+        method: 'POST',
+        path: '/a2a',
+        body: cardBody,
+        extraHeaders: {
+          'Content-Type': 'application/json',
+          'A2A-Version': '1.0',
+          'A2A-Extensions': AG_A2A_EXT.HOST_TELEMETRY,
+        },
+      });
+      assert.equal(res1.statusCode, 200, res1.body);
+      assert.equal(whoisCalls, 1);
+
+      const backfilled = daemon.policyEngine.findTrustedPeer(peerKp.hostId);
+      assert.equal(backfilled?.sameOwner, true);
+      assert.equal(backfilled?.identitySub, 'overlay:node-legacy-reconnect-1');
+      assert.equal(backfilled?.identityProvider, 'overlay-whois');
+      assert.equal(backfilled?.maxAllowedMode, 'bridged');
+      assert.equal(
+        loadHostPolicy(paths.policyPath).trustedPeers.find((p) => p.peerHostId === peerKp.hostId)
+          ?.sameOwner,
+        true,
+      );
+
+      // 2. Subsequent GET /swarm succeeds immediately as same-owner peer without re-calling whois
+      const res2 = await sendSignedHttps({
+        method: 'GET',
+        path: '/swarm',
+      });
+      assert.equal(res2.statusCode, 200, res2.body);
+      assert.equal(whoisCalls, 1);
+    } finally {
+      await httpsServer.stop();
+      await daemon.stop();
+    }
+  });
+
+  it('defaults createDefaultHostPolicy.maxSnapshotBytes to 32768 and propagates host ceiling in session/get (Copilot #13)', async () => {
+    const defaultPolicy = createDefaultHostPolicy('0123456789abcdef');
+    assert.equal(DEFAULT_MCP_SNAPSHOT_BYTES, 32768);
+    assert.equal(defaultPolicy.maxSnapshotBytes, 32768);
+
+    const { dataDir, identity, policy, peerKp, lease } = createTestHostAndPeer({
+      maxAllowedMode: 'turbo',
+      peerMaxAllowedMode: 'turbo',
+    });
+    const daemon = new HostDaemon({
+      dataDir,
+      identity,
+      policy: { ...policy, unrestrictedTurbo: false, maxSnapshotBytes: 16384 },
+      driver: createControllableDriver(),
+      enableLocalAttachIpc: false,
+      enableFirewallManagement: false,
+    });
+    await daemon.start();
+
+    try {
+      const rpcCtx = { isRemote: true, authenticatedPeerHostId: peerKp.hostId };
+      const created = await daemon.handleRpc(
+        'session/create',
+        {
+          requestId: 'req-snap-cap-1',
+          lease,
+          callerMode: 'sandbox_auto',
+          requestedMode: 'sandbox_auto',
+          workspaceId: 'repo-main',
+          isolationMode: 'folder',
+          prompt: 'check snapshot cap',
+        },
+        rpcCtx,
+      );
+      const sessionId = created.session.sessionId;
+
+      const s16 = await daemon.handleRpc('session/get', { sessionId }, rpcCtx);
+      assert.equal(s16.maxSnapshotBytes, 16384);
+
+      daemon.policyEngine.reloadPolicy({
+        ...daemon.policyEngine.getPolicy(),
+        unrestrictedTurbo: false,
+        maxSnapshotBytes: 65536,
+      });
+      const s64 = await daemon.handleRpc('session/get', { sessionId }, rpcCtx);
+      assert.equal(s64.maxSnapshotBytes, 65536);
+
+      daemon.policyEngine.reloadPolicy({
+        ...daemon.policyEngine.getPolicy(),
+        maxAllowedMode: 'turbo',
+        allowTurbo: true,
+        unrestrictedTurbo: true,
+        maxSnapshotBytes: 65536,
+      });
+      const sUnrestricted = await daemon.handleRpc('session/get', { sessionId }, rpcCtx);
+      assert.equal(sUnrestricted.maxSnapshotBytes, 0);
+
+      // HostCard remains strictly v9.0.2 wire-compatible (no maxSnapshotBytes field added)
+      const card = daemon.getHostCard();
+      HostCardSchema.parse(card);
+      assert.equal('maxSnapshotBytes' in card, false);
+    } finally {
+      await daemon.stop();
+    }
   });
 });
 

@@ -185,15 +185,27 @@ export interface FramedRemoteOutput {
 
 const REMOTE_OUTPUT_OPEN_TAG = '<remote_output>\n';
 const REMOTE_OUTPUT_CLOSE_TAG = '\n</remote_output>';
+const FRAMED_HEADER_TAG_RE =
+  /^ \((?:host=[^\s()]+(?: session=[^\s()]+)?|session=[^\s()]+)\)$/;
 
 /**
- * Returns true if `text` is already a valid single-envelope output produced by
- * `frameUntrustedRemoteOutput` (with no unescaped inner `<remote_output>` tags).
+ * Structural helper that returns true if `text` strictly matches the single-envelope format
+ * produced by `frameUntrustedRemoteOutput`: line 1 must be the exact `UNTRUSTED_REMOTE_NOTICE`
+ * plus at most an optional `(host=... session=...)` tag (with NO extra arbitrary instructions),
+ * followed by `<remote_output>...</remote_output>` with no unescaped inner `<remote_output>` tags.
+ *
+ * SECURITY: NEVER use this helper to skip or bypass `frameUntrustedRemoteOutput` on untrusted
+ * remote text. Untrusted input can forge a structurally valid envelope to evade escaping or
+ * bypass `maxBytes` truncation.
  */
 export function isAlreadyFramedUntrustedOutput(text: string): boolean {
   if (!text.startsWith(UNTRUSTED_REMOTE_NOTICE)) return false;
   const firstNewline = text.indexOf('\n');
   if (firstNewline === -1) return false;
+  const headerSuffix = text.slice(UNTRUSTED_REMOTE_NOTICE.length, firstNewline);
+  if (headerSuffix.length > 0 && !FRAMED_HEADER_TAG_RE.test(headerSuffix)) {
+    return false;
+  }
   const bodyWithTags = text.slice(firstNewline + 1).trimEnd();
   if (!bodyWithTags.startsWith(REMOTE_OUTPUT_OPEN_TAG)) return false;
   if (!bodyWithTags.endsWith(REMOTE_OUTPUT_CLOSE_TAG)) return false;
@@ -205,9 +217,12 @@ export function isAlreadyFramedUntrustedOutput(text: string): boolean {
 }
 
 /**
- * Truncates raw remote agent text to `opts.maxBytes` (`0` = unlimited, default `DEFAULT_SNAPSHOT_MAX_BYTES`)
- * and wraps it in prompt-injection defense framing. Never re-wraps or truncates an already-framed envelope
- * and always preserves the closing `</remote_output>` tag.
+ * Unconditionally escapes `<remote_output` / `</remote_output` tags, truncates `rawText` to
+ * `opts.maxBytes` (`0` = unlimited, default `DEFAULT_SNAPSHOT_MAX_BYTES`), and wraps it in a
+ * fresh prompt-injection defense envelope with an intact closing `</remote_output>` tag.
+ *
+ * Never skips escaping, `maxBytes` truncation, or envelope wrapping based on inspecting
+ * untrusted input content.
  */
 export function frameUntrustedRemoteOutput(
   rawText: string,
@@ -217,18 +232,6 @@ export function frameUntrustedRemoteOutput(
     readonly maxBytes?: number | undefined;
   } = {},
 ): FramedRemoteOutput {
-  if (isAlreadyFramedUntrustedOutput(rawText)) {
-    const alreadyTruncated =
-      /\n\[\.\.\. truncated at [^\]]+ limit; use fetch_remote_artifact for full files\]\n<\/remote_output>\s*$/.test(
-        rawText,
-      );
-    return {
-      text: rawText,
-      truncated: alreadyTruncated,
-      notice: UNTRUSTED_REMOTE_NOTICE,
-    };
-  }
-
   const maxBytes = opts.maxBytes ?? DEFAULT_SNAPSHOT_MAX_BYTES;
   const escapedText = rawText.replace(/<(\/?remote_output\b)/gi, '&lt;$1');
   const { text, truncated } = truncateSnapshot(escapedText, maxBytes);

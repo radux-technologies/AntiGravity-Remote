@@ -7,7 +7,6 @@ import {
   DEFAULT_MCP_SNAPSHOT_BYTES,
   DELEGATION_ENV_VAR,
   frameUntrustedRemoteOutput,
-  isAlreadyFramedUntrustedOutput,
   isWellFormedEncodedDelegationToken,
   MANAGE_FLEET_ACTION_REQUIRED_POLICY,
   ManageFleetInputSchema,
@@ -453,9 +452,11 @@ export async function handleAgentToolCall(
         const effectiveLimit =
           hostLimit === 0
             ? (args.maxSnapshotBytes ?? 0)
-            : args.maxSnapshotBytes !== undefined && args.maxSnapshotBytes > 0
-              ? Math.min(args.maxSnapshotBytes, hostLimit)
-              : hostLimit;
+            : args.maxSnapshotBytes === undefined
+              ? Math.min(DEFAULT_MCP_SNAPSHOT_BYTES, hostLimit)
+              : args.maxSnapshotBytes === 0
+                ? hostLimit
+                : Math.min(args.maxSnapshotBytes, hostLimit);
 
         const sess = res.session;
         let framedSnapshotText = '';
@@ -654,13 +655,11 @@ export async function handleAgentToolCall(
                 : null;
             if (!postObj || typeof postObj['text'] !== 'string') return ev;
             const rawText = postObj['text'];
-            const framedText = rawText.startsWith(UNTRUSTED_SWARM_POST_NOTICE)
-              ? rawText
-              : `${UNTRUSTED_SWARM_POST_NOTICE}\n${frameUntrustedRemoteOutput(rawText, {
-                  hostId: ev.hostId,
-                  ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
-                  maxBytes: DEFAULT_MCP_SNAPSHOT_BYTES,
-                }).text}`;
+            const framedText = `${UNTRUSTED_SWARM_POST_NOTICE}\n${frameUntrustedRemoteOutput(rawText, {
+              hostId: ev.hostId,
+              ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
+              maxBytes: DEFAULT_MCP_SNAPSHOT_BYTES,
+            }).text}`;
             return {
               ...ev,
               payload: {
@@ -675,7 +674,7 @@ export async function handleAgentToolCall(
           let nextPayload: Record<string, unknown> | null = null;
           for (const key of ['delta', 'text', 'finalText', 'reason', 'error']) {
             const val = payloadRec[key];
-            if (typeof val === 'string' && val.length > 0 && !isAlreadyFramedUntrustedOutput(val)) {
+            if (typeof val === 'string' && val.length > 0) {
               nextPayload ??= { ...payloadRec };
               nextPayload[key] = frameUntrustedRemoteOutput(val, {
                 hostId: ev.hostId,
@@ -690,7 +689,7 @@ export async function handleAgentToolCall(
             !Array.isArray(payloadRec['snapshot'])
           ) {
             const snap = payloadRec['snapshot'] as Record<string, unknown>;
-            if (typeof snap['text'] === 'string' && !isAlreadyFramedUntrustedOutput(snap['text'])) {
+            if (typeof snap['text'] === 'string') {
               const framedSnap = frameUntrustedRemoteOutput(snap['text'], {
                 hostId: ev.hostId,
                 ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
@@ -891,7 +890,7 @@ export async function handleAgentToolCall(
         const preview = frameUntrustedRemoteOutput(res.content, {
           hostId: args.hostId,
           sessionId: args.sessionId,
-          maxBytes: res.encoding === 'base64' ? 0 : (args.length ?? 0),
+          maxBytes: 0,
         });
         const framedArtifactRes = {
           ...res,

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { AhpDriverConfigSchema, AhpTargetConfigSchema } from './ahp.js';
+import { DEFAULT_MCP_SNAPSHOT_BYTES } from './framing.js';
 import {
   SwarmBoardChannelSchema,
   SwarmBoardModeSchema,
@@ -991,7 +992,7 @@ export const HostPolicySchema = z
     maxDepth: z.number().int().min(0),
     rateLimitMessagesPerHour: z.number().int().min(0),
     approvalTimeoutSec: z.number().int().min(10).max(86400),
-    maxSnapshotBytes: z.number().int().min(0),
+    maxSnapshotBytes: z.number().int().min(0).default(DEFAULT_MCP_SNAPSHOT_BYTES),
     maxPatchBytes: z.number().int().min(0),
     maxStageBytes: z.number().int().min(0),
     hardDenyPathGlobs: z.array(z.string().min(1).max(512)),
@@ -1073,6 +1074,66 @@ export const ApprovalRequestSchema = z
       })
       .strict()
       .optional(),
+  })
+  .strict();
+
+export const SessionSnapshotSchema = z
+  .object({
+    turnId: NonEmptyId,
+    status: z.enum(['running', 'completed', 'failed', 'cancelled', 'needs_input']),
+    text: z.string(),
+    truncated: z.boolean(),
+    error: z.string().optional(),
+    modifiedFiles: z.array(z.string().max(4096)),
+    updatedAt: IsoTimestamp,
+  })
+  .strict();
+
+export const RemoteSessionStateSchema = z
+  .object({
+    sessionId: NonEmptyId,
+    driverKind: DriverKindSchema,
+    driverProfile: DriverProfileIdSchema.optional(),
+    driverSessionId: NonEmptyId,
+    hostId: NonEmptyId,
+    workspaceId: z.string().min(1).max(64).optional(),
+    workspacePath: z.string().min(1).max(4096).optional(),
+    isolationMode: IsolationModeSchema,
+    worktreeBranch: z.string().min(1).max(256).optional(),
+    swarmContext: SwarmSessionContextSchema.optional(),
+    landingMode: LandingModeSchema.optional(),
+    ephemeralBranch: EphemeralBranchResultSchema.optional(),
+    effectiveMode: PermissionModeSchema,
+    notInherited: z.array(z.string().max(512)),
+    lifecycle: SessionLifecycleSchema,
+    origin: z
+      .object({
+        conversationId: NonEmptyId.optional(),
+        hostId: NonEmptyId,
+        depth: z.number().int().nonnegative(),
+        onComplete: z.enum(['notify_origin', 'silent']),
+      })
+      .strict(),
+    delegationChain: DelegationChainSchema,
+    lastEventSeq: z.number().int().nonnegative(),
+    activeTurnId: NonEmptyId.optional(),
+    queuedCount: z.number().int().nonnegative(),
+    inputNeeded: z.array(ApprovalRequestSchema),
+    latestSnapshot: SessionSnapshotSchema.optional(),
+    model: z.string().min(1).max(128).optional(),
+    agentName: z.string().min(1).max(128).optional(),
+    supportsSteer: z.boolean().optional(),
+    supportsFork: z.boolean().optional(),
+    supportsModelSwitch: z.boolean().optional(),
+    supportsModeSwitch: z.boolean().optional(),
+    supportedModes: z.array(PermissionModeSchema).optional(),
+    queuedTurnCount: z.number().int().nonnegative().optional(),
+    initiatedByActor: ApprovalActorSchema.or(z.literal('swarm_worker')).optional(),
+    ownerScope: SessionOwnerScopeSchema.optional(),
+    persistedHistory: z.boolean().optional(),
+    maxSnapshotBytes: z.number().int().min(0).max(16 * 1024 * 1024).optional(),
+    createdAt: IsoTimestamp,
+    updatedAt: IsoTimestamp,
   })
   .strict();
 

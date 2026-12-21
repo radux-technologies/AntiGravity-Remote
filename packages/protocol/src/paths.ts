@@ -140,17 +140,9 @@ function decodePercentEscapes(input: string): string {
   }
 }
 
-/**
- * Normalizes a tool-reported file path across Windows and POSIX hosts:
- * - Strips `file://` / `file:///` / `file://localhost/` URI prefixes and decodes `%XX` escapes.
- * - Converts leading `/([A-Za-z]:[\\/])` drive forms (e.g. `/V:/Work/Foo.cs`) to `$1`.
- * - Normalizes path separators using `path.win32.normalize` on `"win32"` and `path.posix.normalize` otherwise.
- * - Returns `null` for empty/null-byte paths or Antigravity internal scratch/brain log paths
- *   (`.gemini/antigravity*\/brain/**\/task-*.log`, `.system_generated/steps/**`, `.system_generated/logs/**`).
- */
-export function normalizeAffectedPath(
+function normalizePathWithoutScratchFilter(
   raw: string,
-  platform: NodeJS.Platform = process.platform,
+  platform: NodeJS.Platform,
 ): string | null {
   if (typeof raw !== 'string') return null;
   let value = raw.trim();
@@ -176,8 +168,86 @@ export function normalizeAffectedPath(
     (/^[A-Za-z]:[\\/]/.test(value) || /^[\\/]{2}/.test(value) || value.includes('\\'));
   const normalized = isWinNativePath ? win32Path.normalize(value) : posixPath.normalize(value);
   if (!normalized || normalized.includes('\0')) return null;
+  return normalized;
+}
+
+/**
+ * Normalizes a tool-reported file path across Windows and POSIX hosts for telemetry and `modifiedFiles`:
+ * - Strips `file://` / `file:///` / `file://localhost/` URI prefixes and decodes `%XX` escapes.
+ * - Converts leading `/([A-Za-z]:[\\/])` drive forms (e.g. `/V:/Work/Foo.cs`) to `$1`.
+ * - Normalizes path separators using `path.win32.normalize` on `"win32"` and `path.posix.normalize` otherwise.
+ * - Returns `null` for empty/null-byte paths or Antigravity internal scratch/brain log paths
+ *   (`.gemini/antigravity*\/brain/**\/task-*.log`, `.system_generated/steps/**`, `.system_generated/logs/**`).
+ *
+ * SECURITY: Do NOT use this function to filter paths prior to permission evaluation!
+ * Use `normalizePermissionAffectedPath` / `normalizePermissionAffectedPaths` for authorization checks.
+ */
+export function normalizeAffectedPath(
+  raw: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const normalized = normalizePathWithoutScratchFilter(raw, platform);
+  if (normalized === null) return null;
   if (isAntigravityInternalScratchPath(normalized)) return null;
   return normalized;
+}
+
+/**
+ * Authorization-safe path normalizer for permission evaluation.
+ *
+ * SECURITY INVARIANT:
+ * - NEVER drops Antigravity internal scratch/brain log paths (`.gemini/.../*.log`,
+ *   `.system_generated/...`) so outside-workspace writes to scratch-like paths always reach
+ *   `evaluatePermissionRequest` / workspace jail enforcement.
+ * - NEVER drops NUL-containing or malformed URI paths; falls back to the decoded NUL path
+ *   or raw string verbatim so `evaluatePermissionRequest` explicitly denies or escalates them.
+ */
+export function normalizePermissionAffectedPath(
+  raw: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const normalized = normalizePathWithoutScratchFilter(raw, platform);
+  if (normalized !== null) {
+    return normalized;
+  }
+  const trimmed = raw.trim();
+  if (/^file:\/\//i.test(trimmed)) {
+    const decoded = decodePercentEscapes(trimmed.slice('file://'.length));
+    if (decoded.includes('\0')) {
+      return decoded;
+    }
+  }
+  return trimmed.length > 0 ? trimmed : raw;
+}
+
+/**
+ * Authorization-safe path list normalizer for permission prompts.
+ * Preserves EVERY non-empty raw target path (never dropping scratch logs, NUL bytes,
+ * or malformed URIs), normalizing valid URI/drive forms and deduplicating only canonical
+ * equivalents of valid paths.
+ */
+export function normalizePermissionAffectedPaths(
+  paths: Iterable<string>,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  const caseInsensitive = platform === 'win32';
+
+  for (const raw of paths) {
+    if (typeof raw !== 'string' || raw.length === 0) continue;
+    if (raw.trim().length === 0 && !raw.includes('\0')) continue;
+    const normalized = normalizePermissionAffectedPath(raw, platform);
+    const key =
+      caseInsensitive && !normalized.includes('\0')
+        ? normalized.replace(/\\/g, '/').toLowerCase()
+        : normalized;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(normalized);
+  }
+
+  return result;
 }
 
 /**
@@ -221,6 +291,8 @@ const MUTATING_TOOL_NAMES = new Set<string>([
   'notebook_edit',
   'edit',
   'write',
+  'delete',
+  'move',
   'str_replace_editor',
   'str_replace_based_edit_tool',
   'insert_text',
