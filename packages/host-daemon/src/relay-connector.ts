@@ -1243,7 +1243,8 @@ export class HostRelayConnector {
       // Pin the local trustedPeer SPKI rather than trusting caller-supplied PEM bytes.
       pinnedCallerPublicKeyPem = existingPeer.publicKeyPem;
       // Preserve verified attestation candidate for legacy peers missing ownership metadata so
-      // post-ClientFinish crypto auto-backfill can populate `sameOwner` + `identitySub` safely.
+      // post-ClientFinish crypto auto-backfill can populate `sameOwner` + `identitySub` safely
+      // (only while broker revocation state is fresh; stale cache skips backfill without breaking handshake).
       if (
         existingPeer.sameOwner === undefined &&
         !existingPeer.identitySub &&
@@ -1251,7 +1252,16 @@ export class HostRelayConnector {
         clientHello.attestation.deviceHostId === clientHello.callerHostId &&
         spkiKeysEqual(clientHello.attestation.devicePublicKeyPem, existingPeer.publicKeyPem)
       ) {
-        pendingAttestation = clientHello.attestation;
+        if (this.isRevocationCacheFresh()) {
+          pendingAttestation = clientHello.attestation;
+        } else {
+          this.#daemon.auditLog.append({
+            event: 'relay.ownership_backfill_skipped',
+            decision: 'deny',
+            actor: clientHello.callerHostId,
+            details: { connIdHex, reason: 'revocation_cache_stale' },
+          });
+        }
       }
     } else {
       // Unseen caller: fail-closed unless valid broker attestation + fresh revocation state.
@@ -1477,12 +1487,21 @@ export class HostRelayConnector {
           currentPeer.sameOwner === undefined &&
           !currentPeer.identitySub
         ) {
-          try {
-            this.#daemon.tryBackfillTrustedPeerOwnership(session.pendingAttestation, {
-              serverVerifiedOverlayWhois: false,
+          if (this.isRevocationCacheFresh()) {
+            try {
+              this.#daemon.tryBackfillTrustedPeerOwnership(session.pendingAttestation, {
+                serverVerifiedOverlayWhois: false,
+              });
+            } catch {
+              // Fail closed: keep existing legacy peer unchanged if backfill verification fails.
+            }
+          } else {
+            this.#daemon.auditLog.append({
+              event: 'relay.ownership_backfill_skipped',
+              decision: 'deny',
+              actor: session.callerHostId,
+              details: { connIdHex, reason: 'revocation_cache_stale' },
             });
-          } catch {
-            // Fail closed: keep existing legacy peer unchanged if backfill verification fails.
           }
           session.pendingAttestation = null;
         }

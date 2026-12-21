@@ -44758,6 +44758,50 @@ var NdjsonFramer = class {
   }
 };
 var MIB_BYTES = 1024 * 1024;
+function truncateSnapshot(text, maxBytes = DEFAULT_SNAPSHOT_MAX_BYTES) {
+  if (!Number.isInteger(maxBytes)) {
+    throw new Error("maxBytes must be an integer (<= 0 for unlimited).");
+  }
+  const buf = Buffer.from(text, "utf8");
+  if (maxBytes <= 0 || buf.length <= maxBytes) {
+    return {
+      text,
+      truncated: false,
+      originalBytes: buf.length,
+      totalBytes: buf.length,
+      keptBytes: buf.length
+    };
+  }
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 192) === 128) {
+    end -= 1;
+  }
+  if (end > 0) {
+    const lead = buf[end - 1];
+    if ((lead & 128) !== 0) {
+      let start = end - 1;
+      while (start > 0 && (buf[start] & 192) === 128) {
+        start -= 1;
+      }
+      const firstByte = buf[start];
+      let expectedLen = 1;
+      if ((firstByte & 224) === 192) expectedLen = 2;
+      else if ((firstByte & 240) === 224) expectedLen = 3;
+      else if ((firstByte & 248) === 240) expectedLen = 4;
+      if (start + expectedLen > end) {
+        end = start;
+      }
+    }
+  }
+  const kept = buf.subarray(0, end).toString("utf8");
+  return {
+    text: kept,
+    truncated: true,
+    originalBytes: buf.length,
+    totalBytes: buf.length,
+    keptBytes: end
+  };
+}
 
 // packages/protocol/src/swarm-board.ts
 import {
@@ -74260,6 +74304,7 @@ var MultiTransportAdapter = class {
   #subs = /* @__PURE__ */ new Set();
   #availabilityCache = /* @__PURE__ */ new Map();
   #failbackStreak = /* @__PURE__ */ new Map();
+  #candidateAttemptGen = /* @__PURE__ */ new Map();
   #activeIndex = 0;
   #connected = false;
   #closed = false;
@@ -74348,6 +74393,17 @@ var MultiTransportAdapter = class {
       if (seq > maxSeq) maxSeq = seq;
     }
     return maxSeq;
+  }
+  #nextCandidateAttemptGen(idx) {
+    const nextGen = (this.#candidateAttemptGen.get(idx) ?? 0) + 1;
+    this.#candidateAttemptGen.set(idx, nextGen);
+    return nextGen;
+  }
+  #canDisconnectAbandonedCandidate(idx, attemptGen) {
+    if (attemptGen !== void 0 && this.#candidateAttemptGen.get(idx) !== attemptGen) {
+      return false;
+    }
+    return !(this.#connected && this.#activeIndex === idx);
   }
   async #probeCandidateAvailable(idx, candidate, maxBudgetMs, signal) {
     if (signal?.aborted) {
@@ -74562,11 +74618,12 @@ var MultiTransportAdapter = class {
           signal: attemptSignal
         } : void 0;
         let attemptAbandoned = false;
+        const attemptGen = this.#nextCandidateAttemptGen(idx);
         try {
           const connectPromise = candidateOpts ? candidate.connect(candidateOpts) : candidate.connect();
           void connectPromise.then(
             () => {
-              if (attemptAbandoned) {
+              if (attemptAbandoned && this.#canDisconnectAbandonedCandidate(idx, attemptGen)) {
                 void candidate.disconnect().catch(() => {
                 });
               }
@@ -74586,10 +74643,12 @@ var MultiTransportAdapter = class {
           }
           if (connectAc?.signal.aborted) {
             attemptAbandoned = true;
-            this.#connected = false;
-            this.#stopFailbackTimer();
-            void candidate.disconnect().catch(() => {
-            });
+            if (this.#canDisconnectAbandonedCandidate(idx, attemptGen)) {
+              this.#connected = false;
+              this.#stopFailbackTimer();
+              void candidate.disconnect().catch(() => {
+              });
+            }
             throw toConnectAbortError(
               connectAc.signal.reason,
               `Connect to host ${this.hostId} aborted.`
@@ -74613,24 +74672,27 @@ var MultiTransportAdapter = class {
             connectAc ? {
               remainingMs,
               signal: connectAc.signal,
+              attemptGen,
               ...effectiveTimeoutMs !== void 0 ? { timeoutLabelMs: effectiveTimeoutMs } : {}
-            } : void 0
+            } : { attemptGen }
           );
           return card;
         } catch (err) {
           attemptAbandoned = true;
           cleanupAttemptControls();
-          if (idx === this.#activeIndex) {
+          if (idx === this.#activeIndex && this.#candidateAttemptGen.get(idx) === attemptGen) {
             this.#connected = false;
             this.#stopFailbackTimer();
           }
           const remAfterErr = remainingMs();
           const overallTimedOut = !connectAc?.signal.aborted && remAfterErr !== void 0 && remAfterErr <= 0;
           if (connectAc?.signal.aborted || overallTimedOut) {
-            this.#connected = false;
-            this.#stopFailbackTimer();
-            void candidate.disconnect().catch(() => {
-            });
+            if (this.#canDisconnectAbandonedCandidate(idx, attemptGen)) {
+              this.#connected = false;
+              this.#stopFailbackTimer();
+              void candidate.disconnect().catch(() => {
+              });
+            }
             if (connectAc?.signal.aborted) {
               throw toConnectAbortError(
                 connectAc.signal.reason,
@@ -74650,17 +74712,19 @@ var MultiTransportAdapter = class {
           const msg = err instanceof Error ? err.message : String(err);
           errors.push(`${candidate.kind}: ${msg}`);
           const sliceTimedOut = attemptAc?.signal.aborted === true;
-          if (sliceTimedOut) {
-            void candidate.disconnect().catch(() => {
-            });
-          } else {
-            await raceWithAbortSignal(
-              candidate.disconnect().catch(() => {
-              }),
-              connectAc?.signal,
-              `Connect to host ${this.hostId} aborted.`
-            ).catch(() => {
-            });
+          if (this.#canDisconnectAbandonedCandidate(idx, attemptGen)) {
+            if (sliceTimedOut) {
+              void candidate.disconnect().catch(() => {
+              });
+            } else {
+              await raceWithAbortSignal(
+                candidate.disconnect().catch(() => {
+                }),
+                connectAc?.signal,
+                `Connect to host ${this.hostId} aborted.`
+              ).catch(() => {
+              });
+            }
           }
         }
       }
@@ -74718,6 +74782,7 @@ var MultiTransportAdapter = class {
           if (this.#consecutiveFailures < this.#retryThreshold) {
             try {
               if (!active.isConnected()) {
+                this.#nextCandidateAttemptGen(activeIdx);
                 await active.connect();
               }
               const retryRes = await active.invoke(req);
@@ -74810,6 +74875,7 @@ var MultiTransportAdapter = class {
           this.#failbackStreak.set(idx, 0);
           continue;
         }
+        const failbackGen = this.#nextCandidateAttemptGen(idx);
         try {
           const card = await candidate.connect();
           const streak = (this.#failbackStreak.get(idx) ?? 0) + 1;
@@ -74823,20 +74889,25 @@ var MultiTransportAdapter = class {
               idx,
               card,
               `failback after ${streak} consecutive healthy probes`,
-              true
+              true,
+              { attemptGen: failbackGen }
             );
             return true;
           }
-          await candidate.disconnect().catch(() => {
-          });
+          if (this.#canDisconnectAbandonedCandidate(idx, failbackGen)) {
+            await candidate.disconnect().catch(() => {
+            });
+          }
           return false;
         } catch (err) {
           this.#failbackStreak.set(idx, 0);
           if (isQuotaExhaustedTransportError(err)) {
             this.#relayQuotaExhausted = true;
           }
-          await candidate.disconnect().catch(() => {
-          });
+          if (this.#canDisconnectAbandonedCandidate(idx, failbackGen)) {
+            await candidate.disconnect().catch(() => {
+            });
+          }
         }
       }
       return false;
@@ -74879,13 +74950,16 @@ var MultiTransportAdapter = class {
           errors.push(`${candidate.kind}: unavailable (fast-skip)`);
           continue;
         }
+        const failoverGen = this.#nextCandidateAttemptGen(candidateIdx);
         try {
           const card = await candidate.connect();
           if (candidate.kind === "relay-wss-e2ee") {
             this.#relayQuotaExhausted = false;
           }
           const combinedReason = errors.length > 0 ? `${reason}; ${errors.join("; ")}` : reason;
-          await this.#activateAdapter(candidateIdx, card, combinedReason, false);
+          await this.#activateAdapter(candidateIdx, card, combinedReason, false, {
+            attemptGen: failoverGen
+          });
           return card;
         } catch (err) {
           if (isQuotaExhaustedTransportError(err)) {
@@ -74896,8 +74970,10 @@ var MultiTransportAdapter = class {
           }
           const msg = err instanceof Error ? err.message : String(err);
           errors.push(`${candidate.kind}: ${msg}`);
-          await candidate.disconnect().catch(() => {
-          });
+          if (this.#canDisconnectAbandonedCandidate(candidateIdx, failoverGen)) {
+            await candidate.disconnect().catch(() => {
+            });
+          }
         }
       }
       this.#connected = false;
@@ -74919,6 +74995,9 @@ var MultiTransportAdapter = class {
     const assertBudget = () => {
       if (activationBudget?.signal?.aborted) {
         throw toConnectAbortError(activationBudget.signal.reason, abortFallbackMessage);
+      }
+      if (activationBudget?.attemptGen !== void 0 && this.#candidateAttemptGen.get(nextIdx) !== activationBudget.attemptGen) {
+        throw toConnectAbortError(void 0, abortFallbackMessage);
       }
       const rem = activationBudget?.remainingMs?.();
       if (rem !== void 0 && rem <= 0) {
@@ -74951,11 +75030,13 @@ var MultiTransportAdapter = class {
       }
       assertBudget();
     } catch (err) {
-      this.#connected = false;
-      this.#stopFailbackTimer();
-      this.#clearActiveSubs();
-      void nextAdapter.disconnect().catch(() => {
-      });
+      if (this.#canDisconnectAbandonedCandidate(nextIdx, activationBudget?.attemptGen)) {
+        this.#connected = false;
+        this.#stopFailbackTimer();
+        this.#clearActiveSubs();
+        void nextAdapter.disconnect().catch(() => {
+        });
+      }
       throw err;
     }
     this.#connected = true;
@@ -74996,7 +75077,8 @@ var MultiTransportAdapter = class {
       }
       sub.activeUnsub = null;
     }
-    const active = this.#adapters[this.#activeIndex];
+    const activeIdx = this.#activeIndex;
+    const active = this.#adapters[activeIdx];
     const cursor = sub.afterEventSeq;
     let stale = false;
     const subPromise = active.subscribeEvents(
@@ -75029,14 +75111,15 @@ var MultiTransportAdapter = class {
         }
       }
     });
-    if (this.#closed || !this.#subs.has(sub) || activationBudget?.signal?.aborted) {
+    const superseded = activationBudget?.attemptGen !== void 0 && (this.#activeIndex !== activeIdx || this.#candidateAttemptGen.get(activeIdx) !== activationBudget.attemptGen);
+    if (this.#closed || !this.#subs.has(sub) || activationBudget?.signal?.aborted || superseded) {
       stale = true;
       try {
         unsub();
       } catch {
       }
-      if (activationBudget?.signal?.aborted) {
-        throw toConnectAbortError(activationBudget.signal.reason, abortFallbackMessage);
+      if (activationBudget?.signal?.aborted || superseded) {
+        throw toConnectAbortError(activationBudget?.signal?.reason, abortFallbackMessage);
       }
       return;
     }
@@ -75747,12 +75830,15 @@ var OverlayHttpsTransportAdapter = class {
   hostId;
   #config;
   #probeOpts;
+  #probeAvailabilityFn;
   #inner;
   #targetHost;
   #normalizedOverlayDns;
   constructor(config2, probeOpts = {}) {
+    const { probeAvailabilityImpl, ...overlayProbeOpts } = probeOpts;
     this.#config = config2;
-    this.#probeOpts = probeOpts;
+    this.#probeOpts = overlayProbeOpts;
+    this.#probeAvailabilityFn = probeAvailabilityImpl ?? probeOverlayAvailability;
     this.hostId = config2.hostId;
     const parsed = new URL(config2.endpoint);
     if (parsed.protocol !== "https:") {
@@ -75814,7 +75900,7 @@ var OverlayHttpsTransportAdapter = class {
   async #checkOverlayReadiness(forceFreshProbe, maxTimeoutMs, signal) {
     const baseProbeTimeoutMs = this.#probeOpts.timeoutMs ?? this.#config.fastSkipProbeMs ?? 50;
     const effectiveProbeTimeoutMs = maxTimeoutMs !== void 0 && Number.isFinite(maxTimeoutMs) && maxTimeoutMs > 0 ? Math.max(1, Math.min(baseProbeTimeoutMs, maxTimeoutMs)) : baseProbeTimeoutMs;
-    const probePromise = probeOverlayAvailability({
+    const probePromise = this.#probeAvailabilityFn({
       ...this.#probeOpts,
       timeoutMs: effectiveProbeTimeoutMs,
       ...forceFreshProbe ? { bypassCache: true } : {}
@@ -75896,11 +75982,73 @@ var OverlayHttpsTransportAdapter = class {
         `Overlay connect timed out after ${opts.timeoutMs}ms for ${this.hostId}.`
       );
     }
-    const deadlineMs = hasTimeout ? Date.now() + Math.max(1, Math.floor(opts.timeoutMs)) : void 0;
+    const signal = opts?.signal;
+    const effectiveTimeoutMs = hasTimeout ? Math.max(1, Math.floor(opts.timeoutMs)) : void 0;
+    const deadlineMs = effectiveTimeoutMs !== void 0 ? Date.now() + effectiveTimeoutMs : void 0;
     const probeCapMs = deadlineMs !== void 0 ? Math.max(1, deadlineMs - Date.now()) : void 0;
     let check2;
     try {
-      check2 = await this.#checkOverlayReadiness(false, probeCapMs, opts?.signal);
+      const readinessPromise = this.#checkOverlayReadiness(false, probeCapMs, signal);
+      if (probeCapMs !== void 0 || signal !== void 0) {
+        let timer = null;
+        let onAbort = null;
+        try {
+          check2 = await new Promise((resolve11, reject) => {
+            let settled = false;
+            const settleResolve = (val) => {
+              if (settled) return;
+              settled = true;
+              resolve11(val);
+            };
+            const settleReject = (err) => {
+              if (settled) return;
+              settled = true;
+              reject(err);
+            };
+            if (signal) {
+              const activeSignal = signal;
+              if (activeSignal.aborted) {
+                settleReject(
+                  toConnectAbortError(
+                    activeSignal.reason,
+                    `Overlay connect aborted for ${this.hostId}.`
+                  )
+                );
+                return;
+              }
+              onAbort = () => {
+                settleReject(
+                  toConnectAbortError(
+                    activeSignal.reason,
+                    `Overlay connect aborted for ${this.hostId}.`
+                  )
+                );
+              };
+              activeSignal.addEventListener("abort", onAbort, { once: true });
+            }
+            if (probeCapMs !== void 0) {
+              timer = setTimeout(() => {
+                settleReject(
+                  createConnectTimeoutError(
+                    `Overlay connect timed out after ${effectiveTimeoutMs}ms for ${this.hostId}.`
+                  )
+                );
+              }, probeCapMs);
+              timer.unref();
+            }
+            readinessPromise.then(settleResolve, settleReject);
+          });
+        } finally {
+          if (timer) clearTimeout(timer);
+          if (signal && onAbort) {
+            signal.removeEventListener("abort", onAbort);
+          }
+          void readinessPromise.catch(() => {
+          });
+        }
+      } else {
+        check2 = await readinessPromise;
+      }
     } catch (err) {
       if (this.#inner.isConnected()) {
         await this.#inner.disconnect().catch(() => {
@@ -81867,7 +82015,7 @@ var SetupEngine = class {
             maxDepth: 10,
             rateLimitMessagesPerHour: 100,
             approvalTimeoutSec: 300,
-            maxSnapshotBytes: 16384,
+            maxSnapshotBytes: DEFAULT_MCP_SNAPSHOT_BYTES,
             maxPatchBytes: 2 * 1024 * 1024,
             maxStageBytes: 1024 * 1024,
             hardDenyPathGlobs: ["**/.env"],
@@ -85331,6 +85479,7 @@ var SwarmCorrelator = class {
 var MAX_EVENT_RING = 4096;
 var MAX_WAIT_EVENT_BATCH = 200;
 var MAX_SWARM_REMOTE_MESSAGES = 500;
+var SAFE_IPC_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 var ATTESTATION_EXPIRY_WARN_DAYS = 7;
 var MS_PER_DAY = 864e5;
 var LOCAL_HOST_CARD_TTL_MS = 2e3;
@@ -85650,6 +85799,8 @@ var LocalHubService = class {
   #swarmRemoteMessages = /* @__PURE__ */ new Map();
   #swarmRemoteSeq = /* @__PURE__ */ new Map();
   #swarmBoardClients = /* @__PURE__ */ new Map();
+  #swarmBoardInFlightCreates = /* @__PURE__ */ new Map();
+  #swarmBoardCreatedByCreateSession = /* @__PURE__ */ new Set();
   #swarmBoardTargets = /* @__PURE__ */ new Map();
   #mirroredLocalSeqBySwarm = /* @__PURE__ */ new Map();
   #emittedBoardPostKeys = /* @__PURE__ */ new Set();
@@ -85928,6 +86079,9 @@ var LocalHubService = class {
       boardClient.close();
     }
     this.#swarmBoardClients.clear();
+    this.#swarmBoardInFlightCreates.clear();
+    this.#swarmBoardCreatedByCreateSession.clear();
+    this.#swarmBoardTargets.clear();
     if (this.#localAttachClient) {
       this.#localAttachClient.close();
       this.#localAttachClient = null;
@@ -86033,7 +86187,10 @@ var LocalHubService = class {
           err.isProbeTimeout = true;
           throw err;
         }
-        const attached = await this.#ensureLocalHostAttached({ refreshCard: true });
+        const attached = await this.#ensureLocalHostAttached({
+          refreshCard: true,
+          ...opts?.timeoutMs !== void 0 ? { timeoutMs: opts.timeoutMs, throwOnTimeout: true } : {}
+        });
         if (!attached || !this.#localAttachClient?.isConnected()) {
           throw new Error(`Local host daemon (${this.identity.hostId}) is not attached.`);
         }
@@ -86094,104 +86251,165 @@ var LocalHubService = class {
     }
   }
   async #ensureLocalHostAttached(opts) {
+    const deadlineMs = opts?.timeoutMs !== void 0 && Number.isFinite(opts.timeoutMs) ? Math.max(10, Math.floor(opts.timeoutMs)) : void 0;
+    const rpcTimeoutMs = deadlineMs ?? this.#hostProbeTimeoutMs;
+    const createLocalProbeTimeoutError = (ms) => {
+      const hostLabel = this.#localHostCard?.hostId ?? this.identity.hostId;
+      const err = new Error(`Local host probe timed out after ${ms}ms for host "${hostLabel}".`);
+      err.code = "HOST_PROBE_TIMEOUT";
+      err.isProbeTimeout = true;
+      return err;
+    };
+    const raceLocalDeadline = async (work) => {
+      if (deadlineMs === void 0) return work;
+      let timer;
+      try {
+        return await Promise.race([
+          work,
+          new Promise((_resolve, reject) => {
+            timer = setTimeout(() => {
+              reject(createLocalProbeTimeoutError(deadlineMs));
+            }, deadlineMs);
+            timer.unref();
+          })
+        ]);
+      } finally {
+        if (timer !== void 0) clearTimeout(timer);
+      }
+    };
     if (this.#localAttachClient?.isConnected() && this.#localHostCard) {
       const ageMs = Date.now() - this.#localHostCardFetchedAtMs;
       const needsRefresh = opts?.refreshCard === true || this.#localHostCardFetchedAtMs === 0 || ageMs >= LOCAL_HOST_CARD_TTL_MS;
       if (!needsRefresh) {
         return this.#localHostCard;
       }
-      if (this.#localCardRefreshInFlight) {
-        return this.#localCardRefreshInFlight;
+      let refreshPromise = this.#localCardRefreshInFlight;
+      if (!refreshPromise) {
+        const createdRefresh = (async () => {
+          try {
+            const client = this.#localAttachClient;
+            if (!client || !client.isConnected()) {
+              this.#localHostCard = null;
+              this.#localHostCardFetchedAtMs = 0;
+              this.#localAttachAdapter = null;
+              return null;
+            }
+            const freshCard = await client.invoke("host/card", {}, rpcTimeoutMs);
+            this.#localHostCard = freshCard;
+            this.#localHostCardFetchedAtMs = Date.now();
+            this.#cards.set(freshCard.hostId, freshCard);
+            this.#localAttachAdapter = this.#buildLocalAttachAdapter(freshCard);
+            return freshCard;
+          } catch (err) {
+            this.#localDaemonError = err instanceof Error ? err.message : String(err);
+            if (!this.#localAttachClient?.isConnected()) {
+              this.#localHostCard = null;
+              this.#localHostCardFetchedAtMs = 0;
+              this.#localAttachAdapter = null;
+              if (isProbeTimeoutError(err)) {
+                throw createLocalProbeTimeoutError(rpcTimeoutMs);
+              }
+              return null;
+            }
+            if (isProbeTimeoutError(err)) {
+              throw createLocalProbeTimeoutError(rpcTimeoutMs);
+            }
+            return this.#localHostCard;
+          }
+        })().finally(() => {
+          if (this.#localCardRefreshInFlight === createdRefresh) {
+            this.#localCardRefreshInFlight = null;
+          }
+        });
+        createdRefresh.catch(() => {
+        });
+        this.#localCardRefreshInFlight = createdRefresh;
+        refreshPromise = createdRefresh;
       }
-      const refreshPromise = (async () => {
-        try {
-          const client = this.#localAttachClient;
-          if (!client || !client.isConnected()) {
-            this.#localHostCard = null;
-            this.#localHostCardFetchedAtMs = 0;
-            this.#localAttachAdapter = null;
-            return null;
-          }
-          const freshCard = await client.invoke("host/card", {}, this.#hostProbeTimeoutMs);
-          this.#localHostCard = freshCard;
-          this.#localHostCardFetchedAtMs = Date.now();
-          this.#cards.set(freshCard.hostId, freshCard);
-          this.#localAttachAdapter = this.#buildLocalAttachAdapter(freshCard);
-          return freshCard;
-        } catch (err) {
-          this.#localDaemonError = err instanceof Error ? err.message : String(err);
-          if (!this.#localAttachClient?.isConnected()) {
-            this.#localHostCard = null;
-            this.#localHostCardFetchedAtMs = 0;
-            this.#localAttachAdapter = null;
-            return null;
-          }
-          return this.#localHostCard;
-        }
-      })().finally(() => {
-        if (this.#localCardRefreshInFlight === refreshPromise) {
-          this.#localCardRefreshInFlight = null;
-        }
-      });
-      this.#localCardRefreshInFlight = refreshPromise;
-      return refreshPromise;
-    }
-    if (this.#localAttachSyncInFlight) {
-      return this.#localAttachSyncInFlight;
-    }
-    this.#localAttachSyncInFlight = (async () => {
       try {
-        if (!this.#localAttachClient) {
-          const localPubKey = readLocalHostDaemonPublicKeyPem(this.store.configDir) ?? this.identity.publicKeyPem;
-          const attachOpts = {
-            onGap: () => {
-              void this.#resyncLocalHostSessions();
-            },
-            expectedPublicKeyPem: localPubKey
-          };
-          this.#localAttachClient = this.#localAttachClientFactory ? this.#localAttachClientFactory(
-            this.store.configDir,
-            (ev) => this.ingestEvent(ev),
-            attachOpts
-          ) : new LocalHostAttachClient(
-            this.store.configDir,
-            (ev) => this.ingestEvent(ev),
-            attachOpts
-          );
+        return await raceLocalDeadline(refreshPromise);
+      } catch (err) {
+        if (opts?.throwOnTimeout === true) {
+          throw isProbeTimeoutError(err) ? err : createLocalProbeTimeoutError(rpcTimeoutMs);
         }
-        const connected = await this.#localAttachClient.connect();
-        if (!connected) {
-          this.#localHostCard = null;
-          this.#localHostCardFetchedAtMs = 0;
-          this.#localAttachAdapter = null;
-          this.#localDaemonError = "Co-located HostDaemon pipe unavailable.";
+        if (!this.#localAttachClient?.isConnected()) {
           return null;
         }
-        this.#localDaemonError = void 0;
-        const card = await this.#localAttachClient.invoke("host/card", {}, this.#hostProbeTimeoutMs);
-        this.#localHostCard = card;
-        this.#localHostCardFetchedAtMs = Date.now();
-        this.#cards.set(card.hostId, card);
-        const localAgentCard = this.#localAttachClient.getVerifiedAgentCard();
-        const localBinding = this.#localAttachClient.getActiveA2aBinding();
-        if (localAgentCard) {
-          this.#agentCards.set(card.hostId, {
-            agentCard: localAgentCard,
-            ...localBinding !== void 0 ? { binding: localBinding } : {},
-            fetchedAt: (/* @__PURE__ */ new Date()).toISOString()
-          });
-        }
-        this.#localAttachAdapter = this.#buildLocalAttachAdapter(card);
-        await this.#resyncLocalHostSessions();
-        return card;
-      } catch (err) {
-        this.#localDaemonError = err instanceof Error ? err.message : String(err);
-        return null;
-      } finally {
-        this.#localAttachSyncInFlight = null;
+        return this.#localHostCard;
       }
-    })();
-    return this.#localAttachSyncInFlight;
+    }
+    let syncPromise = this.#localAttachSyncInFlight;
+    if (!syncPromise) {
+      const createdSync = (async () => {
+        try {
+          if (!this.#localAttachClient) {
+            const localPubKey = readLocalHostDaemonPublicKeyPem(this.store.configDir) ?? this.identity.publicKeyPem;
+            const attachOpts = {
+              onGap: () => {
+                void this.#resyncLocalHostSessions();
+              },
+              expectedPublicKeyPem: localPubKey
+            };
+            this.#localAttachClient = this.#localAttachClientFactory ? this.#localAttachClientFactory(
+              this.store.configDir,
+              (ev) => this.ingestEvent(ev),
+              attachOpts
+            ) : new LocalHostAttachClient(
+              this.store.configDir,
+              (ev) => this.ingestEvent(ev),
+              attachOpts
+            );
+          }
+          const connected = await this.#localAttachClient.connect();
+          if (!connected) {
+            this.#localHostCard = null;
+            this.#localHostCardFetchedAtMs = 0;
+            this.#localAttachAdapter = null;
+            this.#localDaemonError = "Co-located HostDaemon pipe unavailable.";
+            return null;
+          }
+          this.#localDaemonError = void 0;
+          const card = await this.#localAttachClient.invoke("host/card", {}, rpcTimeoutMs);
+          this.#localHostCard = card;
+          this.#localHostCardFetchedAtMs = Date.now();
+          this.#cards.set(card.hostId, card);
+          const localAgentCard = this.#localAttachClient.getVerifiedAgentCard();
+          const localBinding = this.#localAttachClient.getActiveA2aBinding();
+          if (localAgentCard) {
+            this.#agentCards.set(card.hostId, {
+              agentCard: localAgentCard,
+              ...localBinding !== void 0 ? { binding: localBinding } : {},
+              fetchedAt: (/* @__PURE__ */ new Date()).toISOString()
+            });
+          }
+          this.#localAttachAdapter = this.#buildLocalAttachAdapter(card);
+          await this.#resyncLocalHostSessions();
+          return card;
+        } catch (err) {
+          this.#localDaemonError = err instanceof Error ? err.message : String(err);
+          if (isProbeTimeoutError(err)) {
+            throw createLocalProbeTimeoutError(rpcTimeoutMs);
+          }
+          return null;
+        }
+      })().finally(() => {
+        if (this.#localAttachSyncInFlight === createdSync) {
+          this.#localAttachSyncInFlight = null;
+        }
+      });
+      createdSync.catch(() => {
+      });
+      this.#localAttachSyncInFlight = createdSync;
+      syncPromise = createdSync;
+    }
+    try {
+      return await raceLocalDeadline(syncPromise);
+    } catch (err) {
+      if (opts?.throwOnTimeout === true) {
+        throw isProbeTimeoutError(err) ? err : createLocalProbeTimeoutError(rpcTimeoutMs);
+      }
+      return null;
+    }
   }
   #reconcileKnownHostOwnership(entry, card) {
     if (entry.ownerSub) {
@@ -86255,9 +86473,12 @@ var LocalHubService = class {
     return { entry: updated, backfilled: true };
   }
   async ensureConnected(hostId, opts) {
+    const isProbe = opts?.probe === true || opts?.timeoutMs !== void 0;
+    const effectiveTimeoutMs = isProbe ? Math.max(10, opts?.timeoutMs ?? this.#hostProbeTimeoutMs) : void 0;
     if (this.#isLocalHostId(hostId)) {
       const attachedCard = await this.#ensureLocalHostAttached({
-        ...opts?.refreshCard !== void 0 ? { refreshCard: opts.refreshCard } : {}
+        ...opts?.refreshCard !== void 0 ? { refreshCard: opts.refreshCard } : {},
+        ...effectiveTimeoutMs !== void 0 ? { timeoutMs: effectiveTimeoutMs, throwOnTimeout: true } : {}
       });
       if (attachedCard && this.#localAttachAdapter && this.#localAttachClient?.isConnected() && (hostId === attachedCard.hostId || hostId === this.identity.hostId)) {
         return { adapter: this.#localAttachAdapter, card: attachedCard };
@@ -86273,17 +86494,56 @@ var LocalHubService = class {
       this.#adapters.set(hostId, adapter);
     }
     const activeAdapter = adapter;
-    const isProbe = opts?.probe === true || opts?.timeoutMs !== void 0;
-    const effectiveTimeoutMs = isProbe ? Math.max(10, opts?.timeoutMs ?? this.#hostProbeTimeoutMs) : void 0;
     const createProbeTimeoutError = (deadlineMs) => {
       const err = new Error(`Host probe timed out after ${deadlineMs}ms for host "${hostId}".`);
       err.code = "HOST_PROBE_TIMEOUT";
       err.isProbeTimeout = true;
       return err;
     };
-    const runConnectAttempt = async (targetAdapter, deadlineMs) => {
+    const verifyRefreshedHostCard = (rawCard) => {
+      const parsed = HostCardSchema.safeParse(rawCard);
+      if (!parsed.success) {
+        throw new Error(
+          `Refreshed host/card validation failed for host "${hostId}": ${parsed.error.message}`
+        );
+      }
+      const candidate = parsed.data;
+      if (candidate.hostId !== hostId) {
+        throw new Error(
+          `Refreshed host/card hostId mismatch for host "${hostId}": got "${candidate.hostId}".`
+        );
+      }
+      if (!publicKeysMatch(candidate.publicKeyPem, entry.publicKeyPem)) {
+        throw new Error(
+          `Refreshed host/card publicKeyPem does not match pinned key for host "${hostId}".`
+        );
+      }
+      let derivedId;
+      try {
+        derivedId = deriveHostId(candidate.publicKeyPem);
+      } catch {
+        throw new Error(`Refreshed host/card has invalid publicKeyPem for host "${hostId}".`);
+      }
+      if (derivedId !== hostId) {
+        throw new Error(
+          `Refreshed host/card derived hostId mismatch for host "${hostId}": got "${derivedId}".`
+        );
+      }
+      if (typeof candidate.signature === "string") {
+        const { signature, ...unsignedCard } = candidate;
+        if (!verifyCanonicalPayload(unsignedCard, signature, entry.publicKeyPem)) {
+          throw new Error(
+            `Refreshed host/card signature verification failed for host "${hostId}".`
+          );
+        }
+      }
+      return candidate;
+    };
+    const runConnectAttempt = async (targetAdapter, deadlineMs, refreshCard) => {
       const connectStartedAt = performance.now();
       const hasDeadline = deadlineMs !== void 0;
+      const wasAlreadyConnectedAndSubscribed = targetAdapter.isConnected() && this.#eventUnsubs.has(hostId);
+      const shouldDisconnectOnProbeTimeout = () => !wasAlreadyConnectedAndSubscribed && !(targetAdapter.isConnected() && this.#eventUnsubs.has(hostId));
       const controller = hasDeadline ? new AbortController() : void 0;
       let timedOut = false;
       let timer;
@@ -86341,12 +86601,27 @@ var LocalHubService = class {
       let connectedKind = targetAdapter.kind;
       try {
         try {
-          const rawConnect = Promise.resolve().then(
-            () => deadlineMs !== void 0 && controller !== void 0 ? targetAdapter.connect({ timeoutMs: deadlineMs, signal: controller.signal }) : targetAdapter.connect()
-          );
-          rawConnect.catch(() => {
-          });
-          card2 = timeoutPromise ? await Promise.race([rawConnect, timeoutPromise]) : await rawConnect;
+          if (wasAlreadyConnectedAndSubscribed && (refreshCard || hasDeadline)) {
+            const rawCardInvoke = Promise.resolve().then(
+              () => targetAdapter.invoke({
+                method: "host/card",
+                requestId: randomUUID9(),
+                params: {},
+                ...deadlineMs !== void 0 ? { timeoutMs: deadlineMs } : {}
+              })
+            );
+            rawCardInvoke.catch(() => {
+            });
+            const rawCard = timeoutPromise ? await Promise.race([rawCardInvoke, timeoutPromise]) : await rawCardInvoke;
+            card2 = verifyRefreshedHostCard(rawCard);
+          } else {
+            const rawConnect = Promise.resolve().then(
+              () => deadlineMs !== void 0 && controller !== void 0 ? targetAdapter.connect({ timeoutMs: deadlineMs, signal: controller.signal }) : targetAdapter.connect()
+            );
+            rawConnect.catch(() => {
+            });
+            card2 = timeoutPromise ? await Promise.race([rawConnect, timeoutPromise]) : await rawConnect;
+          }
           connectRttMs = Math.max(0, Math.round(performance.now() - connectStartedAt));
           connectedKind = targetAdapter.getActiveTransportKind?.() ?? targetAdapter.kind;
         } catch (err) {
@@ -86357,7 +86632,9 @@ var LocalHubService = class {
             this.#relayQuotaExhaustedHosts.add(hostId);
           }
           if (timedOut || controller?.signal.aborted) {
-            await disconnectTimedOutAdapter();
+            if (shouldDisconnectOnProbeTimeout()) {
+              await disconnectTimedOutAdapter();
+            }
             throw wrapProbeTimeoutError(err);
           }
           throw err;
@@ -86367,7 +86644,9 @@ var LocalHubService = class {
             const timeoutErr = createProbeTimeoutError(deadlineMs);
             const failKind = targetAdapter.getActiveTransportKind?.() ?? targetAdapter.kind ?? entry.transport.kind;
             this.#recordTransportOutcome(hostId, failKind, false, void 0, timeoutErr.message);
-            await disconnectTimedOutAdapter();
+            if (shouldDisconnectOnProbeTimeout()) {
+              await disconnectTimedOutAdapter();
+            }
             throw timeoutErr;
           }
           const afterSeq = this.#cursors.get(hostId) ?? 0;
@@ -86400,7 +86679,9 @@ var LocalHubService = class {
               const failKind = targetAdapter.getActiveTransportKind?.() ?? targetAdapter.kind ?? entry.transport.kind;
               const errMsg = err instanceof Error ? err.message : String(err);
               this.#recordTransportOutcome(hostId, failKind, false, void 0, errMsg);
-              await disconnectTimedOutAdapter();
+              if (shouldDisconnectOnProbeTimeout()) {
+                await disconnectTimedOutAdapter();
+              }
               throw wrapProbeTimeoutError(err);
             }
             throw err;
@@ -86475,13 +86756,16 @@ var LocalHubService = class {
                 params: { attestation: activeAuth.attestation }
               })
             ).catch(() => {
+              this.#peerOwnershipBackfillAttempted.delete(hostId);
             });
           } catch {
+            this.#peerOwnershipBackfillAttempted.delete(hostId);
           }
         }
       }
       return card2;
     };
+    const wantsCardRefresh = opts?.refreshCard === true;
     if (effectiveTimeoutMs !== void 0) {
       const existingFullConnect = this.#connectInFlight.get(hostId);
       if (existingFullConnect) {
@@ -86503,7 +86787,11 @@ var LocalHubService = class {
       }
       let probeInFlight = this.#probeConnectInFlight.get(hostId);
       if (!probeInFlight) {
-        const probePromise = runConnectAttempt(activeAdapter, effectiveTimeoutMs).finally(() => {
+        const probePromise = runConnectAttempt(
+          activeAdapter,
+          effectiveTimeoutMs,
+          wantsCardRefresh
+        ).finally(() => {
           if (this.#probeConnectInFlight.get(hostId) === probePromise) {
             this.#probeConnectInFlight.delete(hostId);
           }
@@ -86530,11 +86818,13 @@ var LocalHubService = class {
       inFlight = this.#connectInFlight.get(hostId);
       if (!inFlight) {
         const fullAdapter = this.#adapters.get(hostId) ?? activeAdapter;
-        const connectPromise = runConnectAttempt(fullAdapter, void 0).finally(() => {
-          if (this.#connectInFlight.get(hostId) === connectPromise) {
-            this.#connectInFlight.delete(hostId);
+        const connectPromise = runConnectAttempt(fullAdapter, void 0, wantsCardRefresh).finally(
+          () => {
+            if (this.#connectInFlight.get(hostId) === connectPromise) {
+              this.#connectInFlight.delete(hostId);
+            }
           }
-        });
+        );
         this.#connectInFlight.set(hostId, connectPromise);
         inFlight = connectPromise;
       }
@@ -87416,7 +87706,25 @@ var LocalHubService = class {
     );
     const cards = probeResults.filter((card) => card !== null);
     if (params.includeLocal === true) {
-      const localCard = await this.#ensureLocalHostAttached({ refreshCard: true }).catch(() => null);
+      const localCard = await this.#ensureLocalHostAttached({
+        refreshCard: true,
+        timeoutMs: probeTimeoutMs,
+        throwOnTimeout: true
+      }).catch((err) => {
+        if (isProbeTimeoutError(err) && this.#localHostCard) {
+          const localId = this.#localHostCard.hostId;
+          if (includeOffline && !cards.some((c) => c.hostId === localId)) {
+            cards.push(this.#localHostCard);
+          }
+          probeMetaByHostId.set(localId, {
+            liveConnected: false,
+            probeTimedOut: true,
+            isLocalAttached: false,
+            ...this.#localHostCard.issuedAt !== void 0 ? { cardIssuedAt: this.#localHostCard.issuedAt } : {}
+          });
+        }
+        return null;
+      });
       if (localCard) {
         const isLocalAttached = Boolean(this.#localAttachClient?.isConnected());
         if (!cards.some((c) => c.hostId === localCard.hostId)) {
@@ -88474,7 +88782,6 @@ var LocalHubService = class {
     return !this.#hasActiveHumanTurboLease(hostId, nowMs);
   }
   async getOverview(params = {}) {
-    const localHostCard = await this.#ensureLocalHostAttached({ refreshCard: true }).catch(() => null);
     const {
       hosts,
       transportStatus,
@@ -88485,19 +88792,21 @@ var LocalHubService = class {
       agentCardsByHostId
     } = await this.listHosts({
       includeOffline: params.includeOffline ?? true,
+      includeLocal: true,
       includeAgentCard: true
     });
+    const localHostCard = this.#localHostCard && Boolean(this.#localAttachClient?.isConnected()) && hostFreshnessById?.[this.#localHostCard.hostId]?.probeTimedOut !== true ? this.#localHostCard : null;
     const hostStatusById = {};
     for (const host of hosts) {
-      const isLocalAttached = this.#isLocalHostId(host.hostId) && Boolean(this.#localAttachClient?.isConnected());
-      const connected = transportStatus?.[host.hostId]?.connected === true || isLocalAttached;
+      const isLocalAttached = hostFreshnessById?.[host.hostId]?.isLocalAttached === true || this.#isLocalHostId(host.hostId) && Boolean(this.#localAttachClient?.isConnected()) && hostFreshnessById?.[host.hostId]?.probeTimedOut !== true;
+      const connected = hostFreshnessById?.[host.hostId]?.connected === true || transportStatus?.[host.hostId]?.connected === true || isLocalAttached;
       hostStatusById[host.hostId] = connected ? "online" : "offline";
     }
     if (params.includeOffline ?? true) {
       for (const known of this.store.loadKnownHosts()) {
         if (!Object.prototype.hasOwnProperty.call(hostStatusById, known.hostId)) {
-          const isLocalAttached = this.#isLocalHostId(known.hostId) && Boolean(this.#localAttachClient?.isConnected());
-          const connected = transportStatus?.[known.hostId]?.connected === true || isLocalAttached;
+          const isLocalAttached = hostFreshnessById?.[known.hostId]?.isLocalAttached === true || this.#isLocalHostId(known.hostId) && Boolean(this.#localAttachClient?.isConnected()) && hostFreshnessById?.[known.hostId]?.probeTimedOut !== true;
+          const connected = hostFreshnessById?.[known.hostId]?.connected === true || transportStatus?.[known.hostId]?.connected === true || isLocalAttached;
           hostStatusById[known.hostId] = connected ? "online" : "offline";
         }
       }
@@ -88604,6 +88913,14 @@ var LocalHubService = class {
     }
     return [...keys];
   }
+  #hasActiveSessionsForSwarm(swarmId) {
+    for (const sess of this.#sessions.values()) {
+      if (sess.swarmContext?.swarmId === swarmId && sess.lifecycle !== "disposed" && sess.persistedHistory !== true) {
+        return true;
+      }
+    }
+    return false;
+  }
   async createSession(params) {
     const driverKind = params.driverKind !== void 0 ? SelectableDriverKindSchema.parse(params.driverKind) : void 0;
     const driverProfile = params.driverProfile !== void 0 ? DriverProfileIdSchema.parse(params.driverProfile) : void 0;
@@ -88629,29 +88946,24 @@ var LocalHubService = class {
     const nextDepth = delegationChain.length + 1;
     const swarmContext = params.swarmContext !== void 0 ? SwarmSessionContextSchema.parse(params.swarmContext) : void 0;
     const landingMode = params.landingMode !== void 0 ? LandingModeSchema.parse(params.landingMode) : void 0;
-    const hadSwarmBoardBefore = swarmContext ? this.#swarmBoardClients.has(swarmContext.swarmId) : false;
-    const cleanupNewSwarmBoardOnFailure = () => {
-      if (swarmContext && !hadSwarmBoardBefore) {
-        const leakedClient = this.#swarmBoardClients.get(swarmContext.swarmId);
-        if (leakedClient) {
-          try {
-            leakedClient.close();
-          } catch {
-          }
-          this.#swarmBoardClients.delete(swarmContext.swarmId);
-        }
-        this.#swarmBoardTargets.delete(swarmContext.swarmId);
+    const trackedSwarmId = swarmContext?.swarmId;
+    if (trackedSwarmId !== void 0) {
+      const prevInFlight = this.#swarmBoardInFlightCreates.get(trackedSwarmId) ?? 0;
+      if (prevInFlight === 0 && !this.#swarmBoardClients.has(trackedSwarmId)) {
+        this.#swarmBoardCreatedByCreateSession.add(trackedSwarmId);
       }
-    };
-    const isAutoPlacement = !params.hostId;
-    const excludeHostIds = /* @__PURE__ */ new Set();
-    let { hosts } = await this.listHosts({
-      includeOffline: false,
-      includeLocal: Boolean(params.hostId)
-    });
-    let lastCapacityError;
-    let createdAttempt;
+      this.#swarmBoardInFlightCreates.set(trackedSwarmId, prevInFlight + 1);
+    }
+    let sessionUpserted = false;
     try {
+      const isAutoPlacement = !params.hostId;
+      const excludeHostIds = /* @__PURE__ */ new Set();
+      let { hosts } = await this.listHosts({
+        includeOffline: false,
+        includeLocal: Boolean(params.hostId)
+      });
+      let lastCapacityError;
+      let createdAttempt;
       while (true) {
         let selection;
         try {
@@ -88813,67 +89125,88 @@ var LocalHubService = class {
           throw err;
         }
       }
-    } catch (err) {
-      cleanupNewSwarmBoardOnFailure();
-      throw err;
-    }
-    if (!createdAttempt) {
-      cleanupNewSwarmBoardOnFailure();
-      throw lastCapacityError ?? new Error("No online remote host satisfies the requested placement requirements.");
-    }
-    const { card, placementReason, res, boardInfo: winningBoardInfo } = createdAttempt;
-    if (swarmContext !== void 0 && winningBoardInfo !== void 0) {
-      void this.syncLocalSwarmBoardToDistributed(swarmContext.swarmId).catch(() => {
-      });
-      void this.#publishSwarmRegistry(
-        swarmContext.swarmId,
-        winningBoardInfo.boardKeyB64u,
-        winningBoardInfo.boardTarget,
-        {
-          participantHostId: card.hostId,
-          channels: swarmContext.channels && swarmContext.channels.length > 0 ? swarmContext.channels : ["main"]
-        }
-      ).catch(() => {
-      });
-    }
-    const initiatedByActor = params.actor ?? "mcp_agent";
-    const hydratedSession = {
-      ...res.session,
-      initiatedByActor: res.session.initiatedByActor ?? initiatedByActor,
-      ...driverProfile !== void 0 && res.session.driverProfile === void 0 ? { driverProfile } : {},
-      ...swarmContext !== void 0 && res.session.swarmContext === void 0 ? { swarmContext } : {},
-      ...landingMode !== void 0 && res.session.landingMode === void 0 ? { landingMode } : {}
-    };
-    this.#upsertSession(hydratedSession);
-    this.store.appendAudit({
-      hostId: card.hostId,
-      sessionId: res.session.sessionId,
-      event: "session.created",
-      effectiveMode: res.effectiveMode,
-      actor: initiatedByActor,
-      details: {
-        workspaceId: params.workspaceId ?? null,
-        cwd: params.cwd ?? null,
-        isolationMode: res.session.isolationMode,
-        driverKind: hydratedSession.driverKind,
-        ...hydratedSession.driverProfile !== void 0 ? { driverProfile: hydratedSession.driverProfile } : {},
-        initiatedByActor,
-        notInherited: res.notInherited,
-        placementReason,
-        ...swarmContext !== void 0 ? { swarmContext } : {},
-        ...landingMode !== void 0 ? { landingMode } : {}
+      if (!createdAttempt) {
+        throw lastCapacityError ?? new Error("No online remote host satisfies the requested placement requirements.");
       }
-    });
-    return {
-      status: "started",
-      hostId: card.hostId,
-      sessionId: res.session.sessionId,
-      effectiveMode: res.effectiveMode,
-      notInherited: res.notInherited,
-      worktreeBranch: res.worktreeBranch,
-      placementReason,
-      supportsSteer: Boolean(hydratedSession.supportsSteer)
-    };
+      const { card, placementReason, res, boardInfo: winningBoardInfo } = createdAttempt;
+      if (swarmContext !== void 0 && winningBoardInfo !== void 0) {
+        void this.syncLocalSwarmBoardToDistributed(swarmContext.swarmId).catch(() => {
+        });
+        void this.#publishSwarmRegistry(
+          swarmContext.swarmId,
+          winningBoardInfo.boardKeyB64u,
+          winningBoardInfo.boardTarget,
+          {
+            participantHostId: card.hostId,
+            channels: swarmContext.channels && swarmContext.channels.length > 0 ? swarmContext.channels : ["main"]
+          }
+        ).catch(() => {
+        });
+      }
+      const initiatedByActor = params.actor ?? "mcp_agent";
+      const hydratedSession = {
+        ...res.session,
+        initiatedByActor: res.session.initiatedByActor ?? initiatedByActor,
+        ...driverProfile !== void 0 && res.session.driverProfile === void 0 ? { driverProfile } : {},
+        ...swarmContext !== void 0 && res.session.swarmContext === void 0 ? { swarmContext } : {},
+        ...landingMode !== void 0 && res.session.landingMode === void 0 ? { landingMode } : {}
+      };
+      this.#upsertSession(hydratedSession);
+      sessionUpserted = true;
+      if (trackedSwarmId !== void 0) {
+        this.#swarmBoardCreatedByCreateSession.delete(trackedSwarmId);
+      }
+      this.store.appendAudit({
+        hostId: card.hostId,
+        sessionId: res.session.sessionId,
+        event: "session.created",
+        effectiveMode: res.effectiveMode,
+        actor: initiatedByActor,
+        details: {
+          workspaceId: params.workspaceId ?? null,
+          cwd: params.cwd ?? null,
+          isolationMode: res.session.isolationMode,
+          driverKind: hydratedSession.driverKind,
+          ...hydratedSession.driverProfile !== void 0 ? { driverProfile: hydratedSession.driverProfile } : {},
+          initiatedByActor,
+          notInherited: res.notInherited,
+          placementReason,
+          ...swarmContext !== void 0 ? { swarmContext } : {},
+          ...landingMode !== void 0 ? { landingMode } : {}
+        }
+      });
+      return {
+        status: "started",
+        hostId: card.hostId,
+        sessionId: res.session.sessionId,
+        effectiveMode: res.effectiveMode,
+        notInherited: res.notInherited,
+        worktreeBranch: res.worktreeBranch,
+        placementReason,
+        supportsSteer: Boolean(hydratedSession.supportsSteer)
+      };
+    } finally {
+      if (trackedSwarmId !== void 0) {
+        const remaining = (this.#swarmBoardInFlightCreates.get(trackedSwarmId) ?? 1) - 1;
+        if (remaining > 0) {
+          this.#swarmBoardInFlightCreates.set(trackedSwarmId, remaining);
+        } else {
+          this.#swarmBoardInFlightCreates.delete(trackedSwarmId);
+          const createdOnlyByCreateSession = this.#swarmBoardCreatedByCreateSession.delete(trackedSwarmId);
+          if (!sessionUpserted && createdOnlyByCreateSession && !this.#hasActiveSessionsForSwarm(trackedSwarmId)) {
+            const leakedClient = this.#swarmBoardClients.get(trackedSwarmId);
+            if (leakedClient) {
+              try {
+                leakedClient.close();
+              } catch {
+              }
+              this.#swarmBoardClients.delete(trackedSwarmId);
+            }
+            this.#swarmBoardTargets.delete(trackedSwarmId);
+          }
+        }
+      }
+    }
   }
   async sendMessage(params) {
     const verifiedActor = params.actor ?? "mcp_agent";
@@ -88995,13 +89328,15 @@ var LocalHubService = class {
     return res;
   }
   async getSession(params) {
+    const requestedMaxSnapshotBytes = typeof params.maxSnapshotBytes === "number" && Number.isFinite(params.maxSnapshotBytes) && params.maxSnapshotBytes >= 0 ? Math.trunc(params.maxSnapshotBytes) : void 0;
     const { adapter, card } = await this.ensureConnected(params.hostId);
     const remote = await adapter.invoke({
       method: "session/get",
       requestId: randomUUID9(),
       params: {
         sessionId: params.sessionId,
-        includePendingApprovals: params.includePendingApprovals ?? true
+        includePendingApprovals: params.includePendingApprovals ?? true,
+        ...requestedMaxSnapshotBytes !== void 0 ? { maxSnapshotBytes: requestedMaxSnapshotBytes } : {}
       }
     });
     const prevCached = this.#sessions.get(sessionKey(params.hostId, params.sessionId));
@@ -89010,7 +89345,6 @@ var LocalHubService = class {
       ...remote.driverProfile === void 0 && prevCached?.driverProfile !== void 0 ? { driverProfile: prevCached.driverProfile } : {},
       ...remote.initiatedByActor === void 0 && prevCached?.initiatedByActor !== void 0 ? { initiatedByActor: prevCached.initiatedByActor } : {}
     };
-    this.#upsertSession(mergedRemote);
     let hostMaxSnapshotBytes;
     if (typeof remote.maxSnapshotBytes === "number" && Number.isFinite(remote.maxSnapshotBytes) && remote.maxSnapshotBytes >= 0) {
       hostMaxSnapshotBytes = card.unrestrictedTurbo === true || remote.maxSnapshotBytes === 0 ? 0 : Math.trunc(remote.maxSnapshotBytes);
@@ -89033,8 +89367,44 @@ var LocalHubService = class {
     } else {
       hostMaxSnapshotBytes = card.unrestrictedTurbo === true ? 0 : DEFAULT_MCP_SNAPSHOT_BYTES;
     }
+    const cacheCap = hostMaxSnapshotBytes > 0 ? Math.min(hostMaxSnapshotBytes, SAFE_IPC_SNAPSHOT_BYTES) : SAFE_IPC_SNAPSHOT_BYTES;
+    let cachedSession = mergedRemote;
+    if (mergedRemote.latestSnapshot && typeof mergedRemote.latestSnapshot.text === "string") {
+      const cacheTrunc = truncateSnapshot(mergedRemote.latestSnapshot.text, cacheCap);
+      if (cacheTrunc.truncated) {
+        cachedSession = {
+          ...mergedRemote,
+          latestSnapshot: {
+            ...mergedRemote.latestSnapshot,
+            text: cacheTrunc.text,
+            truncated: Boolean(mergedRemote.latestSnapshot.truncated) || cacheTrunc.truncated
+          }
+        };
+      }
+    }
+    this.#upsertSession(cachedSession);
+    const positiveCaps = [
+      hostMaxSnapshotBytes,
+      requestedMaxSnapshotBytes,
+      SAFE_IPC_SNAPSHOT_BYTES
+    ].filter((n) => typeof n === "number" && Number.isFinite(n) && n > 0);
+    const ipcSnapshotCap = Math.min(...positiveCaps);
+    let returnedSession = cachedSession;
+    if (cachedSession.latestSnapshot && typeof cachedSession.latestSnapshot.text === "string") {
+      const trunc = truncateSnapshot(cachedSession.latestSnapshot.text, ipcSnapshotCap);
+      if (trunc.truncated) {
+        returnedSession = {
+          ...cachedSession,
+          latestSnapshot: {
+            ...cachedSession.latestSnapshot,
+            text: trunc.text,
+            truncated: Boolean(cachedSession.latestSnapshot.truncated) || trunc.truncated
+          }
+        };
+      }
+    }
     return {
-      session: mergedRemote,
+      session: returnedSession,
       untrustedContentNotice: UNTRUSTED_REMOTE_NOTICE,
       maxSnapshotBytes: hostMaxSnapshotBytes
     };

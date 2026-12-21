@@ -407,9 +407,6 @@ export function applyFleetStateSnapshot(
   if (snapshot.transportStatus && typeof snapshot.transportStatus === 'object') {
     state.transportStatusById = { ...snapshot.transportStatus };
   }
-  if (snapshot.hostStatusById && typeof snapshot.hostStatusById === 'object') {
-    state.hostStatusById = { ...snapshot.hostStatusById };
-  }
   if (snapshot.hostFreshnessById && typeof snapshot.hostFreshnessById === 'object') {
     state.hostFreshnessById = { ...snapshot.hostFreshnessById };
   }
@@ -467,18 +464,33 @@ export function applyFleetStateSnapshot(
       state.authBrokerUrlDraft = snapshot.authStatus.brokerUrl;
     }
   }
+  const nextHostStatusById: Record<string, HostOnlineStatus> =
+    snapshot.hostStatusById &&
+    typeof snapshot.hostStatusById === 'object' &&
+    !Array.isArray(snapshot.hostStatusById)
+      ? { ...snapshot.hostStatusById }
+      : {};
   for (const h of state.hosts) {
-    if (!state.hostStatusById[h.hostId]) {
+    if (
+      !Object.prototype.hasOwnProperty.call(nextHostStatusById, h.hostId) ||
+      !nextHostStatusById[h.hostId]
+    ) {
       const fresh = state.hostFreshnessById?.[h.hostId];
       const tr = state.transportStatusById[h.hostId];
-      state.hostStatusById[h.hostId] =
-        fresh?.connected === true || tr?.connected === true
-          ? 'online'
-          : fresh?.connected === false || tr?.connected === false
-            ? 'offline'
-            : 'unknown';
+      if (fresh?.connected === true) {
+        nextHostStatusById[h.hostId] = 'online';
+      } else if (fresh?.connected === false) {
+        nextHostStatusById[h.hostId] = 'offline';
+      } else if (tr?.connected === true) {
+        nextHostStatusById[h.hostId] = 'online';
+      } else if (tr?.connected === false) {
+        nextHostStatusById[h.hostId] = 'offline';
+      } else {
+        nextHostStatusById[h.hostId] = 'unknown';
+      }
     }
   }
+  state.hostStatusById = nextHostStatusById;
   state.sessions = Array.isArray(snapshot.sessions) ? [...snapshot.sessions] : [];
 
   const approvalMap = new Map<string, ApprovalRequest>();

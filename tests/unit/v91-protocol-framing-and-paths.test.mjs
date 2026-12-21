@@ -442,6 +442,59 @@ test('frameUntrustedRemoteOutput unconditionally frames, escapes, and truncates 
   assert.equal(isAlreadyFramedUntrustedOutput(safelyFramed.text), true);
 });
 
+test('frameUntrustedRemoteOutput supports forceTruncatedNotice and truncatedLimitBytes for pre-truncated snapshots (R2-#16)', () => {
+  const preTruncated = 'daemon already truncated this snapshot';
+
+  // 1. Explicit positive truncatedLimitBytes when text fits inside maxBytes
+  const withLimit = frameUntrustedRemoteOutput(preTruncated, {
+    hostId: 'host-a',
+    sessionId: 'sess-1',
+    maxBytes: DEFAULT_MCP_SNAPSHOT_BYTES,
+    forceTruncatedNotice: true,
+    truncatedLimitBytes: 16_384,
+  });
+  assert.equal(withLimit.truncated, true);
+  assert.ok(
+    withLimit.text.includes(
+      '[... truncated at 16 KiB limit; use fetch_remote_artifact for full files]',
+    ),
+  );
+  assert.ok(withLimit.text.endsWith('\n</remote_output>'));
+  assert.equal(isAlreadyFramedUntrustedOutput(withLimit.text), true);
+
+  // 2. Limit 0 / unknown falls back to generic host snapshot limit banner
+  const withZeroLimit = frameUntrustedRemoteOutput(preTruncated, {
+    hostId: 'host-a',
+    sessionId: 'sess-1',
+    maxBytes: 0,
+    forceTruncatedNotice: true,
+    truncatedLimitBytes: 0,
+  });
+  assert.equal(withZeroLimit.truncated, true);
+  assert.ok(
+    withZeroLimit.text.includes(
+      '[... truncated by host snapshot limit; use fetch_remote_artifact for full files]',
+    ),
+  );
+  assert.ok(withZeroLimit.text.endsWith('\n</remote_output>'));
+
+  // 3. When rawText also exceeds maxBytes, notice reports actual tighter maxBytes
+  const tighter = frameUntrustedRemoteOutput('A'.repeat(512), {
+    hostId: 'host-a',
+    sessionId: 'sess-1',
+    maxBytes: 128,
+    forceTruncatedNotice: true,
+    truncatedLimitBytes: 32_768,
+  });
+  assert.equal(tighter.truncated, true);
+  assert.ok(
+    tighter.text.includes(
+      '[... truncated at 128 B limit; use fetch_remote_artifact for full files]',
+    ),
+  );
+  assert.ok(tighter.text.endsWith('\n</remote_output>'));
+});
+
 // ---------------------------------------------------------------------------
 // Affected-Path Normalization, Deduplication & Mutating-Tool Filter (#7B)
 // ---------------------------------------------------------------------------
@@ -466,6 +519,12 @@ test('normalizeAffectedPath normalizes Windows drive/URI forms, POSIX URIs, and 
     '/tmp/my file.ts',
   );
   assert.equal(normalizeAffectedPath('/work/a/../b/file.ts', 'linux'), '/work/b/file.ts');
+
+  // R2-#8: On POSIX (linux/darwin), paths like /C:/data/output.txt MUST remain absolute (never stripped to relative C:/...)
+  assert.equal(normalizeAffectedPath('/C:/data/output.txt', 'linux'), '/C:/data/output.txt');
+  assert.equal(normalizeAffectedPath('file:///C:/data/output.txt', 'linux'), '/C:/data/output.txt');
+  assert.equal(normalizeAffectedPath('/C:/data/output.txt', 'darwin'), '/C:/data/output.txt');
+  assert.equal(normalizeAffectedPath('/C:/data/output.txt', 'win32'), 'C:\\data\\output.txt');
 
   // Empty / invalid inputs
   assert.equal(normalizeAffectedPath('', 'win32'), null);
@@ -563,6 +622,15 @@ test('normalizePermissionAffectedPaths preserves scratch-log, .system_generated,
     normalizePermissionAffectedPath('file:///C:/Work/bad%00.cs', 'win32').includes('\0'),
   );
   assert.equal(normalizePermissionAffectedPath('file://', 'win32'), 'file://');
+  // R2-#8: Authorization normalizer also keeps /C:/... absolute on POSIX
+  assert.equal(
+    normalizePermissionAffectedPath('/C:/data/output.txt', 'linux'),
+    '/C:/data/output.txt',
+  );
+  assert.equal(
+    normalizePermissionAffectedPath('file:///C:/data/output.txt', 'linux'),
+    '/C:/data/output.txt',
+  );
 
   const preserved = normalizePermissionAffectedPaths(
     [

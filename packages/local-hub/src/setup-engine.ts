@@ -13,6 +13,7 @@ import { join, resolve } from 'node:path';
 import {
   canonicalJson,
   DEFAULT_A2A_GRPC_PORT,
+  DEFAULT_MCP_SNAPSHOT_BYTES,
   ensureOwnerOnlyDir,
   generateFleetCaCert,
   generateSelfSignedTlsCert,
@@ -1886,7 +1887,7 @@ export class SetupEngine {
             maxDepth: 10,
             rateLimitMessagesPerHour: 100,
             approvalTimeoutSec: 300,
-            maxSnapshotBytes: 16384,
+            maxSnapshotBytes: DEFAULT_MCP_SNAPSHOT_BYTES,
             maxPatchBytes: 2 * 1024 * 1024,
             maxStageBytes: 1024 * 1024,
             hardDenyPathGlobs: ['**/.env'],

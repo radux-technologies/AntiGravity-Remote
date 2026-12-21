@@ -286,6 +286,151 @@ rl.on('line', async (line) => {
       return;
     }
 
+    if (promptText === 'PARTIAL_TOOL_UPDATE_TEST') {
+      // 1. Mutating edit_file started without locations, then partial tool_call_update omits toolName/name/kind
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId,
+          turnId,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-partial-edit',
+            toolName: 'edit_file',
+            status: 'started',
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId,
+          turnId,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-partial-edit',
+            status: 'completed',
+            locations: [{ path: '/V:/Work/PartialEdited.cs' }],
+          },
+        },
+      });
+      // 2. Bare ACP kind 'move' started without locations, then partial tool_call_update provides locations
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId,
+          turnId,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-partial-move',
+            kind: 'move',
+            status: 'started',
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId,
+          turnId,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-partial-move',
+            status: 'completed',
+            locations: [{ path: '/V:/Work/MovedFile.cs' }],
+          },
+        },
+      });
+      // 3. Read-only tool_call followed by partial tool_call_update -> MUST remain excluded
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId,
+          turnId,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-partial-read',
+            toolName: 'read_file',
+            status: 'started',
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId,
+          turnId,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-partial-read',
+            status: 'completed',
+            locations: [{ path: '/V:/Work/PartialReadOnly.cs' }],
+          },
+        },
+      });
+      // 4. Unknown partial tool_call_update with no prior classification -> MUST remain excluded
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId,
+          turnId,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-unknown-partial',
+            status: 'completed',
+            locations: [{ path: '/V:/Work/UnknownPartial.cs' }],
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId,
+          turnId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'PARTIAL_OK' } },
+        },
+      });
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+
+    if (promptText === 'PARTIAL_STALE_ID_TEST') {
+      // Reuses 'tc-partial-edit' on a new turn without a tool_call declaration; cache must be cleared!
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId,
+          turnId,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-partial-edit',
+            status: 'completed',
+            locations: [{ path: '/V:/Work/StaleCacheLeak.cs' }],
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId,
+          turnId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'STALE_OK' } },
+        },
+      });
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+
     if (promptText === 'PATHS_TEST') {
       // 1. Read-only tools must NOT pollute modifiedFiles
       send({
@@ -1153,6 +1298,170 @@ describe('v9.1.0 #4: TransportAdapter abortable connect timeouts & immediate dis
     outerUnsub();
     await mta.disconnect();
   });
+
+  it('MultiTransportAdapter does not disconnect a healthy later retry when an abandoned timed-out attempt resolves late (R2-#9)', async () => {
+    let connectAttempt = 0;
+    let connected = false;
+    let disconnectCalls = 0;
+
+    const retryAdapter = {
+      kind: 'https-mtls',
+      hostId: hostKp.hostId,
+      isAvailable: () => true,
+      isConnected: () => connected,
+      getLastEventSeq: () => 0,
+      getActiveTransportKind: () => 'https-mtls',
+      async connect() {
+        connectAttempt += 1;
+        if (connectAttempt === 1) {
+          // Attempt 1 ignores signal/timeout and resolves late AFTER attempt 2 succeeds
+          return new Promise((resolve) => {
+            const t = setTimeout(() => resolve(card), 240);
+            t.unref();
+          });
+        }
+        await new Promise((r) => setTimeout(r, 10));
+        connected = true;
+        return card;
+      },
+      async disconnect() {
+        disconnectCalls += 1;
+        connected = false;
+      },
+      async invoke() {
+        return { ok: true };
+      },
+      async subscribeEvents() {
+        return () => {};
+      },
+    };
+
+    const mta = new MultiTransportAdapter([retryAdapter], {
+      failbackProbeIntervalMs: 0,
+    });
+
+    // Attempt 1 times out at 80ms -> abandoned and disconnect() called once
+    await assert.rejects(
+      () => mta.connect({ timeoutMs: 80 }),
+      (err) => isConnectTimeoutError(err),
+    );
+    assert.equal(mta.isConnected(), false);
+    assert.equal(disconnectCalls, 1);
+
+    // Attempt 2 retries immediately on the same adapter and succeeds before Attempt 1 resolves
+    const retryCard = await mta.connect({ timeoutMs: 500 });
+    assert.equal(retryCard.hostId, hostKp.hostId);
+    assert.equal(mta.isConnected(), true);
+    assert.equal(retryAdapter.isConnected(), true);
+    assert.equal(disconnectCalls, 1);
+
+    // Wait past Attempt 1's 240ms late resolution -> healthy Attempt 2 connection MUST remain intact!
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(
+      mta.isConnected(),
+      true,
+      'Late resolution from abandoned Attempt 1 must NOT disconnect healthy Attempt 2',
+    );
+    assert.equal(retryAdapter.isConnected(), true);
+    assert.equal(disconnectCalls, 1);
+
+    await mta.disconnect();
+
+    // Complementary check: when no retry occurs on an abandoned adapter, late resolution still cleans up
+    let orphanDisconnects = 0;
+    const orphanAdapter = {
+      kind: 'https-mtls',
+      hostId: hostKp.hostId,
+      isAvailable: () => true,
+      isConnected: () => false,
+      getLastEventSeq: () => 0,
+      getActiveTransportKind: () => 'https-mtls',
+      async connect() {
+        return new Promise((resolve) => {
+          const t = setTimeout(() => resolve(card), 180);
+          t.unref();
+        });
+      },
+      async disconnect() {
+        orphanDisconnects += 1;
+      },
+      async invoke() {
+        return {};
+      },
+      async subscribeEvents() {
+        return () => {};
+      },
+    };
+    const mtaOrphan = new MultiTransportAdapter([orphanAdapter], { failbackProbeIntervalMs: 0 });
+    await assert.rejects(
+      () => mtaOrphan.connect({ timeoutMs: 60 }),
+      (err) => isConnectTimeoutError(err),
+    );
+    assert.equal(orphanDisconnects, 1);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(
+      orphanDisconnects,
+      2,
+      'Unretried abandoned connect that resolves late must still invoke disconnect() cleanup',
+    );
+  });
+
+  it('OverlayHttpsTransportAdapter races slow readiness probes against timeoutMs and AbortSignal without blocking for CLI fallback minimums (R2-#19)', async () => {
+    const hangingOverlay = new OverlayHttpsTransportAdapter(
+      {
+        hostId: hostKp.hostId,
+        publicKeyPem: hostKp.publicKeyPem,
+        kind: 'overlay-https',
+        endpoint: 'https://100.64.0.10:8443',
+      },
+      {
+        // Simulate Windows/macOS CLI fallback ignoring small timeoutMs and blocking for 2000ms
+        probeAvailabilityImpl: () =>
+          new Promise((resolve) => {
+            const t = setTimeout(
+              () =>
+                resolve({
+                  available: false,
+                  reason: 'probe_timeout',
+                  probeDurationMs: 2_000,
+                  peers: [],
+                }),
+              2_000,
+            );
+            t.unref();
+          }),
+      },
+    );
+
+    const t0 = performance.now();
+    await assert.rejects(
+      () => hangingOverlay.connect({ timeoutMs: 100 }),
+      (err) => isConnectTimeoutError(err),
+    );
+    const elapsedTimeoutMs = performance.now() - t0;
+    assert.ok(
+      elapsedTimeoutMs < 800,
+      `Expected OverlayHttpsTransportAdapter connect({ timeoutMs: 100 }) to reject well under 800ms (not wait 1500-2000ms), took ${elapsedTimeoutMs.toFixed(1)}ms`,
+    );
+    assert.equal(hangingOverlay.isConnected(), false);
+
+    // External AbortSignal also cancels hanging readiness probe promptly
+    const ac = new AbortController();
+    const abortTimer = setTimeout(() => ac.abort(new Error('overlay probe cancelled')), 60);
+    abortTimer.unref();
+    const t1 = performance.now();
+    await assert.rejects(
+      () => hangingOverlay.connect({ timeoutMs: 5_000, signal: ac.signal }),
+      /overlay probe cancelled/i,
+    );
+    clearTimeout(abortTimer);
+    const elapsedAbortMs = performance.now() - t1;
+    assert.ok(
+      elapsedAbortMs < 800,
+      `Expected OverlayHttpsTransportAdapter abort to reject well under 800ms, took ${elapsedAbortMs.toFixed(1)}ms`,
+    );
+    assert.equal(hangingOverlay.isConnected(), false);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1590,6 +1899,66 @@ describe('v9.1.0 #7B: Driver path normalization, case-insensitive win32 dedupe &
         sepDoneEv.modifiedFiles,
         ['src/app.ts'],
         `Expected win32 separator-insensitive dedupe and read-only exclusion, got: ${JSON.stringify(sepDoneEv.modifiedFiles)}`,
+      );
+
+      await driver.disposeSession(sess.driverSessionId);
+    } finally {
+      await driver.stop();
+    }
+  });
+
+  it('AgyAcpDriver caches mutating-tool classification by toolCallId for partial tool_call_update events and clears cache on turn completion (R2-#10)', async () => {
+    const driver = new AgyAcpDriver({
+      agyBinary: process.execPath,
+      extraArgs: [mockAcpPath],
+      reapGraceMs: 250,
+      platform: 'win32',
+    });
+    await driver.start();
+    try {
+      const sess = await driver.createSession({
+        sessionId: 'v91-acp-partial-tool',
+        cwd: workDir,
+        isolationMode: 'folder',
+        effectiveMode: 'bridged',
+        sandbox: true,
+      });
+
+      const doneP1 = waitForEvent(
+        driver,
+        (ev) => ev.type === 'turn.completed' && ev.turnId === 't-partial-1',
+      );
+      await driver.sendPrompt({
+        driverSessionId: sess.driverSessionId,
+        turnId: 't-partial-1',
+        prompt: 'PARTIAL_TOOL_UPDATE_TEST',
+      });
+      const doneEv1 = await doneP1;
+
+      assert.equal(doneEv1.text, 'PARTIAL_OK');
+      assert.deepEqual(
+        doneEv1.modifiedFiles,
+        ['V:\\Work\\MovedFile.cs', 'V:\\Work\\PartialEdited.cs'],
+        `Expected partial tool_call_update locations for cached mutating toolCallIds only, got: ${JSON.stringify(doneEv1.modifiedFiles)}`,
+      );
+
+      // Next turn reusing an old toolCallId without declaring toolName/kind must NOT inherit stale cache
+      const doneP2 = waitForEvent(
+        driver,
+        (ev) => ev.type === 'turn.completed' && ev.turnId === 't-partial-2',
+      );
+      await driver.sendPrompt({
+        driverSessionId: sess.driverSessionId,
+        turnId: 't-partial-2',
+        prompt: 'PARTIAL_STALE_ID_TEST',
+      });
+      const doneEv2 = await doneP2;
+
+      assert.equal(doneEv2.text, 'STALE_OK');
+      assert.deepEqual(
+        doneEv2.modifiedFiles,
+        [],
+        `Expected toolCallMutatingById cache to clear after turn completion, got: ${JSON.stringify(doneEv2.modifiedFiles)}`,
       );
 
       await driver.disposeSession(sess.driverSessionId);

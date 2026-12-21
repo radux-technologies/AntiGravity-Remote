@@ -5,6 +5,7 @@ import {
   AgentToolInputSchemas,
   decodeDelegationToken,
   DEFAULT_MCP_SNAPSHOT_BYTES,
+  DEFAULT_SNAPSHOT_MAX_BYTES,
   DELEGATION_ENV_VAR,
   frameUntrustedRemoteOutput,
   isWellFormedEncodedDelegationToken,
@@ -440,9 +441,24 @@ export async function handleAgentToolCall(
 
       case 'get_remote_session': {
         const args = AgentToolInputSchemas.get_remote_session.parse(obj);
+        const requestedMaxSnapshotBytes =
+          typeof args.maxSnapshotBytes === 'number' &&
+          Number.isFinite(args.maxSnapshotBytes) &&
+          args.maxSnapshotBytes >= 0
+            ? Math.trunc(args.maxSnapshotBytes)
+            : undefined;
         const res = await hub.request<LocalHubIpcMessages['hub/getSession']['result']>(
           'hub/getSession',
-          args as Record<string, unknown>,
+          {
+            hostId: args.hostId,
+            sessionId: args.sessionId,
+            ...(args.includePendingApprovals !== undefined
+              ? { includePendingApprovals: args.includePendingApprovals }
+              : {}),
+            ...(requestedMaxSnapshotBytes !== undefined
+              ? { maxSnapshotBytes: requestedMaxSnapshotBytes }
+              : {}),
+          },
         );
 
         const hostLimit =
@@ -451,32 +467,64 @@ export async function handleAgentToolCall(
             : DEFAULT_MCP_SNAPSHOT_BYTES;
         const effectiveLimit =
           hostLimit === 0
-            ? (args.maxSnapshotBytes ?? 0)
-            : args.maxSnapshotBytes === undefined
+            ? (requestedMaxSnapshotBytes ?? 0)
+            : requestedMaxSnapshotBytes === undefined
               ? Math.min(DEFAULT_MCP_SNAPSHOT_BYTES, hostLimit)
-              : args.maxSnapshotBytes === 0
+              : requestedMaxSnapshotBytes === 0
                 ? hostLimit
-                : Math.min(args.maxSnapshotBytes, hostLimit);
+                : Math.min(requestedMaxSnapshotBytes, hostLimit);
 
         const sess = res.session;
         let framedSnapshotText = '';
-        let boundedSession = sess;
+        const framedInputNeeded = (sess.inputNeeded ?? []).map((a) => ({
+          ...a,
+          toolSummary: frameUntrustedRemoteOutput(a.toolSummary, {
+            hostId: a.hostId,
+            sessionId: a.sessionId,
+            maxBytes: 512,
+          }).text,
+          argumentsPreview: frameUntrustedRemoteOutput(a.argumentsPreview, {
+            hostId: a.hostId,
+            sessionId: a.sessionId,
+            maxBytes: 2048,
+          }).text,
+        }));
+
+        let framedLatestSnapshot = sess.latestSnapshot;
         if (sess.latestSnapshot) {
           const framed = frameUntrustedRemoteOutput(sess.latestSnapshot.text, {
             hostId: sess.hostId,
             sessionId: sess.sessionId,
             maxBytes: effectiveLimit,
+            ...(sess.latestSnapshot.truncated === true
+              ? {
+                  forceTruncatedNotice: true,
+                  truncatedLimitBytes: effectiveLimit > 0 ? effectiveLimit : hostLimit,
+                }
+              : {}),
           });
           framedSnapshotText = framed.text;
-          boundedSession = {
-            ...sess,
-            latestSnapshot: {
-              ...sess.latestSnapshot,
-              text: framed.text,
-              truncated: sess.latestSnapshot.truncated || framed.truncated,
-            },
+          const nextError =
+            typeof sess.latestSnapshot.error === 'string' && sess.latestSnapshot.error.length > 0
+              ? frameUntrustedRemoteOutput(sess.latestSnapshot.error, {
+                  hostId: sess.hostId,
+                  sessionId: sess.sessionId,
+                  maxBytes: 2048,
+                }).text
+              : sess.latestSnapshot.error;
+          framedLatestSnapshot = {
+            ...sess.latestSnapshot,
+            text: framed.text,
+            truncated: sess.latestSnapshot.truncated || framed.truncated,
+            ...(nextError !== undefined ? { error: nextError } : {}),
           };
         }
+
+        const boundedSession: typeof sess = {
+          ...sess,
+          inputNeeded: framedInputNeeded,
+          ...(framedLatestSnapshot !== undefined ? { latestSnapshot: framedLatestSnapshot } : {}),
+        };
 
         const pendingCount = boundedSession.inputNeeded.filter((a) => a.status === 'pending').length;
         const swarmLine = boundedSession.swarmContext
@@ -577,7 +625,7 @@ export async function handleAgentToolCall(
                 emitProgressFrame(false);
                 return;
               }
-              if (notifMethod === 'ipc/event') {
+              if (!args.swarmId && notifMethod === 'ipc/event') {
                 const ev = notifParams['event'];
                 if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return;
                 const evRec = ev as Record<string, unknown>;
@@ -604,13 +652,15 @@ export async function handleAgentToolCall(
               }
             });
 
-            try {
-              await hub.request('hub/subscribeEvents', {}, 5_000);
-              subscribedEvents = true;
-            } catch {
-              // Under standard policy, mcp_agent cannot call hub/subscribeEvents;
-              // hub/waitEvent pushes scoped ipc/waitProgress notifications directly.
-              subscribedEvents = false;
+            if (!args.swarmId) {
+              try {
+                await hub.request('hub/subscribeEvents', {}, 5_000);
+                subscribedEvents = true;
+              } catch {
+                // Under standard policy, mcp_agent cannot call hub/subscribeEvents;
+                // hub/waitEvent pushes scoped ipc/waitProgress notifications directly.
+                subscribedEvents = false;
+              }
             }
           }
 
@@ -689,18 +739,64 @@ export async function handleAgentToolCall(
             !Array.isArray(payloadRec['snapshot'])
           ) {
             const snap = payloadRec['snapshot'] as Record<string, unknown>;
+            let nextSnap: Record<string, unknown> | null = null;
             if (typeof snap['text'] === 'string') {
               const framedSnap = frameUntrustedRemoteOutput(snap['text'], {
                 hostId: ev.hostId,
                 ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
                 maxBytes: DEFAULT_MCP_SNAPSHOT_BYTES,
+                ...(snap['truncated'] === true
+                  ? { forceTruncatedNotice: true, truncatedLimitBytes: 0 }
+                  : {}),
               });
-              nextPayload ??= { ...payloadRec };
-              nextPayload['snapshot'] = {
+              nextSnap = {
                 ...snap,
                 text: framedSnap.text,
                 truncated: Boolean(snap['truncated']) || framedSnap.truncated,
               };
+            }
+            if (typeof snap['error'] === 'string' && snap['error'].length > 0) {
+              nextSnap ??= { ...snap };
+              nextSnap['error'] = frameUntrustedRemoteOutput(snap['error'], {
+                hostId: ev.hostId,
+                ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
+                maxBytes: 2048,
+              }).text;
+            }
+            if (nextSnap) {
+              nextPayload ??= { ...payloadRec };
+              nextPayload['snapshot'] = nextSnap;
+            }
+          }
+          if (
+            payloadRec['approval'] &&
+            typeof payloadRec['approval'] === 'object' &&
+            !Array.isArray(payloadRec['approval'])
+          ) {
+            const approval = payloadRec['approval'] as Record<string, unknown>;
+            let nextApproval: Record<string, unknown> | null = null;
+            if (typeof approval['toolSummary'] === 'string') {
+              nextApproval ??= { ...approval };
+              nextApproval['toolSummary'] = frameUntrustedRemoteOutput(approval['toolSummary'], {
+                hostId: ev.hostId,
+                ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
+                maxBytes: 512,
+              }).text;
+            }
+            if (typeof approval['argumentsPreview'] === 'string') {
+              nextApproval ??= { ...approval };
+              nextApproval['argumentsPreview'] = frameUntrustedRemoteOutput(
+                approval['argumentsPreview'],
+                {
+                  hostId: ev.hostId,
+                  ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
+                  maxBytes: 2048,
+                },
+              ).text;
+            }
+            if (nextApproval) {
+              nextPayload ??= { ...payloadRec };
+              nextPayload['approval'] = nextApproval;
             }
           }
           return nextPayload ? { ...ev, payload: nextPayload } : ev;
@@ -807,7 +903,9 @@ export async function handleAgentToolCall(
           });
 
           const boundedSummaryMaxBytes =
-            args.maxBytes !== undefined ? Math.min(args.maxBytes, 65_536) : 16_384;
+            args.maxBytes !== undefined && args.maxBytes > 0
+              ? Math.min(args.maxBytes, 65_536)
+              : DEFAULT_SNAPSHOT_MAX_BYTES;
           let patchSummary: McpToolSchemas['export_remote_patch']['output'] = {
             patch: '',
             bytes: 0,

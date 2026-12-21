@@ -12,6 +12,7 @@ import {
 import {
   applyFleetStateSnapshot,
   CockpitClientError,
+  createFleetBoardApp,
   createInitialFleetState,
   formatSessionSendError,
   getDriverCapabilities,
@@ -61,6 +62,166 @@ function makeFakeHostCard(hostId, displayName, issuedAt = '2026-12-20T18:00:00.0
     pendingCreations: 0,
     issuedAt,
   };
+}
+
+function createFakeDom() {
+  let htmlWrites = 0;
+  class FakeEl {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.id = '';
+      this.className = '';
+      this.textContent = '';
+      this.title = '';
+      this.attrs = new Map();
+      this.children = [];
+      this.parentNode = null;
+      this.style = { getPropertyValue: () => '' };
+      this.dataset = {};
+      this.disabled = false;
+      this.type = '';
+      this.value = '';
+      this.checked = false;
+      this.selected = false;
+      this.open = false;
+      this.tabIndex = 0;
+      this.scrollLeft = 0;
+      this.scrollTop = 0;
+      this.scrollWidth = 0;
+      this.clientWidth = 0;
+      this.scrollHeight = 0;
+      this.listeners = new Map();
+      this.classList = {
+        contains: (c) => this.className.split(/\s+/).includes(c),
+        toggle: (c, force) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          if (force === undefined ? !set.has(c) : force) set.add(c);
+          else set.delete(c);
+          this.className = [...set].join(' ');
+        },
+      };
+    }
+    set innerHTML(_v) {
+      htmlWrites += 1;
+      throw new Error('Forbidden HTML write');
+    }
+    set outerHTML(_v) {
+      htmlWrites += 1;
+      throw new Error('Forbidden HTML write');
+    }
+    insertAdjacentHTML() {
+      htmlWrites += 1;
+      throw new Error('Forbidden HTML insert');
+    }
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v));
+      if (k === 'id') this.id = String(v);
+      if (k === 'class') this.className = String(v);
+    }
+    removeAttribute(k) {
+      this.attrs.delete(k);
+    }
+    getAttribute(k) {
+      return this.attrs.get(k) ?? null;
+    }
+    appendChild(c) {
+      if (c && typeof c === 'object') c.parentNode = this;
+      this.children.push(c);
+      return c;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      this.parentNode.children = this.parentNode.children.filter((x) => x !== this);
+      this.parentNode = null;
+    }
+    replaceChildren(...ns) {
+      for (const c of this.children) {
+        if (c && typeof c === 'object') c.parentNode = null;
+      }
+      this.children = [];
+      for (const n of ns) this.appendChild(n);
+    }
+    addEventListener(ev, fn) {
+      if (!this.listeners.has(ev)) this.listeners.set(ev, []);
+      this.listeners.get(ev).push(fn);
+    }
+    removeEventListener(ev, fn) {
+      const list = this.listeners.get(ev);
+      if (list) this.listeners.set(ev, list.filter((x) => x !== fn));
+    }
+    focus() {
+      if (this.ownerDocument) this.ownerDocument.activeElement = this;
+    }
+    get allText() {
+      return [this.textContent, ...this.children.map((c) => c.allText ?? '')].join(' ');
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] ?? null;
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const attrMatch = /^([a-z0-9]*)?\[([^=\]]+)(?:="([^"]*)")?\]$/i.exec(sel.trim());
+      const visit = (n) => {
+        for (const c of n.children ?? []) {
+          if (!c.tagName) continue;
+          let hit = false;
+          if (sel.startsWith('.')) {
+            hit = c.classList.contains(sel.slice(1));
+          } else if (sel.startsWith('#')) {
+            hit = c.id === sel.slice(1);
+          } else if (attrMatch) {
+            const [, tag, attr, val] = attrMatch;
+            const tagOk = !tag || c.tagName === tag.toUpperCase();
+            const cur = c.getAttribute(attr);
+            hit = tagOk && (val === undefined ? cur !== null : cur === val);
+          } else {
+            hit = c.tagName === sel.toUpperCase();
+          }
+          if (hit) out.push(c);
+          visit(c);
+        }
+      };
+      visit(this);
+      return out;
+    }
+    closest() {
+      return null;
+    }
+  }
+  const doc = {
+    activeElement: null,
+    documentElement: null,
+    body: null,
+    createElement(t) {
+      const n = new FakeEl(t);
+      n.ownerDocument = doc;
+      return n;
+    },
+    createElementNS(_ns, t) {
+      const n = new FakeEl(t);
+      n.ownerDocument = doc;
+      return n;
+    },
+    createTextNode(t) {
+      const n = new FakeEl('#text');
+      n.textContent = String(t);
+      return n;
+    },
+    getElementById(id) {
+      return doc.body.querySelector(`#${id}`);
+    },
+    querySelector(sel) {
+      return doc.body.querySelector(sel) ?? doc.documentElement.querySelector(sel);
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  doc.documentElement = doc.createElement('html');
+  doc.body = doc.createElement('body');
+  doc.documentElement.appendChild(doc.body);
+  const root = doc.createElement('div');
+  doc.body.appendChild(root);
+  return { doc, root, getHtmlWrites: () => htmlWrites };
 }
 
 function seedFakeParityRepo(version, readmeHeaderVersion = version) {
@@ -370,6 +531,208 @@ describe('v9.1.0 UI supportsSteer Fail-Closed & Freshness Badges (#2 & #4)', () 
     assert.equal(localMeta.isLocalAttached, true);
     assert.equal(localMeta.probeTimedOut, false);
     assert.equal(localMeta.pillText, undefined);
+  });
+
+  it('recomputes hostStatusById freshly on every snapshot without caching stale derived statuses (R2-#20)', () => {
+    const state = createInitialFleetState('sidecar');
+    const hostA = makeFakeHostCard('host-a', 'RDX-WIN-PC1');
+    const hostB = makeFakeHostCard('host-b', 'RDX-WIN-PC2');
+    const hostC = makeFakeHostCard('host-c', 'RDX-WIN-PC3');
+
+    // Snapshot 1: omits hostStatusById; hostFreshnessById.connected=false must win over stale transportStatus.connected=true
+    applyFleetStateSnapshot(state, {
+      hosts: [hostA],
+      sessions: [],
+      pendingApprovals: [],
+      cursors: {},
+      hostFreshnessById: {
+        'host-a': { connected: false, probeTimedOut: true },
+      },
+      transportStatus: {
+        'host-a': {
+          activeKind: 'https-mtls',
+          primaryKind: 'https-mtls',
+          fallbackKinds: [],
+          availableKinds: ['https-mtls'],
+          transportOrder: ['https-mtls'],
+          connected: true,
+        },
+      },
+    });
+    assert.equal(state.hostStatusById['host-a'], 'offline');
+    assert.equal(isHostOnline(state, hostA), 'offline');
+
+    // Snapshot 2: omits hostStatusById; hostFreshnessById.connected=true must transition offline -> online
+    // even when transportStatusById still reports connected=false
+    applyFleetStateSnapshot(state, {
+      hosts: [hostA],
+      sessions: [],
+      pendingApprovals: [],
+      cursors: {},
+      hostFreshnessById: {
+        'host-a': { connected: true },
+      },
+      transportStatus: {
+        'host-a': {
+          activeKind: 'https-mtls',
+          primaryKind: 'https-mtls',
+          fallbackKinds: [],
+          availableKinds: ['https-mtls'],
+          transportOrder: ['https-mtls'],
+          connected: false,
+        },
+      },
+    });
+    assert.equal(state.hostStatusById['host-a'], 'online');
+    assert.equal(isHostOnline(state, hostA), 'online');
+
+    // Snapshot 3: explicit snapshot.hostStatusById is preserved for supplied hosts while missing hosts derive freshly
+    applyFleetStateSnapshot(state, {
+      hosts: [hostA, hostB, hostC],
+      sessions: [],
+      pendingApprovals: [],
+      cursors: {},
+      hostStatusById: {
+        'host-a': 'degraded',
+      },
+      hostFreshnessById: {
+        'host-a': { connected: true },
+        'host-b': { connected: false },
+      },
+      transportStatus: {
+        'host-b': {
+          activeKind: 'overlay-https',
+          primaryKind: 'overlay-https',
+          fallbackKinds: [],
+          availableKinds: ['overlay-https'],
+          transportOrder: ['overlay-https'],
+          connected: true,
+        },
+      },
+    });
+    assert.equal(state.hostStatusById['host-a'], 'degraded');
+    assert.equal(isHostOnline(state, hostA), 'degraded');
+    assert.equal(state.hostStatusById['host-b'], 'offline');
+    assert.equal(isHostOnline(state, hostB), 'offline');
+    assert.equal(state.hostStatusById['host-c'], 'unknown');
+    assert.equal(isHostOnline(state, hostC), 'unknown');
+
+    // Snapshot 4: omitting hostStatusById later drops prior explicit/removed entries and falls back to transportStatus when freshness is absent
+    applyFleetStateSnapshot(state, {
+      hosts: [hostA, hostB],
+      sessions: [],
+      pendingApprovals: [],
+      cursors: {},
+      hostFreshnessById: {
+        'host-a': { connected: true },
+      },
+      transportStatus: {
+        'host-b': {
+          activeKind: 'overlay-https',
+          primaryKind: 'overlay-https',
+          fallbackKinds: [],
+          availableKinds: ['overlay-https'],
+          transportOrder: ['overlay-https'],
+          connected: true,
+        },
+      },
+    });
+    assert.equal(state.hostStatusById['host-a'], 'online');
+    assert.equal(state.hostStatusById['host-b'], 'online');
+    assert.equal('host-c' in state.hostStatusById, false);
+  });
+
+  it('renders This Host badge (data-host-local-attached="true") for co-located local host and reflects freshness transitions in createFleetBoardApp (R2-#20 & R2-#21)', async () => {
+    const { root, getHtmlWrites } = createFakeDom();
+    const localHost = makeFakeHostCard('host-svr2', 'RDX-WIN-SVR2', '2026-12-20T18:00:00.000Z');
+    const remoteHost = makeFakeHostCard('host-pc1', 'RDX-WIN-PC1', '2026-12-19T09:00:00.000Z');
+
+    const app = createFleetBoardApp(root, {
+      surface: 'sidecar',
+      getFleetState: async () => ({
+        localHostId: 'host-svr2',
+        localHostCard: localHost,
+        hosts: [localHost, remoteHost],
+        sessions: [],
+        pendingApprovals: [],
+        cursors: {},
+        hostFreshnessById: {
+          'host-svr2': {
+            connected: true,
+            isLocalAttached: true,
+            cardIssuedAt: '2026-12-20T18:00:00.000Z',
+          },
+          'host-pc1': {
+            connected: false,
+            probeTimedOut: true,
+            lastSeenAt: '2026-12-19T12:00:00.000Z',
+            cardIssuedAt: '2026-12-19T09:00:00.000Z',
+          },
+        },
+      }),
+      resolveApproval: async () => ({}),
+      cancelOrDispose: async () => ({}),
+      pairHost: async () => ({}),
+      manageLease: async () => ({ leases: [] }),
+      readAuditTail: async () => ({ entries: [] }),
+    });
+
+    try {
+      await app.refresh();
+
+      const localBadges = root.querySelectorAll('[data-host-local-attached="true"]');
+      assert.equal(localBadges.length, 1);
+      assert.equal(localBadges[0].textContent, 'This Host');
+
+      const hostCards = root.querySelectorAll('article');
+      assert.equal(hostCards.length, 2);
+      const localCard = hostCards.find((card) => card.allText.includes('RDX-WIN-SVR2'));
+      const remoteCard = hostCards.find((card) => card.allText.includes('RDX-WIN-PC1'));
+      assert.ok(localCard, 'Expected co-located local host card to be rendered');
+      assert.ok(remoteCard, 'Expected remote host card to be rendered');
+
+      const localCardBadge = localCard.querySelector('[data-host-local-attached="true"]');
+      assert.ok(localCardBadge, 'Expected This Host badge on co-located local host card');
+      assert.equal(localCardBadge.textContent, 'This Host');
+      assert.equal(
+        remoteCard.querySelector('[data-host-local-attached="true"]'),
+        null,
+        'Remote peer host must not render This Host badge',
+      );
+      assert.ok(remoteCard.querySelector('.agr-dot-offline'));
+
+      // Subsequent snapshot omitting hostStatusById transitions remote host offline -> online in rendered DOM
+      app.applySnapshot({
+        localHostId: 'host-svr2',
+        localHostCard: localHost,
+        hosts: [localHost, remoteHost],
+        sessions: [],
+        pendingApprovals: [],
+        cursors: {},
+        hostFreshnessById: {
+          'host-svr2': {
+            connected: true,
+            isLocalAttached: true,
+            cardIssuedAt: '2026-12-20T18:00:00.000Z',
+          },
+          'host-pc1': {
+            connected: true,
+            cardIssuedAt: '2026-12-20T18:05:00.000Z',
+          },
+        },
+      });
+
+      assert.equal(app.state.hostStatusById['host-pc1'], 'online');
+      const updatedRemoteCard = root
+        .querySelectorAll('article')
+        .find((card) => card.allText.includes('RDX-WIN-PC1'));
+      assert.ok(updatedRemoteCard);
+      assert.ok(updatedRemoteCard.querySelector('.agr-dot-online'));
+      assert.equal(updatedRemoteCard.querySelector('.agr-dot-offline'), null);
+      assert.equal(getHtmlWrites(), 0);
+    } finally {
+      app.destroy();
+    }
   });
 });
 

@@ -3060,7 +3060,11 @@ export interface RemoteRpcMethods {
     result: { status: 'sent' | 'queued'; turnId: string; queuedCount: number };
   };
   'session/get': {
-    params: { sessionId: string; includePendingApprovals?: boolean | undefined };
+    params: {
+      sessionId: string;
+      includePendingApprovals?: boolean | undefined;
+      readonly maxSnapshotBytes?: number | undefined;
+    };
     result: RemoteSessionState;
   };
   'session/list': {

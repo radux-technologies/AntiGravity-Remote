@@ -230,25 +230,33 @@ export function frameUntrustedRemoteOutput(
     readonly hostId?: string | undefined;
     readonly sessionId?: string | undefined;
     readonly maxBytes?: number | undefined;
+    readonly forceTruncatedNotice?: boolean | undefined;
+    readonly truncatedLimitBytes?: number | undefined;
   } = {},
 ): FramedRemoteOutput {
   const maxBytes = opts.maxBytes ?? DEFAULT_SNAPSHOT_MAX_BYTES;
   const escapedText = rawText.replace(/<(\/?remote_output\b)/gi, '&lt;$1');
   const { text, truncated } = truncateSnapshot(escapedText, maxBytes);
+  const effectiveTruncated = truncated || opts.forceTruncatedNotice === true;
   const metaParts: string[] = [];
   if (opts.hostId) metaParts.push(`host=${opts.hostId}`);
   if (opts.sessionId) metaParts.push(`session=${opts.sessionId}`);
   const tag = metaParts.length > 0 ? ` (${metaParts.join(' ')})` : '';
-  const suffix = truncated
-    ? `\n[... truncated at ${formatByteLimit(maxBytes)} limit; use fetch_remote_artifact for full files]`
-    : '';
+  let suffix = '';
+  if (effectiveTruncated) {
+    const noticeLimit = truncated ? maxBytes : (opts.truncatedLimitBytes ?? maxBytes);
+    suffix =
+      Number.isFinite(noticeLimit) && noticeLimit > 0
+        ? `\n[... truncated at ${formatByteLimit(noticeLimit)} limit; use fetch_remote_artifact for full files]`
+        : '\n[... truncated by host snapshot limit; use fetch_remote_artifact for full files]';
+  }
   const framed =
     `${UNTRUSTED_REMOTE_NOTICE}${tag}\n` +
     `<remote_output>\n${text}${suffix}\n</remote_output>`;
 
   return {
     text: framed,
-    truncated,
+    truncated: effectiveTruncated,
     notice: UNTRUSTED_REMOTE_NOTICE,
   };
 }

@@ -39,6 +39,7 @@ import { reapProcessTree } from './worktree.js';
 const FORBIDDEN_FLAG = '--dangerously-skip-permissions';
 const MAX_STDERR_TAIL_BYTES = 8 * 1024;
 const MAX_ARGUMENTS_PREVIEW_CHARS = 4096;
+const MAX_TOOL_CALL_MUTATING_CACHE = 512;
 const AGY_ACP_BASE_CAPABILITIES: readonly DriverCapability[] = [
   'fork',
   'cancel',
@@ -199,6 +200,7 @@ interface AcpSessionEntry {
   readonly supportsFork: boolean;
   readonly promptQueue: QueuedPrompt[];
   readonly activeTurns: Map<string, TurnAccumulator>;
+  readonly toolCallMutatingById: Map<string, boolean>;
   currentTurnId: string | null;
   disposed: boolean;
 }
@@ -663,6 +665,7 @@ export class AgyAcpDriver implements HostDriver {
         supportsFork,
         promptQueue: [],
         activeTurns: new Map(),
+        toolCallMutatingById: new Map(),
         currentTurnId: null,
         disposed: false,
       };
@@ -743,6 +746,7 @@ export class AgyAcpDriver implements HostDriver {
         supportsFork: proc.initCapabilities.supportsFork,
         promptQueue: [],
         activeTurns: new Map(),
+        toolCallMutatingById: new Map(),
         currentTurnId: null,
         disposed: false,
       };
@@ -881,6 +885,7 @@ export class AgyAcpDriver implements HostDriver {
     if (!session) return;
 
     session.disposed = true;
+    session.toolCallMutatingById.clear();
     clearTurnQueueCleanly(session.promptQueue);
     this.#sessions.delete(driverSessionId);
 
@@ -1066,6 +1071,7 @@ export class AgyAcpDriver implements HostDriver {
       for (const sid of [...proc.rawToHandleId.values()]) {
         const sess = this.#sessions.get(sid);
         if (sess && !sess.disposed) {
+          sess.toolCallMutatingById.clear();
           for (const [turnId, acc] of sess.activeTurns.entries()) {
             sess.activeTurns.delete(turnId);
             if (!acc.cancelled) {
@@ -1184,6 +1190,9 @@ export class AgyAcpDriver implements HostDriver {
     void this.#sendRpc(session.proc, 'session/prompt', params, 0)
       .then((resultRaw) => {
         session.activeTurns.delete(turnId);
+        if (session.activeTurns.size === 0) {
+          session.toolCallMutatingById.clear();
+        }
         if (session.currentTurnId === turnId) {
           const nextActive = session.activeTurns.keys().next().value;
           session.currentTurnId = nextActive ?? null;
@@ -1219,6 +1228,9 @@ export class AgyAcpDriver implements HostDriver {
       })
       .catch((err) => {
         const stillTracked = session.activeTurns.delete(turnId);
+        if (session.activeTurns.size === 0) {
+          session.toolCallMutatingById.clear();
+        }
         if (session.currentTurnId === turnId) {
           const nextActive = session.activeTurns.keys().next().value;
           session.currentTurnId = nextActive ?? null;
@@ -1411,16 +1423,36 @@ export class AgyAcpDriver implements HostDriver {
     }
 
     if (kind === 'tool_call' || kind === 'tool_call_update') {
-      const toolCallId =
-        typeof update['toolCallId'] === 'string' ? update['toolCallId'] : randomUUID();
-      const toolName =
-        typeof update['toolName'] === 'string'
+      const hasExplicitToolCallId =
+        typeof update['toolCallId'] === 'string' && update['toolCallId'].trim().length > 0;
+      const toolCallId = hasExplicitToolCallId ? (update['toolCallId'] as string) : randomUUID();
+      const explicitToolName =
+        typeof update['toolName'] === 'string' && update['toolName'].trim().length > 0
           ? update['toolName']
-          : typeof update['name'] === 'string'
+          : typeof update['name'] === 'string' && update['name'].trim().length > 0
             ? update['name']
-            : typeof update['kind'] === 'string'
+            : typeof update['kind'] === 'string' && update['kind'].trim().length > 0
               ? update['kind']
-              : 'tool';
+              : undefined;
+      const toolName = explicitToolName ?? 'tool';
+      let isMutating: boolean;
+      if (explicitToolName !== undefined) {
+        isMutating =
+          isMutatingToolName(explicitToolName) ||
+          (typeof update['kind'] === 'string' && isMutatingToolName(update['kind']));
+        if (hasExplicitToolCallId) {
+          if (
+            !session.toolCallMutatingById.has(toolCallId) &&
+            session.toolCallMutatingById.size >= MAX_TOOL_CALL_MUTATING_CACHE
+          ) {
+            const oldestKey = session.toolCallMutatingById.keys().next().value;
+            if (oldestKey !== undefined) session.toolCallMutatingById.delete(oldestKey);
+          }
+          session.toolCallMutatingById.set(toolCallId, isMutating);
+        }
+      } else {
+        isMutating = hasExplicitToolCallId && session.toolCallMutatingById.get(toolCallId) === true;
+      }
       const rawStatus = typeof update['status'] === 'string' ? update['status'] : 'started';
       const status: 'started' | 'in_progress' | 'completed' | 'failed' =
         rawStatus === 'completed' || rawStatus === 'done'
@@ -1446,7 +1478,7 @@ export class AgyAcpDriver implements HostDriver {
           ? 'subagent'
           : 'primary';
       const affectedPaths = extractAffectedPaths(update, this.#platform);
-      if (affectedPaths && acc && isMutatingToolName(toolName)) {
+      if (affectedPaths && acc && isMutating) {
         for (const p of affectedPaths) acc.modifiedFiles.add(p);
       }
 

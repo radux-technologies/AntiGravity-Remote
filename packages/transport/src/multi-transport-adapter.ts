@@ -73,6 +73,7 @@ interface ActivationBudget {
   readonly remainingMs?: (() => number | undefined) | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly timeoutLabelMs?: number | undefined;
+  readonly attemptGen?: number | undefined;
 }
 
 function raceWithAbortSignal<T>(
@@ -254,6 +255,7 @@ export class MultiTransportAdapter implements TransportAdapter {
   readonly #subs = new Set<ManagedSub>();
   readonly #availabilityCache = new Map<number, boolean>();
   readonly #failbackStreak = new Map<number, number>();
+  readonly #candidateAttemptGen = new Map<number, number>();
 
   #activeIndex = 0;
   #connected = false;
@@ -369,6 +371,19 @@ export class MultiTransportAdapter implements TransportAdapter {
       if (seq > maxSeq) maxSeq = seq;
     }
     return maxSeq;
+  }
+
+  #nextCandidateAttemptGen(idx: number): number {
+    const nextGen = (this.#candidateAttemptGen.get(idx) ?? 0) + 1;
+    this.#candidateAttemptGen.set(idx, nextGen);
+    return nextGen;
+  }
+
+  #canDisconnectAbandonedCandidate(idx: number, attemptGen: number | undefined): boolean {
+    if (attemptGen !== undefined && this.#candidateAttemptGen.get(idx) !== attemptGen) {
+      return false;
+    }
+    return !(this.#connected && this.#activeIndex === idx);
   }
 
   async #probeCandidateAvailable(
@@ -631,13 +646,14 @@ export class MultiTransportAdapter implements TransportAdapter {
           : undefined;
 
         let attemptAbandoned = false;
+        const attemptGen = this.#nextCandidateAttemptGen(idx);
         try {
           const connectPromise = candidateOpts
             ? candidate.connect(candidateOpts)
             : candidate.connect();
           void connectPromise.then(
             () => {
-              if (attemptAbandoned) {
+              if (attemptAbandoned && this.#canDisconnectAbandonedCandidate(idx, attemptGen)) {
                 void candidate.disconnect().catch(() => {
                   // ignore late cleanup failure after slice/overall timeout
                 });
@@ -661,9 +677,11 @@ export class MultiTransportAdapter implements TransportAdapter {
 
           if (connectAc?.signal.aborted) {
             attemptAbandoned = true;
-            this.#connected = false;
-            this.#stopFailbackTimer();
-            void candidate.disconnect().catch(() => {});
+            if (this.#canDisconnectAbandonedCandidate(idx, attemptGen)) {
+              this.#connected = false;
+              this.#stopFailbackTimer();
+              void candidate.disconnect().catch(() => {});
+            }
             throw toConnectAbortError(
               connectAc.signal.reason,
               `Connect to host ${this.hostId} aborted.`,
@@ -689,17 +707,18 @@ export class MultiTransportAdapter implements TransportAdapter {
               ? {
                   remainingMs,
                   signal: connectAc.signal,
+                  attemptGen,
                   ...(effectiveTimeoutMs !== undefined
                     ? { timeoutLabelMs: effectiveTimeoutMs }
                     : {}),
                 }
-              : undefined,
+              : { attemptGen },
           );
           return card;
         } catch (err) {
           attemptAbandoned = true;
           cleanupAttemptControls();
-          if (idx === this.#activeIndex) {
+          if (idx === this.#activeIndex && this.#candidateAttemptGen.get(idx) === attemptGen) {
             this.#connected = false;
             this.#stopFailbackTimer();
           }
@@ -707,11 +726,13 @@ export class MultiTransportAdapter implements TransportAdapter {
           const overallTimedOut =
             !connectAc?.signal.aborted && remAfterErr !== undefined && remAfterErr <= 0;
           if (connectAc?.signal.aborted || overallTimedOut) {
-            this.#connected = false;
-            this.#stopFailbackTimer();
-            void candidate.disconnect().catch(() => {
-              // non-blocking cleanup on abort/timeout
-            });
+            if (this.#canDisconnectAbandonedCandidate(idx, attemptGen)) {
+              this.#connected = false;
+              this.#stopFailbackTimer();
+              void candidate.disconnect().catch(() => {
+                // non-blocking cleanup on abort/timeout
+              });
+            }
             if (connectAc?.signal.aborted) {
               throw toConnectAbortError(
                 connectAc.signal.reason,
@@ -731,20 +752,22 @@ export class MultiTransportAdapter implements TransportAdapter {
           const msg = err instanceof Error ? err.message : String(err);
           errors.push(`${candidate.kind}: ${msg}`);
           const sliceTimedOut = attemptAc?.signal.aborted === true;
-          if (sliceTimedOut) {
-            void candidate.disconnect().catch(() => {
-              // non-blocking best-effort cleanup on candidate slice timeout
-            });
-          } else {
-            await raceWithAbortSignal(
-              candidate.disconnect().catch(() => {
-                // ignore cleanup failure on unreachable transport
-              }),
-              connectAc?.signal,
-              `Connect to host ${this.hostId} aborted.`,
-            ).catch(() => {
-              // ignore abort during disconnect cleanup
-            });
+          if (this.#canDisconnectAbandonedCandidate(idx, attemptGen)) {
+            if (sliceTimedOut) {
+              void candidate.disconnect().catch(() => {
+                // non-blocking best-effort cleanup on candidate slice timeout
+              });
+            } else {
+              await raceWithAbortSignal(
+                candidate.disconnect().catch(() => {
+                  // ignore cleanup failure on unreachable transport
+                }),
+                connectAc?.signal,
+                `Connect to host ${this.hostId} aborted.`,
+              ).catch(() => {
+                // ignore abort during disconnect cleanup
+              });
+            }
           }
         }
       }
@@ -814,6 +837,7 @@ export class MultiTransportAdapter implements TransportAdapter {
           if (this.#consecutiveFailures < this.#retryThreshold) {
             try {
               if (!active.isConnected()) {
+                this.#nextCandidateAttemptGen(activeIdx);
                 await active.connect();
               }
               const retryRes = await active.invoke<TResult>(req);
@@ -926,6 +950,7 @@ export class MultiTransportAdapter implements TransportAdapter {
           continue;
         }
 
+        const failbackGen = this.#nextCandidateAttemptGen(idx);
         try {
           const card = await candidate.connect();
           const streak = (this.#failbackStreak.get(idx) ?? 0) + 1;
@@ -941,23 +966,28 @@ export class MultiTransportAdapter implements TransportAdapter {
               card,
               `failback after ${streak} consecutive healthy probes`,
               true,
+              { attemptGen: failbackGen },
             );
             return true;
           }
 
           // First healthy probe only — disconnect standby until hysteresis count is met
-          await candidate.disconnect().catch(() => {
-            // ignore standby cleanup error
-          });
+          if (this.#canDisconnectAbandonedCandidate(idx, failbackGen)) {
+            await candidate.disconnect().catch(() => {
+              // ignore standby cleanup error
+            });
+          }
           return false;
         } catch (err) {
           this.#failbackStreak.set(idx, 0);
           if (isQuotaExhaustedTransportError(err)) {
             this.#relayQuotaExhausted = true;
           }
-          await candidate.disconnect().catch(() => {
-            // ignore probe cleanup error
-          });
+          if (this.#canDisconnectAbandonedCandidate(idx, failbackGen)) {
+            await candidate.disconnect().catch(() => {
+              // ignore probe cleanup error
+            });
+          }
         }
       }
       return false;
@@ -1019,6 +1049,7 @@ export class MultiTransportAdapter implements TransportAdapter {
           continue;
         }
 
+        const failoverGen = this.#nextCandidateAttemptGen(candidateIdx);
         try {
           const card = await candidate.connect();
           if (candidate.kind === 'relay-wss-e2ee') {
@@ -1026,7 +1057,9 @@ export class MultiTransportAdapter implements TransportAdapter {
           }
           const combinedReason =
             errors.length > 0 ? `${reason}; ${errors.join('; ')}` : reason;
-          await this.#activateAdapter(candidateIdx, card, combinedReason, false);
+          await this.#activateAdapter(candidateIdx, card, combinedReason, false, {
+            attemptGen: failoverGen,
+          });
           return card;
         } catch (err) {
           if (isQuotaExhaustedTransportError(err)) {
@@ -1037,9 +1070,11 @@ export class MultiTransportAdapter implements TransportAdapter {
           }
           const msg = err instanceof Error ? err.message : String(err);
           errors.push(`${candidate.kind}: ${msg}`);
-          await candidate.disconnect().catch(() => {
-            // ignore
-          });
+          if (this.#canDisconnectAbandonedCandidate(candidateIdx, failoverGen)) {
+            await candidate.disconnect().catch(() => {
+              // ignore
+            });
+          }
         }
       }
 
@@ -1074,6 +1109,12 @@ export class MultiTransportAdapter implements TransportAdapter {
     const assertBudget = () => {
       if (activationBudget?.signal?.aborted) {
         throw toConnectAbortError(activationBudget.signal.reason, abortFallbackMessage);
+      }
+      if (
+        activationBudget?.attemptGen !== undefined &&
+        this.#candidateAttemptGen.get(nextIdx) !== activationBudget.attemptGen
+      ) {
+        throw toConnectAbortError(undefined, abortFallbackMessage);
       }
       const rem = activationBudget?.remainingMs?.();
       if (rem !== undefined && rem <= 0) {
@@ -1112,12 +1153,14 @@ export class MultiTransportAdapter implements TransportAdapter {
       }
       assertBudget();
     } catch (err) {
-      this.#connected = false;
-      this.#stopFailbackTimer();
-      this.#clearActiveSubs();
-      void nextAdapter.disconnect().catch(() => {
-        // ignore cleanup failure on aborted/timed-out activation
-      });
+      if (this.#canDisconnectAbandonedCandidate(nextIdx, activationBudget?.attemptGen)) {
+        this.#connected = false;
+        this.#stopFailbackTimer();
+        this.#clearActiveSubs();
+        void nextAdapter.disconnect().catch(() => {
+          // ignore cleanup failure on aborted/timed-out activation
+        });
+      }
       throw err;
     }
 
@@ -1168,7 +1211,8 @@ export class MultiTransportAdapter implements TransportAdapter {
       }
       sub.activeUnsub = null;
     }
-    const active = this.#adapters[this.#activeIndex]!;
+    const activeIdx = this.#activeIndex;
+    const active = this.#adapters[activeIdx]!;
     const cursor = sub.afterEventSeq;
     let stale = false;
     const subPromise = active.subscribeEvents(
@@ -1208,15 +1252,19 @@ export class MultiTransportAdapter implements TransportAdapter {
       },
     });
 
-    if (this.#closed || !this.#subs.has(sub) || activationBudget?.signal?.aborted) {
+    const superseded =
+      activationBudget?.attemptGen !== undefined &&
+      (this.#activeIndex !== activeIdx ||
+        this.#candidateAttemptGen.get(activeIdx) !== activationBudget.attemptGen);
+    if (this.#closed || !this.#subs.has(sub) || activationBudget?.signal?.aborted || superseded) {
       stale = true;
       try {
         unsub();
       } catch {
         // ignore cleanup failure
       }
-      if (activationBudget?.signal?.aborted) {
-        throw toConnectAbortError(activationBudget.signal.reason, abortFallbackMessage);
+      if (activationBudget?.signal?.aborted || superseded) {
+        throw toConnectAbortError(activationBudget?.signal?.reason, abortFallbackMessage);
       }
       return;
     }

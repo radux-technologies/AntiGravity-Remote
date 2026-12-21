@@ -44864,19 +44864,24 @@ function frameUntrustedRemoteOutput(rawText, opts = {}) {
   const maxBytes = opts.maxBytes ?? DEFAULT_SNAPSHOT_MAX_BYTES;
   const escapedText = rawText.replace(/<(\/?remote_output\b)/gi, "&lt;$1");
   const { text, truncated } = truncateSnapshot(escapedText, maxBytes);
+  const effectiveTruncated = truncated || opts.forceTruncatedNotice === true;
   const metaParts = [];
   if (opts.hostId) metaParts.push(`host=${opts.hostId}`);
   if (opts.sessionId) metaParts.push(`session=${opts.sessionId}`);
   const tag2 = metaParts.length > 0 ? ` (${metaParts.join(" ")})` : "";
-  const suffix = truncated ? `
-[... truncated at ${formatByteLimit(maxBytes)} limit; use fetch_remote_artifact for full files]` : "";
+  let suffix = "";
+  if (effectiveTruncated) {
+    const noticeLimit = truncated ? maxBytes : opts.truncatedLimitBytes ?? maxBytes;
+    suffix = Number.isFinite(noticeLimit) && noticeLimit > 0 ? `
+[... truncated at ${formatByteLimit(noticeLimit)} limit; use fetch_remote_artifact for full files]` : "\n[... truncated by host snapshot limit; use fetch_remote_artifact for full files]";
+  }
   const framed = `${UNTRUSTED_REMOTE_NOTICE}${tag2}
 <remote_output>
 ${text}${suffix}
 </remote_output>`;
   return {
     text: framed,
-    truncated,
+    truncated: effectiveTruncated,
     notice: UNTRUSTED_REMOTE_NOTICE
   };
 }
@@ -72330,12 +72335,15 @@ var OverlayHttpsTransportAdapter = class {
   hostId;
   #config;
   #probeOpts;
+  #probeAvailabilityFn;
   #inner;
   #targetHost;
   #normalizedOverlayDns;
   constructor(config2, probeOpts = {}) {
+    const { probeAvailabilityImpl, ...overlayProbeOpts } = probeOpts;
     this.#config = config2;
-    this.#probeOpts = probeOpts;
+    this.#probeOpts = overlayProbeOpts;
+    this.#probeAvailabilityFn = probeAvailabilityImpl ?? probeOverlayAvailability;
     this.hostId = config2.hostId;
     const parsed = new URL(config2.endpoint);
     if (parsed.protocol !== "https:") {
@@ -72397,7 +72405,7 @@ var OverlayHttpsTransportAdapter = class {
   async #checkOverlayReadiness(forceFreshProbe, maxTimeoutMs, signal) {
     const baseProbeTimeoutMs = this.#probeOpts.timeoutMs ?? this.#config.fastSkipProbeMs ?? 50;
     const effectiveProbeTimeoutMs = maxTimeoutMs !== void 0 && Number.isFinite(maxTimeoutMs) && maxTimeoutMs > 0 ? Math.max(1, Math.min(baseProbeTimeoutMs, maxTimeoutMs)) : baseProbeTimeoutMs;
-    const probePromise = probeOverlayAvailability({
+    const probePromise = this.#probeAvailabilityFn({
       ...this.#probeOpts,
       timeoutMs: effectiveProbeTimeoutMs,
       ...forceFreshProbe ? { bypassCache: true } : {}
@@ -72479,11 +72487,73 @@ var OverlayHttpsTransportAdapter = class {
         `Overlay connect timed out after ${opts.timeoutMs}ms for ${this.hostId}.`
       );
     }
-    const deadlineMs = hasTimeout ? Date.now() + Math.max(1, Math.floor(opts.timeoutMs)) : void 0;
+    const signal = opts?.signal;
+    const effectiveTimeoutMs = hasTimeout ? Math.max(1, Math.floor(opts.timeoutMs)) : void 0;
+    const deadlineMs = effectiveTimeoutMs !== void 0 ? Date.now() + effectiveTimeoutMs : void 0;
     const probeCapMs = deadlineMs !== void 0 ? Math.max(1, deadlineMs - Date.now()) : void 0;
     let check2;
     try {
-      check2 = await this.#checkOverlayReadiness(false, probeCapMs, opts?.signal);
+      const readinessPromise = this.#checkOverlayReadiness(false, probeCapMs, signal);
+      if (probeCapMs !== void 0 || signal !== void 0) {
+        let timer = null;
+        let onAbort = null;
+        try {
+          check2 = await new Promise((resolve12, reject) => {
+            let settled = false;
+            const settleResolve = (val) => {
+              if (settled) return;
+              settled = true;
+              resolve12(val);
+            };
+            const settleReject = (err) => {
+              if (settled) return;
+              settled = true;
+              reject(err);
+            };
+            if (signal) {
+              const activeSignal = signal;
+              if (activeSignal.aborted) {
+                settleReject(
+                  toConnectAbortError(
+                    activeSignal.reason,
+                    `Overlay connect aborted for ${this.hostId}.`
+                  )
+                );
+                return;
+              }
+              onAbort = () => {
+                settleReject(
+                  toConnectAbortError(
+                    activeSignal.reason,
+                    `Overlay connect aborted for ${this.hostId}.`
+                  )
+                );
+              };
+              activeSignal.addEventListener("abort", onAbort, { once: true });
+            }
+            if (probeCapMs !== void 0) {
+              timer = setTimeout(() => {
+                settleReject(
+                  createConnectTimeoutError(
+                    `Overlay connect timed out after ${effectiveTimeoutMs}ms for ${this.hostId}.`
+                  )
+                );
+              }, probeCapMs);
+              timer.unref();
+            }
+            readinessPromise.then(settleResolve, settleReject);
+          });
+        } finally {
+          if (timer) clearTimeout(timer);
+          if (signal && onAbort) {
+            signal.removeEventListener("abort", onAbort);
+          }
+          void readinessPromise.catch(() => {
+          });
+        }
+      } else {
+        check2 = await readinessPromise;
+      }
     } catch (err) {
       if (this.#inner.isConnected()) {
         await this.#inner.disconnect().catch(() => {
@@ -76092,6 +76162,9 @@ var SwarmCorrelator = class {
   }
 };
 
+// packages/local-hub/src/hub-service.ts
+var SAFE_IPC_SNAPSHOT_BYTES = 2 * 1024 * 1024;
+
 // packages/local-hub/src/ipc-server.ts
 import { randomBytes as randomBytes7 } from "node:crypto";
 
@@ -76654,31 +76727,62 @@ Action required: this session driver does not support mid-turn mode="steer" (sup
       }
       case "get_remote_session": {
         const args = AgentToolInputSchemas.get_remote_session.parse(obj);
+        const requestedMaxSnapshotBytes = typeof args.maxSnapshotBytes === "number" && Number.isFinite(args.maxSnapshotBytes) && args.maxSnapshotBytes >= 0 ? Math.trunc(args.maxSnapshotBytes) : void 0;
         const res = await hub.request(
           "hub/getSession",
-          args
+          {
+            hostId: args.hostId,
+            sessionId: args.sessionId,
+            ...args.includePendingApprovals !== void 0 ? { includePendingApprovals: args.includePendingApprovals } : {},
+            ...requestedMaxSnapshotBytes !== void 0 ? { maxSnapshotBytes: requestedMaxSnapshotBytes } : {}
+          }
         );
         const hostLimit = typeof res.maxSnapshotBytes === "number" && Number.isFinite(res.maxSnapshotBytes) ? Math.max(0, Math.trunc(res.maxSnapshotBytes)) : DEFAULT_MCP_SNAPSHOT_BYTES;
-        const effectiveLimit = hostLimit === 0 ? args.maxSnapshotBytes ?? 0 : args.maxSnapshotBytes === void 0 ? Math.min(DEFAULT_MCP_SNAPSHOT_BYTES, hostLimit) : args.maxSnapshotBytes === 0 ? hostLimit : Math.min(args.maxSnapshotBytes, hostLimit);
+        const effectiveLimit = hostLimit === 0 ? requestedMaxSnapshotBytes ?? 0 : requestedMaxSnapshotBytes === void 0 ? Math.min(DEFAULT_MCP_SNAPSHOT_BYTES, hostLimit) : requestedMaxSnapshotBytes === 0 ? hostLimit : Math.min(requestedMaxSnapshotBytes, hostLimit);
         const sess = res.session;
         let framedSnapshotText = "";
-        let boundedSession = sess;
+        const framedInputNeeded = (sess.inputNeeded ?? []).map((a) => ({
+          ...a,
+          toolSummary: frameUntrustedRemoteOutput(a.toolSummary, {
+            hostId: a.hostId,
+            sessionId: a.sessionId,
+            maxBytes: 512
+          }).text,
+          argumentsPreview: frameUntrustedRemoteOutput(a.argumentsPreview, {
+            hostId: a.hostId,
+            sessionId: a.sessionId,
+            maxBytes: 2048
+          }).text
+        }));
+        let framedLatestSnapshot = sess.latestSnapshot;
         if (sess.latestSnapshot) {
           const framed = frameUntrustedRemoteOutput(sess.latestSnapshot.text, {
             hostId: sess.hostId,
             sessionId: sess.sessionId,
-            maxBytes: effectiveLimit
+            maxBytes: effectiveLimit,
+            ...sess.latestSnapshot.truncated === true ? {
+              forceTruncatedNotice: true,
+              truncatedLimitBytes: effectiveLimit > 0 ? effectiveLimit : hostLimit
+            } : {}
           });
           framedSnapshotText = framed.text;
-          boundedSession = {
-            ...sess,
-            latestSnapshot: {
-              ...sess.latestSnapshot,
-              text: framed.text,
-              truncated: sess.latestSnapshot.truncated || framed.truncated
-            }
+          const nextError = typeof sess.latestSnapshot.error === "string" && sess.latestSnapshot.error.length > 0 ? frameUntrustedRemoteOutput(sess.latestSnapshot.error, {
+            hostId: sess.hostId,
+            sessionId: sess.sessionId,
+            maxBytes: 2048
+          }).text : sess.latestSnapshot.error;
+          framedLatestSnapshot = {
+            ...sess.latestSnapshot,
+            text: framed.text,
+            truncated: sess.latestSnapshot.truncated || framed.truncated,
+            ...nextError !== void 0 ? { error: nextError } : {}
           };
         }
+        const boundedSession = {
+          ...sess,
+          inputNeeded: framedInputNeeded,
+          ...framedLatestSnapshot !== void 0 ? { latestSnapshot: framedLatestSnapshot } : {}
+        };
         const pendingCount = boundedSession.inputNeeded.filter((a) => a.status === "pending").length;
         const swarmLine = boundedSession.swarmContext ? `swarm=${boundedSession.swarmContext.swarmId}/${boundedSession.swarmContext.workerName}${boundedSession.swarmContext.threadId ? ` (thread=${boundedSession.swarmContext.threadId})` : ""}${boundedSession.landingMode ? `, landingMode=${boundedSession.landingMode}` : ""}` : boundedSession.landingMode ? `landingMode=${boundedSession.landingMode}` : void 0;
         const branchLine = boundedSession.ephemeralBranch ? `ephemeralBranch=${boundedSession.ephemeralBranch.branchName} @ ${boundedSession.ephemeralBranch.remoteName} (${boundedSession.ephemeralBranch.commitSha.slice(0, 12)})` : void 0;
@@ -76750,7 +76854,7 @@ Action required: this session driver does not support mid-turn mode="steer" (sup
                 emitProgressFrame(false);
                 return;
               }
-              if (notifMethod === "ipc/event") {
+              if (!args.swarmId && notifMethod === "ipc/event") {
                 const ev = notifParams["event"];
                 if (!ev || typeof ev !== "object" || Array.isArray(ev)) return;
                 const evRec = ev;
@@ -76771,11 +76875,13 @@ Action required: this session driver does not support mid-turn mode="steer" (sup
                 emitProgressFrame(false);
               }
             });
-            try {
-              await hub.request("hub/subscribeEvents", {}, 5e3);
-              subscribedEvents = true;
-            } catch {
-              subscribedEvents = false;
+            if (!args.swarmId) {
+              try {
+                await hub.request("hub/subscribeEvents", {}, 5e3);
+                subscribedEvents = true;
+              } catch {
+                subscribedEvents = false;
+              }
             }
           }
           progressTimer = setInterval(() => {
@@ -76844,18 +76950,58 @@ ${frameUntrustedRemoteOutput(rawText, {
           }
           if (payloadRec["snapshot"] && typeof payloadRec["snapshot"] === "object" && !Array.isArray(payloadRec["snapshot"])) {
             const snap = payloadRec["snapshot"];
+            let nextSnap = null;
             if (typeof snap["text"] === "string") {
               const framedSnap = frameUntrustedRemoteOutput(snap["text"], {
                 hostId: ev.hostId,
                 ...ev.sessionId ? { sessionId: ev.sessionId } : {},
-                maxBytes: DEFAULT_MCP_SNAPSHOT_BYTES
+                maxBytes: DEFAULT_MCP_SNAPSHOT_BYTES,
+                ...snap["truncated"] === true ? { forceTruncatedNotice: true, truncatedLimitBytes: 0 } : {}
               });
-              nextPayload ??= { ...payloadRec };
-              nextPayload["snapshot"] = {
+              nextSnap = {
                 ...snap,
                 text: framedSnap.text,
                 truncated: Boolean(snap["truncated"]) || framedSnap.truncated
               };
+            }
+            if (typeof snap["error"] === "string" && snap["error"].length > 0) {
+              nextSnap ??= { ...snap };
+              nextSnap["error"] = frameUntrustedRemoteOutput(snap["error"], {
+                hostId: ev.hostId,
+                ...ev.sessionId ? { sessionId: ev.sessionId } : {},
+                maxBytes: 2048
+              }).text;
+            }
+            if (nextSnap) {
+              nextPayload ??= { ...payloadRec };
+              nextPayload["snapshot"] = nextSnap;
+            }
+          }
+          if (payloadRec["approval"] && typeof payloadRec["approval"] === "object" && !Array.isArray(payloadRec["approval"])) {
+            const approval = payloadRec["approval"];
+            let nextApproval = null;
+            if (typeof approval["toolSummary"] === "string") {
+              nextApproval ??= { ...approval };
+              nextApproval["toolSummary"] = frameUntrustedRemoteOutput(approval["toolSummary"], {
+                hostId: ev.hostId,
+                ...ev.sessionId ? { sessionId: ev.sessionId } : {},
+                maxBytes: 512
+              }).text;
+            }
+            if (typeof approval["argumentsPreview"] === "string") {
+              nextApproval ??= { ...approval };
+              nextApproval["argumentsPreview"] = frameUntrustedRemoteOutput(
+                approval["argumentsPreview"],
+                {
+                  hostId: ev.hostId,
+                  ...ev.sessionId ? { sessionId: ev.sessionId } : {},
+                  maxBytes: 2048
+                }
+              ).text;
+            }
+            if (nextApproval) {
+              nextPayload ??= { ...payloadRec };
+              nextPayload["approval"] = nextApproval;
             }
           }
           return nextPayload ? { ...ev, payload: nextPayload } : ev;
@@ -76948,7 +77094,7 @@ ${frameUntrustedRemoteOutput(rawText, {
             ...args.remoteName !== void 0 ? { remoteName: args.remoteName } : {},
             ...args.commitMessage !== void 0 ? { commitMessage: args.commitMessage } : {}
           });
-          const boundedSummaryMaxBytes = args.maxBytes !== void 0 ? Math.min(args.maxBytes, 65536) : 16384;
+          const boundedSummaryMaxBytes = args.maxBytes !== void 0 && args.maxBytes > 0 ? Math.min(args.maxBytes, 65536) : DEFAULT_SNAPSHOT_MAX_BYTES;
           let patchSummary = {
             patch: "",
             bytes: 0,

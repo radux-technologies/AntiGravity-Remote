@@ -160,8 +160,10 @@ function normalizePathWithoutScratchFilter(
     if (!value || value.includes('\0')) return null;
   }
 
-  // Strip leading slash(es) before a Windows drive letter (e.g. /V:/Work/Foo.cs -> V:/Work/Foo.cs).
-  value = value.replace(/^\/+([A-Za-z]:[\\/])/, '$1');
+  if (platform === 'win32') {
+    // Strip leading slash(es) before a Windows drive letter (e.g. /V:/Work/Foo.cs -> V:/Work/Foo.cs).
+    value = value.replace(/^\/+([A-Za-z]:[\\/])/, '$1');
+  }
 
   const isWinNativePath =
     platform === 'win32' &&
@@ -174,7 +176,7 @@ function normalizePathWithoutScratchFilter(
 /**
  * Normalizes a tool-reported file path across Windows and POSIX hosts for telemetry and `modifiedFiles`:
  * - Strips `file://` / `file:///` / `file://localhost/` URI prefixes and decodes `%XX` escapes.
- * - Converts leading `/([A-Za-z]:[\\/])` drive forms (e.g. `/V:/Work/Foo.cs`) to `$1`.
+ * - Converts leading `/([A-Za-z]:[\\/])` drive forms (e.g. `/V:/Work/Foo.cs`) to `$1` on `"win32"` only.
  * - Normalizes path separators using `path.win32.normalize` on `"win32"` and `path.posix.normalize` otherwise.
  * - Returns `null` for empty/null-byte paths or Antigravity internal scratch/brain log paths
  *   (`.gemini/antigravity*\/brain/**\/task-*.log`, `.system_generated/steps/**`, `.system_generated/logs/**`).

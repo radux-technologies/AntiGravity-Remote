@@ -21,6 +21,8 @@ import {
   canonicalJson,
   connectLocalIpcClient,
   DEFAULT_AUTO_ENROLL_LEASE_TTL_SEC,
+  DEFAULT_MCP_SNAPSHOT_BYTES,
+  frameUntrustedRemoteOutput,
   HostPolicySchema,
   HttpsTlsModeSchema,
   isProcessAlive,
@@ -33,6 +35,7 @@ import {
   SWARM_BOARD_PIPE_ENV_VAR,
   SWARM_BOARD_TOKEN_ENV_VAR,
   TransportKindSchema,
+  UNTRUSTED_REMOTE_NOTICE,
   type AgentControlPolicy,
   type AuthHealthWarning,
   type HttpsTlsMode,
@@ -982,6 +985,69 @@ async function fetchSwarmViewerDoc(opts: {
     configDir: opts.configDir,
     env: opts.env,
   });
+}
+
+export function frameCliSessionInspectResult(
+  res: LocalHubIpcMessages['hub/getSession']['result'],
+): LocalHubIpcMessages['hub/getSession']['result'] {
+  const sess = res.session;
+  const rawLimit = res.maxSnapshotBytes ?? sess.maxSnapshotBytes;
+  const effectiveLimit =
+    typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+      ? Math.max(0, Math.trunc(rawLimit))
+      : DEFAULT_MCP_SNAPSHOT_BYTES;
+
+  let framedSnapshot = sess.latestSnapshot;
+  if (sess.latestSnapshot) {
+    const framedText = frameUntrustedRemoteOutput(sess.latestSnapshot.text, {
+      hostId: sess.hostId,
+      sessionId: sess.sessionId,
+      maxBytes: effectiveLimit,
+      forceTruncatedNotice: sess.latestSnapshot.truncated === true,
+      truncatedLimitBytes: effectiveLimit,
+    });
+    const framedError =
+      typeof sess.latestSnapshot.error === 'string'
+        ? frameUntrustedRemoteOutput(sess.latestSnapshot.error, {
+            hostId: sess.hostId,
+            sessionId: sess.sessionId,
+            maxBytes: 2048,
+          }).text
+        : undefined;
+    framedSnapshot = {
+      ...sess.latestSnapshot,
+      text: framedText.text,
+      truncated: Boolean(sess.latestSnapshot.truncated) || framedText.truncated,
+      ...(framedError !== undefined ? { error: framedError } : {}),
+    };
+  }
+
+  const framedInputNeeded = Array.isArray(sess.inputNeeded)
+    ? sess.inputNeeded.map((approval) => ({
+        ...approval,
+        toolSummary: frameUntrustedRemoteOutput(approval.toolSummary, {
+          hostId: sess.hostId,
+          sessionId: sess.sessionId,
+          maxBytes: 512,
+        }).text,
+        argumentsPreview: frameUntrustedRemoteOutput(approval.argumentsPreview, {
+          hostId: sess.hostId,
+          sessionId: sess.sessionId,
+          maxBytes: 2048,
+        }).text,
+      }))
+    : sess.inputNeeded;
+
+  return {
+    ...res,
+    session: {
+      ...sess,
+      ...(framedSnapshot !== undefined ? { latestSnapshot: framedSnapshot } : {}),
+      inputNeeded: framedInputNeeded,
+    },
+    untrustedContentNotice: res.untrustedContentNotice || UNTRUSTED_REMOTE_NOTICE,
+    maxSnapshotBytes: effectiveLimit,
+  };
 }
 
 function formatSwarmViewerHuman(doc: RemoteBoardViewerDoc): string {
@@ -2520,7 +2586,8 @@ export async function runCli(
             'hub/getSession',
             { hostId, sessionId },
           );
-          return { exitCode: 0, stdout: JSON.stringify(res, null, 2) + '\n', stderr: '' };
+          const framed = frameCliSessionInspectResult(res);
+          return { exitCode: 0, stdout: JSON.stringify(framed, null, 2) + '\n', stderr: '' };
         }
         if (sub === 'cancel') {
           const [, , hostId, sessionId] = positionals;

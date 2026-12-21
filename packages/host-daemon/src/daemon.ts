@@ -184,6 +184,7 @@ export type { DaemonConfig, HostDaemonConfig, RedactedDaemonConfig } from '@ag-r
 export const DEFAULT_DAEMON_VERSION = '9.0.2';
 export const DEFAULT_EVENT_RING_CAPACITY = 4096;
 const MAX_TURN_TEXT_BUFFER_BYTES = 256 * 1024;
+const SAFE_IPC_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 const MAX_STORED_DISPOSED_SESSIONS = 256;
 const TURBO_STEP_UP_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 const MAX_TURBO_STEP_UP_CHALLENGES = 256;
@@ -3308,10 +3309,13 @@ export class HostDaemon {
     const live = this.#sessions.get(params.sessionId);
     if (live) {
       this.#assertSessionOwnership(live, ctx, 'read');
-      return this.#toPublicSessionState(
-        live,
-        params.includePendingApprovals !== false,
-        this.#computeSessionOwnerScope(live.creatorPeerHostId, ctx),
+      return this.#boundSessionSnapshotForRpc(
+        this.#toPublicSessionState(
+          live,
+          params.includePendingApprovals !== false,
+          this.#computeSessionOwnerScope(live.creatorPeerHostId, ctx),
+        ),
+        params.maxSnapshotBytes,
       );
     }
     const hist = this.sessionHistory.get(params.sessionId);
@@ -3325,12 +3329,15 @@ export class HostDaemon {
       ctx,
       'read',
     );
-    return {
-      ...hist.session,
-      maxSnapshotBytes: this.#getEffectiveMaxSnapshotBytes(),
-      persistedHistory: true,
-      ownerScope: this.#computeSessionOwnerScope(hist.creatorPeerHostId, ctx),
-    };
+    return this.#boundSessionSnapshotForRpc(
+      {
+        ...hist.session,
+        maxSnapshotBytes: this.#getEffectiveMaxSnapshotBytes(),
+        persistedHistory: true,
+        ownerScope: this.#computeSessionOwnerScope(hist.creatorPeerHostId, ctx),
+      },
+      params.maxSnapshotBytes,
+    );
   }
 
   #rpcSessionList(
@@ -4843,6 +4850,41 @@ export class HostDaemon {
   #getEffectiveMaxSnapshotBytes(): number {
     const policy = this.policyEngine.getPolicy();
     return policy.unrestrictedTurbo === true ? 0 : policy.maxSnapshotBytes;
+  }
+
+  #boundSessionSnapshotForRpc(
+    state: RemoteSessionState,
+    requestedMaxSnapshotBytes?: number | undefined,
+  ): RemoteSessionState {
+    const snap = state.latestSnapshot;
+    if (!snap) return state;
+
+    const hostCeiling = this.#getEffectiveMaxSnapshotBytes();
+    const requested =
+      typeof requestedMaxSnapshotBytes === 'number' && Number.isFinite(requestedMaxSnapshotBytes)
+        ? Math.max(0, Math.trunc(requestedMaxSnapshotBytes))
+        : undefined;
+
+    let cap = SAFE_IPC_SNAPSHOT_BYTES;
+    if (hostCeiling > 0 && hostCeiling < cap) {
+      cap = hostCeiling;
+    }
+    if (requested !== undefined && requested > 0 && requested < cap) {
+      cap = requested;
+    }
+
+    const trunc = truncateSnapshot(snap.text, cap);
+    if (!trunc.truncated) {
+      return state;
+    }
+    return {
+      ...state,
+      latestSnapshot: {
+        ...snap,
+        text: trunc.text,
+        truncated: Boolean(snap.truncated) || trunc.truncated,
+      },
+    };
   }
 
   #toPublicSessionState(
