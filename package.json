@@ -1,6 +1,6 @@
 {
   "name": "antigravity-remote",
-  "version": "9.0.2",
+  "version": "9.1.0",
   "private": true,
   "type": "module",
   "description": "Cross-host agent-to-agent orchestration plugin, headless Local Hub, Remote Host Daemon (agy acp), Human CLI, and Dual-Surface UI for Antigravity 2.0 and agy CLI.",

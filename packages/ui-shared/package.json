@@ -1,6 +1,6 @@
 {
   "name": "@ag-remote/ui-shared",
-  "version": "9.0.2",
+  "version": "9.1.0",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -12,6 +12,6 @@
     }
   },
   "dependencies": {
-    "@ag-remote/protocol": "9.0.2"
+    "@ag-remote/protocol": "9.1.0"
   }
 }

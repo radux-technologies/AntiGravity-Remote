@@ -446,7 +446,7 @@ export class AgyAcpDriver implements HostDriver {
     this.#reapGraceMs = opts.reapGraceMs ?? 2_000;
     this.#execFileImpl = opts.execFileImpl;
     this.#platform = opts.platform ?? process.platform;
-    this.#detectedVersion = opts.driverVersion ?? '9.0.2';
+    this.#detectedVersion = opts.driverVersion ?? '9.1.0';
   }
 
   async start(): Promise<void> {
@@ -1104,7 +1104,7 @@ export class AgyAcpDriver implements HostDriver {
         'initialize',
         {
           protocolVersion: 1,
-          clientInfo: { name: 'antigravity-remote-host', version: '9.0.2' },
+          clientInfo: { name: 'antigravity-remote-host', version: '9.1.0' },
           clientCapabilities: {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
