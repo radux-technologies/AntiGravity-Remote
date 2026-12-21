@@ -4,8 +4,12 @@ import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import {
+  dedupeAffectedPaths,
   encodeNdjsonLine,
+  isMutatingToolName,
   NdjsonFramer,
+  normalizeAffectedPath,
+  normalizePermissionAffectedPaths,
   type DriverCapability,
   type QueuedTurnSummary,
 } from '@ag-remote/protocol';
@@ -35,6 +39,14 @@ import { reapProcessTree } from './worktree.js';
 const FORBIDDEN_FLAG = '--dangerously-skip-permissions';
 const MAX_STDERR_TAIL_BYTES = 8 * 1024;
 const MAX_ARGUMENTS_PREVIEW_CHARS = 4096;
+const MAX_TOOL_CALL_MUTATING_CACHE = 512;
+const AGY_ACP_BASE_CAPABILITIES: readonly DriverCapability[] = [
+  'fork',
+  'cancel',
+  'diffs',
+  'subagent_approvals',
+  'sandbox',
+];
 
 export type AgyAcpExecFileFn = (
   binary: string,
@@ -55,6 +67,7 @@ export interface AgyAcpDriverOptions {
   readonly reapGraceMs?: number | undefined;
   readonly driverVersion?: string | undefined;
   readonly execFileImpl?: AgyAcpExecFileFn | undefined;
+  readonly platform?: NodeJS.Platform | undefined;
 }
 
 export interface BuildAgyAcpSpawnArgsInput {
@@ -187,6 +200,7 @@ interface AcpSessionEntry {
   readonly supportsFork: boolean;
   readonly promptQueue: QueuedPrompt[];
   readonly activeTurns: Map<string, TurnAccumulator>;
+  readonly toolCallInfoById: Map<string, { readonly toolName: string; readonly isMutating: boolean }>;
   currentTurnId: string | null;
   disposed: boolean;
 }
@@ -248,11 +262,13 @@ function extractBooleanCapability(obj: Record<string, unknown> | null, keys: rea
   return false;
 }
 
-function extractAffectedPaths(toolCall: Record<string, unknown> | null): string[] | undefined {
-  if (!toolCall) return undefined;
-  const paths = new Set<string>();
+function collectRawAffectedPaths(toolCall: Record<string, unknown> | null): string[] {
+  if (!toolCall) return [];
+  const rawPaths: string[] = [];
   const addPath = (p: unknown) => {
-    if (typeof p === 'string' && p.trim()) paths.add(p.trim());
+    if (typeof p === 'string' && (p.trim().length > 0 || p.includes('\0'))) {
+      rawPaths.push(p.includes('\0') ? p : p.trim());
+    }
   };
 
   if (Array.isArray(toolCall['affectedPaths'])) {
@@ -264,7 +280,12 @@ function extractAffectedPaths(toolCall: Record<string, unknown> | null): string[
         addPath(loc);
       } else {
         const rec = asRecord(loc);
-        addPath(rec?.['path'] ?? rec?.['uri']);
+        const pathVal = rec?.['path'];
+        const uriVal = rec?.['uri'];
+        addPath(pathVal);
+        if (typeof uriVal === 'string' && uriVal !== pathVal) {
+          addPath(uriVal);
+        }
       }
     }
   }
@@ -289,7 +310,35 @@ function extractAffectedPaths(toolCall: Record<string, unknown> | null): string[
       }
     }
   }
-  return paths.size > 0 ? [...paths] : undefined;
+  return rawPaths;
+}
+
+/**
+ * Extracts normalized, scratch-filtered target paths strictly for telemetry
+ * (`turn.tool_call.affectedPaths`) and `modifiedFiles` reporting.
+ */
+function extractAffectedPaths(
+  toolCall: Record<string, unknown> | null,
+  platform: NodeJS.Platform = process.platform,
+): string[] | undefined {
+  const rawPaths = collectRawAffectedPaths(toolCall);
+  const deduped = dedupeAffectedPaths(rawPaths, platform);
+  return deduped.length > 0 ? deduped : undefined;
+}
+
+/**
+ * Authorization-safe target path extractor strictly for `#handlePermissionRequest`.
+ * Preserves EVERY raw reported path (never dropping `.gemini/.../*.log`, `.system_generated/...`,
+ * malformed URIs, or NUL-containing paths) so `evaluatePermissionRequest` / workspace jail
+ * checks can explicitly deny or escalate them.
+ */
+function extractPermissionAffectedPaths(
+  toolCall: Record<string, unknown> | null,
+  platform: NodeJS.Platform = process.platform,
+): string[] | undefined {
+  const rawPaths = collectRawAffectedPaths(toolCall);
+  const preserved = normalizePermissionAffectedPaths(rawPaths, platform);
+  return preserved.length > 0 ? preserved : undefined;
 }
 
 function extractCommandLine(toolCall: Record<string, unknown> | null): string | undefined {
@@ -377,6 +426,7 @@ export class AgyAcpDriver implements HostDriver {
   readonly #healthCheckTimeoutMs: number;
   readonly #reapGraceMs: number;
   readonly #execFileImpl: AgyAcpExecFileFn | undefined;
+  readonly #platform: NodeJS.Platform;
   #detectedVersion: string;
   #available = true;
   #started = false;
@@ -395,6 +445,7 @@ export class AgyAcpDriver implements HostDriver {
     this.#healthCheckTimeoutMs = opts.healthCheckTimeoutMs ?? 15_000;
     this.#reapGraceMs = opts.reapGraceMs ?? 2_000;
     this.#execFileImpl = opts.execFileImpl;
+    this.#platform = opts.platform ?? process.platform;
     this.#detectedVersion = opts.driverVersion ?? '9.0.2';
   }
 
@@ -427,14 +478,7 @@ export class AgyAcpDriver implements HostDriver {
   }
 
   async healthCheck(): Promise<DriverHealth> {
-    const capabilities: DriverCapability[] = [
-      'fork',
-      'steer',
-      'cancel',
-      'diffs',
-      'subagent_approvals',
-      'sandbox',
-    ];
+    const capabilities: DriverCapability[] = [...AGY_ACP_BASE_CAPABILITIES];
 
     if (!isLikelyAgyBinary(this.#agyBinary)) {
       const ok = this.#agyBinary === process.execPath || existsSync(this.#agyBinary);
@@ -511,7 +555,7 @@ export class AgyAcpDriver implements HostDriver {
       kind: 'agy-acp',
       version: this.#detectedVersion,
       available: this.#available,
-      capabilities: ['fork', 'steer', 'cancel', 'diffs', 'subagent_approvals', 'sandbox'],
+      capabilities: [...AGY_ACP_BASE_CAPABILITIES],
       supportsModelSwitch: false,
       supportsModeSwitch: false,
     };
@@ -621,6 +665,7 @@ export class AgyAcpDriver implements HostDriver {
         supportsFork,
         promptQueue: [],
         activeTurns: new Map(),
+        toolCallInfoById: new Map(),
         currentTurnId: null,
         disposed: false,
       };
@@ -701,6 +746,7 @@ export class AgyAcpDriver implements HostDriver {
         supportsFork: proc.initCapabilities.supportsFork,
         promptQueue: [],
         activeTurns: new Map(),
+        toolCallInfoById: new Map(),
         currentTurnId: null,
         disposed: false,
       };
@@ -730,10 +776,19 @@ export class AgyAcpDriver implements HostDriver {
       throw new Error(`ACP process for session "${opts.driverSessionId}" has already exited.`);
     }
 
+    const wantsSteer = opts.steer === true || opts.mode === 'steer';
+    if (wantsSteer && !session.supportsSteer) {
+      const err = new Error(
+        "STEER_UNSUPPORTED: Session driver (agy-acp) does not support mid-turn steer (supportsSteer=false). Re-send with mode='queue' and call cancel_remote_turn to preempt the active turn.",
+      ) as Error & { code?: string };
+      err.code = 'STEER_UNSUPPORTED';
+      throw err;
+    }
+
     const turnId = opts.turnId && opts.turnId.trim().length > 0 ? opts.turnId : randomUUID();
     const hasActiveTurn = session.activeTurns.size > 0;
     if (hasActiveTurn) {
-      if (opts.steer === true && session.supportsSteer) {
+      if (wantsSteer && session.supportsSteer) {
         this.#dispatchPromptNow(session, turnId, opts.prompt, true);
         return {
           status: 'sent',
@@ -741,7 +796,7 @@ export class AgyAcpDriver implements HostDriver {
           queuedCount: session.promptQueue.length,
         };
       }
-      // Graceful FIFO fallback when steer is false OR driver lacks steer capability
+      // Explicit FIFO queue mode when steer is false/omitted
       session.promptQueue.push(createQueuedTurnRecord({ ...opts, turnId }));
       return {
         status: 'queued',
@@ -830,6 +885,7 @@ export class AgyAcpDriver implements HostDriver {
     if (!session) return;
 
     session.disposed = true;
+    session.toolCallInfoById.clear();
     clearTurnQueueCleanly(session.promptQueue);
     this.#sessions.delete(driverSessionId);
 
@@ -1015,6 +1071,7 @@ export class AgyAcpDriver implements HostDriver {
       for (const sid of [...proc.rawToHandleId.values()]) {
         const sess = this.#sessions.get(sid);
         if (sess && !sess.disposed) {
+          sess.toolCallInfoById.clear();
           for (const [turnId, acc] of sess.activeTurns.entries()) {
             sess.activeTurns.delete(turnId);
             if (!acc.cancelled) {
@@ -1133,6 +1190,9 @@ export class AgyAcpDriver implements HostDriver {
     void this.#sendRpc(session.proc, 'session/prompt', params, 0)
       .then((resultRaw) => {
         session.activeTurns.delete(turnId);
+        if (session.activeTurns.size === 0) {
+          session.toolCallInfoById.clear();
+        }
         if (session.currentTurnId === turnId) {
           const nextActive = session.activeTurns.keys().next().value;
           session.currentTurnId = nextActive ?? null;
@@ -1159,7 +1219,7 @@ export class AgyAcpDriver implements HostDriver {
             turnId,
             text: resultText,
             ...(stopReason !== undefined ? { stopReason } : {}),
-            modifiedFiles: [...acc.modifiedFiles].sort(),
+            modifiedFiles: dedupeAffectedPaths(acc.modifiedFiles, this.#platform).sort(),
             timestamp: new Date().toISOString(),
           });
         }
@@ -1168,6 +1228,9 @@ export class AgyAcpDriver implements HostDriver {
       })
       .catch((err) => {
         const stillTracked = session.activeTurns.delete(turnId);
+        if (session.activeTurns.size === 0) {
+          session.toolCallInfoById.clear();
+        }
         if (session.currentTurnId === turnId) {
           const nextActive = session.activeTurns.keys().next().value;
           session.currentTurnId = nextActive ?? null;
@@ -1360,16 +1423,41 @@ export class AgyAcpDriver implements HostDriver {
     }
 
     if (kind === 'tool_call' || kind === 'tool_call_update') {
-      const toolCallId =
-        typeof update['toolCallId'] === 'string' ? update['toolCallId'] : randomUUID();
-      const toolName =
-        typeof update['toolName'] === 'string'
-          ? update['toolName']
-          : typeof update['name'] === 'string'
-            ? update['name']
-            : typeof update['kind'] === 'string'
-              ? update['kind']
-              : 'tool';
+      const hasExplicitToolCallId =
+        typeof update['toolCallId'] === 'string' && update['toolCallId'].trim().length > 0;
+      const toolCallId = hasExplicitToolCallId ? (update['toolCallId'] as string) : randomUUID();
+      const candidateNames = [
+        typeof update['toolName'] === 'string' ? update['toolName'].trim() : '',
+        typeof update['name'] === 'string' ? update['name'].trim() : '',
+        typeof update['kind'] === 'string' ? update['kind'].trim() : '',
+      ].filter((s) => s.length > 0);
+      const nonGenericName = candidateNames.find((s) => s.toLowerCase() !== 'tool');
+      const explicitToolName = nonGenericName ?? candidateNames[0];
+      const cachedInfo = hasExplicitToolCallId ? session.toolCallInfoById.get(toolCallId) : undefined;
+      let toolName: string;
+      let isMutating: boolean;
+      if (nonGenericName !== undefined) {
+        toolName = nonGenericName;
+        isMutating =
+          isMutatingToolName(nonGenericName) ||
+          (typeof update['kind'] === 'string' && isMutatingToolName(update['kind']));
+        if (hasExplicitToolCallId) {
+          if (
+            !session.toolCallInfoById.has(toolCallId) &&
+            session.toolCallInfoById.size >= MAX_TOOL_CALL_MUTATING_CACHE
+          ) {
+            const oldestKey = session.toolCallInfoById.keys().next().value;
+            if (oldestKey !== undefined) session.toolCallInfoById.delete(oldestKey);
+          }
+          session.toolCallInfoById.set(toolCallId, { toolName, isMutating });
+        }
+      } else if (cachedInfo !== undefined) {
+        toolName = cachedInfo.toolName;
+        isMutating = cachedInfo.isMutating;
+      } else {
+        toolName = explicitToolName ?? 'tool';
+        isMutating = false;
+      }
       const rawStatus = typeof update['status'] === 'string' ? update['status'] : 'started';
       const status: 'started' | 'in_progress' | 'completed' | 'failed' =
         rawStatus === 'completed' || rawStatus === 'done'
@@ -1394,8 +1482,8 @@ export class AgyAcpDriver implements HostDriver {
         rawSubagentId !== undefined
           ? 'subagent'
           : 'primary';
-      const affectedPaths = extractAffectedPaths(update);
-      if (affectedPaths && acc) {
+      const affectedPaths = extractAffectedPaths(update, this.#platform);
+      if (affectedPaths && acc && isMutating) {
         for (const p of affectedPaths) acc.modifiedFiles.add(p);
       }
 
@@ -1416,10 +1504,13 @@ export class AgyAcpDriver implements HostDriver {
     }
 
     if (kind === 'diff' || kind === 'file_diff') {
-      const filePath = typeof update['path'] === 'string' ? update['path'] : 'unknown';
+      const rawFilePath = typeof update['path'] === 'string' ? update['path'] : 'unknown';
+      const normalizedDiffPath =
+        rawFilePath !== 'unknown' ? normalizeAffectedPath(rawFilePath, this.#platform) : null;
+      const filePath = normalizedDiffPath ?? rawFilePath;
       const diff = typeof update['diff'] === 'string' ? update['diff'] : '';
-      if (acc && filePath !== 'unknown') {
-        acc.modifiedFiles.add(filePath);
+      if (acc && normalizedDiffPath !== null) {
+        acc.modifiedFiles.add(normalizedDiffPath);
       }
       this.#emitEvent({
         type: 'turn.diff',
@@ -1481,7 +1572,7 @@ export class AgyAcpDriver implements HostDriver {
 
     const options = normalizePermissionOptions(params['options']);
     const commandLine = extractCommandLine(toolCall);
-    const affectedPaths = extractAffectedPaths(toolCall);
+    const affectedPaths = extractPermissionAffectedPaths(toolCall, this.#platform);
     const argumentsPreview = safeArgumentsPreview(toolCall);
 
     const promptId = randomUUID();

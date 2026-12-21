@@ -1,6 +1,6 @@
 # Remote Fleet (`antigravity-remote`)
 
-Native cross-host agent-to-agent orchestration plugin (`v7.0.0`, pure A2A v1.0 wire protocol) for **Antigravity 2.0 Desktop App** and **Antigravity CLI (`agy`)** across Windows, Linux, and macOS (requires **Node.js 26 Active LTS**, `>=26.0.0`).
+Native cross-host agent-to-agent orchestration plugin (`v9.0.2`, pure A2A v1.0 wire protocol) for **Antigravity 2.0 Desktop App** and **Antigravity CLI (`agy`)** across Windows, Linux, and macOS (requires **Node.js 26 Active LTS**, `>=26.0.0`).
 
 ## Highlights
 
@@ -49,6 +49,7 @@ Run these commands from an interactive human terminal (privileged commands fail 
 - `antigravity-remote hosts upgrade [--hosts <h1,h2|all>] [--dry-run] [--skip-local] [--json]` — Rolling Remote -> Local fleet upgrade over native `ag.host/applyUpdate` A2A extension, SHA-256 verification, health probe, and automatic rollback.
 - `antigravity-remote swarm --json [--watch] [--roster-only] [--db <db>] <swarmId>` — Strictly read-only NDJSON viewer emitting correlated local + remote swarm snapshots/deltas.
 - `antigravity-remote host promote-peer <peerHostId> --mode turbo --sas <code6> [--challenge <id>] [--workspaces <w1,w2|*>] [--unrestricted]` — Complete SAS step-up for `turbo`.
+- `antigravity-remote host reconcile-peers [--peer <hostId>] --same-owner [--dry-run] [--json]` — Backfill verified same-owner identity metadata on legacy `trustedPeers[]` / `known-hosts.json` entries without raising `maxAllowedMode`.
 - `antigravity-remote host revoke-peer <peerHostId> [--reason <text>]` — Instant local + Broker revocation and live disconnect.
 - `antigravity-remote host allow-identity <add|remove|list> [<email|hd:domain>]` — Manage cross-account allowlist entries.
 - `antigravity-remote hosts transport-order <hostId> <overlay-https,relay-wss-e2ee,https-mtls | default>` — Customize per-host failover order.

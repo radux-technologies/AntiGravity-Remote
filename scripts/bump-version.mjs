@@ -217,6 +217,11 @@ function getRuntimeVersionSpecs(repoRoot) {
       path: join(repoRoot, 'deploy', 'gcp-broker', 'src', 'shared', 'types.ts'),
       regex: /(export\s+const\s+GCP_BROKER_VERSION\s*=\s*['"])([^'"]+)(['"])/,
     },
+    {
+      label: 'plugins/antigravity-remote/README.md header version',
+      path: join(repoRoot, 'plugins', 'antigravity-remote', 'README.md'),
+      regex: /(Native cross-host agent-to-agent orchestration plugin \(`v)([^`'",)\s]+)(`)/,
+    },
   ];
 }
 

@@ -36,11 +36,13 @@ import {
   generateSelfSignedTlsCert,
   GOOGLE_OIDC_ISSUER,
   HostDriversConfigSchema,
+  HostPolicySchema,
   HostTelemetryMetadataSchema,
   HttpsTlsModeSchema,
   InboundA2aConfigSchema,
   isProcessAlive,
   jwksToTrustedBrokerKeys,
+  KnownHostsFileSchema,
   LocalAuthSessionSchema,
   NdjsonFramer,
   normalizeAgentControlPolicy,
@@ -62,15 +64,18 @@ import {
   type AgentControlPolicy,
   type DriverKind,
   type GoogleOidcBrokerAttestation,
+  type HostConfigSnapshot,
   type HostDriversConfig,
   type HostDriversListResult,
   type HostEnrollmentPolicy,
+  type HostPolicy,
   type HostTelemetryMetadata,
   type HostTransportDescriptor,
   type HttpsTlsMode,
   type HubEndpointDescriptor,
   type IdentityMatchRule,
   type InboundA2aConfig,
+  type KnownHostEntry,
   type LocalAuthSession,
   type PermissionMode,
   type RemoteSessionState,
@@ -79,6 +84,7 @@ import {
   type TrustedPeerPolicy,
   type WorkspaceExport,
 } from '@ag-remote/protocol';
+import { AuditLog } from './audit-log.js';
 import {
   DEFAULT_DAEMON_VERSION,
   getHostDataPaths,
@@ -104,6 +110,7 @@ import {
   probeLocalOverlaySelf,
 } from './overlay-whois.js';
 import {
+  backfillTrustedPeerOwnership,
   loadHostPolicy,
   promoteTrustedPeerToTurbo,
   revokeTrustedPeer,
@@ -154,6 +161,7 @@ export const HOST_DAEMON_PRIVILEGED_COMMANDS: ReadonlySet<string> = new Set([
   'allow-identity add',
   'allow-identity remove',
   'trust-peer',
+  'reconcile-peers',
   'pair-token',
   'init --force',
   'init --unrestricted-turbo',
@@ -463,6 +471,17 @@ function appendLocalRevocationFile(
         ],
       };
   writeFileAtomic(revPath, `${JSON.stringify(next, null, 2)}\n`, { ownerOnly: true });
+}
+
+export function resolveHostDaemonDataDir(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return resolveCanonicalConfigDir({
+    argv,
+    env,
+    acceptLegacyDataDirAsConfig: true,
+  }).configDir;
 }
 
 export function getDefaultHostDataDir(): string {
@@ -839,6 +858,7 @@ const BOOLEAN_CLI_FLAGS = new Set([
   'grpc-enabled',
   'rest-enabled',
   'same-owner',
+  'dry-run',
 ]);
 
 interface ParsedCliArgs {
@@ -932,11 +952,7 @@ export async function runHostDaemonCli(
   const isTTY = opts.isTTY ?? Boolean(process.stdin.isTTY);
   const out = opts.stdout ?? process.stdout;
   const errOut = opts.stderr ?? process.stderr;
-  const dataDir = resolveCanonicalConfigDir({
-    argv,
-    env,
-    acceptLegacyDataDirAsConfig: true,
-  }).configDir;
+  const dataDir = resolveHostDaemonDataDir(argv, env);
 
   if (parsed.command === 'help' || parsed.booleans.has('help')) {
     out.write(
@@ -950,6 +966,7 @@ export async function runHostDaemonCli(
         '  revoke-peer <peerHostId> [--reason <text>] [--data-dir <dir>] [--json]',
         '  allow-identity <add|remove|list> [<email|hd:domain|sub:id>] [--data-dir <dir>] [--json]',
         '  trust-peer [--data-dir <dir>] [--peer-id <id>] --label <name> --pubkey-file <path> [--mode bridged|sandbox_auto|turbo] [--workspaces *] [--same-owner] [--json]',
+        '  reconcile-peers [--peer <hostId>] --same-owner [--dry-run] [--data-dir <dir>] [--json]',
         '  serve [--data-dir <dir>] [--https-host <ip>] [--https-port <port>] [--https-advertise-host <host>] [--grpc-enabled[=true|false]] [--grpc-port <port>] [--rest-enabled[=true|false]] [--tls-cert <pem>] [--tls-key <pem>] [--tls-ca <pem>] [--overlay-enabled] [--overlay-bind-ip <ip>] [--overlay-tls-mode mtls|system-ca-pop|pinned-pop] [--overlay-whois-auth] [--overlay-auto-self-signed-cert]',
         '  pair-token [--data-dir <dir>] [--endpoint <url>] [--ttl <sec>]',
         '  status [--data-dir <dir>] [--json]',
@@ -1762,6 +1779,342 @@ export async function runHostDaemonCli(
       out.write(
         `${updated ? 'Updated' : 'Added'} trusted peer "${label}" (${peerHostId}) [mode=${maxAllowedMode}, workspaces=${allowedWorkspaces.join(',')}]\n`,
       );
+    }
+    return 0;
+  }
+
+  if (parsed.command === 'reconcile-peers') {
+    const paths = getHostDataPaths(dataDir);
+    if (!existsSync(paths.policyPath)) {
+      throw new Error(
+        `Host policy not found at "${paths.policyPath}". Run "init" before "reconcile-peers".`,
+      );
+    }
+
+    const sameOwnerFlag =
+      parsed.booleans.has('same-owner') || getFlag(parsed, 'same-owner')?.toLowerCase() === 'true';
+    if (!sameOwnerFlag) {
+      throw new Error(
+        'Usage: antigravity-remote host reconcile-peers [--peer <hostId>] --same-owner [--dry-run] [--json]',
+      );
+    }
+    const dryRun =
+      parsed.booleans.has('dry-run') || getFlag(parsed, 'dry-run')?.toLowerCase() === 'true';
+    const targetPeerId =
+      (getFlag(parsed, 'peer') ?? getFlag(parsed, 'peer-id') ?? parsed.positionals[1] ?? '').trim() ||
+      undefined;
+
+    const knownHostsById = new Map<string, KnownHostEntry>();
+    const knownHostsPath = join(resolve(dataDir), 'known-hosts.json');
+    if (existsSync(knownHostsPath)) {
+      try {
+        const rawKnown = JSON.parse(readFileSync(knownHostsPath, 'utf8')) as unknown;
+        const parsedKnown = KnownHostsFileSchema.safeParse(rawKnown);
+        if (parsedKnown.success) {
+          for (const h of parsedKnown.data.hosts) {
+            knownHostsById.set(h.hostId, h as KnownHostEntry);
+          }
+        }
+      } catch {
+        // Ignore unreadable/corrupt known-hosts.json; fail closed below for bulk matches.
+      }
+    }
+
+    type ReconciledPeerSummary = {
+      readonly peerHostId: string;
+      readonly label: string;
+      readonly sameOwner: true;
+      readonly identityIss?: string | undefined;
+      readonly identitySub?: string | undefined;
+      readonly identityEmail?: string | undefined;
+      readonly identityProvider?: TrustedPeerPolicy['identityProvider'] | undefined;
+      readonly maxAllowedMode: PermissionMode;
+    };
+
+    const computePeerReconciliation = (
+      basePolicy: HostPolicy,
+    ): {
+      readonly workingPolicy: HostPolicy;
+      readonly reconciled: ReconciledPeerSummary[];
+      readonly skipped: Array<{ readonly peerHostId: string; readonly reason: string }>;
+    } => {
+      let workingPolicy = basePolicy;
+      const localOwner =
+        workingPolicy.enrollment?.ownerIdentity ??
+        loadOptionalAuthSession(dataDir)?.principal ??
+        loadHostAttestation(dataDir)?.principal;
+      const localSub = localOwner?.sub?.trim() || '';
+      const localEmail = localOwner?.email?.trim().toLowerCase() || '';
+
+      const candidates = targetPeerId
+        ? workingPolicy.trustedPeers.filter((p) => p.peerHostId === targetPeerId)
+        : [...workingPolicy.trustedPeers];
+      if (targetPeerId && candidates.length === 0) {
+        throw new Error(`Trusted peer "${targetPeerId}" not found in "${paths.policyPath}".`);
+      }
+
+      const nextReconciled: ReconciledPeerSummary[] = [];
+      const nextSkipped: Array<{ readonly peerHostId: string; readonly reason: string }> = [];
+
+      for (const peer of candidates) {
+        if (peer.revoked === true) {
+          nextSkipped.push({ peerHostId: peer.peerHostId, reason: 'revoked' });
+          continue;
+        }
+        if (peer.sameOwner !== undefined || Boolean(peer.identitySub?.trim())) {
+          nextSkipped.push({ peerHostId: peer.peerHostId, reason: 'already_populated' });
+          continue;
+        }
+
+        const known = knownHostsById.get(peer.peerHostId);
+        if (known) {
+          if (!spkiPublicKeysEqual(peer.publicKeyPem, known.publicKeyPem)) {
+            if (targetPeerId) {
+              throw new Error(
+                `Security refusal: publicKeyPem mismatch between host-policy.json and known-hosts.json for peer "${peer.peerHostId}".`,
+              );
+            }
+            nextSkipped.push({ peerHostId: peer.peerHostId, reason: 'public_key_mismatch' });
+            continue;
+          }
+          const knownSub = known.ownerSub?.trim() || '';
+          const knownOwnerEmail = known.ownerEmail?.trim().toLowerCase() || '';
+          if (knownSub && localSub && knownSub !== localSub) {
+            if (targetPeerId) {
+              throw new Error(
+                `Security refusal: ownerSub mismatch for peer "${peer.peerHostId}" (known-hosts.json sub does not match local owner).`,
+              );
+            }
+            nextSkipped.push({ peerHostId: peer.peerHostId, reason: 'owner_sub_mismatch' });
+            continue;
+          }
+          if (knownOwnerEmail && localEmail && knownOwnerEmail !== localEmail) {
+            if (targetPeerId) {
+              throw new Error(
+                `Security refusal: ownerEmail mismatch for peer "${peer.peerHostId}" ("${knownOwnerEmail}" !== "${localEmail}").`,
+              );
+            }
+            nextSkipped.push({ peerHostId: peer.peerHostId, reason: 'owner_email_mismatch' });
+            continue;
+          }
+          const hasVerifiedProvenance =
+            known.identityProvider === 'google-oidc-broker' ||
+            known.identityProvider === 'overlay-whois';
+          const hasVerifiedSameOwnerEvidence = Boolean(
+            (knownSub && localSub && knownSub === localSub) ||
+              (!knownSub && knownOwnerEmail && localEmail && knownOwnerEmail === localEmail),
+          );
+          if (!targetPeerId && (!hasVerifiedProvenance || !hasVerifiedSameOwnerEvidence)) {
+            nextSkipped.push({ peerHostId: peer.peerHostId, reason: 'missing_verified_owner_evidence' });
+            continue;
+          }
+        } else if (!targetPeerId) {
+          nextSkipped.push({ peerHostId: peer.peerHostId, reason: 'no_known_host_record' });
+          continue;
+        }
+
+        const nextIdentityIss = peer.identityIss ?? localOwner?.iss;
+        const nextIdentitySub = known?.ownerSub?.trim() || localSub || undefined;
+        const nextIdentityEmail =
+          known?.ownerEmail?.trim() || localOwner?.email?.trim() || undefined;
+        const nextIdentityHd = known?.ownerHd?.trim() || localOwner?.hd?.trim() || undefined;
+        const knownAttestedProvider =
+          known?.identityProvider === 'google-oidc-broker' || known?.identityProvider === 'overlay-whois'
+            ? known.identityProvider
+            : undefined;
+        const nextIdentityProvider = peer.identityProvider ?? knownAttestedProvider;
+
+        const backfillOpts = {
+          policy: workingPolicy,
+          peerHostId: peer.peerHostId,
+          sameOwner: true as const,
+          ...(nextIdentityIss !== undefined ? { identityIss: nextIdentityIss } : {}),
+          ...(nextIdentitySub !== undefined ? { identitySub: nextIdentitySub } : {}),
+          ...(nextIdentityEmail !== undefined ? { identityEmail: nextIdentityEmail } : {}),
+          ...(nextIdentityHd !== undefined ? { identityHd: nextIdentityHd } : {}),
+          ...(nextIdentityProvider !== undefined ? { identityProvider: nextIdentityProvider } : {}),
+        };
+
+        const res = backfillTrustedPeerOwnership(backfillOpts);
+        if (!res.updated) {
+          nextSkipped.push({ peerHostId: peer.peerHostId, reason: 'noop' });
+          continue;
+        }
+        workingPolicy = res.policy;
+        nextReconciled.push({
+          peerHostId: res.peer.peerHostId,
+          label: res.peer.label,
+          sameOwner: true,
+          ...(res.peer.identityIss !== undefined ? { identityIss: res.peer.identityIss } : {}),
+          ...(res.peer.identitySub !== undefined ? { identitySub: res.peer.identitySub } : {}),
+          ...(res.peer.identityEmail !== undefined ? { identityEmail: res.peer.identityEmail } : {}),
+          ...(res.peer.identityProvider !== undefined
+            ? { identityProvider: res.peer.identityProvider }
+            : {}),
+          maxAllowedMode: res.peer.maxAllowedMode,
+        });
+      }
+
+      return {
+        workingPolicy,
+        reconciled: nextReconciled,
+        skipped: nextSkipped,
+      };
+    };
+
+    const fetchLiveDaemonConfig = async (
+      endpoint: HubEndpointDescriptor,
+    ): Promise<{ readonly hostPolicy: HostPolicy; readonly configHash: string }> => {
+      const raw = await queryLocalAttachRpc<HostConfigSnapshot>(
+        endpoint,
+        'ag.host/getConfig',
+        {},
+        { headers: { 'A2A-Extensions': AG_A2A_EXT.FLEET_ADMIN } },
+      );
+      if (
+        !raw ||
+        typeof raw !== 'object' ||
+        !raw.hostPolicy ||
+        typeof raw.configHash !== 'string' ||
+        raw.configHash.trim().length < 8
+      ) {
+        throw new Error('ag.host/getConfig returned an invalid host config snapshot.');
+      }
+      return {
+        hostPolicy: HostPolicySchema.parse(raw.hostPolicy) as HostPolicy,
+        configHash: raw.configHash.trim(),
+      };
+    };
+
+    const desc = readHostEndpointDescriptor(dataDir);
+    const daemonRunning = Boolean(desc && isProcessAlive(desc.pid));
+
+    let reconciled: ReconciledPeerSummary[] = [];
+    let skipped: Array<{ readonly peerHostId: string; readonly reason: string }> = [];
+    let daemonReloaded = false;
+
+    if (daemonRunning && desc && !dryRun) {
+      const reachable = await probeIpcEndpoint(desc.pipeOrSocket, 800);
+      if (!reachable) {
+        throw new Error(
+          `Running HostDaemon (pid=${desc.pid}) local attach IPC "${desc.pipeOrSocket}" is unreachable. Refusing to write host-policy.json or audit log directly while the daemon is alive to avoid forking the audit hash chain. Stop or restart the daemon and retry.`,
+        );
+      }
+
+      const maxCasAttempts = 3;
+      for (let attempt = 1; attempt <= maxCasAttempts; attempt += 1) {
+        let liveConfig: { readonly hostPolicy: HostPolicy; readonly configHash: string };
+        try {
+          liveConfig = await fetchLiveDaemonConfig(desc);
+        } catch (err) {
+          throw new Error(
+            `Failed to read live host config from running HostDaemon (pid=${desc.pid}) via local attach IPC: ${
+              err instanceof Error ? err.message : String(err)
+            }. Refusing to write host-policy.json or audit log directly while the daemon is alive to preserve audit hash chain integrity.`,
+          );
+        }
+
+        const plan = computePeerReconciliation(liveConfig.hostPolicy);
+        reconciled = plan.reconciled;
+        skipped = plan.skipped;
+        if (plan.reconciled.length === 0) {
+          daemonReloaded = false;
+          break;
+        }
+
+        try {
+          await queryLocalAttachRpc<{ policy: unknown; hotReloaded: boolean }>(
+            desc,
+            'ag.host/updatePolicy',
+            {
+              patch: { trustedPeers: plan.workingPolicy.trustedPeers },
+              expectedConfigHash: liveConfig.configHash,
+              confirmHostId: plan.workingPolicy.hostId,
+              actor: 'human_cli',
+            },
+            { headers: { 'A2A-Extensions': AG_A2A_EXT.FLEET_ADMIN } },
+          );
+          daemonReloaded = true;
+          break;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const isCasConflict = /\bCONFLICT\b|expectedConfigHash/i.test(msg);
+          if (isCasConflict && attempt < maxCasAttempts) {
+            continue;
+          }
+          throw new Error(
+            `Failed to apply peer reconciliation through running HostDaemon (pid=${desc.pid}) via local attach IPC${
+              isCasConflict ? ` after ${attempt} CAS attempt(s)` : ''
+            }: ${msg}. Refusing to write audit log directly while the daemon is alive to preserve audit hash chain integrity.`,
+          );
+        }
+      }
+    } else if (dryRun) {
+      let basePolicy: HostPolicy | null = null;
+      if (daemonRunning && desc) {
+        try {
+          const reachable = await probeIpcEndpoint(desc.pipeOrSocket, 800);
+          if (reachable) {
+            basePolicy = (await fetchLiveDaemonConfig(desc)).hostPolicy;
+          }
+        } catch {
+          basePolicy = null;
+        }
+      }
+      const plan = computePeerReconciliation(basePolicy ?? loadHostPolicy(paths.policyPath));
+      reconciled = plan.reconciled;
+      skipped = plan.skipped;
+    } else {
+      const plan = computePeerReconciliation(loadHostPolicy(paths.policyPath));
+      reconciled = plan.reconciled;
+      skipped = plan.skipped;
+      if (reconciled.length > 0) {
+        saveHostPolicy(paths.policyPath, plan.workingPolicy);
+        const auditLog = new AuditLog(dataDir, plan.workingPolicy.hostId, {
+          enabled: plan.workingPolicy.auditEnabled !== false,
+        });
+        for (const r of reconciled) {
+          auditLog.append({
+            event: 'peer.ownership_backfilled',
+            decision: 'allow',
+            actor: 'human_cli',
+            details: {
+              peerHostId: r.peerHostId,
+              identityIss: r.identityIss ?? null,
+              identitySub: r.identitySub ?? null,
+              identityEmail: r.identityEmail ?? null,
+              identityProvider: r.identityProvider ?? null,
+              sameOwner: true,
+              maxAllowedModePreserved: r.maxAllowedMode,
+            },
+          });
+        }
+      }
+    }
+
+    const summary = {
+      ok: true as const,
+      dryRun,
+      policyPath: paths.policyPath,
+      reconciled,
+      skipped,
+      daemonReloaded,
+    };
+
+    if (parsed.booleans.has('json')) {
+      out.write(`${JSON.stringify(summary, null, 2)}\n`);
+    } else {
+      out.write(
+        `${dryRun ? '[dry-run] Would reconcile' : 'Reconciled'} ${reconciled.length} peer(s) (skipped=${skipped.length}, daemonReloaded=${String(daemonReloaded)})\n`,
+      );
+      for (const r of reconciled) {
+        out.write(
+          `  - ${r.label} (${r.peerHostId}) [sameOwner=true, mode=${r.maxAllowedMode}${r.identityEmail ? `, email=${r.identityEmail}` : ''}]\n`,
+        );
+      }
+      for (const s of skipped) {
+        out.write(`  * skipped ${s.peerHostId}: ${s.reason}\n`);
+      }
     }
     return 0;
   }

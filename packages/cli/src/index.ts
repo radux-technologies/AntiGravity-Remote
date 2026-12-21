@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
+import { createPublicKey } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -20,6 +21,9 @@ import {
   canonicalJson,
   connectLocalIpcClient,
   DEFAULT_AUTO_ENROLL_LEASE_TTL_SEC,
+  DEFAULT_MCP_SNAPSHOT_BYTES,
+  frameUntrustedRemoteOutput,
+  HostPolicySchema,
   HttpsTlsModeSchema,
   isProcessAlive,
   normalizeAgentControlPolicy,
@@ -31,6 +35,7 @@ import {
   SWARM_BOARD_PIPE_ENV_VAR,
   SWARM_BOARD_TOKEN_ENV_VAR,
   TransportKindSchema,
+  UNTRUSTED_REMOTE_NOTICE,
   type AgentControlPolicy,
   type AuthHealthWarning,
   type HttpsTlsMode,
@@ -99,6 +104,7 @@ export const PRIVILEGED_CLI_COMMANDS: ReadonlySet<string> = new Set([
   'host allow-identity add',
   'host allow-identity remove',
   'host trust-peer',
+  'host reconcile-peers',
   'host pair-token',
   'host init --force',
   'host init --unrestricted-turbo',
@@ -277,6 +283,7 @@ const BOOLEAN_CLI_FLAGS = new Set<string>([
   'force',
   'unrestricted-turbo',
   'dry-run',
+  'same-owner',
   'skip-local',
   'watch',
   'roster-only',
@@ -358,6 +365,24 @@ export function buildHostDaemonForwardArgs(argv: readonly string[]): string[] {
     return [...argv.slice(0, firstPositionalIndex), ...argv.slice(firstPositionalIndex + 1)];
   }
   return argv.slice(1);
+}
+
+/**
+ * Resolves the exact data/config directory that delegated `antigravity-remote host ...`
+ * subcommands (`antigravity-remote-host.mjs`) operate on, honoring `--config-dir`,
+ * `--config_dir`, `--data-dir`, `--data_dir` (including `=value` forms and argument order),
+ * `ANTIGRAVITY_REMOTE_CONFIG_DIR`, and `ANTIGRAVITY_REMOTE_DATA_DIR`.
+ */
+export function resolveDelegatedHostDataDir(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const forwardedArgs = buildHostDaemonForwardArgs(argv);
+  return resolveCanonicalConfigDir({
+    argv: forwardedArgs,
+    env,
+    acceptLegacyDataDirAsConfig: true,
+  }).configDir;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -980,6 +1005,69 @@ async function fetchSwarmViewerDoc(opts: {
   });
 }
 
+export function frameCliSessionInspectResult(
+  res: LocalHubIpcMessages['hub/getSession']['result'],
+): LocalHubIpcMessages['hub/getSession']['result'] {
+  const sess = res.session;
+  const rawLimit = res.maxSnapshotBytes ?? sess.maxSnapshotBytes;
+  const effectiveLimit =
+    typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+      ? Math.max(0, Math.trunc(rawLimit))
+      : DEFAULT_MCP_SNAPSHOT_BYTES;
+
+  let framedSnapshot = sess.latestSnapshot;
+  if (sess.latestSnapshot) {
+    const framedText = frameUntrustedRemoteOutput(sess.latestSnapshot.text, {
+      hostId: sess.hostId,
+      sessionId: sess.sessionId,
+      maxBytes: effectiveLimit,
+      forceTruncatedNotice: sess.latestSnapshot.truncated === true,
+      truncatedLimitBytes: effectiveLimit,
+    });
+    const framedError =
+      typeof sess.latestSnapshot.error === 'string'
+        ? frameUntrustedRemoteOutput(sess.latestSnapshot.error, {
+            hostId: sess.hostId,
+            sessionId: sess.sessionId,
+            maxBytes: 2048,
+          }).text
+        : undefined;
+    framedSnapshot = {
+      ...sess.latestSnapshot,
+      text: framedText.text,
+      truncated: Boolean(sess.latestSnapshot.truncated) || framedText.truncated,
+      ...(framedError !== undefined ? { error: framedError } : {}),
+    };
+  }
+
+  const framedInputNeeded = Array.isArray(sess.inputNeeded)
+    ? sess.inputNeeded.map((approval) => ({
+        ...approval,
+        toolSummary: frameUntrustedRemoteOutput(approval.toolSummary, {
+          hostId: sess.hostId,
+          sessionId: sess.sessionId,
+          maxBytes: 512,
+        }).text,
+        argumentsPreview: frameUntrustedRemoteOutput(approval.argumentsPreview, {
+          hostId: sess.hostId,
+          sessionId: sess.sessionId,
+          maxBytes: 2048,
+        }).text,
+      }))
+    : sess.inputNeeded;
+
+  return {
+    ...res,
+    session: {
+      ...sess,
+      ...(framedSnapshot !== undefined ? { latestSnapshot: framedSnapshot } : {}),
+      inputNeeded: framedInputNeeded,
+    },
+    untrustedContentNotice: res.untrustedContentNotice || UNTRUSTED_REMOTE_NOTICE,
+    maxSnapshotBytes: effectiveLimit,
+  };
+}
+
 function formatSwarmViewerHuman(doc: RemoteBoardViewerDoc): string {
   const memberEntries = Object.entries(doc.members);
   const lines = [
@@ -1038,7 +1126,7 @@ function printHelp(): string {
     '  doctor [core|relay|lan_mtls|overlay|all] [--json]',
     '  setup [core|relay|lan_mtls|overlay|all] [--dry-run] [--broker <url>] [--headscale <url>] [--https-port <port>] [--enable-grpc] [--grpc-port <port>] [--tls-mode mtls|pinned-pop|system-ca-pop] [--install-deps] [--admin-elevate] [--unrestricted-turbo] [--json]',
     '  update check [--force] [--json] | status [--json] | apply [--version <ver>] [--no-plugin] [--no-host] [--no-cli] [--fleet] [--json] | rollback [--version <ver>] [--json] | config [--repo <owner/repo>] [--interval-minutes <n>] [--auto-check true|false] [--auto-apply true|false] [--auto-rollout-fleet true|false] [--json]',
-    '  host init|enroll|promote-peer|revoke-peer|allow-identity|trust-peer|pair-token|firewall <status|sync>|serve|status|drivers|a2a-card',
+    '  host init|enroll|promote-peer|revoke-peer|allow-identity|trust-peer|reconcile-peers|pair-token|firewall <status|sync>|serve|status|drivers|a2a-card',
   ].join('\n');
 }
 
@@ -1127,7 +1215,62 @@ export async function runCli(
         windowsHide: false,
         env,
       });
-      return { exitCode: res.status ?? 1, stdout: '', stderr: '' };
+      const exitCode = res.status ?? 1;
+      if (hostSub === 'reconcile-peers' && flags['dry-run'] !== true && exitCode === 0) {
+        const effectiveDataDir = resolveDelegatedHostDataDir(argv, env);
+        try {
+          const policyPath = join(effectiveDataDir, 'host-policy.json');
+          if (existsSync(policyPath)) {
+            const parsedPolicy = HostPolicySchema.safeParse(
+              JSON.parse(readFileSync(policyPath, 'utf8')),
+            );
+            if (parsedPolicy.success) {
+              const store = new LocalHubStore(effectiveDataDir);
+              const knownHosts = store.loadKnownHosts();
+              const spkiEqual = (pemA: string, pemB: string): boolean => {
+                try {
+                  const derA = createPublicKey(pemA).export({ type: 'spki', format: 'der' });
+                  const derB = createPublicKey(pemB).export({ type: 'spki', format: 'der' });
+                  return Buffer.isBuffer(derA) && Buffer.isBuffer(derB) && derA.equals(derB);
+                } catch {
+                  return false;
+                }
+              };
+              const sameOwnerPeers = new Map(
+                parsedPolicy.data.trustedPeers
+                  .filter((p) => p.revoked !== true && p.sameOwner === true)
+                  .map((p) => [p.peerHostId, p]),
+              );
+              const owner = parsedPolicy.data.enrollment?.ownerIdentity;
+              for (const entry of knownHosts) {
+                const peer = sameOwnerPeers.get(entry.hostId);
+                if (!peer || !spkiEqual(entry.publicKeyPem, peer.publicKeyPem)) continue;
+                const nextSub = entry.ownerSub ?? peer.identitySub ?? owner?.sub;
+                const nextEmail = entry.ownerEmail ?? peer.identityEmail ?? owner?.email;
+                const nextHd = entry.ownerHd ?? peer.identityHd ?? owner?.hd;
+                const nextProvider = entry.identityProvider ?? peer.identityProvider;
+                if (
+                  nextSub !== entry.ownerSub ||
+                  nextEmail !== entry.ownerEmail ||
+                  nextHd !== entry.ownerHd ||
+                  nextProvider !== entry.identityProvider
+                ) {
+                  store.upsertKnownHost({
+                    ...entry,
+                    ...(nextSub !== undefined ? { ownerSub: nextSub } : {}),
+                    ...(nextEmail !== undefined ? { ownerEmail: nextEmail } : {}),
+                    ...(nextHd !== undefined ? { ownerHd: nextHd } : {}),
+                    ...(nextProvider !== undefined ? { identityProvider: nextProvider } : {}),
+                  });
+                }
+              }
+            }
+          }
+        } catch {
+          // Best-effort known-hosts.json metadata sync; never alter CLI exit code or stdout.
+        }
+      }
+      return { exitCode, stdout: '', stderr: '' };
     }
 
     if (cmd === 'hub') {
@@ -2458,7 +2601,8 @@ export async function runCli(
             'hub/getSession',
             { hostId, sessionId },
           );
-          return { exitCode: 0, stdout: JSON.stringify(res, null, 2) + '\n', stderr: '' };
+          const framed = frameCliSessionInspectResult(res);
+          return { exitCode: 0, stdout: JSON.stringify(framed, null, 2) + '\n', stderr: '' };
         }
         if (sub === 'cancel') {
           const [, , hostId, sessionId] = positionals;

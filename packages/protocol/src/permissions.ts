@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { canonicalJson, sha256Hex } from './crypto.js';
+import { isNonLocalFileUri, normalizeLocalFileUri } from './paths.js';
 import {
   DEFAULT_RATE_LIMIT_PER_HOUR,
   MAX_DELEGATION_HOST_REENTRIES,
@@ -445,9 +446,16 @@ function safeRealOrResolved(p: string, depth = 0): string {
 
 export function isPathContainedInRoot(candidatePath: string, rootDir: string): boolean {
   if (!candidatePath || candidatePath.includes('\0')) return false;
-  const resolvedCandidate = isAbsolute(candidatePath)
-    ? resolve(candidatePath)
-    : resolve(rootDir, candidatePath);
+  if (isNonLocalFileUri(candidatePath)) return false;
+  let effectiveCandidate = candidatePath;
+  if (/^file:\/\//i.test(candidatePath.trim())) {
+    const localPath = normalizeLocalFileUri(candidatePath);
+    if (localPath === null) return false;
+    effectiveCandidate = localPath;
+  }
+  const resolvedCandidate = isAbsolute(effectiveCandidate)
+    ? resolve(effectiveCandidate)
+    : resolve(rootDir, effectiveCandidate);
   const candReal = normalizeCmp(safeRealOrResolved(resolvedCandidate));
   const rootReal = normalizeCmp(safeRealOrResolved(rootDir));
   if (candReal === rootReal) return true;
@@ -485,10 +493,21 @@ export function evaluatePermissionRequest(
       if (rawPath.includes('\0')) {
         return { action: 'deny', reason: 'hard_deny_rule', matchedRule: 'null_byte_path' };
       }
+      if (isNonLocalFileUri(rawPath)) {
+        return { action: 'deny', reason: 'hard_deny_rule', matchedRule: 'non_local_file_uri' };
+      }
+      let candidateForCheck = rawPath;
+      if (/^file:\/\//i.test(rawPath.trim())) {
+        const localPath = normalizeLocalFileUri(rawPath);
+        if (localPath === null) {
+          return { action: 'deny', reason: 'hard_deny_rule', matchedRule: 'invalid_file_uri' };
+        }
+        candidateForCheck = localPath;
+      }
       const absPath =
-        sessionWorkspaceRoot && !isAbsolute(rawPath)
-          ? resolve(sessionWorkspaceRoot, rawPath)
-          : resolve(rawPath);
+        sessionWorkspaceRoot && !isAbsolute(candidateForCheck)
+          ? resolve(sessionWorkspaceRoot, candidateForCheck)
+          : resolve(candidateForCheck);
       const absStripped = stripNtfsAdsPath(absPath);
       const realPath = safeRealOrResolved(absPath);
       const hit = matchesAnyGlob(absStripped, allDenyGlobs) ?? matchesAnyGlob(realPath, allDenyGlobs);

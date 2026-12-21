@@ -170,7 +170,7 @@ export const AGENT_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'send_remote_message',
     title: 'Send Message to Remote Session or Swarm Board',
     description:
-      'Queue a follow-up message (or steer an active turn when driver supports steering) on an existing remote session, OR publish an E2EE post to a distributed /swarm board when swarmBoard is provided. Rate-limited and requestId-idempotent.',
+      'Queue a follow-up message (or steer an active turn when driver supports steering; fails closed with STEER_UNSUPPORTED when session.supportsSteer === false) on an existing remote session, OR publish an E2EE post to a distributed /swarm board when swarmBoard is provided. Rate-limited and requestId-idempotent.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -178,7 +178,12 @@ export const AGENT_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         sessionId: { type: 'string', minLength: 1 },
         message: { type: 'string', minLength: 1 },
         requestId: { type: 'string', minLength: 1 },
-        mode: { type: 'string', enum: ['queue', 'steer'] },
+        mode: {
+          type: 'string',
+          enum: ['queue', 'steer'],
+          description:
+            'Delivery mode: "queue" (default) queues the message for the next turn; "steer" fails closed with STEER_UNSUPPORTED whenever session.supportsSteer === false (e.g. agy-acp — re-send with mode="queue" and call cancel_remote_turn to preempt an active turn).',
+        },
         swarmBoard: {
           type: 'object',
           description:
@@ -201,13 +206,20 @@ export const AGENT_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'get_remote_session',
     title: 'Inspect Remote Session Snapshot',
     description:
-      'Fetch current remote session lifecycle, effectiveMode, notInherited warnings, swarmContext, landingMode, ephemeralBranch metadata, pending human approvals (inputNeeded), and a 16 KiB bounded untrusted-output-framed snapshot.',
+      'Fetch current remote session lifecycle, effectiveMode, supportsSteer, notInherited warnings, swarmContext, landingMode, ephemeralBranch metadata, pending human approvals (inputNeeded), and an untrusted-output-framed snapshot (default 32 KiB on standard hosts, unlimited [0] on unrestrictedTurbo hosts, overridable via maxSnapshotBytes).',
     inputSchema: {
       type: 'object',
       properties: {
         hostId: { type: 'string', minLength: 1 },
         sessionId: { type: 'string', minLength: 1 },
         includePendingApprovals: { type: 'boolean' },
+        maxSnapshotBytes: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 16777216,
+          description:
+            'Optional snapshot byte cap override (0 = unlimited on unrestrictedTurbo hosts; clamped to host policy ceiling on standard hosts; defaults to 32768 on standard hosts and 0 on unrestrictedTurbo hosts).',
+        },
       },
       required: ['hostId', 'sessionId'],
       additionalProperties: false,
@@ -217,7 +229,7 @@ export const AGENT_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'wait_remote_event',
     title: 'Wait for Remote Session Event (Background)',
     description:
-      'Blocks reactively (configured background="always") until a remote turn completes, fails, cancels, or requires human approval. Use instead of polling.',
+      'Blocks reactively (configured background="always") until a remote turn completes, fails, cancels, requires human approval, disposes, or posts to a swarm board (omitted eventTypes defaults to those 7 actionable types). Emits automatic MCP notifications/progress when _meta.progressToken is supplied, and supports opt-in ephemeral idleHeartbeatSec. Use instead of polling.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -252,6 +264,13 @@ export const AGENT_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
           },
         },
         timeoutSec: { type: 'integer', minimum: 0, maximum: 86400 },
+        idleHeartbeatSec: {
+          type: 'integer',
+          minimum: 10,
+          maximum: 3600,
+          description:
+            'Optional ephemeral idle-heartbeat threshold in seconds (10-3600; default off). Resolves early with heartbeat=true (without writing to the event ring) ONLY if zero turn.delta/turn.tool_call activity occurs for this duration.',
+        },
       },
       additionalProperties: false,
     },

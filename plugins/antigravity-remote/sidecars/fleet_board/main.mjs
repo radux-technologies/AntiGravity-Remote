@@ -20097,6 +20097,70 @@ var AhpCreateSessionResultSchema = external_exports.object({
   supportsFork: external_exports.boolean().optional()
 });
 
+// packages/protocol/src/framing.ts
+import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+var DEFAULT_MCP_SNAPSHOT_BYTES = 32 * 1024;
+var DEFAULT_MAX_NDJSON_LINE_BYTES = 4 * 1024 * 1024;
+function encodeNdjsonLine(value, maxLineBytes = DEFAULT_MAX_NDJSON_LINE_BYTES) {
+  const json2 = JSON.stringify(value);
+  if (typeof json2 !== "string") {
+    throw new Error("NDJSON payload is not JSON-serializable.");
+  }
+  const byteLen = Buffer.byteLength(json2, "utf8") + 1;
+  if (byteLen > maxLineBytes) {
+    throw new Error(`NDJSON line exceeds ${maxLineBytes} byte limit (${byteLen} bytes).`);
+  }
+  return `${json2}
+`;
+}
+var NdjsonFramer = class {
+  #maxLineBytes;
+  #buffer = Buffer.alloc(0);
+  constructor(maxLineBytes = DEFAULT_MAX_NDJSON_LINE_BYTES) {
+    if (!Number.isInteger(maxLineBytes) || maxLineBytes < 64) {
+      throw new Error("maxLineBytes must be an integer >= 64.");
+    }
+    this.#maxLineBytes = maxLineBytes;
+  }
+  push(chunk) {
+    const incoming = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+    if (incoming.length === 0) return [];
+    this.#buffer = this.#buffer.length === 0 ? incoming : Buffer.concat([this.#buffer, incoming]);
+    const messages = [];
+    while (true) {
+      const nlIdx = this.#buffer.indexOf(10);
+      if (nlIdx === -1) {
+        if (this.#buffer.length > this.#maxLineBytes) {
+          this.#buffer = Buffer.alloc(0);
+          throw new Error(`NDJSON line exceeds maximum allowed size of ${this.#maxLineBytes} bytes.`);
+        }
+        break;
+      }
+      if (nlIdx > this.#maxLineBytes) {
+        this.#buffer = this.#buffer.subarray(nlIdx + 1);
+        throw new Error(`NDJSON line exceeds maximum allowed size of ${this.#maxLineBytes} bytes.`);
+      }
+      const lineBuf = this.#buffer.subarray(0, nlIdx);
+      this.#buffer = this.#buffer.subarray(nlIdx + 1);
+      const line = lineBuf.toString("utf8").trim();
+      if (!line) continue;
+      try {
+        messages.push(JSON.parse(line));
+      } catch (err) {
+        throw new Error(
+          `Malformed NDJSON frame: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+    return messages;
+  }
+  reset() {
+    this.#buffer = Buffer.alloc(0);
+  }
+};
+var MIB_BYTES = 1024 * 1024;
+
 // packages/protocol/src/swarm-board.ts
 import {
   createCipheriv,
@@ -20124,14 +20188,14 @@ import {
 } from "node:crypto";
 import {
   chmodSync,
-  existsSync,
+  existsSync as existsSync2,
   mkdirSync,
   renameSync,
   unlinkSync,
   writeFileSync
 } from "node:fs";
 import { userInfo } from "node:os";
-import { dirname } from "node:path";
+import { dirname as dirname2 } from "node:path";
 function canonicalJson(value) {
   if (value === null) return "null";
   const t = typeof value;
@@ -20250,16 +20314,16 @@ function hardenOwnerOnlyAcl(targetPath, isDir) {
   }
 }
 function ensureOwnerOnlyDir(dirPath) {
-  if (!existsSync(dirPath)) {
+  if (!existsSync2(dirPath)) {
     mkdirSync(dirPath, { recursive: true, mode: 448 });
   }
   hardenOwnerOnlyAcl(dirPath, true);
 }
 function writeFileAtomic(targetPath, content, opts = {}) {
-  const parent = dirname(targetPath);
+  const parent = dirname2(targetPath);
   if (opts.ownerOnly) {
     ensureOwnerOnlyDir(parent);
-  } else if (!existsSync(parent)) {
+  } else if (!existsSync2(parent)) {
     mkdirSync(parent, { recursive: true, mode: 493 });
   }
   const tmpPath = `${targetPath}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
@@ -20277,7 +20341,7 @@ function writeFileAtomic(targetPath, content, opts = {}) {
     }
   } catch (err) {
     try {
-      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+      if (existsSync2(tmpPath)) unlinkSync(tmpPath);
     } catch {
     }
     throw err;
@@ -21216,7 +21280,7 @@ var HostPolicySchema = external_exports.object({
   maxDepth: external_exports.number().int().min(0),
   rateLimitMessagesPerHour: external_exports.number().int().min(0),
   approvalTimeoutSec: external_exports.number().int().min(10).max(86400),
-  maxSnapshotBytes: external_exports.number().int().min(0),
+  maxSnapshotBytes: external_exports.number().int().min(0).default(DEFAULT_MCP_SNAPSHOT_BYTES),
   maxPatchBytes: external_exports.number().int().min(0),
   maxStageBytes: external_exports.number().int().min(0),
   hardDenyPathGlobs: external_exports.array(external_exports.string().min(1).max(512)),
@@ -21284,6 +21348,59 @@ var ApprovalRequestSchema = external_exports.object({
     signature: external_exports.string().min(16).max(512).optional(),
     resolvedAt: IsoTimestamp
   }).strict().optional()
+}).strict();
+var SessionSnapshotSchema = external_exports.object({
+  turnId: NonEmptyId,
+  status: external_exports.enum(["running", "completed", "failed", "cancelled", "needs_input"]),
+  text: external_exports.string(),
+  truncated: external_exports.boolean(),
+  error: external_exports.string().optional(),
+  modifiedFiles: external_exports.array(external_exports.string().max(4096)),
+  updatedAt: IsoTimestamp
+}).strict();
+var RemoteSessionStateSchema = external_exports.object({
+  sessionId: NonEmptyId,
+  driverKind: DriverKindSchema,
+  driverProfile: DriverProfileIdSchema.optional(),
+  driverSessionId: NonEmptyId,
+  hostId: NonEmptyId,
+  workspaceId: external_exports.string().min(1).max(64).optional(),
+  workspacePath: external_exports.string().min(1).max(4096).optional(),
+  isolationMode: IsolationModeSchema,
+  worktreeBranch: external_exports.string().min(1).max(256).optional(),
+  swarmContext: SwarmSessionContextSchema.optional(),
+  landingMode: LandingModeSchema.optional(),
+  ephemeralBranch: EphemeralBranchResultSchema.optional(),
+  effectiveMode: PermissionModeSchema,
+  notInherited: external_exports.array(external_exports.string().max(512)),
+  lifecycle: SessionLifecycleSchema,
+  origin: external_exports.object({
+    conversationId: NonEmptyId.optional(),
+    hostId: NonEmptyId,
+    depth: external_exports.number().int().nonnegative(),
+    onComplete: external_exports.enum(["notify_origin", "silent"])
+  }).strict(),
+  delegationChain: DelegationChainSchema,
+  lastEventSeq: external_exports.number().int().nonnegative(),
+  activeTurnId: NonEmptyId.optional(),
+  queuedCount: external_exports.number().int().nonnegative(),
+  inputNeeded: external_exports.array(ApprovalRequestSchema),
+  latestSnapshot: SessionSnapshotSchema.optional(),
+  model: external_exports.string().min(1).max(128).optional(),
+  agentName: external_exports.string().min(1).max(128).optional(),
+  supportsSteer: external_exports.boolean().optional(),
+  supportsFork: external_exports.boolean().optional(),
+  supportsModelSwitch: external_exports.boolean().optional(),
+  supportsModeSwitch: external_exports.boolean().optional(),
+  supportedModes: external_exports.array(PermissionModeSchema).optional(),
+  queuedTurnCount: external_exports.number().int().nonnegative().optional(),
+  initiatedByActor: ApprovalActorSchema.or(external_exports.literal("swarm_worker")).optional(),
+  ownerScope: SessionOwnerScopeSchema.optional(),
+  persistedHistory: external_exports.boolean().optional(),
+  maxSnapshotBytes: external_exports.number().int().min(0).max(16 * 1024 * 1024).optional(),
+  appliedMaxSnapshotBytes: external_exports.number().int().min(0).max(16 * 1024 * 1024).optional(),
+  createdAt: IsoTimestamp,
+  updatedAt: IsoTimestamp
 }).strict();
 var ApprovalDecisionSchema = external_exports.object({
   schemaVersion: external_exports.literal(1),
@@ -21367,6 +21484,15 @@ var HubEndpointDescriptorSchema = external_exports.object({
   version: external_exports.string().min(1).max(64),
   hostId: NonEmptyId
 }).strict();
+var DEFAULT_WAIT_EVENT_TYPES = [
+  "turn.completed",
+  "turn.failed",
+  "turn.cancelled",
+  "approval.requested",
+  "approval.resolved",
+  "session.disposed",
+  "swarm.board_post"
+];
 var AgentToolInputSchemas = {
   list_hosts: external_exports.object({
     includeOffline: external_exports.boolean().optional(),
@@ -21434,7 +21560,8 @@ var AgentToolInputSchemas = {
   get_remote_session: external_exports.object({
     hostId: NonEmptyId,
     sessionId: NonEmptyId,
-    includePendingApprovals: external_exports.boolean().optional()
+    includePendingApprovals: external_exports.boolean().optional(),
+    maxSnapshotBytes: external_exports.number().int().min(0).max(16 * 1024 * 1024).optional()
   }).strict(),
   wait_remote_event: external_exports.object({
     hostId: NonEmptyId.optional(),
@@ -21442,18 +21569,9 @@ var AgentToolInputSchemas = {
     swarmId: SwarmIdSchema.optional(),
     afterEventSeq: external_exports.record(external_exports.string(), external_exports.number().int().nonnegative()).optional(),
     afterBoardSeq: external_exports.number().int().nonnegative().optional(),
-    eventTypes: external_exports.array(
-      external_exports.enum([
-        "turn.completed",
-        "turn.failed",
-        "turn.cancelled",
-        "approval.requested",
-        "approval.resolved",
-        "session.disposed",
-        "swarm.board_post"
-      ])
-    ).min(1).optional(),
-    timeoutSec: external_exports.number().int().min(0).max(86400).optional()
+    eventTypes: external_exports.array(external_exports.enum(DEFAULT_WAIT_EVENT_TYPES)).min(1).optional(),
+    timeoutSec: external_exports.number().int().min(0).max(86400).optional(),
+    idleHeartbeatSec: external_exports.number().int().min(10).max(3600).optional()
   }).strict(),
   cancel_remote_turn: external_exports.object({
     hostId: NonEmptyId,
@@ -22100,77 +22218,72 @@ var McpRuntimeStatusSchema = external_exports.object({
 }).strict();
 
 // packages/protocol/src/permissions.ts
-import { existsSync as existsSync2, lstatSync, readlinkSync, realpathSync } from "node:fs";
-import { basename, dirname as dirname2, isAbsolute, join, resolve, sep } from "node:path";
+import { existsSync as existsSync3, lstatSync as lstatSync2, readlinkSync as readlinkSync2, realpathSync as realpathSync2 } from "node:fs";
+import { basename as basename2, dirname as dirname3, isAbsolute as isAbsolute2, join as join3, resolve as resolve3, sep as sep2 } from "node:path";
 
-// packages/protocol/src/framing.ts
-import { existsSync as existsSync3, lstatSync as lstatSync2, readlinkSync as readlinkSync2, realpathSync as realpathSync2, statSync } from "node:fs";
-import { basename as basename2, dirname as dirname3, isAbsolute as isAbsolute2, join as join2, resolve as resolve2, sep as sep2 } from "node:path";
-var DEFAULT_MAX_NDJSON_LINE_BYTES = 4 * 1024 * 1024;
-function encodeNdjsonLine(value, maxLineBytes = DEFAULT_MAX_NDJSON_LINE_BYTES) {
-  const json2 = JSON.stringify(value);
-  if (typeof json2 !== "string") {
-    throw new Error("NDJSON payload is not JSON-serializable.");
-  }
-  const byteLen = Buffer.byteLength(json2, "utf8") + 1;
-  if (byteLen > maxLineBytes) {
-    throw new Error(`NDJSON line exceeds ${maxLineBytes} byte limit (${byteLen} bytes).`);
-  }
-  return `${json2}
-`;
+// packages/protocol/src/paths.ts
+import { homedir } from "node:os";
+import { join as join2, posix as posixPath, resolve as resolve2, win32 as win32Path } from "node:path";
+function getDefaultCanonicalConfigDir(homeDir) {
+  return resolve2(join2(homeDir ?? homedir(), ".gemini", "config", "antigravity-remote"));
 }
-var NdjsonFramer = class {
-  #maxLineBytes;
-  #buffer = Buffer.alloc(0);
-  constructor(maxLineBytes = DEFAULT_MAX_NDJSON_LINE_BYTES) {
-    if (!Number.isInteger(maxLineBytes) || maxLineBytes < 64) {
-      throw new Error("maxLineBytes must be an integer >= 64.");
+function readCliFlagValue(argv, names) {
+  let found;
+  const nameSet = new Set(names);
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (!arg.startsWith("--")) continue;
+    const eqIdx = arg.indexOf("=");
+    if (eqIdx > 2) {
+      const flagName2 = arg.slice(2, eqIdx);
+      if (nameSet.has(flagName2)) {
+        const val = arg.slice(eqIdx + 1).trim();
+        if (val.length > 0) found = val;
+      }
+      continue;
     }
-    this.#maxLineBytes = maxLineBytes;
-  }
-  push(chunk) {
-    const incoming = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-    if (incoming.length === 0) return [];
-    this.#buffer = this.#buffer.length === 0 ? incoming : Buffer.concat([this.#buffer, incoming]);
-    const messages = [];
-    while (true) {
-      const nlIdx = this.#buffer.indexOf(10);
-      if (nlIdx === -1) {
-        if (this.#buffer.length > this.#maxLineBytes) {
-          this.#buffer = Buffer.alloc(0);
-          throw new Error(`NDJSON line exceeds maximum allowed size of ${this.#maxLineBytes} bytes.`);
-        }
-        break;
-      }
-      if (nlIdx > this.#maxLineBytes) {
-        this.#buffer = this.#buffer.subarray(nlIdx + 1);
-        throw new Error(`NDJSON line exceeds maximum allowed size of ${this.#maxLineBytes} bytes.`);
-      }
-      const lineBuf = this.#buffer.subarray(0, nlIdx);
-      this.#buffer = this.#buffer.subarray(nlIdx + 1);
-      const line = lineBuf.toString("utf8").trim();
-      if (!line) continue;
-      try {
-        messages.push(JSON.parse(line));
-      } catch (err) {
-        throw new Error(
-          `Malformed NDJSON frame: ${err instanceof Error ? err.message : String(err)}`
-        );
+    const flagName = arg.slice(2);
+    if (nameSet.has(flagName)) {
+      const next = argv[i + 1];
+      if (next !== void 0 && !next.startsWith("--")) {
+        const val = next.trim();
+        if (val.length > 0) found = val;
+        i += 1;
       }
     }
-    return messages;
   }
-  reset() {
-    this.#buffer = Buffer.alloc(0);
-  }
-};
+  return found;
+}
+function resolveCanonicalConfigDir(opts = {}) {
+  const argv = opts.argv ?? [];
+  const env = opts.env ?? process.env;
+  const acceptLegacy = opts.acceptLegacyDataDirAsConfig === true;
+  const cliConfigDir = readCliFlagValue(
+    argv,
+    acceptLegacy ? ["config-dir", "config_dir", "data-dir", "data_dir"] : ["config-dir", "config_dir"]
+  );
+  const envConfigDir = env["ANTIGRAVITY_REMOTE_CONFIG_DIR"]?.trim() || (acceptLegacy ? env["ANTIGRAVITY_REMOTE_DATA_DIR"]?.trim() : void 0) || void 0;
+  const rawConfigDir = cliConfigDir ?? envConfigDir;
+  const configDir = rawConfigDir ? resolve2(rawConfigDir) : getDefaultCanonicalConfigDir(opts.homeDir);
+  const cliPluginDataDir = readCliFlagValue(
+    argv,
+    acceptLegacy ? ["plugin-data-dir", "plugin_data_dir"] : ["plugin-data-dir", "plugin_data_dir", "data-dir", "data_dir"]
+  );
+  const envPluginDataDir = env["ANTIGRAVITY_REMOTE_PLUGIN_DATA_DIR"]?.trim() || void 0;
+  const rawPluginDataDir = cliPluginDataDir ?? envPluginDataDir;
+  const pluginDataDir = rawPluginDataDir ? resolve2(rawPluginDataDir) : void 0;
+  return {
+    configDir,
+    ...pluginDataDir !== void 0 ? { pluginDataDir } : {}
+  };
+}
 
 // packages/protocol/src/ipc.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
 import { existsSync as existsSync4, mkdirSync as mkdirSync2, unlinkSync as unlinkSync2 } from "node:fs";
 import { createConnection, createServer } from "node:net";
-import { homedir, tmpdir, userInfo as userInfo2 } from "node:os";
-import { dirname as dirname4, join as join3 } from "node:path";
+import { homedir as homedir2, tmpdir, userInfo as userInfo2 } from "node:os";
+import { dirname as dirname4, join as join4 } from "node:path";
 function isProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -22415,63 +22528,6 @@ import {
   sign as cryptoSign2,
   verify as cryptoVerify3
 } from "node:crypto";
-
-// packages/protocol/src/paths.ts
-import { homedir as homedir2 } from "node:os";
-import { join as join4, resolve as resolve3 } from "node:path";
-function getDefaultCanonicalConfigDir(homeDir) {
-  return resolve3(join4(homeDir ?? homedir2(), ".gemini", "config", "antigravity-remote"));
-}
-function readCliFlagValue(argv, names) {
-  let found;
-  const nameSet = new Set(names);
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (!arg.startsWith("--")) continue;
-    const eqIdx = arg.indexOf("=");
-    if (eqIdx > 2) {
-      const flagName2 = arg.slice(2, eqIdx);
-      if (nameSet.has(flagName2)) {
-        const val = arg.slice(eqIdx + 1).trim();
-        if (val.length > 0) found = val;
-      }
-      continue;
-    }
-    const flagName = arg.slice(2);
-    if (nameSet.has(flagName)) {
-      const next = argv[i + 1];
-      if (next !== void 0 && !next.startsWith("--")) {
-        const val = next.trim();
-        if (val.length > 0) found = val;
-        i += 1;
-      }
-    }
-  }
-  return found;
-}
-function resolveCanonicalConfigDir(opts = {}) {
-  const argv = opts.argv ?? [];
-  const env = opts.env ?? process.env;
-  const acceptLegacy = opts.acceptLegacyDataDirAsConfig === true;
-  const cliConfigDir = readCliFlagValue(
-    argv,
-    acceptLegacy ? ["config-dir", "config_dir", "data-dir", "data_dir"] : ["config-dir", "config_dir"]
-  );
-  const envConfigDir = env["ANTIGRAVITY_REMOTE_CONFIG_DIR"]?.trim() || (acceptLegacy ? env["ANTIGRAVITY_REMOTE_DATA_DIR"]?.trim() : void 0) || void 0;
-  const rawConfigDir = cliConfigDir ?? envConfigDir;
-  const configDir = rawConfigDir ? resolve3(rawConfigDir) : getDefaultCanonicalConfigDir(opts.homeDir);
-  const cliPluginDataDir = readCliFlagValue(
-    argv,
-    acceptLegacy ? ["plugin-data-dir", "plugin_data_dir"] : ["plugin-data-dir", "plugin_data_dir", "data-dir", "data_dir"]
-  );
-  const envPluginDataDir = env["ANTIGRAVITY_REMOTE_PLUGIN_DATA_DIR"]?.trim() || void 0;
-  const rawPluginDataDir = cliPluginDataDir ?? envPluginDataDir;
-  const pluginDataDir = rawPluginDataDir ? resolve3(rawPluginDataDir) : void 0;
-  return {
-    configDir,
-    ...pluginDataDir !== void 0 ? { pluginDataDir } : {}
-  };
-}
 
 // packages/protocol/src/e2ee.ts
 import {
@@ -25936,9 +25992,13 @@ function redactSidecarAuthStatus(raw) {
     ...pendingHeadlessAuth !== void 0 ? { pendingHeadlessAuth } : {}
   };
 }
-function sanitizeHostIdentitySummary(raw, host, trStatus) {
+function sanitizeHostIdentitySummary(raw, host, trStatus, freshness) {
   const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-  const activeTransport = isTransportKind(obj["activeTransport"]) ? obj["activeTransport"] : obj["activeTransport"] === null ? null : trStatus?.activeKind ?? host?.transports?.[0]?.kind ?? null;
+  const isLocalAttached = typeof obj["isLocalAttached"] === "boolean" ? obj["isLocalAttached"] : typeof freshness?.isLocalAttached === "boolean" ? freshness.isLocalAttached : typeof trStatus?.isLocalAttached === "boolean" ? trStatus.isLocalAttached : void 0;
+  const probeTimedOut = typeof obj["probeTimedOut"] === "boolean" ? obj["probeTimedOut"] : typeof freshness?.probeTimedOut === "boolean" ? freshness.probeTimedOut : typeof trStatus?.probeTimedOut === "boolean" ? trStatus.probeTimedOut : void 0;
+  const lastSeenAt = typeof obj["lastSeenAt"] === "string" && obj["lastSeenAt"].trim() ? obj["lastSeenAt"].trim() : typeof freshness?.lastSeenAt === "string" && freshness.lastSeenAt.trim() ? freshness.lastSeenAt.trim() : typeof trStatus?.lastSeenAt === "string" && trStatus.lastSeenAt.trim() ? trStatus.lastSeenAt.trim() : void 0;
+  const cardIssuedAt = typeof obj["cardIssuedAt"] === "string" && obj["cardIssuedAt"].trim() ? obj["cardIssuedAt"].trim() : typeof freshness?.cardIssuedAt === "string" && freshness.cardIssuedAt.trim() ? freshness.cardIssuedAt.trim() : typeof trStatus?.cardIssuedAt === "string" && trStatus.cardIssuedAt.trim() ? trStatus.cardIssuedAt.trim() : void 0;
+  const activeTransport = isTransportKind(obj["activeTransport"]) ? obj["activeTransport"] : obj["activeTransport"] === null ? null : probeTimedOut === true || freshness?.connected === false ? null : trStatus?.activeKind ?? host?.transports?.[0]?.kind ?? null;
   const rawAvailable = Array.isArray(obj["availableTransports"]) ? obj["availableTransports"].filter(isTransportKind) : trStatus?.availableKinds ? [...trStatus.availableKinds] : (host?.transports ?? []).map((t) => t.kind);
   const availableTransports = [...new Set(rawAvailable)];
   const rawOrder = Array.isArray(obj["transportOrder"]) ? obj["transportOrder"].filter(isTransportKind) : trStatus?.transportOrder ? [...trStatus.transportOrder] : [...DEFAULT_TRANSPORT_ORDER];
@@ -25962,8 +26022,33 @@ function sanitizeHostIdentitySummary(raw, host, trStatus) {
     ...overlayNodeStableId !== void 0 ? { overlayNodeStableId } : {},
     ...autoEnrolledMode !== void 0 ? { autoEnrolledMode } : {},
     stepUpRequiredForTurbo,
-    ...relayQuotaExhausted ? { relayQuotaExhausted: true } : {}
+    ...relayQuotaExhausted ? { relayQuotaExhausted: true } : {},
+    ...isLocalAttached !== void 0 ? { isLocalAttached } : {},
+    ...probeTimedOut !== void 0 ? { probeTimedOut } : {},
+    ...lastSeenAt !== void 0 ? { lastSeenAt } : {},
+    ...cardIssuedAt !== void 0 ? { cardIssuedAt } : {}
   };
+}
+function sanitizeHostFreshnessById(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return void 0;
+  const out = {};
+  for (const [hostId, value] of Object.entries(raw)) {
+    if (!hostId || !value || typeof value !== "object" || Array.isArray(value)) continue;
+    const obj = value;
+    if (typeof obj["connected"] !== "boolean") continue;
+    const isLocalAttached = typeof obj["isLocalAttached"] === "boolean" ? obj["isLocalAttached"] : void 0;
+    const probeTimedOut = typeof obj["probeTimedOut"] === "boolean" ? obj["probeTimedOut"] : void 0;
+    const lastSeenAt = typeof obj["lastSeenAt"] === "string" && obj["lastSeenAt"].trim() ? obj["lastSeenAt"].trim() : void 0;
+    const cardIssuedAt = typeof obj["cardIssuedAt"] === "string" && obj["cardIssuedAt"].trim() ? obj["cardIssuedAt"].trim() : void 0;
+    out[hostId] = {
+      connected: obj["connected"],
+      ...isLocalAttached !== void 0 ? { isLocalAttached } : {},
+      ...probeTimedOut !== void 0 ? { probeTimedOut } : {},
+      ...lastSeenAt !== void 0 ? { lastSeenAt } : {},
+      ...cardIssuedAt !== void 0 ? { cardIssuedAt } : {}
+    };
+  }
+  return Object.keys(out).length > 0 ? out : void 0;
 }
 var VALID_HEALTH_KINDS = /* @__PURE__ */ new Set([
   "attestation_expiring",
@@ -26219,12 +26304,15 @@ function projectRedactedSidecarSnapshot(overview) {
   const hosts = Array.isArray(overview.hosts) ? overview.hosts : [];
   const transportStatus = overview.transportStatus;
   const rawSummaries = overview.transportSummaryByHostId && typeof overview.transportSummaryByHostId === "object" ? overview.transportSummaryByHostId : {};
+  const rawOverview = overview;
+  const hostFreshnessById = sanitizeHostFreshnessById(rawOverview["hostFreshnessById"]);
   const transportSummaryByHostId = {};
   for (const host of hosts) {
     transportSummaryByHostId[host.hostId] = sanitizeHostIdentitySummary(
       rawSummaries[host.hostId],
       host,
-      transportStatus?.[host.hostId]
+      transportStatus?.[host.hostId],
+      hostFreshnessById?.[host.hostId]
     );
   }
   for (const [hostId, summary] of Object.entries(rawSummaries)) {
@@ -26232,14 +26320,14 @@ function projectRedactedSidecarSnapshot(overview) {
       transportSummaryByHostId[hostId] = sanitizeHostIdentitySummary(
         summary,
         void 0,
-        transportStatus?.[hostId]
+        transportStatus?.[hostId],
+        hostFreshnessById?.[hostId]
       );
     }
   }
   const redactedAuth = overview.authStatus !== void 0 ? redactSidecarAuthStatus(overview.authStatus) : void 0;
   const healthAlerts = sanitizeSidecarHealthAlerts(overview.healthAlerts);
   const swarmWorkstreams = overview.swarmWorkstreams !== void 0 ? sanitizeSidecarSwarmWorkstreams(overview.swarmWorkstreams) : void 0;
-  const rawOverview = overview;
   const a2aBindingByHostId = rawOverview["a2aBindingByHostId"] && typeof rawOverview["a2aBindingByHostId"] === "object" && !Array.isArray(rawOverview["a2aBindingByHostId"]) ? rawOverview["a2aBindingByHostId"] : void 0;
   const agentCardsByHostId = rawOverview["agentCardsByHostId"] && typeof rawOverview["agentCardsByHostId"] === "object" && !Array.isArray(rawOverview["agentCardsByHostId"]) ? rawOverview["agentCardsByHostId"] : void 0;
   const hostStatusById = rawOverview["hostStatusById"] && typeof rawOverview["hostStatusById"] === "object" && !Array.isArray(rawOverview["hostStatusById"]) ? rawOverview["hostStatusById"] : void 0;
@@ -26252,6 +26340,7 @@ function projectRedactedSidecarSnapshot(overview) {
     cursors: overview.cursors && typeof overview.cursors === "object" ? overview.cursors : {},
     ...transportStatus !== void 0 ? { transportStatus } : {},
     transportSummaryByHostId,
+    ...hostFreshnessById !== void 0 ? { hostFreshnessById } : {},
     ...hostStatusById !== void 0 ? { hostStatusById } : {},
     ...a2aBindingByHostId !== void 0 ? { a2aBindingByHostId } : {},
     ...agentCardsByHostId !== void 0 ? { agentCardsByHostId } : {},
@@ -26500,6 +26589,9 @@ function inferSidecarErrorDetails(err) {
   }
   if (code === "CONFLICT" || code === "CONFIG_HASH_MISMATCH" || /expectedConfigHash|CONFIG_HASH_MISMATCH|\bCONFLICT:/i.test(message)) {
     return { status: 409, message, ...code ? { code } : { code: "CONFIG_HASH_MISMATCH" } };
+  }
+  if (code === "STEER_UNSUPPORTED" || /\bSTEER_UNSUPPORTED\b/.test(message)) {
+    return { status: 400, message, code: "STEER_UNSUPPORTED" };
   }
   if (err?.name === "ZodError" || /\b(?:confirmHostId|confirmDirectSend|confirmTurbo|Invalid |Validation|requires )\b/i.test(message)) {
     return { status: 400, message, ...code ? { code } : {} };
@@ -29039,6 +29131,7 @@ export {
   redactSidecarAuthStatus,
   redactSidecarText,
   resolvePreloadJs,
+  sanitizeHostIdentitySummary,
   sanitizeSidecarHealthAlerts,
   sanitizeSidecarStreamEntries,
   sanitizeSidecarSwarmWorkstreams,

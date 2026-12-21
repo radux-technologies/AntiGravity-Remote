@@ -212,6 +212,7 @@ export class HostRelayConnector {
   #lastRevocationSyncSuccessMs = 0;
 
   #ws: RuntimeWebSocket | null = null;
+  #connectingPromise: Promise<void> | null = null;
   #started = false;
   #stopped = true;
   #connected = false;
@@ -657,6 +658,7 @@ export class HostRelayConnector {
 
     const ws = this.#ws;
     this.#ws = null;
+    this.#connectingPromise = null;
     if (ws) {
       try {
         if (
@@ -693,8 +695,34 @@ export class HostRelayConnector {
     return dropped;
   }
 
+  /**
+   * Triggers an outbound relay reconnect attempt, coalescing any overlapping
+   * in-flight connect/reconnect promises via `#connectingPromise`.
+   */
+  async reconnectNow(): Promise<void> {
+    if (this.#stopped || !this.#started) return;
+    await this.#connectOutboundOnce();
+  }
+
   async #connectOutboundOnce(): Promise<void> {
     if (this.#stopped || !this.#brokerOrigin || !this.#hostAttestation) return;
+    if (this.#connectingPromise) {
+      return this.#connectingPromise;
+    }
+    const attempt = this.#performConnectOutboundOnce().finally(() => {
+      if (this.#connectingPromise === attempt) {
+        this.#connectingPromise = null;
+      }
+    });
+    this.#connectingPromise = attempt;
+    return attempt;
+  }
+
+  async #performConnectOutboundOnce(): Promise<void> {
+    if (this.#stopped || !this.#brokerOrigin || !this.#hostAttestation) return;
+    if (this.#connected && this.#ws && this.#ws.readyState === globalThis.WebSocket.OPEN) {
+      return;
+    }
 
     const ticketRes = await requestRelayTicket({
       brokerUrl: this.#brokerOrigin,
@@ -848,10 +876,20 @@ export class HostRelayConnector {
         return;
       }
 
+      if (code === WS_CLOSE_REPLACED) {
+        this.#reconnectAttempt = Math.max(this.#reconnectAttempt, 3);
+      }
+
+      this.#daemon.auditLog.append({
+        event: 'relay.disconnected',
+        details: {
+          code,
+          reason,
+          reconnectAttempt: this.#reconnectAttempt,
+        },
+      });
+
       if (!this.#stopped) {
-        if (code === WS_CLOSE_REPLACED) {
-          this.#reconnectAttempt = Math.max(this.#reconnectAttempt, 3);
-        }
         this.#scheduleReconnect();
       }
     });
@@ -1204,6 +1242,27 @@ export class HostRelayConnector {
       }
       // Pin the local trustedPeer SPKI rather than trusting caller-supplied PEM bytes.
       pinnedCallerPublicKeyPem = existingPeer.publicKeyPem;
+      // Preserve verified attestation candidate for legacy peers missing ownership metadata so
+      // post-ClientFinish crypto auto-backfill can populate `sameOwner` + `identitySub` safely
+      // (only while broker revocation state is fresh; stale cache skips backfill without breaking handshake).
+      if (
+        existingPeer.sameOwner === undefined &&
+        !existingPeer.identitySub &&
+        clientHello.attestation &&
+        clientHello.attestation.deviceHostId === clientHello.callerHostId &&
+        spkiKeysEqual(clientHello.attestation.devicePublicKeyPem, existingPeer.publicKeyPem)
+      ) {
+        if (this.isRevocationCacheFresh()) {
+          pendingAttestation = clientHello.attestation;
+        } else {
+          this.#daemon.auditLog.append({
+            event: 'relay.ownership_backfill_skipped',
+            decision: 'deny',
+            actor: clientHello.callerHostId,
+            details: { connIdHex, reason: 'revocation_cache_stale' },
+          });
+        }
+      }
     } else {
       // Unseen caller: fail-closed unless valid broker attestation + fresh revocation state.
       // Do NOT persist to host-policy.json until ClientFinish proves private-key possession!
@@ -1422,6 +1481,29 @@ export class HostRelayConnector {
           });
           this.#dropSession(connIdHex);
           return;
+        }
+        if (
+          session.pendingAttestation &&
+          currentPeer.sameOwner === undefined &&
+          !currentPeer.identitySub
+        ) {
+          if (this.isRevocationCacheFresh()) {
+            try {
+              this.#daemon.tryBackfillTrustedPeerOwnership(session.pendingAttestation, {
+                serverVerifiedOverlayWhois: false,
+              });
+            } catch {
+              // Fail closed: keep existing legacy peer unchanged if backfill verification fails.
+            }
+          } else {
+            this.#daemon.auditLog.append({
+              event: 'relay.ownership_backfill_skipped',
+              decision: 'deny',
+              actor: session.callerHostId,
+              details: { connIdHex, reason: 'revocation_cache_stale' },
+            });
+          }
+          session.pendingAttestation = null;
         }
       } else if (session.pendingAttestation) {
         if (!this.isRevocationCacheFresh()) {

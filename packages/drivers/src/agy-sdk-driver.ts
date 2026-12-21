@@ -15,13 +15,17 @@ import { delimiter, join, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { promisify } from 'node:util';
 import {
+  dedupeAffectedPaths,
   DELEGATION_ENV_VAR,
   encodeNdjsonLine,
   ensureOwnerOnlyDir,
+  isMutatingToolName,
   isWellFormedEncodedDelegationToken,
   isWellFormedSwarmPipePath,
   isWellFormedSwarmToken,
   NdjsonFramer,
+  normalizeAffectedPath,
+  normalizePermissionAffectedPaths,
   sha256Hex,
   SWARM_BOARD_PIPE_ENV_VAR,
   SWARM_BOARD_TOKEN_ENV_VAR,
@@ -99,6 +103,7 @@ export interface AgySdkDriverOptions {
   readonly reapGraceMs?: number | undefined;
   readonly healthCheckTimeoutMs?: number | undefined;
   readonly driverVersion?: string | undefined;
+  readonly platform?: NodeJS.Platform | undefined;
 }
 
 export interface SanitizedChildEnvResult {
@@ -132,7 +137,8 @@ type QueuedPrompt = QueuedTurnRecord;
 interface TurnAccumulator {
   readonly turnId: string;
   text: string;
-  readonly modifiedFiles: Set<string>;
+  readonly modifiedFiles: Map<string, string>;
+  readonly nonMutatingPaths: Set<string>;
   startedEmitted: boolean;
   settled: boolean;
   cancelled: boolean;
@@ -176,6 +182,20 @@ function asRecord(val: unknown): Record<string, unknown> | null {
   return val && typeof val === 'object' && !Array.isArray(val)
     ? (val as Record<string, unknown>)
     : null;
+}
+
+function isPlatformNormalizedPathCandidate(raw: string): boolean {
+  const trimmed = raw.trim();
+  return (
+    /^file:\/\//i.test(trimmed) ||
+    /^\/+[A-Za-z]:[\\/]/.test(trimmed) ||
+    /^[A-Za-z]:[\\/]/.test(trimmed) ||
+    trimmed.includes('\\')
+  );
+}
+
+function canonicalAffectedPathKey(normalized: string, platform: NodeJS.Platform): string {
+  return platform === 'win32' ? normalized.replace(/\\/g, '/').toLowerCase() : normalized;
 }
 
 function getEnvValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
@@ -549,6 +569,7 @@ export class AgySdkDriver implements HostDriver {
   readonly #rpcTimeoutMs: number;
   readonly #reapGraceMs: number;
   readonly #healthCheckTimeoutMs: number;
+  readonly #platform: NodeJS.Platform;
 
   #detectedVersion: string;
   #available = false;
@@ -581,6 +602,7 @@ export class AgySdkDriver implements HostDriver {
     this.#rpcTimeoutMs = opts.rpcTimeoutMs ?? 30_000;
     this.#reapGraceMs = opts.reapGraceMs ?? 2_000;
     this.#healthCheckTimeoutMs = opts.healthCheckTimeoutMs ?? DEFAULT_HEALTH_CHECK_TIMEOUT_MS;
+    this.#platform = opts.platform ?? process.platform;
     this.#detectedVersion = opts.driverVersion ?? DEFAULT_DRIVER_VERSION;
   }
 
@@ -1460,7 +1482,8 @@ export class AgySdkDriver implements HostDriver {
     const acc: TurnAccumulator = {
       turnId,
       text: '',
-      modifiedFiles: new Set(),
+      modifiedFiles: new Map(),
+      nonMutatingPaths: new Set(),
       startedEmitted: false,
       settled: false,
       cancelled: false,
@@ -1688,11 +1711,27 @@ export class AgySdkDriver implements HostDriver {
         params['sourceAgent'] === 'subagent' || rawSubagentId !== undefined
           ? 'subagent'
           : 'primary';
-      const affectedPaths = Array.isArray(params['affectedPaths'])
+      const rawAffectedPaths = Array.isArray(params['affectedPaths'])
         ? params['affectedPaths'].filter((p): p is string => typeof p === 'string' && p.length > 0)
-        : undefined;
+        : [];
+      const dedupedPaths =
+        rawAffectedPaths.length > 0
+          ? dedupeAffectedPaths(rawAffectedPaths, this.#platform)
+          : [];
+      const affectedPaths = dedupedPaths.length > 0 ? dedupedPaths : undefined;
       if (affectedPaths && acc) {
-        for (const p of affectedPaths) acc.modifiedFiles.add(p);
+        const mutating = isMutatingToolName(toolName);
+        for (const p of affectedPaths) {
+          const key = canonicalAffectedPathKey(p, this.#platform);
+          if (mutating) {
+            acc.nonMutatingPaths.delete(key);
+            if (!acc.modifiedFiles.has(key)) {
+              acc.modifiedFiles.set(key, p);
+            }
+          } else if (!acc.modifiedFiles.has(key)) {
+            acc.nonMutatingPaths.add(key);
+          }
+        }
       }
 
       this.#emitEvent({
@@ -1712,13 +1751,23 @@ export class AgySdkDriver implements HostDriver {
     }
 
     if (eventType === 'turn.diff') {
-      const path = typeof params['path'] === 'string' ? params['path'] : 'unknown';
+      const rawPath = typeof params['path'] === 'string' ? params['path'] : 'unknown';
+      const normalizedDiffPath =
+        rawPath !== 'unknown' ? normalizeAffectedPath(rawPath, this.#platform) : null;
+      const path =
+        normalizedDiffPath !== null && isPlatformNormalizedPathCandidate(rawPath)
+          ? normalizedDiffPath
+          : rawPath;
       const diff =
         typeof params['diff'] === 'string'
           ? redactAgySdkSecrets(params['diff'], proc.secretsToRedact)
           : '';
-      if (acc && path !== 'unknown') {
-        acc.modifiedFiles.add(path);
+      if (acc && normalizedDiffPath !== null) {
+        const key = canonicalAffectedPathKey(normalizedDiffPath, this.#platform);
+        acc.nonMutatingPaths.delete(key);
+        if (!acc.modifiedFiles.has(key)) {
+          acc.modifiedFiles.set(key, path);
+        }
       }
       this.#emitEvent({
         type: 'turn.diff',
@@ -1750,10 +1799,19 @@ export class AgySdkDriver implements HostDriver {
       const rawCompletedText = acc && acc.text.length > 0 ? acc.text : paramText;
       const text = redactAgySdkSecrets(rawCompletedText, proc.secretsToRedact);
       const stopReason = typeof params['stopReason'] === 'string' ? params['stopReason'] : undefined;
-      const mergedFiles = new Set<string>(acc ? acc.modifiedFiles : []);
+      const mergedByKey = new Map<string, string>(acc ? acc.modifiedFiles : []);
       if (Array.isArray(params['modifiedFiles'])) {
         for (const f of params['modifiedFiles']) {
-          if (typeof f === 'string' && f.trim()) mergedFiles.add(f.trim());
+          if (typeof f !== 'string' || !f.trim()) continue;
+          const normalized = normalizeAffectedPath(f, this.#platform);
+          if (normalized === null) continue;
+          const key = canonicalAffectedPathKey(normalized, this.#platform);
+          if (acc?.nonMutatingPaths.has(key) && !mergedByKey.has(key)) {
+            continue;
+          }
+          if (!mergedByKey.has(key)) {
+            mergedByKey.set(key, isPlatformNormalizedPathCandidate(f) ? normalized : f.trim());
+          }
         }
       }
 
@@ -1763,7 +1821,7 @@ export class AgySdkDriver implements HostDriver {
         turnId,
         text,
         ...(stopReason !== undefined ? { stopReason } : {}),
-        modifiedFiles: [...mergedFiles].sort(),
+        modifiedFiles: [...mergedByKey.values()].sort(),
         timestamp,
       });
       this.#drainPromptQueue(session);
@@ -1855,9 +1913,15 @@ export class AgySdkDriver implements HostDriver {
       typeof params['commandLine'] === 'string' && params['commandLine'].trim()
         ? redactAgySdkSecrets(params['commandLine'].trim(), proc.secretsToRedact)
         : undefined;
-    const affectedPaths = Array.isArray(params['affectedPaths'])
+    const rawPermAffectedPaths = Array.isArray(params['affectedPaths'])
       ? params['affectedPaths'].filter((p): p is string => typeof p === 'string' && p.length > 0)
-      : undefined;
+      : [];
+    const preservedPermAffectedPaths =
+      rawPermAffectedPaths.length > 0
+        ? normalizePermissionAffectedPaths(rawPermAffectedPaths, this.#platform)
+        : [];
+    const affectedPaths =
+      preservedPermAffectedPaths.length > 0 ? preservedPermAffectedPaths : undefined;
     const options = normalizePermissionOptions(params['options']);
 
     // Fail closed if no permission handler is attached

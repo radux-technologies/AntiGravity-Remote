@@ -8,6 +8,7 @@ import type {
   EventEnvelope,
   FleetUpgradeJobState,
   HostCard,
+  HostFreshnessStatus,
   HostIdentityAndTransportSummary,
   HostTransportStatus,
   McpToolSchemas,
@@ -589,6 +590,7 @@ export interface FleetOverviewState {
   localHostCard: HostCard | null;
   hosts: HostCard[];
   hostStatusById: Record<string, HostOnlineStatus>;
+  hostFreshnessById?: Record<string, HostFreshnessStatus> | undefined;
   transportStatusById: Record<string, HostTransportStatus>;
   transportSummaryByHostId: Record<string, HostIdentityAndTransportSummary>;
   authStatus: RedactedAuthStatus | null;

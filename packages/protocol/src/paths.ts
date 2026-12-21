@@ -1,5 +1,5 @@
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, posix as posixPath, resolve, win32 as win32Path } from 'node:path';
 
 export interface ResolvedRuntimeDirs {
   /**
@@ -114,4 +114,305 @@ export function resolveCanonicalConfigDir(
     configDir,
     ...(pluginDataDir !== undefined ? { pluginDataDir } : {}),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Affected-Path Normalization & Mutating-Tool Classification (v9.1.0 #7B)
+// ---------------------------------------------------------------------------
+
+const ANTIGRAVITY_INTERNAL_SCRATCH_PATTERNS: readonly RegExp[] = [
+  /(?:^|\/)\.gemini\/antigravity[^/]*\/brain\/(?:.+\/)?[^/]+\.log$/i,
+  /(?:^|\/)\.system_generated\/(?:steps|logs)(?:\/|$)/i,
+];
+
+function isAntigravityInternalScratchPath(normalizedPath: string): boolean {
+  const slashPath = normalizedPath.replace(/\\/g, '/');
+  return ANTIGRAVITY_INTERNAL_SCRATCH_PATTERNS.some((re) => re.test(slashPath));
+}
+
+function decodePercentEscapes(input: string): string {
+  try {
+    return decodeURIComponent(input);
+  } catch {
+    return input.replace(/%([0-9a-fA-F]{2})/g, (_, hex: string) =>
+      String.fromCharCode(Number.parseInt(hex, 16)),
+    );
+  }
+}
+
+/**
+ * Returns `true` when `rawPath` is a `file://` URI carrying a non-local authority
+ * (anything other than an empty authority `file:///...` or `localhost`, case-insensitive).
+ *
+ * Examples returning `true`:
+ * - `file://attacker/etc/passwd`
+ * - `file://127.0.0.1/etc/passwd`
+ * - `file://server/share/file.txt`
+ * - `file://localhost\etc\passwd` (on POSIX, where `\` is not a path separator)
+ *
+ * Examples returning `false`:
+ * - `file:///workspace/a.ts`
+ * - `file://localhost/workspace/a.ts`
+ * - `file:///C:/Work/a.ts`
+ * - `/workspace/a.ts` (not a `file://` URI)
+ */
+export function isNonLocalFileUri(
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (typeof rawPath !== 'string') return false;
+  const trimmed = rawPath.trim();
+  if (!/^file:\/\//i.test(trimmed)) return false;
+  const rest = trimmed.slice('file://'.length);
+  if (!rest) return false;
+  if (rest.startsWith('/') || (platform === 'win32' && rest.startsWith('\\'))) {
+    return false;
+  }
+  const sepIdx =
+    platform === 'win32'
+      ? (() => {
+          const s1 = rest.indexOf('/');
+          const s2 = rest.indexOf('\\');
+          if (s1 === -1) return s2;
+          if (s2 === -1) return s1;
+          return Math.min(s1, s2);
+        })()
+      : rest.indexOf('/');
+  const authority = (sepIdx === -1 ? rest : rest.slice(0, sepIdx)).trim();
+  if (!authority) return false;
+  return !/^localhost$/i.test(authority);
+}
+
+/**
+ * Resolves a valid LOCAL `file://` URI (`file:///...` or `file://localhost/...`) into a
+ * normalized OS path. Returns `null` for non-`file://` strings, non-local authorities
+ * (e.g. `file://attacker/etc/passwd`), pathless URIs (`file://`, `file://localhost`), or
+ * NUL-containing paths.
+ */
+export function normalizeLocalFileUri(
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  if (typeof rawPath !== 'string') return null;
+  const trimmed = rawPath.trim();
+  if (!/^file:\/\//i.test(trimmed) || trimmed.includes('\0')) return null;
+  if (isNonLocalFileUri(trimmed, platform)) return null;
+  let rest = trimmed.slice('file://'.length);
+  if (!rest || /^localhost$/i.test(rest)) return null;
+  const localPrefixRe = platform === 'win32' ? /^localhost(?=[\\/])/i : /^localhost(?=\/)/i;
+  if (localPrefixRe.test(rest)) {
+    rest = rest.slice('localhost'.length);
+  } else if (!(rest.startsWith('/') || (platform === 'win32' && rest.startsWith('\\')))) {
+    return null;
+  }
+  let value = decodePercentEscapes(rest).trim();
+  if (!value || value.includes('\0')) return null;
+
+  if (platform === 'win32') {
+    value = value.replace(/^\/+([A-Za-z]:[\\/])/, '$1');
+  }
+
+  const isWinNativePath =
+    platform === 'win32' &&
+    (/^[A-Za-z]:[\\/]/.test(value) || /^[\\/]{2}/.test(value) || value.includes('\\'));
+  const normalized = isWinNativePath ? win32Path.normalize(value) : posixPath.normalize(value);
+  if (!normalized || normalized.includes('\0')) return null;
+  return normalized;
+}
+
+function normalizePathWithoutScratchFilter(
+  raw: string,
+  platform: NodeJS.Platform,
+): string | null {
+  if (typeof raw !== 'string') return null;
+  let value = raw.trim();
+  if (!value || value.includes('\0')) return null;
+
+  if (/^file:\/\//i.test(value)) {
+    let rest = value.slice('file://'.length);
+    if (!rest || /^localhost$/i.test(rest)) return null;
+    const localPrefixRe = platform === 'win32' ? /^localhost(?=[\\/])/i : /^localhost(?=\/)/i;
+    if (localPrefixRe.test(rest)) {
+      rest = rest.slice('localhost'.length);
+    } else if (rest.startsWith('/') || (platform === 'win32' && rest.startsWith('\\'))) {
+      // Local empty-authority `file:///...` URI
+    } else if (platform === 'win32') {
+      // Windows UNC `file://server/share/...` -> `\\server\share\...` (always non-relative)
+      if (!rest.includes('/') && !rest.includes('\\')) return null;
+      rest = `//${rest}`;
+    } else {
+      // POSIX non-local `file://<host>/...` authority: NEVER turn into a workspace-relative path
+      return null;
+    }
+    value = decodePercentEscapes(rest).trim();
+    if (!value || value.includes('\0')) return null;
+  }
+
+  if (platform === 'win32') {
+    // Strip leading slash(es) before a Windows drive letter (e.g. /V:/Work/Foo.cs -> V:/Work/Foo.cs).
+    value = value.replace(/^\/+([A-Za-z]:[\\/])/, '$1');
+  }
+
+  const isWinNativePath =
+    platform === 'win32' &&
+    (/^[A-Za-z]:[\\/]/.test(value) || /^[\\/]{2}/.test(value) || value.includes('\\'));
+  const normalized = isWinNativePath ? win32Path.normalize(value) : posixPath.normalize(value);
+  if (!normalized || normalized.includes('\0')) return null;
+  return normalized;
+}
+
+/**
+ * Normalizes a tool-reported file path across Windows and POSIX hosts for telemetry and `modifiedFiles`:
+ * - Strips `file://` / `file:///` / `file://localhost/` URI prefixes and decodes `%XX` escapes.
+ * - Converts leading `/([A-Za-z]:[\\/])` drive forms (e.g. `/V:/Work/Foo.cs`) to `$1` on `"win32"` only.
+ * - Normalizes path separators using `path.win32.normalize` on `"win32"` and `path.posix.normalize` otherwise.
+ * - Returns `null` for empty/null-byte paths or Antigravity internal scratch/brain log paths
+ *   (`.gemini/antigravity*\/brain/**\/task-*.log`, `.system_generated/steps/**`, `.system_generated/logs/**`).
+ *
+ * SECURITY: Do NOT use this function to filter paths prior to permission evaluation!
+ * Use `normalizePermissionAffectedPath` / `normalizePermissionAffectedPaths` for authorization checks.
+ */
+export function normalizeAffectedPath(
+  raw: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const normalized = normalizePathWithoutScratchFilter(raw, platform);
+  if (normalized === null) return null;
+  if (isAntigravityInternalScratchPath(normalized)) return null;
+  return normalized;
+}
+
+/**
+ * Authorization-safe path normalizer for permission evaluation.
+ *
+ * SECURITY INVARIANT:
+ * - NEVER drops Antigravity internal scratch/brain log paths (`.gemini/.../*.log`,
+ *   `.system_generated/...`) so outside-workspace writes to scratch-like paths always reach
+ *   `evaluatePermissionRequest` / workspace jail enforcement.
+ * - NEVER drops NUL-containing or malformed URI paths; falls back to the decoded NUL path
+ *   or raw string verbatim so `evaluatePermissionRequest` explicitly denies or escalates them.
+ */
+export function normalizePermissionAffectedPath(
+  raw: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const normalized = normalizePathWithoutScratchFilter(raw, platform);
+  if (normalized !== null) {
+    return normalized;
+  }
+  const trimmed = raw.trim();
+  if (/^file:\/\//i.test(trimmed)) {
+    const decoded = decodePercentEscapes(trimmed.slice('file://'.length));
+    if (decoded.includes('\0')) {
+      return decoded;
+    }
+  }
+  return trimmed.length > 0 ? trimmed : raw;
+}
+
+/**
+ * Authorization-safe path list normalizer for permission prompts.
+ * Preserves EVERY non-empty raw target path (never dropping scratch logs, NUL bytes,
+ * or malformed URIs), normalizing valid URI/drive forms and deduplicating only canonical
+ * equivalents of valid paths.
+ */
+export function normalizePermissionAffectedPaths(
+  paths: Iterable<string>,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  const caseInsensitive = platform === 'win32';
+
+  for (const raw of paths) {
+    if (typeof raw !== 'string' || raw.length === 0) continue;
+    if (raw.trim().length === 0 && !raw.includes('\0')) continue;
+    const normalized = normalizePermissionAffectedPath(raw, platform);
+    const key =
+      caseInsensitive && !normalized.includes('\0')
+        ? normalized.replace(/\\/g, '/').toLowerCase()
+        : normalized;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(normalized);
+  }
+
+  return result;
+}
+
+/**
+ * Normalizes and deduplicates an iterable of tool-reported paths, discarding `null` entries.
+ * Deduplicates case-insensitively (and across `/` vs `\`) on `"win32"` (preserving first-seen casing)
+ * and case-sensitively on POSIX platforms.
+ */
+export function dedupeAffectedPaths(
+  paths: Iterable<string>,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  const caseInsensitive = platform === 'win32';
+
+  for (const raw of paths) {
+    const normalized = normalizeAffectedPath(raw, platform);
+    if (normalized === null) continue;
+    const key = caseInsensitive ? normalized.replace(/\\/g, '/').toLowerCase() : normalized;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(normalized);
+  }
+
+  return result;
+}
+
+const MUTATING_TOOL_NAMES = new Set<string>([
+  'edit_file',
+  'write_file',
+  'write_to_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'apply_patch',
+  'patch_file',
+  'delete_file',
+  'remove_file',
+  'rename_file',
+  'move_file',
+  'create_file',
+  'notebook_edit',
+  'edit',
+  'write',
+  'delete',
+  'move',
+  'str_replace_editor',
+  'str_replace_based_edit_tool',
+  'insert_text',
+  'append_file',
+  'truncate_file',
+]);
+
+/**
+ * Explicit allowlist check identifying file-mutating tools (write/edit/patch/delete/rename).
+ * Explicitly returns `false` for read-only, search, listing, and command-execution tools.
+ */
+export function isMutatingToolName(toolName: string | undefined): boolean {
+  if (typeof toolName !== 'string') return false;
+  const trimmed = toolName.trim().toLowerCase();
+  if (!trimmed) return false;
+  if (MUTATING_TOOL_NAMES.has(trimmed)) return true;
+
+  const sepIdx = Math.max(
+    trimmed.lastIndexOf(':'),
+    trimmed.lastIndexOf('/'),
+    trimmed.lastIndexOf('.'),
+  );
+  if (sepIdx >= 0 && MUTATING_TOOL_NAMES.has(trimmed.slice(sepIdx + 1))) {
+    return true;
+  }
+
+  const doubleUnderscoreIdx = trimmed.lastIndexOf('__');
+  if (doubleUnderscoreIdx >= 0 && MUTATING_TOOL_NAMES.has(trimmed.slice(doubleUnderscoreIdx + 2))) {
+    return true;
+  }
+
+  return false;
 }

@@ -46,6 +46,8 @@ export interface McpSessionOptions {
   readonly uiHtmlPath?: string | undefined;
   readonly uiSessionNonce?: string | undefined;
   readonly agentControlPolicy?: AgentControlPolicy | undefined;
+  readonly brainDirs?: readonly string[] | undefined;
+  readonly progressIntervalMs?: number | undefined;
   readonly onNotification?:
     | ((msg: {
         readonly jsonrpc: '2.0';
@@ -98,6 +100,7 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
     unsubClose: (() => void) | null;
     unsubNotification: (() => void) | null;
     reconnectTimer: ReturnType<typeof setTimeout> | null;
+    readonly notificationListeners: Set<(method: string, params: Record<string, unknown>) => void>;
   }
 
   const agentSlot: ManagedHubSlot = {
@@ -106,6 +109,7 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
     unsubClose: null,
     unsubNotification: null,
     reconnectTimer: null,
+    notificationListeners: new Set(),
   };
   const appSlot: ManagedHubSlot = {
     promise: null,
@@ -113,6 +117,7 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
     unsubClose: null,
     unsubNotification: null,
     reconnectTimer: null,
+    notificationListeners: new Set(),
   };
   let sessionClosed = false;
   let pluginWatchers: FSWatcher[] = [];
@@ -207,31 +212,37 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
           return;
         }
         slot.client = connected;
-        if (opts.onNotification) {
-          slot.unsubNotification =
-            connected.onNotification?.((notifMethod, notifParams) => {
-              if (notifMethod !== 'ipc/event' || !notifParams || typeof notifParams !== 'object') {
-                return;
+        slot.unsubNotification =
+          connected.onNotification?.((notifMethod, notifParams) => {
+            for (const listener of [...slot.notificationListeners]) {
+              try {
+                listener(notifMethod, notifParams);
+              } catch {
+                // Isolate per-call notification listener failures
               }
-              const ev = (notifParams as Record<string, unknown>)['event'];
-              if (!ev || typeof ev !== 'object') return;
-              const evType = (ev as Record<string, unknown>)['type'];
-              const evPayload = (ev as Record<string, unknown>)['payload'];
-              if (evType === 'plugin.updated') {
-                emitCatalogChanged(true);
-              } else if (
-                evType === 'host.config_updated' &&
-                evPayload &&
-                typeof evPayload === 'object' &&
-                ((evPayload as Record<string, unknown>)['scope'] === 'hub' ||
-                  (evPayload as Record<string, unknown>)['scope'] === 'hub_sync')
-              ) {
-                emitCatalogChanged(false);
-              }
-            }) ?? null;
-          if (typeof connected.request === 'function') {
-            void Promise.resolve(connected.request('hub/subscribeEvents', {})).catch(() => {});
-          }
+            }
+            if (!opts.onNotification) return;
+            if (notifMethod !== 'ipc/event' || !notifParams || typeof notifParams !== 'object') {
+              return;
+            }
+            const ev = (notifParams as Record<string, unknown>)['event'];
+            if (!ev || typeof ev !== 'object') return;
+            const evType = (ev as Record<string, unknown>)['type'];
+            const evPayload = (ev as Record<string, unknown>)['payload'];
+            if (evType === 'plugin.updated') {
+              emitCatalogChanged(true);
+            } else if (
+              evType === 'host.config_updated' &&
+              evPayload &&
+              typeof evPayload === 'object' &&
+              ((evPayload as Record<string, unknown>)['scope'] === 'hub' ||
+                (evPayload as Record<string, unknown>)['scope'] === 'hub_sync')
+            ) {
+              emitCatalogChanged(false);
+            }
+          }) ?? null;
+        if (opts.onNotification && typeof connected.request === 'function') {
+          void Promise.resolve(connected.request('hub/subscribeEvents', {})).catch(() => {});
         }
         slot.unsubClose =
           connected.onClose?.(() => {
@@ -299,7 +310,14 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
           throw err;
         }
       },
+      onNotification(handler: (method: string, params: Record<string, unknown>) => void): () => void {
+        slot.notificationListeners.add(handler);
+        return () => {
+          slot.notificationListeners.delete(handler);
+        };
+      },
       close() {
+        slot.notificationListeners.clear();
         clearSlotIfMatching(slot);
       },
     };
@@ -444,9 +462,41 @@ export function createMcpSession(opts: McpSessionOptions = {}) {
 
           const activeAgentPolicy = resolveActiveAgentControlPolicy();
           if (isAgentTool(toolName, activeAgentPolicy)) {
+            const metaObj =
+              params?.['_meta'] &&
+              typeof params['_meta'] === 'object' &&
+              !Array.isArray(params['_meta'])
+                ? (params['_meta'] as Record<string, unknown>)
+                : undefined;
+            const rawProgressToken = metaObj?.['progressToken'];
+            const progressToken =
+              typeof rawProgressToken === 'string' || typeof rawProgressToken === 'number'
+                ? rawProgressToken
+                : undefined;
+            const emitProgress =
+              progressToken !== undefined
+                ? (progress: {
+                    readonly progress: number;
+                    readonly total?: number | undefined;
+                    readonly message?: string | undefined;
+                  }) => {
+                    emitNotification('notifications/progress', {
+                      progressToken,
+                      progress: progress.progress,
+                      ...(progress.total !== undefined ? { total: progress.total } : {}),
+                      ...(progress.message !== undefined ? { message: progress.message } : {}),
+                    });
+                  }
+                : undefined;
             const hub = await getHub('mcp_agent');
             const res = await handleAgentToolCall(toolName, params?.['arguments'], hub, {
               agentControlPolicy: activeAgentPolicy,
+              ...(opts.brainDirs !== undefined ? { brainDirs: opts.brainDirs } : {}),
+              ...(opts.progressIntervalMs !== undefined
+                ? { progressIntervalMs: opts.progressIntervalMs }
+                : {}),
+              ...(progressToken !== undefined ? { progressToken } : {}),
+              ...(emitProgress !== undefined ? { emitProgress } : {}),
             });
             return ok(res);
           }

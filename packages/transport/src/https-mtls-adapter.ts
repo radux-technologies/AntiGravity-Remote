@@ -9,8 +9,11 @@ import {
 } from '@ag-remote/protocol';
 import {
   computeBackoffDelay,
+  createConnectTimeoutError,
+  toConnectAbortError,
   type HostConnectionConfig,
   type TransportAdapter,
+  type TransportConnectOptions,
   type TransportEventSub,
   type TransportRequest,
 } from './adapter.js';
@@ -201,89 +204,182 @@ export class HttpsMtlsTransportAdapter implements TransportAdapter {
     return client;
   }
 
-  async connect(): Promise<HostCard> {
+  async connect(opts?: TransportConnectOptions): Promise<HostCard> {
     this.#closed = false;
-    const timeoutMs = this.#config.connectTimeoutMs ?? 15_000;
+    const defaultMs = this.#config.connectTimeoutMs ?? 15_000;
+    const clampedTimeoutMs =
+      opts?.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs)
+        ? Math.min(opts.timeoutMs, defaultMs)
+        : defaultMs;
 
-    const a2aClient = this.#getOrCreateA2aClient();
-    const attemptA2aConnect = async () =>
-      a2aClient.connectAndVerifyCard({
-        ...(this.#config.publicKeyPem ? { expectedPublicKeyPem: this.#config.publicKeyPem } : {}),
-        expectedHostId: this.hostId,
-        timeoutMs,
-      });
-
-    let a2aRes: Awaited<ReturnType<A2aFleetClient['connectAndVerifyCard']>>;
-    try {
-      a2aRes = await attemptA2aConnect();
-    } catch (err) {
-      if (isAgentCardVerificationError(err)) {
-        this.#resetA2aState();
-        throw err;
-      }
-      const errMsg = err instanceof Error ? err.message : String(err);
-      const errEnvelopeCode =
-        (err as { envelopeCode?: unknown; code?: unknown } | null)?.envelopeCode ??
-        (err as { code?: unknown } | null)?.code;
-      const errDataCode = (
-        (err as { data?: { code?: unknown } } | null)?.data ?? undefined
-      )?.code;
-      const isUntrustedPeer =
-        (err instanceof A2aHttpError &&
-          err.statusCode === 403 &&
-          /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(err.responseBody)) ||
-        errDataCode === 'UNTRUSTED_PEER' ||
-        ((errEnvelopeCode === 403 ||
-          errEnvelopeCode === -32000 ||
-          errEnvelopeCode === -32003 ||
-          errEnvelopeCode === -32004) &&
-          /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(errMsg)) ||
-        /\bUNTRUSTED_PEER\b/.test(errMsg);
-      if (isUntrustedPeer) {
-        if (this.#config.identityAttestation && this.#config.localIdentity) {
-          try {
-            await a2aClient.invokeExtension(
-              'ag.peer/enroll',
-              {
-                attestation: this.#config.identityAttestation,
-                ...(this.#config.displayName ? { peerLabel: this.#config.displayName } : {}),
-              },
-              { timeoutMs },
-            );
-            a2aRes = await attemptA2aConnect();
-          } catch (enrollErr) {
-            this.#resetA2aState();
-            throw enrollErr;
-          }
-        } else {
-          this.#resetA2aState();
-          throw new HttpsRpcHttpError(
-            err instanceof A2aHttpError ? err.statusCode : 403,
-            err instanceof A2aHttpError ? err.responseBody : errMsg,
-          );
-        }
-      } else {
-        this.#resetA2aState();
-        throw err;
-      }
-    }
-
-    if (!a2aRes.hostCard) {
+    if (opts?.signal?.aborted) {
+      this.#connected = false;
       this.#resetA2aState();
-      throw new Error(
-        `Remote AgentCard for ${this.hostId} is missing required host-telemetry metadata.`,
+      throw toConnectAbortError(opts.signal.reason, `HTTPS connect aborted for ${this.hostId}.`);
+    }
+    if (clampedTimeoutMs <= 0) {
+      this.#connected = false;
+      this.#resetA2aState();
+      throw createConnectTimeoutError(
+        `HTTPS connect timed out after ${clampedTimeoutMs}ms for ${this.hostId}.`,
       );
     }
 
-    this.#agentCardJson = a2aRes.agentCardJson;
-    this.#activeA2aBinding = a2aRes.binding;
-    this.#useA2a = true;
-    this.#connected = true;
-    this.#lastCard = a2aRes.hostCard;
-    if (this.#subs.size > 0 && !this.#sseAbort) {
-      this.#openSseStream();
+    const effectiveTimeoutMs = Math.max(1, Math.floor(clampedTimeoutMs));
+    const deadlineMs = Date.now() + effectiveTimeoutMs;
+    const remainingMs = (): number => Math.max(0, deadlineMs - Date.now());
+
+    const ac = new AbortController();
+    const onCallerAbort = () => {
+      this.#connected = false;
+      ac.abort(
+        toConnectAbortError(opts?.signal?.reason, `HTTPS connect aborted for ${this.hostId}.`),
+      );
+    };
+    if (opts?.signal) {
+      opts.signal.addEventListener('abort', onCallerAbort, { once: true });
     }
-    return a2aRes.hostCard;
+    const timer = setTimeout(() => {
+      this.#connected = false;
+      ac.abort(
+        createConnectTimeoutError(
+          `HTTPS connect timed out after ${effectiveTimeoutMs}ms for ${this.hostId}.`,
+        ),
+      );
+    }, effectiveTimeoutMs);
+    timer.unref();
+
+    const a2aClient = this.#getOrCreateA2aClient();
+    const attemptA2aConnect = async () => {
+      if (ac.signal.aborted) {
+        throw toConnectAbortError(ac.signal.reason, `HTTPS connect aborted for ${this.hostId}.`);
+      }
+      const budgetMs = remainingMs();
+      if (budgetMs <= 0) {
+        throw createConnectTimeoutError(
+          `HTTPS connect timed out after ${effectiveTimeoutMs}ms for ${this.hostId}.`,
+        );
+      }
+      return a2aClient.connectAndVerifyCard({
+        ...(this.#config.publicKeyPem ? { expectedPublicKeyPem: this.#config.publicKeyPem } : {}),
+        expectedHostId: this.hostId,
+        timeoutMs: budgetMs,
+        signal: ac.signal,
+      });
+    };
+
+    try {
+      let a2aRes: Awaited<ReturnType<A2aFleetClient['connectAndVerifyCard']>>;
+      try {
+        a2aRes = await attemptA2aConnect();
+      } catch (err) {
+        if (ac.signal.aborted) {
+          this.#connected = false;
+          this.#resetA2aState();
+          throw toConnectAbortError(ac.signal.reason, `HTTPS connect aborted for ${this.hostId}.`);
+        }
+        if (isAgentCardVerificationError(err)) {
+          this.#connected = false;
+          this.#resetA2aState();
+          throw err;
+        }
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const errEnvelopeCode =
+          (err as { envelopeCode?: unknown; code?: unknown } | null)?.envelopeCode ??
+          (err as { code?: unknown } | null)?.code;
+        const errDataCode = (
+          (err as { data?: { code?: unknown } } | null)?.data ?? undefined
+        )?.code;
+        const isUntrustedPeer =
+          (err instanceof A2aHttpError &&
+            err.statusCode === 403 &&
+            /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(err.responseBody)) ||
+          errDataCode === 'UNTRUSTED_PEER' ||
+          ((errEnvelopeCode === 403 ||
+            errEnvelopeCode === -32000 ||
+            errEnvelopeCode === -32003 ||
+            errEnvelopeCode === -32004) &&
+            /UNTRUSTED_PEER|untrusted peer|unknown peer/i.test(errMsg)) ||
+          /\bUNTRUSTED_PEER\b/.test(errMsg);
+        if (isUntrustedPeer) {
+          if (this.#config.identityAttestation && this.#config.localIdentity) {
+            try {
+              const enrollBudgetMs = remainingMs();
+              if (enrollBudgetMs <= 0) {
+                throw createConnectTimeoutError(
+                  `HTTPS connect timed out after ${effectiveTimeoutMs}ms for ${this.hostId}.`,
+                );
+              }
+              await a2aClient.invokeExtension(
+                'ag.peer/enroll',
+                {
+                  attestation: this.#config.identityAttestation,
+                  ...(this.#config.displayName ? { peerLabel: this.#config.displayName } : {}),
+                },
+                { timeoutMs: enrollBudgetMs, signal: ac.signal },
+              );
+              a2aRes = await attemptA2aConnect();
+            } catch (enrollErr) {
+              this.#connected = false;
+              this.#resetA2aState();
+              if (ac.signal.aborted) {
+                throw toConnectAbortError(
+                  ac.signal.reason,
+                  `HTTPS connect aborted for ${this.hostId}.`,
+                );
+              }
+              throw enrollErr;
+            }
+          } else {
+            this.#connected = false;
+            this.#resetA2aState();
+            throw new HttpsRpcHttpError(
+              err instanceof A2aHttpError ? err.statusCode : 403,
+              err instanceof A2aHttpError ? err.responseBody : errMsg,
+            );
+          }
+        } else {
+          this.#connected = false;
+          this.#resetA2aState();
+          throw err;
+        }
+      }
+
+      if (ac.signal.aborted) {
+        this.#connected = false;
+        this.#resetA2aState();
+        throw toConnectAbortError(ac.signal.reason, `HTTPS connect aborted for ${this.hostId}.`);
+      }
+
+      if (this.#closed) {
+        this.#connected = false;
+        this.#resetA2aState();
+        throw new Error(`Transport for ${this.hostId} is closed.`);
+      }
+
+      if (!a2aRes.hostCard) {
+        this.#connected = false;
+        this.#resetA2aState();
+        throw new Error(
+          `Remote AgentCard for ${this.hostId} is missing required host-telemetry metadata.`,
+        );
+      }
+
+      this.#agentCardJson = a2aRes.agentCardJson;
+      this.#activeA2aBinding = a2aRes.binding;
+      this.#useA2a = true;
+      this.#connected = true;
+      this.#lastCard = a2aRes.hostCard;
+      if (this.#subs.size > 0 && !this.#sseAbort) {
+        this.#openSseStream();
+      }
+      return a2aRes.hostCard;
+    } finally {
+      clearTimeout(timer);
+      if (opts?.signal) {
+        opts.signal.removeEventListener('abort', onCallerAbort);
+      }
+    }
   }
 
   async disconnect(): Promise<void> {

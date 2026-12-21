@@ -9,7 +9,9 @@ import type {
   FleetUpgradeJobState,
   HostCard,
   HostDriverDescriptor,
+  HostFreshnessStatus,
   HostIdentityAndTransportSummary,
+  HostTransportStatus,
   PermissionMode,
   QueuedTurnSummary,
   RemoteSessionState,
@@ -202,10 +204,77 @@ export function isHostOnline(
 ): HostOnlineStatus {
   const explicit = state.hostStatusById[host.hostId];
   if (explicit) return explicit;
+  const fresh = state.hostFreshnessById?.[host.hostId];
+  if (fresh?.connected === true) return 'online';
+  if (fresh?.connected === false) return 'offline';
   const tr = state.transportStatusById[host.hostId];
   if (tr?.connected === true) return 'online';
   if (tr?.connected === false) return 'offline';
   return 'unknown';
+}
+
+export interface HostFreshnessBadgeMeta {
+  readonly isLocalAttached: boolean;
+  readonly probeTimedOut: boolean;
+  readonly lastSeenAt?: string | undefined;
+  readonly cardIssuedAt?: string | undefined;
+  readonly pillText?: string | undefined;
+  readonly pillTitle?: string | undefined;
+  readonly metaText?: string | undefined;
+}
+
+export function resolveHostFreshnessMeta(opts: {
+  readonly status: HostOnlineStatus;
+  readonly freshness?: HostFreshnessStatus | undefined;
+  readonly summary?: HostIdentityAndTransportSummary | undefined;
+  readonly transportStatus?: HostTransportStatus | undefined;
+}): HostFreshnessBadgeMeta {
+  const { status, freshness, summary, transportStatus } = opts;
+  const isLocalAttached =
+    freshness?.isLocalAttached === true ||
+    summary?.isLocalAttached === true ||
+    transportStatus?.isLocalAttached === true;
+  const probeTimedOut =
+    freshness?.probeTimedOut === true ||
+    summary?.probeTimedOut === true ||
+    transportStatus?.probeTimedOut === true;
+  const lastSeenAt =
+    freshness?.lastSeenAt ?? summary?.lastSeenAt ?? transportStatus?.lastSeenAt;
+  const cardIssuedAt =
+    freshness?.cardIssuedAt ?? summary?.cardIssuedAt ?? transportStatus?.cardIssuedAt;
+
+  const isOfflineOrTimedOut =
+    probeTimedOut || status === 'offline' || freshness?.connected === false;
+  let pillText: string | undefined;
+  let pillTitle: string | undefined;
+  if (probeTimedOut) {
+    pillText = 'Offline · probe_timeout';
+    pillTitle = cardIssuedAt
+      ? `Host probe timed out — displaying cached card (${cardIssuedAt})`
+      : 'Host probe timed out — displaying cached host card';
+  } else if (isOfflineOrTimedOut && lastSeenAt) {
+    pillText = `Offline · lastSeen ${formatTimestampShort(lastSeenAt)}`;
+    pillTitle = `Host offline — last seen ${lastSeenAt}`;
+  }
+
+  const metaParts: string[] = [];
+  if (probeTimedOut) metaParts.push('probe_timeout');
+  if (isOfflineOrTimedOut && lastSeenAt) {
+    metaParts.push(`lastSeen: ${formatTimestampShort(lastSeenAt)}`);
+  }
+  if (isOfflineOrTimedOut && cardIssuedAt) {
+    metaParts.push(`cached: ${formatTimestampShort(cardIssuedAt)}`);
+  }
+
+  return {
+    isLocalAttached,
+    probeTimedOut,
+    ...(lastSeenAt !== undefined ? { lastSeenAt } : {}),
+    ...(cardIssuedAt !== undefined ? { cardIssuedAt } : {}),
+    ...(pillText !== undefined ? { pillText } : {}),
+    ...(pillTitle !== undefined ? { pillTitle } : {}),
+    ...(metaParts.length > 0 ? { metaText: metaParts.join(' · ') } : {}),
+  };
 }
 
 export function createDefaultLeaseDraft(
@@ -242,6 +311,7 @@ export function createInitialFleetState(
     localHostCard: null,
     hosts: [],
     hostStatusById: {},
+    hostFreshnessById: {},
     transportStatusById: {},
     transportSummaryByHostId: {},
     authStatus: null,
@@ -337,9 +407,12 @@ export function applyFleetStateSnapshot(
   if (snapshot.transportStatus && typeof snapshot.transportStatus === 'object') {
     state.transportStatusById = { ...snapshot.transportStatus };
   }
-  if (snapshot.hostStatusById && typeof snapshot.hostStatusById === 'object') {
-    state.hostStatusById = { ...snapshot.hostStatusById };
-  }
+  state.hostFreshnessById =
+    snapshot.hostFreshnessById &&
+    typeof snapshot.hostFreshnessById === 'object' &&
+    !Array.isArray(snapshot.hostFreshnessById)
+      ? { ...snapshot.hostFreshnessById }
+      : {};
   if (snapshot.transportSummaryByHostId && typeof snapshot.transportSummaryByHostId === 'object') {
     state.transportSummaryByHostId = { ...snapshot.transportSummaryByHostId };
   }
@@ -394,13 +467,33 @@ export function applyFleetStateSnapshot(
       state.authBrokerUrlDraft = snapshot.authStatus.brokerUrl;
     }
   }
+  const nextHostStatusById: Record<string, HostOnlineStatus> =
+    snapshot.hostStatusById &&
+    typeof snapshot.hostStatusById === 'object' &&
+    !Array.isArray(snapshot.hostStatusById)
+      ? { ...snapshot.hostStatusById }
+      : {};
   for (const h of state.hosts) {
-    if (!state.hostStatusById[h.hostId]) {
+    if (
+      !Object.prototype.hasOwnProperty.call(nextHostStatusById, h.hostId) ||
+      !nextHostStatusById[h.hostId]
+    ) {
+      const fresh = state.hostFreshnessById?.[h.hostId];
       const tr = state.transportStatusById[h.hostId];
-      state.hostStatusById[h.hostId] =
-        tr?.connected === true ? 'online' : tr?.connected === false ? 'offline' : 'unknown';
+      if (fresh?.connected === true) {
+        nextHostStatusById[h.hostId] = 'online';
+      } else if (fresh?.connected === false) {
+        nextHostStatusById[h.hostId] = 'offline';
+      } else if (tr?.connected === true) {
+        nextHostStatusById[h.hostId] = 'online';
+      } else if (tr?.connected === false) {
+        nextHostStatusById[h.hostId] = 'offline';
+      } else {
+        nextHostStatusById[h.hostId] = 'unknown';
+      }
     }
   }
+  state.hostStatusById = nextHostStatusById;
   state.sessions = Array.isArray(snapshot.sessions) ? [...snapshot.sessions] : [];
 
   const approvalMap = new Map<string, ApprovalRequest>();
@@ -5257,6 +5350,13 @@ export function createFleetBoardApp(
     const trStatus = state.transportStatusById[host.hostId];
     const summary: HostIdentityAndTransportSummary | undefined =
       state.transportSummaryByHostId[host.hostId];
+    const freshness = state.hostFreshnessById?.[host.hostId];
+    const freshMeta = resolveHostFreshnessMeta({
+      status,
+      freshness,
+      summary,
+      transportStatus: trStatus,
+    });
 
     // Header: online dot + name + quiet id on left; strict state/security/transport pills on right
     const head = el(doc, 'div', 'agr-row-between');
@@ -5265,6 +5365,11 @@ export function createFleetBoardApp(
     statusDot.title = status;
     left.appendChild(statusDot);
     left.appendChild(el(doc, 'strong', 'agr-title', host.displayName));
+    if (freshMeta.isLocalAttached) {
+      const localPill = el(doc, 'span', 'agr-pill agr-pill-ok mono', 'This Host');
+      localPill.setAttribute('data-host-local-attached', 'true');
+      left.appendChild(localPill);
+    }
     left.appendChild(el(doc, 'span', 'agr-muted mono', host.hostId));
     head.appendChild(left);
 
@@ -5279,8 +5384,11 @@ export function createFleetBoardApp(
     }
 
     // Shared read-only color-coded Transport Pill (BOTH MCP App and Sidecar)
-    const activeTransportKind =
-      summary?.activeTransport ?? trStatus?.activeKind ?? host.transports[0]?.kind;
+    const activeTransportKind = freshMeta.probeTimedOut
+      ? null
+      : summary && summary.activeTransport === null && status === 'offline'
+        ? null
+        : (summary?.activeTransport ?? trStatus?.activeKind ?? host.transports[0]?.kind);
     if (activeTransportKind) {
       const connLabel =
         trStatus?.connected === true
@@ -5291,6 +5399,29 @@ export function createFleetBoardApp(
       right.appendChild(
         renderTransportPill(doc, activeTransportKind, `${activeTransportKind} (${connLabel})`),
       );
+    }
+
+    // Concise probe_timeout / lastSeen indicator on offline or timed-out cached host cards
+    if (freshMeta.probeTimedOut) {
+      const timeoutPill = el(
+        doc,
+        'span',
+        'agr-pill agr-pill-warn mono',
+        freshMeta.pillText ?? 'Offline · probe_timeout',
+      );
+      timeoutPill.setAttribute('data-host-probe-timeout', 'true');
+      if (freshMeta.lastSeenAt) {
+        timeoutPill.setAttribute('data-host-last-seen', freshMeta.lastSeenAt);
+      }
+      if (freshMeta.pillTitle) timeoutPill.title = freshMeta.pillTitle;
+      right.appendChild(timeoutPill);
+    } else if (freshMeta.pillText) {
+      const offlinePill = el(doc, 'span', 'agr-pill mono', freshMeta.pillText);
+      if (freshMeta.lastSeenAt) {
+        offlinePill.setAttribute('data-host-last-seen', freshMeta.lastSeenAt);
+      }
+      if (freshMeta.pillTitle) offlinePill.title = freshMeta.pillTitle;
+      right.appendChild(offlinePill);
     }
 
     // Non-alarmist relayQuotaExhausted indicator (BOTH MCP App and Sidecar)
@@ -5306,6 +5437,15 @@ export function createFleetBoardApp(
 
     head.appendChild(right);
     card.appendChild(head);
+
+    if (freshMeta.metaText) {
+      const freshLine = el(doc, 'div', 'agr-meta-line mono', freshMeta.metaText);
+      freshLine.setAttribute('data-host-freshness-meta', 'true');
+      if (freshMeta.lastSeenAt) {
+        freshLine.setAttribute('data-host-last-seen', freshMeta.lastSeenAt);
+      }
+      card.appendChild(freshLine);
+    }
 
     // Shared read-only Google / Overlay Identity Badge row (BOTH MCP App and Sidecar)
     const hostOwnerIdentity =

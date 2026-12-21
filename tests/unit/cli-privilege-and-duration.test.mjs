@@ -64,6 +64,7 @@ describe('CLI Human Privilege Guard & Delegation Parity (Plan 4 Component 1)', (
     'host allow-identity add',
     'host allow-identity remove',
     'host trust-peer',
+    'host reconcile-peers',
     'host pair-token',
     'hosts transport-order',
     'lease mint',
@@ -143,6 +144,7 @@ describe('CLI Human Privilege Guard & Delegation Parity (Plan 4 Component 1)', (
       ['host', 'allow-identity', 'add', 'alice@example.com'],
       ['host', 'allow-identity', 'remove', 'alice@example.com'],
       ['host', 'trust-peer', '--label', 'evil', '--pubkey-file', '/tmp/x.pub'],
+      ['host', 'reconcile-peers', '--same-owner'],
       ['host', 'pair-token'],
       ['login', '--broker', 'https://broker.example.workers.dev'],
       ['logout'],
@@ -290,6 +292,7 @@ describe('CLI Human Privilege Guard & Delegation Parity (Plan 4 Component 1)', (
       'allow-identity add',
       'allow-identity remove',
       'trust-peer',
+      'reconcile-peers',
       'pair-token',
     ];
 

@@ -18,9 +18,9 @@ import {
   DEFAULT_HOST_DRIVER,
   DEFAULT_MAX_PATCH_BYTES,
   DEFAULT_MAX_STAGE_BYTES,
+  DEFAULT_MCP_SNAPSHOT_BYTES,
   DEFAULT_RATE_LIMIT_PER_HOUR,
   DEFAULT_SANDBOX_AUTO_ESCALATE_REGEXES,
-  DEFAULT_SNAPSHOT_MAX_BYTES,
   deriveHostId,
   evaluatePermissionRequest,
   GoogleOidcBrokerAttestationSchema,
@@ -158,14 +158,16 @@ export interface BackfillTrustedPeerOwnershipOptions {
   readonly identityIss?: string | undefined;
   readonly identitySub?: string | undefined;
   readonly identityEmail?: string | undefined;
+  readonly identityHd?: string | undefined;
   readonly identityProvider?: TrustedPeerPolicy['identityProvider'] | undefined;
   readonly policyPath?: string | undefined;
 }
 
 /**
  * Backfills explicit ownership metadata (`sameOwner`, `identityIss`, `identitySub`,
- * `identityEmail`) onto an existing `trustedPeers` entry, validating through
- * `TrustedPeerPolicySchema` and persisting atomically when `policyPath` is supplied.
+ * `identityEmail`, `identityHd`, `identityProvider`) onto an existing `trustedPeers` entry,
+ * validating through `TrustedPeerPolicySchema` and persisting atomically when `policyPath`
+ * is supplied. Never mutates `publicKeyPem` or elevates `maxAllowedMode`.
  */
 export function backfillTrustedPeerOwnership(opts: BackfillTrustedPeerOwnershipOptions): {
   readonly policy: HostPolicy;
@@ -183,9 +185,10 @@ export function backfillTrustedPeerOwnership(opts: BackfillTrustedPeerOwnershipO
     ...(opts.identityIss !== undefined ? { identityIss: opts.identityIss } : {}),
     ...(opts.identitySub !== undefined ? { identitySub: opts.identitySub } : {}),
     ...(opts.identityEmail !== undefined ? { identityEmail: opts.identityEmail } : {}),
+    ...(opts.identityHd !== undefined ? { identityHd: opts.identityHd } : {}),
     ...(opts.identityProvider !== undefined ? { identityProvider: opts.identityProvider } : {}),
   }) as TrustedPeerPolicy;
-  const updated = JSON.stringify(existing) !== JSON.stringify(candidate);
+  const updated = canonicalJson(existing) !== canonicalJson(candidate);
   if (!updated) {
     return { policy: opts.policy, peer: existing, updated: false };
   }
@@ -814,7 +817,7 @@ export function createDefaultHostPolicy(
     maxDepth: MAX_DELEGATION_DEPTH,
     rateLimitMessagesPerHour: DEFAULT_RATE_LIMIT_PER_HOUR,
     approvalTimeoutSec: 600,
-    maxSnapshotBytes: DEFAULT_SNAPSHOT_MAX_BYTES,
+    maxSnapshotBytes: DEFAULT_MCP_SNAPSHOT_BYTES,
     maxPatchBytes: DEFAULT_MAX_PATCH_BYTES,
     maxStageBytes: DEFAULT_MAX_STAGE_BYTES,
     hardDenyPathGlobs: [...DEFAULT_HARD_DENY_PATH_GLOBS],
@@ -1524,7 +1527,7 @@ export class HostPolicyEngine {
       existing?.enrolledVia ??
       (attestation.provider === 'google-oidc-broker' ? 'google_oidc_auto' : 'overlay_whois_auto');
 
-    // Preserve explicit prior manual/promoted turbo grant if already present; otherwise enforce <= autoMaxMode
+    // Preserve explicit prior manual/promoted turbo grant if already present; otherwise never raise above existing or autoMaxMode
     const preservePromotedTurbo =
       existing !== undefined &&
       (existing.enrolledVia === 'manual_pairing' ||
@@ -1533,7 +1536,10 @@ export class HostPolicyEngine {
         Boolean(existing.turboPromotedAt));
     const effectivePeerMaxMode: PermissionMode = preservePromotedTurbo
       ? existing.maxAllowedMode
-      : autoMaxMode;
+      : existing !== undefined &&
+          PERMISSION_MODE_RANK[existing.maxAllowedMode] < PERMISSION_MODE_RANK[autoMaxMode]
+        ? existing.maxAllowedMode
+        : autoMaxMode;
 
     const sameOwner =
       existing?.sameOwner === true ||

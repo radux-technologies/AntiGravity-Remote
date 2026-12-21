@@ -822,6 +822,10 @@ export interface RemoteSessionState {
   readonly initiatedByActor?: ApprovalActor | 'mcp_agent' | 'swarm_worker' | undefined;
   readonly ownerScope?: SessionOwnerScope | undefined;
   readonly persistedHistory?: boolean | undefined;
+  /** Host policy snapshot byte ceiling (`0` = unlimited) reported by `session/get`. */
+  readonly maxSnapshotBytes?: number | undefined;
+  /** Actual snapshot byte cap applied to `latestSnapshot.text` after host, caller, and IPC serialization limits. */
+  readonly appliedMaxSnapshotBytes?: number | undefined;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -971,6 +975,10 @@ export interface HostTransportStatus {
   readonly defaultMode?: PermissionMode | undefined;
   readonly connected: boolean;
   readonly relayQuotaExhausted?: boolean | undefined;
+  readonly isLocalAttached?: boolean | undefined;
+  readonly probeTimedOut?: boolean | undefined;
+  readonly lastSeenAt?: string | undefined;
+  readonly cardIssuedAt?: string | undefined;
 }
 
 export interface HostIdentityAndTransportSummary {
@@ -984,7 +992,28 @@ export interface HostIdentityAndTransportSummary {
   readonly autoEnrolledMode?: 'bridged' | 'sandbox_auto' | undefined;
   readonly stepUpRequiredForTurbo: boolean;
   readonly relayQuotaExhausted?: boolean | undefined;
+  readonly isLocalAttached?: boolean | undefined;
+  readonly probeTimedOut?: boolean | undefined;
+  readonly lastSeenAt?: string | undefined;
+  readonly cardIssuedAt?: string | undefined;
 }
+
+export interface HostFreshnessStatus {
+  readonly connected: boolean;
+  readonly isLocalAttached?: boolean | undefined;
+  readonly probeTimedOut?: boolean | undefined;
+  readonly lastSeenAt?: string | undefined;
+  readonly cardIssuedAt?: string | undefined;
+}
+
+export type WaitEventType =
+  | 'turn.completed'
+  | 'turn.failed'
+  | 'turn.cancelled'
+  | 'approval.requested'
+  | 'approval.resolved'
+  | 'session.disposed'
+  | 'swarm.board_post';
 
 export interface PendingHeadlessAuth {
   readonly sessionId: string;
@@ -1321,6 +1350,7 @@ export interface McpToolSchemas {
       hosts: HostCard[];
       transportStatus?: Record<string, HostTransportStatus> | undefined;
       transportSummaryByHostId?: Record<string, HostIdentityAndTransportSummary> | undefined;
+      hostFreshnessById?: Record<string, HostFreshnessStatus> | undefined;
       healthAlerts?: readonly AuthHealthWarning[] | undefined;
       sessions?: readonly RemoteSessionSummary[] | undefined;
       agentCardsByHostId?: Readonly<Record<string, Record<string, unknown>>> | undefined;
@@ -1361,6 +1391,7 @@ export interface McpToolSchemas {
       notInherited: string[];
       worktreeBranch?: string | undefined;
       placementReason: string;
+      supportsSteer?: boolean | undefined;
     };
   };
   send_remote_message: {
@@ -1393,8 +1424,14 @@ export interface McpToolSchemas {
       hostId: string;
       sessionId: string;
       includePendingApprovals?: boolean | undefined;
+      maxSnapshotBytes?: number | undefined;
     };
-    output: { session: RemoteSessionState; untrustedContentNotice: string };
+    output: {
+      session: RemoteSessionState;
+      untrustedContentNotice: string;
+      maxSnapshotBytes?: number | undefined;
+      appliedMaxSnapshotBytes?: number | undefined;
+    };
   };
   wait_remote_event: {
     input: {
@@ -1403,23 +1440,21 @@ export interface McpToolSchemas {
       swarmId?: string | undefined;
       afterEventSeq?: Record<string, number> | undefined;
       afterBoardSeq?: number | undefined;
-      eventTypes?:
-        | readonly (
-            | 'turn.completed'
-            | 'turn.failed'
-            | 'turn.cancelled'
-            | 'approval.requested'
-            | 'approval.resolved'
-            | 'session.disposed'
-            | 'swarm.board_post'
-          )[]
-        | undefined;
+      eventTypes?: readonly WaitEventType[] | undefined;
       timeoutSec?: number | undefined;
+      idleHeartbeatSec?: number | undefined;
     };
     output: {
       events: EventEnvelope[];
       cursors: Record<string, number>;
       pendingApprovals: ApprovalRequest[];
+      timedOut?: boolean | undefined;
+      heartbeat?: boolean | undefined;
+      elapsedSec?: number | undefined;
+      idleSec?: number | undefined;
+      lastActivityAt?: string | undefined;
+      lastToolName?: string | undefined;
+      sessionLifecycles?: Record<string, SessionLifecycle> | undefined;
     };
   };
   cancel_remote_turn: {
@@ -1516,6 +1551,7 @@ export interface McpToolSchemas {
       cursors: Record<string, number>;
       transportStatus?: Record<string, HostTransportStatus> | undefined;
       transportSummaryByHostId?: Record<string, HostIdentityAndTransportSummary> | undefined;
+      hostFreshnessById?: Record<string, HostFreshnessStatus> | undefined;
       authStatus?: RedactedAuthStatus | null | undefined;
       healthAlerts?: readonly AuthHealthWarning[] | undefined;
     };
@@ -3027,7 +3063,11 @@ export interface RemoteRpcMethods {
     result: { status: 'sent' | 'queued'; turnId: string; queuedCount: number };
   };
   'session/get': {
-    params: { sessionId: string; includePendingApprovals?: boolean | undefined };
+    params: {
+      sessionId: string;
+      includePendingApprovals?: boolean | undefined;
+      readonly maxSnapshotBytes?: number | undefined;
+    };
     result: RemoteSessionState;
   };
   'session/list': {

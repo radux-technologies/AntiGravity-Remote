@@ -30,10 +30,13 @@ import {
 } from '@ag-remote/protocol';
 import {
   computeBackoffDelay,
+  createConnectTimeoutError,
   QuotaExhaustedTransportError,
   RemoteRpcError,
+  toConnectAbortError,
   type HostConnectionConfig,
   type TransportAdapter,
+  type TransportConnectOptions,
   type TransportEventSub,
   type TransportRequest,
 } from './adapter.js';
@@ -303,17 +306,105 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
     );
   }
 
-  async connect(): Promise<HostCard> {
+  #raceWithConnectBudget<T>(
+    promise: Promise<T>,
+    opts: { readonly timeoutMs?: number | undefined; readonly signal?: AbortSignal | undefined },
+    label: string,
+  ): Promise<T> {
+    const hasTimeout = opts.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs);
+    const signal = opts.signal;
+    if (!hasTimeout && !signal) {
+      return promise;
+    }
+    if (signal?.aborted) {
+      void promise.catch(() => {});
+      return Promise.reject(toConnectAbortError(signal.reason, `${label} aborted for ${this.hostId}.`));
+    }
+    if (hasTimeout && opts.timeoutMs! <= 0) {
+      void promise.catch(() => {});
+      return Promise.reject(
+        createConnectTimeoutError(`${label} timed out after ${opts.timeoutMs}ms for ${this.hostId}.`),
+      );
+    }
+
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      let timer: NodeJS.Timeout | null = null;
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (signal) {
+          signal.removeEventListener('abort', onAbort);
+        }
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(toConnectAbortError(signal?.reason, `${label} aborted for ${this.hostId}.`));
+      };
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      if (hasTimeout) {
+        const ms = Math.max(1, Math.floor(opts.timeoutMs!));
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(createConnectTimeoutError(`${label} timed out after ${ms}ms for ${this.hostId}.`));
+        }, ms);
+        timer.unref();
+      }
+      promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(value);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        },
+      );
+    });
+  }
+
+  async connect(opts?: TransportConnectOptions): Promise<HostCard> {
     this.#closed = false;
+
+    if (opts?.signal?.aborted) {
+      const abortErr = toConnectAbortError(
+        opts.signal.reason,
+        `Relay connect aborted for ${this.hostId}.`,
+      );
+      this.#cleanupSocket(abortErr, false);
+      throw abortErr;
+    }
+    if (opts?.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs) && opts.timeoutMs <= 0) {
+      const timeoutErr = createConnectTimeoutError(
+        `Relay connect timed out after ${opts.timeoutMs}ms for ${this.hostId}.`,
+      );
+      this.#cleanupSocket(timeoutErr, false);
+      throw timeoutErr;
+    }
 
     if (this.isConnected() && this.#lastCard && !this.#cipher?.needsRekey()) {
       return this.#lastCard;
     }
     if (this.#connectPromise) {
+      if (opts?.timeoutMs !== undefined || opts?.signal !== undefined) {
+        return this.#raceWithConnectBudget(this.#connectPromise, opts, 'Relay connect');
+      }
       return this.#connectPromise;
     }
 
-    const promise = this.#connectInternal().finally(() => {
+    const promise = this.#connectInternal(opts).finally(() => {
       if (this.#connectPromise === promise) {
         this.#connectPromise = null;
       }
@@ -322,7 +413,7 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
     return promise;
   }
 
-  async #connectInternal(): Promise<HostCard> {
+  async #connectInternal(opts?: TransportConnectOptions): Promise<HostCard> {
     if (this.isRelayQuotaExhausted()) {
       const remainingSec = Math.max(1, Math.ceil((this.#quotaCooldownUntilMs - Date.now()) / 1000));
       throw new QuotaExhaustedTransportError(
@@ -353,19 +444,46 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
     // Tear down any stale socket cleanly before opening a fresh E2EE tunnel
     this.#cleanupSocket(new Error('Reconnecting relay tunnel'), false);
 
-    const connectTimeoutMs = this.#config.connectTimeoutMs ?? DEFAULT_RELAY_CONNECT_TIMEOUT_MS;
+    const defaultTimeoutMs = this.#config.connectTimeoutMs ?? DEFAULT_RELAY_CONNECT_TIMEOUT_MS;
+    const rawConnectTimeoutMs =
+      opts?.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs)
+        ? Math.min(opts.timeoutMs, defaultTimeoutMs)
+        : defaultTimeoutMs;
+    if (opts?.signal?.aborted) {
+      throw toConnectAbortError(opts.signal.reason, `Relay connect aborted for ${this.hostId}.`);
+    }
+    if (rawConnectTimeoutMs <= 0) {
+      throw createConnectTimeoutError(
+        `Relay connect timed out after ${rawConnectTimeoutMs}ms for ${this.hostId}.`,
+      );
+    }
+
+    const connectTimeoutMs = Math.max(1, Math.floor(rawConnectTimeoutMs));
+    const deadlineMs = Date.now() + connectTimeoutMs;
+    const remainingMs = (): number => Math.max(0, deadlineMs - Date.now());
+    const signal = opts?.signal;
 
     let ticketWsUrl: string;
     try {
-      const ticketRes = await requestRelayTicket({
-        brokerUrl: brokerOrigin,
-        identity: localIdentity,
-        attestation,
-        targetHostId: this.hostId,
-        role: 'caller',
-        fetchImpl: this.#fetchImpl,
-        timeoutMs: connectTimeoutMs,
-      });
+      const ticketBudget = remainingMs();
+      if (ticketBudget <= 0) {
+        throw createConnectTimeoutError(
+          `Relay connect timed out after ${connectTimeoutMs}ms for ${this.hostId}.`,
+        );
+      }
+      const ticketRes = await this.#raceWithConnectBudget(
+        requestRelayTicket({
+          brokerUrl: brokerOrigin,
+          identity: localIdentity,
+          attestation,
+          targetHostId: this.hostId,
+          role: 'caller',
+          fetchImpl: this.#fetchImpl,
+          timeoutMs: ticketBudget,
+        }),
+        { timeoutMs: ticketBudget, signal },
+        'Relay ticket request',
+      );
       const trustedKeys: TrustedBrokerKey[] = [
         ...(this.#config.trustedBrokers ?? []),
         {
@@ -375,17 +493,27 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
         },
         ...this.#refreshedBrokerKeys,
       ];
-      const verifiedWs = await resolveVerifiedSplitOriginWsUrl({
-        brokerUrl: brokerOrigin,
-        ticketResponse: ticketRes,
-        kind: 'relay',
-        trustedBrokers: trustedKeys,
-        expectedTargetHostId: this.hostId,
-        expectedRole: 'caller',
-        expectedPeerHostId: localIdentity.hostId,
-        fetchImpl: this.#fetchImpl,
-        timeoutMs: connectTimeoutMs,
-      });
+      const resolveBudget = remainingMs();
+      if (resolveBudget <= 0) {
+        throw createConnectTimeoutError(
+          `Relay connect timed out after ${connectTimeoutMs}ms for ${this.hostId}.`,
+        );
+      }
+      const verifiedWs = await this.#raceWithConnectBudget(
+        resolveVerifiedSplitOriginWsUrl({
+          brokerUrl: brokerOrigin,
+          ticketResponse: ticketRes,
+          kind: 'relay',
+          trustedBrokers: trustedKeys,
+          expectedTargetHostId: this.hostId,
+          expectedRole: 'caller',
+          expectedPeerHostId: localIdentity.hostId,
+          fetchImpl: this.#fetchImpl,
+          timeoutMs: resolveBudget,
+        }),
+        { timeoutMs: resolveBudget, signal },
+        'Relay split-origin verify',
+      );
       if (verifiedWs.refreshedTrustedBrokers) {
         for (const k of verifiedWs.refreshedTrustedBrokers) {
           if (!this.#refreshedBrokerKeys.some((e) => e.keyId === k.keyId)) {
@@ -406,6 +534,16 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
       throw err;
     }
 
+    if (signal?.aborted) {
+      throw toConnectAbortError(signal.reason, `Relay connect aborted for ${this.hostId}.`);
+    }
+    const wsBudgetMs = remainingMs();
+    if (wsBudgetMs <= 0) {
+      throw createConnectTimeoutError(
+        `Relay E2EE handshake timed out after ${connectTimeoutMs}ms for ${this.hostId}.`,
+      );
+    }
+
     const ws = this.#webSocketFactory(ticketWsUrl);
     ws.binaryType = 'arraybuffer';
     this.#ws = ws;
@@ -420,11 +558,24 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
     const card = await new Promise<HostCard>((resolveConnect, rejectConnect) => {
       let settled = false;
       let serverHelloDone = false;
+      let timer: NodeJS.Timeout | null = null;
+
+      const onAbort = () => {
+        finishReject(
+          toConnectAbortError(signal?.reason, `Relay E2EE handshake aborted for ${this.hostId}.`),
+        );
+      };
 
       const finishReject = (err: Error) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (signal) {
+          signal.removeEventListener('abort', onAbort);
+        }
         if (this.#ws === ws) {
           this.#cleanupSocket(err, false);
         } else {
@@ -440,7 +591,13 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
       const finishResolve = (verifiedCard: HostCard) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (signal) {
+          signal.removeEventListener('abort', onAbort);
+        }
         this.#connected = true;
         this.#lastCard = verifiedCard;
         this.#quotaCooldownUntilMs = 0;
@@ -449,11 +606,21 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
         resolveConnect(verifiedCard);
       };
 
-      const timer = setTimeout(() => {
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      timer = setTimeout(() => {
         finishReject(
-          new Error(`Relay E2EE handshake timed out after ${connectTimeoutMs}ms for ${this.hostId}.`),
+          createConnectTimeoutError(
+            `Relay E2EE handshake timed out after ${connectTimeoutMs}ms for ${this.hostId}.`,
+          ),
         );
-      }, connectTimeoutMs);
+      }, wsBudgetMs);
       timer.unref();
 
       const onOpen = () => {
@@ -623,7 +790,21 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
       throw new Error(`Relay transport for ${this.hostId} disconnected before A2A v1.0 verification.`);
     }
 
-    const probedCard = await this.#probeA2aAfterHandshake(card, connectTimeoutMs);
+    if (signal?.aborted) {
+      const abortErr = toConnectAbortError(signal.reason, `Relay connect aborted for ${this.hostId}.`);
+      this.#cleanupSocket(abortErr, true);
+      throw abortErr;
+    }
+    const probeBudgetMs = remainingMs();
+    if (probeBudgetMs <= 0) {
+      const timeoutErr = createConnectTimeoutError(
+        `Relay connect timed out after ${connectTimeoutMs}ms for ${this.hostId}.`,
+      );
+      this.#cleanupSocket(timeoutErr, true);
+      throw timeoutErr;
+    }
+
+    const probedCard = await this.#probeA2aAfterHandshake(card, probeBudgetMs, signal);
     this.#lastCard = probedCard;
     if (this.#subs.size > 0 && this.isConnected() && this.#a2aClient) {
       await this.#startEventStream(this.#computeLowestSubSeq());
@@ -634,6 +815,7 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
   async #probeA2aAfterHandshake(
     handshakeCard: HostCard,
     connectTimeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<HostCard> {
     const rawChannel: RelayA2aChannel = {
       sendA2aRequest: <T = unknown>(
@@ -653,12 +835,13 @@ export class RelayWssTransportAdapter implements TransportAdapter, RelayA2aChann
       expectedPublicKeyPem: this.#config.publicKeyPem,
       relayTransport,
     });
-    const probeTimeoutMs = Math.min(connectTimeoutMs, 2_000);
+    const probeTimeoutMs = Math.max(1, Math.min(connectTimeoutMs, 2_000));
     try {
       const res = await client.connectAndVerifyCard({
         expectedPublicKeyPem: this.#config.publicKeyPem,
         expectedHostId: this.hostId,
         timeoutMs: probeTimeoutMs,
+        ...(signal !== undefined ? { signal } : {}),
         skipSameOriginCheck: true,
       });
       this.#a2aClient = client;

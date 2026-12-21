@@ -11,6 +11,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import {
+  canonicalJson,
   ensureOwnerOnlyDir,
   isProcessAlive,
   normalizeUpdateChannel,
@@ -551,7 +552,7 @@ export class UpdateEngine {
       ...(nextToken !== undefined ? { githubToken: nextToken } : {}),
     };
 
-    if (existsSync(this.#configPath) && JSON.stringify(next) === JSON.stringify(prev)) {
+    if (existsSync(this.#configPath) && canonicalJson(next) === canonicalJson(prev)) {
       return this.getUpdateStatus();
     }
 

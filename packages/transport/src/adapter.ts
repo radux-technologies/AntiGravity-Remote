@@ -163,12 +163,51 @@ export interface HostConnectionConfig {
     | undefined;
 }
 
+export interface TransportConnectOptions {
+  readonly timeoutMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export function createConnectTimeoutError(message: string): Error {
+  const err = new Error(message);
+  err.name = 'TimeoutError';
+  return err;
+}
+
+export function toConnectAbortError(reason: unknown, fallbackMessage: string): Error {
+  if (reason instanceof Error) {
+    return reason;
+  }
+  if (
+    typeof reason === 'object' &&
+    reason !== null &&
+    typeof (reason as { message?: unknown }).message === 'string'
+  ) {
+    const err = new Error((reason as { message: string }).message);
+    const rawName = (reason as { name?: unknown }).name;
+    err.name = typeof rawName === 'string' && rawName.length > 0 ? rawName : 'AbortError';
+    return err;
+  }
+  const msg =
+    typeof reason === 'string' && reason.trim().length > 0 ? reason.trim() : fallbackMessage;
+  const err = new Error(msg);
+  err.name = 'AbortError';
+  return err;
+}
+
+export function isConnectTimeoutError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { name?: unknown; code?: unknown; message?: unknown };
+  if (rec.name === 'TimeoutError' || rec.code === 'ETIMEDOUT') return true;
+  return typeof rec.message === 'string' && /timed?\s*out/i.test(rec.message);
+}
+
 export interface TransportAdapter {
   readonly kind: TransportKind;
   readonly hostId: string;
   readonly availabilityProbeTimeoutMs?: number | undefined;
   isAvailable?(): Promise<boolean> | boolean;
-  connect(): Promise<HostCard>;
+  connect(opts?: TransportConnectOptions): Promise<HostCard>;
   disconnect(): Promise<void>;
   isConnected(): boolean;
   getLastEventSeq(): number;

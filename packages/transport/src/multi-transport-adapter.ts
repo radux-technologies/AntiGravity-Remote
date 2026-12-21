@@ -6,10 +6,13 @@ import {
   type TransportKind,
 } from '@ag-remote/protocol';
 import {
+  createConnectTimeoutError,
   isFastSkipTransportError,
   isQuotaExhaustedTransportError,
   isRemoteRpcError,
+  toConnectAbortError,
   type TransportAdapter,
+  type TransportConnectOptions,
   type TransportRequest,
 } from './adapter.js';
 
@@ -66,6 +69,145 @@ interface ManagedSub {
   activeUnsub: (() => void) | null;
 }
 
+interface ActivationBudget {
+  readonly remainingMs?: (() => number | undefined) | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly timeoutLabelMs?: number | undefined;
+  readonly attemptGen?: number | undefined;
+}
+
+function raceWithAbortSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  fallbackMessage: string,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => {
+      // swallow late rejection after abort/timeout
+    });
+    return Promise.reject(toConnectAbortError(signal.reason, fallbackMessage));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      reject(toConnectAbortError(signal.reason, fallbackMessage));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function raceWithDeadlineAndSignal<T>(
+  promise: Promise<T>,
+  opts: {
+    readonly signal?: AbortSignal | undefined;
+    readonly timeoutMs?: number | undefined;
+    readonly timeoutMessage: string;
+    readonly abortFallbackMessage: string;
+    readonly onLateResolve?: ((value: T) => void) | undefined;
+  },
+): Promise<T> {
+  const { signal, timeoutMs, timeoutMessage, abortFallbackMessage, onLateResolve } = opts;
+  if (!signal && timeoutMs === undefined) {
+    return promise;
+  }
+  const attachLateCleanup = () => {
+    void promise.then(
+      (value) => {
+        try {
+          onLateResolve?.(value);
+        } catch {
+          // ignore late cleanup failure
+        }
+      },
+      () => {
+        // swallow late rejection after abort/timeout
+      },
+    );
+  };
+  if (signal?.aborted) {
+    attachLateCleanup();
+    return Promise.reject(toConnectAbortError(signal.reason, abortFallbackMessage));
+  }
+  if (timeoutMs !== undefined && timeoutMs <= 0) {
+    attachLateCleanup();
+    return Promise.reject(createConnectTimeoutError(timeoutMessage));
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | null = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(toConnectAbortError(signal?.reason, abortFallbackMessage));
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(createConnectTimeoutError(timeoutMessage));
+      }, timeoutMs);
+      timer.unref();
+    }
+
+    promise.then(
+      (value) => {
+        if (settled) {
+          try {
+            onLateResolve?.(value);
+          } catch {
+            // ignore late cleanup failure
+          }
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
 function adapterKind(adapter: TransportAdapter): TransportKind {
   return adapter.getActiveTransportKind ? adapter.getActiveTransportKind() : adapter.kind;
 }
@@ -113,6 +255,7 @@ export class MultiTransportAdapter implements TransportAdapter {
   readonly #subs = new Set<ManagedSub>();
   readonly #availabilityCache = new Map<number, boolean>();
   readonly #failbackStreak = new Map<number, number>();
+  readonly #candidateAttemptGen = new Map<number, number>();
 
   #activeIndex = 0;
   #connected = false;
@@ -230,85 +373,418 @@ export class MultiTransportAdapter implements TransportAdapter {
     return maxSeq;
   }
 
-  async #probeCandidateAvailable(idx: number, candidate: TransportAdapter): Promise<boolean> {
+  #nextCandidateAttemptGen(idx: number): number {
+    const nextGen = (this.#candidateAttemptGen.get(idx) ?? 0) + 1;
+    this.#candidateAttemptGen.set(idx, nextGen);
+    return nextGen;
+  }
+
+  #canDisconnectAbandonedCandidate(idx: number, attemptGen: number | undefined): boolean {
+    if (attemptGen !== undefined && this.#candidateAttemptGen.get(idx) !== attemptGen) {
+      return false;
+    }
+    return !(this.#connected && this.#activeIndex === idx);
+  }
+
+  async #probeCandidateAvailable(
+    idx: number,
+    candidate: TransportAdapter,
+    maxBudgetMs?: number,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (signal?.aborted) {
+      return false;
+    }
     if (!candidate.isAvailable) {
       this.#availabilityCache.set(idx, true);
       return true;
     }
 
-    const probeTimeoutMs =
+    const baseProbeTimeoutMs =
       this.#explicitFastSkipProbeMs ??
       (typeof candidate.availabilityProbeTimeoutMs === 'number' &&
       Number.isFinite(candidate.availabilityProbeTimeoutMs) &&
       candidate.availabilityProbeTimeoutMs > 0
         ? Math.max(1, candidate.availabilityProbeTimeoutMs)
         : this.#fastSkipProbeMs);
+    const probeTimeoutMs =
+      maxBudgetMs !== undefined && Number.isFinite(maxBudgetMs)
+        ? Math.max(1, Math.min(baseProbeTimeoutMs, maxBudgetMs))
+        : baseProbeTimeoutMs;
 
     let timer: NodeJS.Timeout | null = null;
+    let onAbort: (() => void) | null = null;
     try {
-      const res = await Promise.race<boolean>([
-        Promise.resolve(candidate.isAvailable()).then((v) => Boolean(v)),
-        new Promise<boolean>((resolveTimeout) => {
-          timer = setTimeout(() => resolveTimeout(false), probeTimeoutMs);
-          timer.unref();
-        }),
-      ]);
-      this.#availabilityCache.set(idx, res);
+      const probePromise = Promise.resolve(candidate.isAvailable()).then((v) => Boolean(v));
+      void probePromise.catch(() => {
+        // avoid unhandled rejection if timeout/abort settles first
+      });
+      const res = await new Promise<boolean>((resolveProbe) => {
+        let settled = false;
+        const finish = (value: boolean) => {
+          if (settled) return;
+          settled = true;
+          resolveProbe(value);
+        };
+        timer = setTimeout(() => finish(false), probeTimeoutMs);
+        timer.unref();
+        if (signal) {
+          if (signal.aborted) {
+            finish(false);
+            return;
+          }
+          onAbort = () => finish(false);
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        probePromise.then(
+          (v) => finish(v),
+          () => finish(false),
+        );
+      });
+      if (!signal?.aborted) {
+        this.#availabilityCache.set(idx, res);
+      }
       return res;
     } catch {
-      this.#availabilityCache.set(idx, false);
+      if (!signal?.aborted) {
+        this.#availabilityCache.set(idx, false);
+      }
       return false;
     } finally {
       if (timer) clearTimeout(timer);
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
     }
   }
 
-  async connect(): Promise<HostCard> {
+  async connect(opts?: TransportConnectOptions): Promise<HostCard> {
     this.#closed = false;
-    const startIdx = this.#connected ? this.#activeIndex : 0;
-    const errors: string[] = [];
 
-    for (let offset = 0; offset < this.#adapters.length; offset += 1) {
-      const idx = (startIdx + offset) % this.#adapters.length;
-      const candidate = this.#adapters[idx]!;
-      const available = await this.#probeCandidateAvailable(idx, candidate);
-      if (!available) {
-        errors.push(`${candidate.kind}: unavailable (fast-skip)`);
-        continue;
-      }
-
-      try {
-        const card = await candidate.connect();
-        if (candidate.kind === 'relay-wss-e2ee') {
-          this.#relayQuotaExhausted = false;
-        }
-        await this.#activateAdapter(
-          idx,
-          card,
-          offset > 0 ? errors.join('; ') : undefined,
-          false,
-        );
-        return card;
-      } catch (err) {
-        if (isQuotaExhaustedTransportError(err)) {
-          this.#relayQuotaExhausted = true;
-        }
-        if (isFastSkipTransportError(err)) {
-          this.#availabilityCache.set(idx, false);
-        }
-        const msg = err instanceof Error ? err.message : String(err);
-        errors.push(`${candidate.kind}: ${msg}`);
-        await candidate.disconnect().catch(() => {
-          // ignore cleanup failure on unreachable transport
+    const disconnectPreviouslyActive = () => {
+      const prev = this.#adapters[this.#activeIndex];
+      if (prev && prev.isConnected()) {
+        void prev.disconnect().catch(() => {
+          // ignore cleanup failure on aborted/timed-out probe
         });
+      }
+    };
+
+    if (opts?.signal?.aborted) {
+      this.#connected = false;
+      this.#stopFailbackTimer();
+      disconnectPreviouslyActive();
+      throw toConnectAbortError(
+        opts.signal.reason,
+        `Connect to host ${this.hostId} aborted.`,
+      );
+    }
+
+    const hasTimeout = opts?.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs);
+    if (hasTimeout && opts!.timeoutMs! <= 0) {
+      this.#connected = false;
+      this.#stopFailbackTimer();
+      disconnectPreviouslyActive();
+      throw createConnectTimeoutError(
+        `Connect to host ${this.hostId} timed out after ${opts!.timeoutMs}ms.`,
+      );
+    }
+
+    const effectiveTimeoutMs = hasTimeout ? Math.max(1, Math.floor(opts!.timeoutMs!)) : undefined;
+    const deadlineMs = effectiveTimeoutMs !== undefined ? Date.now() + effectiveTimeoutMs : undefined;
+    const remainingMs = (): number | undefined =>
+      deadlineMs !== undefined ? Math.max(0, deadlineMs - Date.now()) : undefined;
+
+    const useBudgetControl = effectiveTimeoutMs !== undefined || opts?.signal !== undefined;
+    const connectAc = useBudgetControl ? new AbortController() : undefined;
+    let timeoutTimer: NodeJS.Timeout | null = null;
+    const onCallerAbort = () => {
+      this.#connected = false;
+      this.#stopFailbackTimer();
+      connectAc?.abort(
+        toConnectAbortError(
+          opts?.signal?.reason,
+          `Connect to host ${this.hostId} aborted.`,
+        ),
+      );
+    };
+
+    if (connectAc) {
+      if (opts?.signal) {
+        opts.signal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+      if (effectiveTimeoutMs !== undefined) {
+        timeoutTimer = setTimeout(() => {
+          this.#connected = false;
+          this.#stopFailbackTimer();
+          connectAc.abort(
+            createConnectTimeoutError(
+              `Connect to host ${this.hostId} timed out after ${effectiveTimeoutMs}ms.`,
+            ),
+          );
+        }, effectiveTimeoutMs);
+        timeoutTimer.unref();
       }
     }
 
-    this.#connected = false;
-    this.#stopFailbackTimer();
-    throw new Error(
-      `All transports failed to connect for host ${this.hostId}: ${errors.join(' | ')}`,
-    );
+    const startIdx = this.#connected ? this.#activeIndex : 0;
+    const errors: string[] = [];
+
+    try {
+      for (let offset = 0; offset < this.#adapters.length; offset += 1) {
+        if (connectAc?.signal.aborted) {
+          this.#connected = false;
+          this.#stopFailbackTimer();
+          throw toConnectAbortError(
+            connectAc.signal.reason,
+            `Connect to host ${this.hostId} aborted.`,
+          );
+        }
+        const beforeProbeBudget = remainingMs();
+        if (beforeProbeBudget !== undefined && beforeProbeBudget <= 0) {
+          this.#connected = false;
+          this.#stopFailbackTimer();
+          throw createConnectTimeoutError(
+            `Connect to host ${this.hostId} timed out after ${effectiveTimeoutMs}ms${errors.length > 0 ? `: ${errors.join(' | ')}` : ''}.`,
+          );
+        }
+
+        const idx = (startIdx + offset) % this.#adapters.length;
+        const candidate = this.#adapters[idx]!;
+        const remainingCandidates = this.#adapters.length - offset;
+        const probeBudget =
+          beforeProbeBudget !== undefined && remainingCandidates > 1
+            ? Math.max(1, Math.floor(beforeProbeBudget / remainingCandidates))
+            : beforeProbeBudget;
+        const available = await this.#probeCandidateAvailable(
+          idx,
+          candidate,
+          probeBudget,
+          connectAc?.signal,
+        );
+
+        if (connectAc?.signal.aborted) {
+          this.#connected = false;
+          this.#stopFailbackTimer();
+          if (idx === this.#activeIndex) {
+            void candidate.disconnect().catch(() => {});
+          }
+          throw toConnectAbortError(
+            connectAc.signal.reason,
+            `Connect to host ${this.hostId} aborted.`,
+          );
+        }
+
+        if (!available) {
+          if (idx === this.#activeIndex && this.#connected) {
+            this.#connected = false;
+            this.#stopFailbackTimer();
+          }
+          errors.push(`${candidate.kind}: unavailable (fast-skip)`);
+          continue;
+        }
+
+        const candidateBudget = remainingMs();
+        if (candidateBudget !== undefined && candidateBudget <= 0) {
+          this.#connected = false;
+          this.#stopFailbackTimer();
+          throw createConnectTimeoutError(
+            `Connect to host ${this.hostId} timed out after ${effectiveTimeoutMs}ms${errors.length > 0 ? `: ${errors.join(' | ')}` : ''}.`,
+          );
+        }
+
+        const attemptBudgetMs =
+          candidateBudget !== undefined
+            ? remainingCandidates > 1
+              ? Math.max(1, Math.floor(candidateBudget / remainingCandidates))
+              : candidateBudget
+            : undefined;
+
+        let attemptAc: AbortController | undefined;
+        let attemptTimer: NodeJS.Timeout | null = null;
+        let onOverallAbortForAttempt: (() => void) | null = null;
+        let attemptSignal: AbortSignal | undefined = connectAc?.signal;
+
+        if (connectAc && attemptBudgetMs !== undefined && remainingCandidates > 1) {
+          const childAc = new AbortController();
+          attemptAc = childAc;
+          attemptSignal = childAc.signal;
+          if (connectAc.signal.aborted) {
+            childAc.abort(connectAc.signal.reason);
+          } else {
+            onOverallAbortForAttempt = () => {
+              childAc.abort(connectAc.signal.reason);
+            };
+            connectAc.signal.addEventListener('abort', onOverallAbortForAttempt, { once: true });
+            attemptTimer = setTimeout(() => {
+              childAc.abort(
+                createConnectTimeoutError(
+                  `Transport ${candidate.kind} connect attempt to host ${this.hostId} timed out after ${attemptBudgetMs}ms.`,
+                ),
+              );
+            }, attemptBudgetMs);
+            attemptTimer.unref();
+          }
+        }
+
+        const cleanupAttemptControls = () => {
+          if (attemptTimer) {
+            clearTimeout(attemptTimer);
+            attemptTimer = null;
+          }
+          if (connectAc && onOverallAbortForAttempt) {
+            connectAc.signal.removeEventListener('abort', onOverallAbortForAttempt);
+            onOverallAbortForAttempt = null;
+          }
+        };
+
+        const candidateOpts: TransportConnectOptions | undefined = attemptSignal
+          ? {
+              ...(attemptBudgetMs !== undefined ? { timeoutMs: attemptBudgetMs } : {}),
+              signal: attemptSignal,
+            }
+          : undefined;
+
+        let attemptAbandoned = false;
+        const attemptGen = this.#nextCandidateAttemptGen(idx);
+        try {
+          const connectPromise = candidateOpts
+            ? candidate.connect(candidateOpts)
+            : candidate.connect();
+          void connectPromise.then(
+            () => {
+              if (attemptAbandoned && this.#canDisconnectAbandonedCandidate(idx, attemptGen)) {
+                void candidate.disconnect().catch(() => {
+                  // ignore late cleanup failure after slice/overall timeout
+                });
+              }
+            },
+            () => {
+              // swallow late rejection after abort/timeout
+            },
+          );
+
+          let card: HostCard;
+          try {
+            card = await raceWithAbortSignal(
+              connectPromise,
+              attemptSignal,
+              `Connect to host ${this.hostId} aborted.`,
+            );
+          } finally {
+            cleanupAttemptControls();
+          }
+
+          if (connectAc?.signal.aborted) {
+            attemptAbandoned = true;
+            if (this.#canDisconnectAbandonedCandidate(idx, attemptGen)) {
+              this.#connected = false;
+              this.#stopFailbackTimer();
+              void candidate.disconnect().catch(() => {});
+            }
+            throw toConnectAbortError(
+              connectAc.signal.reason,
+              `Connect to host ${this.hostId} aborted.`,
+            );
+          }
+          if (attemptAc?.signal.aborted) {
+            attemptAbandoned = true;
+            throw toConnectAbortError(
+              attemptAc.signal.reason,
+              `Transport ${candidate.kind} connect attempt to host ${this.hostId} timed out.`,
+            );
+          }
+
+          if (candidate.kind === 'relay-wss-e2ee') {
+            this.#relayQuotaExhausted = false;
+          }
+          await this.#activateAdapter(
+            idx,
+            card,
+            offset > 0 ? errors.join('; ') : undefined,
+            false,
+            connectAc
+              ? {
+                  remainingMs,
+                  signal: connectAc.signal,
+                  attemptGen,
+                  ...(effectiveTimeoutMs !== undefined
+                    ? { timeoutLabelMs: effectiveTimeoutMs }
+                    : {}),
+                }
+              : { attemptGen },
+          );
+          return card;
+        } catch (err) {
+          attemptAbandoned = true;
+          cleanupAttemptControls();
+          if (idx === this.#activeIndex && this.#candidateAttemptGen.get(idx) === attemptGen) {
+            this.#connected = false;
+            this.#stopFailbackTimer();
+          }
+          const remAfterErr = remainingMs();
+          const overallTimedOut =
+            !connectAc?.signal.aborted && remAfterErr !== undefined && remAfterErr <= 0;
+          if (connectAc?.signal.aborted || overallTimedOut) {
+            if (this.#canDisconnectAbandonedCandidate(idx, attemptGen)) {
+              this.#connected = false;
+              this.#stopFailbackTimer();
+              void candidate.disconnect().catch(() => {
+                // non-blocking cleanup on abort/timeout
+              });
+            }
+            if (connectAc?.signal.aborted) {
+              throw toConnectAbortError(
+                connectAc.signal.reason,
+                `Connect to host ${this.hostId} aborted.`,
+              );
+            }
+            throw createConnectTimeoutError(
+              `Connect to host ${this.hostId} timed out after ${effectiveTimeoutMs}ms${errors.length > 0 ? `: ${errors.join(' | ')}` : ''}.`,
+            );
+          }
+          if (isQuotaExhaustedTransportError(err)) {
+            this.#relayQuotaExhausted = true;
+          }
+          if (isFastSkipTransportError(err)) {
+            this.#availabilityCache.set(idx, false);
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(`${candidate.kind}: ${msg}`);
+          const sliceTimedOut = attemptAc?.signal.aborted === true;
+          if (this.#canDisconnectAbandonedCandidate(idx, attemptGen)) {
+            if (sliceTimedOut) {
+              void candidate.disconnect().catch(() => {
+                // non-blocking best-effort cleanup on candidate slice timeout
+              });
+            } else {
+              await raceWithAbortSignal(
+                candidate.disconnect().catch(() => {
+                  // ignore cleanup failure on unreachable transport
+                }),
+                connectAc?.signal,
+                `Connect to host ${this.hostId} aborted.`,
+              ).catch(() => {
+                // ignore abort during disconnect cleanup
+              });
+            }
+          }
+        }
+      }
+
+      this.#connected = false;
+      this.#stopFailbackTimer();
+      throw new Error(
+        `All transports failed to connect for host ${this.hostId}: ${errors.join(' | ')}`,
+      );
+    } finally {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+      }
+      if (opts?.signal) {
+        opts.signal.removeEventListener('abort', onCallerAbort);
+      }
+    }
   }
 
   async disconnect(): Promise<void> {
@@ -361,6 +837,7 @@ export class MultiTransportAdapter implements TransportAdapter {
           if (this.#consecutiveFailures < this.#retryThreshold) {
             try {
               if (!active.isConnected()) {
+                this.#nextCandidateAttemptGen(activeIdx);
                 await active.connect();
               }
               const retryRes = await active.invoke<TResult>(req);
@@ -473,6 +950,7 @@ export class MultiTransportAdapter implements TransportAdapter {
           continue;
         }
 
+        const failbackGen = this.#nextCandidateAttemptGen(idx);
         try {
           const card = await candidate.connect();
           const streak = (this.#failbackStreak.get(idx) ?? 0) + 1;
@@ -488,23 +966,28 @@ export class MultiTransportAdapter implements TransportAdapter {
               card,
               `failback after ${streak} consecutive healthy probes`,
               true,
+              { attemptGen: failbackGen },
             );
             return true;
           }
 
           // First healthy probe only — disconnect standby until hysteresis count is met
-          await candidate.disconnect().catch(() => {
-            // ignore standby cleanup error
-          });
+          if (this.#canDisconnectAbandonedCandidate(idx, failbackGen)) {
+            await candidate.disconnect().catch(() => {
+              // ignore standby cleanup error
+            });
+          }
           return false;
         } catch (err) {
           this.#failbackStreak.set(idx, 0);
           if (isQuotaExhaustedTransportError(err)) {
             this.#relayQuotaExhausted = true;
           }
-          await candidate.disconnect().catch(() => {
-            // ignore probe cleanup error
-          });
+          if (this.#canDisconnectAbandonedCandidate(idx, failbackGen)) {
+            await candidate.disconnect().catch(() => {
+              // ignore probe cleanup error
+            });
+          }
         }
       }
       return false;
@@ -566,6 +1049,7 @@ export class MultiTransportAdapter implements TransportAdapter {
           continue;
         }
 
+        const failoverGen = this.#nextCandidateAttemptGen(candidateIdx);
         try {
           const card = await candidate.connect();
           if (candidate.kind === 'relay-wss-e2ee') {
@@ -573,7 +1057,9 @@ export class MultiTransportAdapter implements TransportAdapter {
           }
           const combinedReason =
             errors.length > 0 ? `${reason}; ${errors.join('; ')}` : reason;
-          await this.#activateAdapter(candidateIdx, card, combinedReason, false);
+          await this.#activateAdapter(candidateIdx, card, combinedReason, false, {
+            attemptGen: failoverGen,
+          });
           return card;
         } catch (err) {
           if (isQuotaExhaustedTransportError(err)) {
@@ -584,9 +1070,11 @@ export class MultiTransportAdapter implements TransportAdapter {
           }
           const msg = err instanceof Error ? err.message : String(err);
           errors.push(`${candidate.kind}: ${msg}`);
-          await candidate.disconnect().catch(() => {
-            // ignore
-          });
+          if (this.#canDisconnectAbandonedCandidate(candidateIdx, failoverGen)) {
+            await candidate.disconnect().catch(() => {
+              // ignore
+            });
+          }
         }
       }
 
@@ -607,29 +1095,80 @@ export class MultiTransportAdapter implements TransportAdapter {
     card: HostCard,
     failoverReason?: string,
     isFailback = false,
+    activationBudget?: ActivationBudget,
   ): Promise<void> {
     const prevIdx = this.#activeIndex;
     const switched = prevIdx !== nextIdx;
+    const nextAdapter = this.#adapters[nextIdx]!;
+    const abortFallbackMessage = `Connect to host ${this.hostId} aborted.`;
+    const timeoutMessage =
+      activationBudget?.timeoutLabelMs !== undefined
+        ? `Connect to host ${this.hostId} timed out after ${activationBudget.timeoutLabelMs}ms.`
+        : `Connect to host ${this.hostId} timed out.`;
 
-    if (switched) {
-      const prevAdapter = this.#adapters[prevIdx]!;
-      const fromKind = adapterKind(prevAdapter);
-      this.#clearActiveSubs();
-      await prevAdapter.disconnect().catch(() => {
-        // ignore cleanup failure
-      });
+    const assertBudget = () => {
+      if (activationBudget?.signal?.aborted) {
+        throw toConnectAbortError(activationBudget.signal.reason, abortFallbackMessage);
+      }
+      if (
+        activationBudget?.attemptGen !== undefined &&
+        this.#candidateAttemptGen.get(nextIdx) !== activationBudget.attemptGen
+      ) {
+        throw toConnectAbortError(undefined, abortFallbackMessage);
+      }
+      const rem = activationBudget?.remainingMs?.();
+      if (rem !== undefined && rem <= 0) {
+        throw createConnectTimeoutError(timeoutMessage);
+      }
+    };
+
+    assertBudget();
+
+    // Mark disconnected BEFORE mutating #activeIndex or tearing down the previous transport /
+    // subscriptions. If restoring subscriptions throws during failback, isConnected() must NOT
+    // remain true with 0 active subscriptions and #canDisconnectAbandonedCandidate must be able
+    // to clean up nextAdapter.
+    this.#connected = false;
+    this.#stopFailbackTimer();
+
+    try {
+      if (switched) {
+        const prevAdapter = this.#adapters[prevIdx]!;
+        this.#clearActiveSubs();
+        await raceWithDeadlineAndSignal(
+          prevAdapter.disconnect().catch(() => {
+            // ignore cleanup failure
+          }),
+          {
+            signal: activationBudget?.signal,
+            timeoutMs: activationBudget?.remainingMs?.(),
+            timeoutMessage,
+            abortFallbackMessage,
+          },
+        );
+        assertBudget();
+      }
+
       this.#activeIndex = nextIdx;
-      const nextAdapter = this.#adapters[nextIdx]!;
-      const toKind = adapterKind(nextAdapter);
-      this.#onFailover?.({
-        hostId: this.hostId,
-        fromKind,
-        toKind,
-        reason: failoverReason ?? 'transport unavailable',
-        ...(isFailback ? { isFailback: true } : {}),
-      });
-    } else {
-      this.#activeIndex = nextIdx;
+
+      // Re-attach all active event subscribers preserving their exact eventSeq cursors
+      for (const sub of this.#subs) {
+        if (!sub.activeUnsub || switched) {
+          assertBudget();
+          await this.#attachSubToActive(sub, activationBudget);
+        }
+      }
+      assertBudget();
+    } catch (err) {
+      if (this.#canDisconnectAbandonedCandidate(nextIdx, activationBudget?.attemptGen)) {
+        this.#connected = false;
+        this.#stopFailbackTimer();
+        this.#clearActiveSubs();
+        void nextAdapter.disconnect().catch(() => {
+          // ignore cleanup failure on aborted/timed-out activation
+        });
+      }
+      throw err;
     }
 
     this.#connected = true;
@@ -638,11 +1177,17 @@ export class MultiTransportAdapter implements TransportAdapter {
     this.#consecutiveDrops = 0;
     this.#availabilityCache.set(nextIdx, true);
 
-    // Re-attach all active event subscribers preserving their exact eventSeq cursors
-    for (const sub of this.#subs) {
-      if (!sub.activeUnsub || switched) {
-        await this.#attachSubToActive(sub);
-      }
+    if (switched) {
+      const prevAdapter = this.#adapters[prevIdx]!;
+      const fromKind = adapterKind(prevAdapter);
+      const toKind = adapterKind(nextAdapter);
+      this.#onFailover?.({
+        hostId: this.hostId,
+        fromKind,
+        toKind,
+        reason: failoverReason ?? 'transport unavailable',
+        ...(isFailback ? { isFailback: true } : {}),
+      });
     }
 
     this.#ensureFailbackTimer();
@@ -661,7 +1206,10 @@ export class MultiTransportAdapter implements TransportAdapter {
     }
   }
 
-  async #attachSubToActive(sub: ManagedSub): Promise<void> {
+  async #attachSubToActive(
+    sub: ManagedSub,
+    activationBudget?: ActivationBudget,
+  ): Promise<void> {
     if (sub.activeUnsub) {
       try {
         sub.activeUnsub();
@@ -670,11 +1218,14 @@ export class MultiTransportAdapter implements TransportAdapter {
       }
       sub.activeUnsub = null;
     }
-    const active = this.#adapters[this.#activeIndex]!;
+    const activeIdx = this.#activeIndex;
+    const active = this.#adapters[activeIdx]!;
     const cursor = sub.afterEventSeq;
-    const unsub = await active.subscribeEvents(
+    let stale = false;
+    const subPromise = active.subscribeEvents(
       cursor,
       (ev) => {
+        if (stale) return;
         if (ev.eventSeq <= sub.afterEventSeq) {
           return;
         }
@@ -686,7 +1237,49 @@ export class MultiTransportAdapter implements TransportAdapter {
       },
       sub.onGap,
     );
-    sub.activeUnsub = unsub;
+
+    const abortFallbackMessage = `Connect to host ${this.hostId} aborted.`;
+    const timeoutMessage =
+      activationBudget?.timeoutLabelMs !== undefined
+        ? `Connect to host ${this.hostId} timed out after ${activationBudget.timeoutLabelMs}ms.`
+        : `Connect to host ${this.hostId} timed out.`;
+
+    const unsub = await raceWithDeadlineAndSignal(subPromise, {
+      signal: activationBudget?.signal,
+      timeoutMs: activationBudget?.remainingMs?.(),
+      timeoutMessage,
+      abortFallbackMessage,
+      onLateResolve: (lateUnsub) => {
+        stale = true;
+        try {
+          lateUnsub();
+        } catch {
+          // ignore late cleanup failure
+        }
+      },
+    });
+
+    const superseded =
+      activationBudget?.attemptGen !== undefined &&
+      (this.#activeIndex !== activeIdx ||
+        this.#candidateAttemptGen.get(activeIdx) !== activationBudget.attemptGen);
+    if (this.#closed || !this.#subs.has(sub) || activationBudget?.signal?.aborted || superseded) {
+      stale = true;
+      try {
+        unsub();
+      } catch {
+        // ignore cleanup failure
+      }
+      if (activationBudget?.signal?.aborted || superseded) {
+        throw toConnectAbortError(activationBudget?.signal?.reason, abortFallbackMessage);
+      }
+      return;
+    }
+
+    sub.activeUnsub = () => {
+      stale = true;
+      unsub();
+    };
   }
 
   getCachedCard(): HostCard | null {
