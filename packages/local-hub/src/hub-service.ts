@@ -858,7 +858,7 @@ export class LocalHubService {
     this.store = opts.store ?? new LocalHubStore();
     this.identity = this.store.loadOrCreateIdentity();
     this.x25519Identity = this.store.loadOrCreateX25519KeyPair();
-    this.hubVersion = opts.hubVersion ?? '9.1.0';
+    this.hubVersion = opts.hubVersion ?? '9.2.0';
     this.#transportFactory = opts.transportFactory ?? createTransportAdapter;
     this.#fetchImpl = opts.fetchImpl;
     this.#trustedDelegationSignerPublicKeys = [...(opts.trustedDelegationSignerPublicKeys ?? [])];

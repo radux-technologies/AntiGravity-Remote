@@ -954,7 +954,7 @@ export class A2aV1Driver implements HostDriver {
     // Keep undefined when not injected so createGuardedA2aFetch can use node:https TLS pinning/mTLS.
     this.#customFetchImpl = opts.fetchImpl;
     this.#defaultTimeoutMs = opts.defaultTimeoutMs ?? DEFAULT_A2A_TIMEOUT_MS;
-    this.#version = opts.driverVersion ?? '9.1.0';
+    this.#version = opts.driverVersion ?? '9.2.0';
     this.#defaultTls = {
       caPath: opts.caPath,
       caPem: opts.caPem,

@@ -183,7 +183,7 @@ import {
 
 export type { DaemonConfig, HostDaemonConfig, RedactedDaemonConfig } from '@ag-remote/protocol';
 
-export const DEFAULT_DAEMON_VERSION = '9.1.0';
+export const DEFAULT_DAEMON_VERSION = '9.2.0';
 export const DEFAULT_EVENT_RING_CAPACITY = 4096;
 const MAX_TURN_TEXT_BUFFER_BYTES = 256 * 1024;
 const SAFE_IPC_SNAPSHOT_BYTES = 2 * 1024 * 1024;

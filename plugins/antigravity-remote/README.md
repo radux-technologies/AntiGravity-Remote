@@ -1,6 +1,6 @@
 # Remote Fleet (`antigravity-remote`)
 
-Native cross-host agent-to-agent orchestration plugin (`v9.1.0`, pure A2A v1.0 wire protocol) for **Antigravity 2.0 Desktop App** and **Antigravity CLI (`agy`)** across Windows, Linux, and macOS (requires **Node.js 26 Active LTS**, `>=26.0.0`).
+Native cross-host agent-to-agent orchestration plugin (`v9.2.0`, pure A2A v1.0 wire protocol) for **Antigravity 2.0 Desktop App** and **Antigravity CLI (`agy`)** across Windows, Linux, and macOS (requires **Node.js 26 Active LTS**, `>=26.0.0`).
 
 ## Highlights
 
