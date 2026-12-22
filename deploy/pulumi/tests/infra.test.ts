@@ -292,6 +292,12 @@ describe("Pure-GCP v5.0.0 London (europe-west2) Pulumi ComponentResources", () =
       hsMetadata?.["ag-headscale-api-key-secret-name"],
       "projects/test-project/secrets/ag-remote-broker-headscale-api-key",
     );
+    const hsBundleJson = JSON.parse(
+      Buffer.from(String(hsMetadata?.["ag-headscale-bundle-b64"] ?? ""), "base64").toString("utf8"),
+    ) as { policyHujson: string };
+    assert.ok(hsBundleJson.policyHujson.includes("tag:ag-host:8443,8444,8490"));
+    assert.ok(hsBundleJson.policyHujson.includes("group:ag-operators:8443,8444,8490"));
+    assert.equal(hsBundleJson.policyHujson.includes(":22"), false);
 
     const hsBoot = renderHeadscaleBootstrapScript("0.25.1");
     assert.ok(hsBoot.includes("/usr/local/sbin/ensure-headscale-api-key.sh"));
@@ -376,6 +382,7 @@ describe("Pure-GCP v5.0.0 London (europe-west2) Pulumi ComponentResources", () =
     assert.equal(cfg.relayMachineType, "e2-small");
     assert.equal(cfg.relayInternalIp, "10.240.2.10");
     assert.equal(cfg.headscaleAllowGrpc, true);
+    assert.equal(cfg.headscaleAllowMesh, true);
     assert.equal(cfg.headscaleApiKey, undefined);
 
     pulumi.runtime.setAllConfig({
@@ -385,7 +392,7 @@ describe("Pure-GCP v5.0.0 London (europe-west2) Pulumi ComponentResources", () =
     assert.throws(() => loadInfraConfig(), /Invalid channel "canary"/);
   });
 
-  it("renders Headscale ACL without TCP 22 and permits TCP 8444 gated by allowGrpc", () => {
+  it("renders Headscale ACL without TCP 22 and permits TCP 8444/8490 gated by allowGrpc/allowMesh", () => {
     const stripComments = (hujson: string) =>
       hujson
         .split("\n")
@@ -398,14 +405,47 @@ describe("Pure-GCP v5.0.0 London (europe-west2) Pulumi ComponentResources", () =
     const defaultPolicy = JSON.parse(stripComments(defaultRaw)) as {
       acls: Array<{ src: string[]; dst: string[] }>;
     };
-    assert.deepEqual(defaultPolicy.acls[0]?.dst, ["tag:ag-host:8443,8444", "group:ag-operators:8443,8444"]);
-    assert.deepEqual(defaultPolicy.acls[1]?.dst, ["tag:ag-host:8443,8444"]);
+    assert.deepEqual(defaultPolicy.acls[0]?.dst, [
+      "tag:ag-host:8443,8444,8490",
+      "group:ag-operators:8443,8444,8490",
+    ]);
+    assert.deepEqual(defaultPolicy.acls[1]?.dst, ["tag:ag-host:8443,8444,8490"]);
 
-    const noGrpcPolicy = JSON.parse(
-      stripComments(renderHeadscalePolicyHujson(["ops@radux.example"], { allowGrpc: false })),
-    ) as { acls: Array<{ src: string[]; dst: string[] }> };
-    assert.deepEqual(noGrpcPolicy.acls[0]?.dst, ["tag:ag-host:8443", "group:ag-operators:8443"]);
-    assert.deepEqual(noGrpcPolicy.acls[1]?.dst, ["tag:ag-host:8443"]);
+    const noGrpcRaw = renderHeadscalePolicyHujson(["ops@radux.example"], { allowGrpc: false });
+    assert.equal(noGrpcRaw.includes(":22"), false);
+    assert.equal(noGrpcRaw.includes(",22"), false);
+    const noGrpcPolicy = JSON.parse(stripComments(noGrpcRaw)) as {
+      acls: Array<{ src: string[]; dst: string[] }>;
+    };
+    assert.deepEqual(noGrpcPolicy.acls[0]?.dst, [
+      "tag:ag-host:8443,8490",
+      "group:ag-operators:8443,8490",
+    ]);
+    assert.deepEqual(noGrpcPolicy.acls[1]?.dst, ["tag:ag-host:8443,8490"]);
+
+    const noMeshRaw = renderHeadscalePolicyHujson(["ops@radux.example"], { allowMesh: false });
+    assert.equal(noMeshRaw.includes(":22"), false);
+    assert.equal(noMeshRaw.includes(",22"), false);
+    const noMeshPolicy = JSON.parse(stripComments(noMeshRaw)) as {
+      acls: Array<{ src: string[]; dst: string[] }>;
+    };
+    assert.deepEqual(noMeshPolicy.acls[0]?.dst, [
+      "tag:ag-host:8443,8444",
+      "group:ag-operators:8443,8444",
+    ]);
+    assert.deepEqual(noMeshPolicy.acls[1]?.dst, ["tag:ag-host:8443,8444"]);
+
+    const httpsOnlyRaw = renderHeadscalePolicyHujson(["ops@radux.example"], {
+      allowGrpc: false,
+      allowMesh: false,
+    });
+    assert.equal(httpsOnlyRaw.includes(":22"), false);
+    assert.equal(httpsOnlyRaw.includes(",22"), false);
+    const httpsOnlyPolicy = JSON.parse(stripComments(httpsOnlyRaw)) as {
+      acls: Array<{ src: string[]; dst: string[] }>;
+    };
+    assert.deepEqual(httpsOnlyPolicy.acls[0]?.dst, ["tag:ag-host:8443", "group:ag-operators:8443"]);
+    assert.deepEqual(httpsOnlyPolicy.acls[1]?.dst, ["tag:ag-host:8443"]);
   });
 
   it("wires HEADSCALE_URL and optional Secret Manager headscaleApiKey safely on AuthBroker", async () => {

@@ -29,6 +29,8 @@ export interface HeadscaleConfigRenderParams {
   readonly allowedDomains: readonly string[];
   /** Permit TCP 8444 alongside 8443 for optional A2A gRPC over Tailnet (default: true). */
   readonly allowGrpc?: boolean;
+  /** Permit TCP 8490 for AntiGravity-Mesh Mode B peer mesh over Tailnet (default: true). */
+  readonly allowMesh?: boolean;
 }
 
 export interface CaddyfileRenderParams {
@@ -207,20 +209,27 @@ export function renderHeadscaleConfigYaml(params: HeadscaleConfigRenderParams): 
 export interface HeadscalePolicyRenderOptions {
   /** Permit TCP 8444 alongside 8443 for optional A2A gRPC over Tailnet (default: true). */
   readonly allowGrpc?: boolean;
+  /** Permit TCP 8490 for AntiGravity-Mesh Mode B peer mesh over Tailnet (default: true). */
+  readonly allowMesh?: boolean;
 }
 
 /**
  * Renders `/etc/headscale/policy.hujson`, matching `deploy/headscale/policy.hujson.example`.
  *
  * Legacy TCP 22 (SSH) is intentionally omitted. TCP 8443 carries `overlay-https`
- * (A2A JSON-RPC/REST); TCP 8444 carries optional A2A gRPC over Tailnet.
+ * (A2A JSON-RPC/REST); TCP 8444 carries optional A2A gRPC over Tailnet;
+ * TCP 8490 carries AntiGravity-Mesh (Remote Mesh) Mode B peer traffic over Tailnet.
  */
 export function renderHeadscalePolicyHujson(
   allowedEmails: readonly string[],
   opts?: HeadscalePolicyRenderOptions,
 ): string {
   const allowGrpc = opts?.allowGrpc ?? true;
-  const ports = allowGrpc ? "8443,8444" : "8443";
+  const allowMesh = opts?.allowMesh ?? true;
+  const portList = ["8443"];
+  if (allowGrpc) portList.push("8444");
+  if (allowMesh) portList.push("8490");
+  const ports = portList.join(",");
   const policy = {
     groups: {
       "group:ag-operators": [...allowedEmails],
@@ -303,6 +312,7 @@ export function buildHeadscaleConfigBundle(
     configYaml: renderHeadscaleConfigYaml(configParams),
     policyHujson: renderHeadscalePolicyHujson(configParams.allowedEmails, {
       allowGrpc: configParams.allowGrpc,
+      allowMesh: configParams.allowMesh,
     }),
     caddyfile: renderCaddyfile(caddyParams),
     litestreamYaml: litestreamBucketName

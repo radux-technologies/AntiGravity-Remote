@@ -76,6 +76,7 @@ if (cfg.deployHeadscale) {
       headscaleVersion: cfg.headscaleVersion,
       headscaleMagicDnsBaseDomain: cfg.headscaleMagicDnsBaseDomain,
       allowGrpc: cfg.headscaleAllowGrpc,
+      allowMesh: cfg.headscaleAllowMesh,
       enableLitestreamBackup: cfg.enableLitestreamBackup,
       vpcId: foundation.vpcId,
       subnetworkId: foundation.subnetworkId,

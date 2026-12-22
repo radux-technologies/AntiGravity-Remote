@@ -20,6 +20,7 @@ export interface AgRemoteHeadscaleArgs {
   readonly headscaleVersion: string;
   readonly headscaleMagicDnsBaseDomain: string;
   readonly allowGrpc?: boolean;
+  readonly allowMesh?: boolean;
   readonly enableLitestreamBackup: boolean;
   readonly vpcId: pulumi.Input<string>;
   readonly subnetworkId: pulumi.Input<string>;
@@ -261,6 +262,7 @@ export class AgRemoteHeadscale extends pulumi.ComponentResource {
             allowedEmails: args.allowedEmails,
             allowedDomains: args.allowedDomains,
             allowGrpc: args.allowGrpc ?? true,
+            allowMesh: args.allowMesh ?? true,
           },
           {
             sslipHostname: sslipHost,

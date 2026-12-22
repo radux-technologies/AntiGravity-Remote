@@ -63,6 +63,7 @@ export interface InfraConfig {
   readonly headscaleVersion: string;
   readonly headscaleMagicDnsBaseDomain: string;
   readonly headscaleAllowGrpc: boolean;
+  readonly headscaleAllowMesh: boolean;
   readonly headscaleApiKey?: pulumi.Output<string>;
   readonly enableLitestreamBackup: boolean;
   readonly acmeEmail?: string;
@@ -219,6 +220,7 @@ export function loadInfraConfig(): InfraConfig {
     "headscaleMagicDnsBaseDomain",
   );
   const headscaleAllowGrpc = cfg.getBoolean("headscaleAllowGrpc") ?? true;
+  const headscaleAllowMesh = cfg.getBoolean("headscaleAllowMesh") ?? true;
   const headscaleApiKey = cfg.getSecret("headscaleApiKey");
   const enableLitestreamBackup = cfg.getBoolean("enableLitestreamBackup") ?? true;
 
@@ -324,6 +326,7 @@ export function loadInfraConfig(): InfraConfig {
     headscaleVersion,
     headscaleMagicDnsBaseDomain,
     headscaleAllowGrpc,
+    headscaleAllowMesh,
     headscaleApiKey,
     enableLitestreamBackup,
     acmeEmail,
